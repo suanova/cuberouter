@@ -10,6 +10,7 @@
    |---|---|
    | `claude-*` | Anthropic |
    | `gpt-*` | OpenAI |
+   | `infix-*` | InfiXspeed |
    | `deepseek-*` | DeepSeek |
    | `glm-*` | 智谱 |
    | `kimi-*` | Moonshot |

@@ -29,6 +29,7 @@ import * as LobeIcons from '@lobehub/icons'
 import type React from 'react'
 
 import { IconAstraflow } from '@/assets/custom/icon-astraflow'
+import { IconInfixspeed } from '@/assets/custom/icon-infixspeed'
 import { IconMoss } from '@/assets/custom/icon-moss'
 import { IconSub2api } from '@/assets/custom/icon-sub2api'
 
@@ -36,6 +37,7 @@ const CUSTOM_ICONS: Record<string, React.ComponentType<{ size?: number }>> = {
   Sub2API: IconSub2api,
   Astraflow: IconAstraflow,
   Moss: IconMoss,
+  InfiXspeed: IconInfixspeed,
 }
 
 /**
