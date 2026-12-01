@@ -515,6 +515,16 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 			modelsRoute.DELETE("/:id", controller.DeleteModelMeta)
 		}
 
+		// Price sheet (purchase-source vs local price quotes)
+		priceSheetRoute := apiRouter.Group("/price_sheet")
+		priceSheetRoute.Use(middleware.AdminAuth())
+		{
+			priceSheetRoute.GET("/meta", controller.GetPriceSheetMeta)
+			priceSheetRoute.POST("/quote", controller.GeneratePriceSheetQuote)
+			priceSheetRoute.POST("/export", controller.ExportPriceSheetQuote)
+			priceSheetRoute.POST("/discounts", controller.UploadPriceSheetDiscounts)
+		}
+
 		// Deployments (model deployment management)
 		deploymentsRoute := apiRouter.Group("/deployments")
 		deploymentsRoute.Use(middleware.AdminAuth())

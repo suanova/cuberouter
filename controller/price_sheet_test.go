@@ -1,0 +1,199 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+
+package controller
+
+import (
+	"bytes"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/pricesheet"
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/xuri/excelize/v2"
+	"gorm.io/gorm"
+)
+
+func newPriceSheetControllerTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+
+	originalDB, originalLogDB := model.DB, model.LOG_DB
+	originalOptions := common.OptionMap
+	originalRedis := common.RedisEnabled
+	originalMainType, originalLogType := common.MainDatabaseType(), common.LogDatabaseType()
+
+	model.DB, model.LOG_DB = db, db
+	common.OptionMap = map[string]string{}
+	common.RedisEnabled = false
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(
+		&model.PriceSheetSnapshot{},
+		&model.PriceSheetDiscount{},
+		&model.SystemTask{},
+		&model.SystemTaskLock{},
+	))
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = originalDB, originalLogDB
+		common.OptionMap = originalOptions
+		common.RedisEnabled = originalRedis
+		common.SetDatabaseTypes(originalMainType, originalLogType)
+	})
+	return db
+}
+
+func multipartRequestBody(t *testing.T, filename string, content []byte) (*bytes.Buffer, string) {
+	t.Helper()
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	part, err := writer.CreateFormFile("file", filename)
+	require.NoError(t, err)
+	_, err = part.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	return body, writer.FormDataContentType()
+}
+
+func priceSheetDiscountWorkbook(t *testing.T) []byte {
+	t.Helper()
+	file := excelize.NewFile()
+	defer file.Close()
+	sheet := file.GetSheetName(0)
+	require.NoError(t, file.SetCellValue(sheet, "A1", "模型名字"))
+	require.NoError(t, file.SetCellValue(sheet, "B1", "最低折扣0714"))
+	require.NoError(t, file.SetCellValue(sheet, "A2", "qwen3-coder"))
+	require.NoError(t, file.SetCellValue(sheet, "B2", 0.9))
+	buffer, err := file.WriteToBuffer()
+	require.NoError(t, err)
+	return buffer.Bytes()
+}
+
+func TestUploadDiscountsRejectsMalformedFileWithoutWriting(t *testing.T) {
+	db := newPriceSheetControllerTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	body, contentType := multipartRequestBody(t, "bad.xlsx", []byte("not an xlsx"))
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/discounts", body)
+	context.Request.Header.Set("Content-Type", contentType)
+	context.Set("id", 1)
+
+	UploadPriceSheetDiscounts(context)
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	var payload struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	assert.False(t, payload.Success)
+
+	var count int64
+	require.NoError(t, db.Model(&model.PriceSheetDiscount{}).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func TestUploadDiscountsStoresAndPreviews(t *testing.T) {
+	db := newPriceSheetControllerTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	today := pricesheet.BusinessDate(time.Now())
+	require.NoError(t, model.ReplacePriceSheetSnapshots(today, map[string]map[string]string{
+		pricesheet.LocalSourceKey: {
+			"qwen3-coder": `{"model_name":"qwen3-coder","input":1,"output":2}`,
+		},
+	}))
+
+	body, contentType := multipartRequestBody(t, "discounts.xlsx", priceSheetDiscountWorkbook(t))
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/discounts", body)
+	context.Request.Header.Set("Content-Type", contentType)
+	context.Set("id", 7)
+
+	UploadPriceSheetDiscounts(context)
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	var payload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			DateColumns []string `json:"date_columns"`
+			Stored      []string `json:"stored"`
+			ModelCount  int      `json:"model_count"`
+			Matched     int      `json:"matched"`
+			Unmatched   []string `json:"unmatched"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	require.True(t, payload.Success, recorder.Body.String())
+	assert.Equal(t, []string{"0714"}, payload.Data.DateColumns)
+	assert.Equal(t, []string{"0714"}, payload.Data.Stored)
+	assert.Equal(t, 1, payload.Data.ModelCount)
+	assert.Equal(t, 1, payload.Data.Matched)
+	assert.Empty(t, payload.Data.Unmatched)
+
+	discounts, err := model.PriceSheetDiscounts("0714")
+	require.NoError(t, err)
+	require.Contains(t, discounts, "qwen3-coder")
+	assert.InDelta(t, 0.9, discounts["qwen3-coder"], 1e-9)
+
+	var stored model.PriceSheetDiscount
+	require.NoError(t, db.Where("date_col = ? AND model_name = ?", "0714", "qwen3-coder").First(&stored).Error)
+	assert.Equal(t, 7, stored.UploadedBy)
+}
+
+func TestExportQuoteReturnsXLSX(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	require.NoError(t, model.ReplacePriceSheetSnapshots("2026-06-30", map[string]map[string]string{
+		pricesheet.LocalSourceKey: {
+			"m": `{"model_name":"m","input":1,"output":2}`,
+		},
+	}))
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/export",
+		strings.NewReader(`{"date":"2026-12-01"}`))
+	context.Request.Header.Set("Content-Type", "application/json")
+
+	ExportPriceSheetQuote(context)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		recorder.Header().Get("Content-Type"))
+	assert.Contains(t, recorder.Header().Get("Content-Disposition"), "price-sheet-2026-12-01.xlsx")
+
+	file, err := excelize.OpenReader(bytes.NewReader(recorder.Body.Bytes()))
+	require.NoError(t, err)
+	defer file.Close()
+	assert.Equal(t, "报价单", file.GetSheetName(0))
+}

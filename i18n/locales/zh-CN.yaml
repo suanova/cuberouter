@@ -359,3 +359,12 @@ custom_oauth.provider_id_field_invalid: "无法从提供商响应中提取用户
 
 # 组织相关消息
 organization.quota_data_time_span_too_long: "时间跨度不能超过 1 个月"
+
+# Price sheet messages
+pricesheet.date_required: "请选择报价日期"
+pricesheet.snapshot_missing: "所选日期没有可用的报价快照，请先执行同步"
+pricesheet.not_configured: "尚未配置星图 API 密钥"
+pricesheet.discount_parse_failed: "折扣单解析失败：{{.Error}}"
+pricesheet.discount_save_failed: "折扣数据保存失败：{{.Error}}"
+pricesheet.file_too_large: "上传文件超过 5 MB 限制"
+pricesheet.file_read_failed: "读取上传文件失败"

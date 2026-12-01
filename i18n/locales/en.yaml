@@ -358,3 +358,12 @@ custom_oauth.provider_id_field_invalid: "Could not extract user ID from provider
 
 # Organization messages
 organization.quota_data_time_span_too_long: "Time span cannot exceed 1 month"
+
+# Price sheet messages
+pricesheet.date_required: "Price sheet date is required"
+pricesheet.snapshot_missing: "No price snapshot is available on or before this date; run a sync first"
+pricesheet.not_configured: "AstraFlow API keys are not configured"
+pricesheet.discount_parse_failed: "Failed to parse the discount sheet: {{.Error}}"
+pricesheet.discount_save_failed: "Failed to save discount data: {{.Error}}"
+pricesheet.file_too_large: "The uploaded file exceeds the 5 MB limit"
+pricesheet.file_read_failed: "Failed to read the uploaded file"
