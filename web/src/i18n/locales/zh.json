@@ -6474,6 +6474,15 @@
     "Models unchanged": "模型设置保持不变",
     "Quota unchanged": "额度保持不变",
     "All models": "全部模型",
-    "{{count}} model(s)": "{{count}} 个模型"
+    "{{count}} model(s)": "{{count}} 个模型",
+    "Price Sheet": "报价单",
+    "Compare purchase-source prices with local prices and export a discounted sales quote.": "对比采购源价格与本站售价，导出带折扣的销售报价单。",
+    "Loading price sheet…": "正在加载报价单…",
+    "Generating quote…": "正在生成报价单…",
+    "Failed to load the price sheet.": "加载报价单失败。",
+    "Quote date": "报价日期",
+    "AstraFlow API keys are not configured.": "尚未配置星图 API 密钥。",
+    "No price snapshot yet. Run a sync first.": "还没有价格快照，请先执行同步。",
+    "{{count}} models in the quote for {{date}}": "{{date}} 的报价单包含 {{count}} 个模型"
   }
 }

@@ -6474,6 +6474,15 @@
     "Models unchanged": "Models unchanged",
     "Quota unchanged": "Quota unchanged",
     "All models": "All models",
-    "{{count}} model(s)": "{{count}} model(s)"
+    "{{count}} model(s)": "{{count}} model(s)",
+    "Price Sheet": "Price Sheet",
+    "Compare purchase-source prices with local prices and export a discounted sales quote.": "Compare purchase-source prices with local prices and export a discounted sales quote.",
+    "Loading price sheet…": "Loading price sheet…",
+    "Generating quote…": "Generating quote…",
+    "Failed to load the price sheet.": "Failed to load the price sheet.",
+    "Quote date": "Quote date",
+    "AstraFlow API keys are not configured.": "AstraFlow API keys are not configured.",
+    "No price snapshot yet. Run a sync first.": "No price snapshot yet. Run a sync first.",
+    "{{count}} models in the quote for {{date}}": "{{count}} models in the quote for {{date}}"
   }
 }

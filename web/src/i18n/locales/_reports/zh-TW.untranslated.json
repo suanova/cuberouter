@@ -32,5 +32,13 @@
   "Save this token now. You won't be able to view it again after closing this dialog.": "Save this token now. You won't be able to view it again after closing this dialog.",
   "Success Rate": "Success Rate",
   "Tokens": "Tokens",
-  "PaymentAsia": "PaymentAsia"
+  "PaymentAsia": "PaymentAsia",
+  "Price Sheet": "Price Sheet",
+  "Compare purchase-source prices with local prices and export a discounted sales quote.": "Compare purchase-source prices with local prices and export a discounted sales quote.",
+  "Loading price sheet…": "Loading price sheet…",
+  "Generating quote…": "Generating quote…",
+  "Failed to load the price sheet.": "Failed to load the price sheet.",
+  "Quote date": "Quote date",
+  "AstraFlow API keys are not configured.": "AstraFlow API keys are not configured.",
+  "No price snapshot yet. Run a sync first.": "No price snapshot yet. Run a sync first."
 }

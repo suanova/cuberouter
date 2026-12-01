@@ -151,12 +151,13 @@ func (line priceLine) textFor(price float64) string {
 }
 
 // fmtPrice renders a price with at most 4 decimals (trailing zeros trimmed);
-// tiny values that would round to zero keep their full %g form.
+// prices below 0.0001 keep their full precision so tiny cache prices are not
+// rounded away (kept in sync with the web display formatter).
 func fmtPrice(price float64) string {
-	rounded := math.Round(price*10000) / 10000
-	if rounded == 0 && price != 0 {
-		return fmt.Sprintf("%g", price)
+	if price != 0 && math.Abs(price) < 1e-4 {
+		return strconv.FormatFloat(price, 'f', -1, 64)
 	}
+	rounded := math.Round(price*10000) / 10000
 	return strconv.FormatFloat(rounded, 'f', -1, 64)
 }
 

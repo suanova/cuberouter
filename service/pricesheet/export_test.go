@@ -121,6 +121,31 @@ func TestExportQuoteXLSXLocalUnitRow(t *testing.T) {
 	assert.Equal(t, "按次：2.5/次", mustCell(t, file, "E3"))
 }
 
+func TestExportQuoteXLSXKeepsTinyPrices(t *testing.T) {
+	row := Row{
+		ModelName: "tiny-cache",
+		Source:    "星图",
+		SourceDetail: &SourceDetail{
+			ModelName: "tiny-cache",
+			Tiers: []SourceTier{{
+				Condition: "base",
+				Rates: []SourceRate{
+					{ChargeItem: "cache_read_tokens", Price: 0.00006, Unit: "token"},
+				},
+			}},
+		},
+	}
+
+	data, err := ExportQuoteXLSX([]Row{row})
+	require.NoError(t, err)
+
+	file, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer file.Close()
+
+	assert.Equal(t, "缓存读取：0.00006", mustCell(t, file, "C3"))
+}
+
 func mustCell(t *testing.T, file *excelize.File, cell string) string {
 	t.Helper()
 	value, err := file.GetCellValue(file.GetSheetName(0), cell)
