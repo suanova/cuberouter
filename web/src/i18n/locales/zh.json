@@ -6483,6 +6483,27 @@
     "Quote date": "报价日期",
     "AstraFlow API keys are not configured.": "尚未配置星图 API 密钥。",
     "No price snapshot yet. Run a sync first.": "还没有价格快照，请先执行同步。",
-    "{{count}} models in the quote for {{date}}": "{{date}} 的报价单包含 {{count}} 个模型"
+    "{{count}} models in the quote for {{date}}": "{{date}} 的报价单包含 {{count}} 个模型",
+    "List price": "列表价",
+    "Deal price": "成交价",
+    "Price mismatch": "价格不一致",
+    "Not in local": "未录入",
+    "No warnings": "无警告",
+    "Status filter": "状态筛选",
+    "All sources": "全部来源",
+    "Purchase source": "采购源价格",
+    "Local price": "本站价格",
+    "Cache read": "缓存读取",
+    "Priced by billing expression": "按表达式计费",
+    "Price details": "价格详情",
+    "Discount for": "折扣",
+    "Set discount for {{count}} models": "为 {{count}} 个模型设置折扣",
+    "The discount applies to the current filtered rows and is only used for this quote.": "折扣作用于当前筛选结果，仅用于本次报价单。",
+    "e.g. 0.9": "例如 0.9",
+    "Clear discount": "清除折扣",
+    "Apply": "应用",
+    "Batch discount": "批量设置折扣",
+    "Using snapshot from {{date}}": "使用 {{date}} 的快照",
+    "No models in the quote.": "报价单中没有模型。"
   }
 }

@@ -6483,6 +6483,27 @@
     "Quote date": "Quote date",
     "AstraFlow API keys are not configured.": "AstraFlow API keys are not configured.",
     "No price snapshot yet. Run a sync first.": "No price snapshot yet. Run a sync first.",
-    "{{count}} models in the quote for {{date}}": "{{count}} models in the quote for {{date}}"
+    "{{count}} models in the quote for {{date}}": "{{count}} models in the quote for {{date}}",
+    "List price": "List price",
+    "Deal price": "Deal price",
+    "Price mismatch": "Price mismatch",
+    "Not in local": "Not in local",
+    "No warnings": "No warnings",
+    "Status filter": "Status filter",
+    "All sources": "All sources",
+    "Purchase source": "Purchase source",
+    "Local price": "Local price",
+    "Cache read": "Cache read",
+    "Priced by billing expression": "Priced by billing expression",
+    "Price details": "Price details",
+    "Discount for": "Discount for",
+    "Set discount for {{count}} models": "Set discount for {{count}} models",
+    "The discount applies to the current filtered rows and is only used for this quote.": "The discount applies to the current filtered rows and is only used for this quote.",
+    "e.g. 0.9": "e.g. 0.9",
+    "Clear discount": "Clear discount",
+    "Apply": "Apply",
+    "Batch discount": "Batch discount",
+    "Using snapshot from {{date}}": "Using snapshot from {{date}}",
+    "No models in the quote.": "No models in the quote."
   }
 }

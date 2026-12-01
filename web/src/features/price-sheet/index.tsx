@@ -23,13 +23,39 @@ import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Button } from '@/components/ui/button'
 
 import { generatePriceSheetQuote, getPriceSheetMeta } from './api'
+import { BatchDiscountDialog } from './components/batch-discount-dialog'
+import { PriceSheetDetailDrawer } from './components/price-sheet-detail-drawer'
+import { PriceSheetFilters } from './components/price-sheet-filters'
+import { PriceSheetTable } from './components/price-sheet-table'
 import { pickDefaultDate } from './lib/dates'
+import { applyRowDiscount } from './lib/discount'
+import {
+  countByStatus,
+  filterRows,
+  type PriceSheetFilters as PriceSheetFiltersValue,
+} from './lib/filters'
+import type { PriceSheetRow } from './types'
+
+const INITIAL_FILTERS: PriceSheetFiltersValue = {
+  status: 'all',
+  source: '',
+  search: '',
+}
 
 export function PriceSheet() {
   const { t } = useTranslation()
   const [date, setDate] = useState('')
+  const [filters, setFilters] = useState<PriceSheetFiltersValue>(INITIAL_FILTERS)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [overrides, setOverrides] = useState<Map<string, number | null>>(
+    new Map()
+  )
+  const [detailRow, setDetailRow] = useState<PriceSheetRow | null>(null)
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [batchOpen, setBatchOpen] = useState(false)
 
   const metaQuery = useQuery({
     queryKey: ['price-sheet', 'meta'],
@@ -75,6 +101,82 @@ export function PriceSheet() {
       return response.data
     },
   })
+
+  const quote = quoteQuery.data
+  useEffect(() => {
+    setSelected(new Set())
+    setOverrides(new Map())
+    setFilters(INITIAL_FILTERS)
+  }, [quote?.date])
+
+  const displayRows = useMemo(() => {
+    const rows = quote?.rows ?? []
+    return rows.map((row) =>
+      overrides.has(row.model_name)
+        ? applyRowDiscount(row, overrides.get(row.model_name) ?? null)
+        : row
+    )
+  }, [quote?.rows, overrides])
+
+  const filteredRows = useMemo(
+    () => filterRows(displayRows, filters),
+    [displayRows, filters]
+  )
+  const counts = useMemo(() => countByStatus(displayRows), [displayRows])
+  const sources = useMemo(
+    () => [...new Set(displayRows.map((row) => row.source))],
+    [displayRows]
+  )
+
+  function toggleRow(modelName: string) {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (next.has(modelName)) {
+        next.delete(modelName)
+      } else {
+        next.add(modelName)
+      }
+      return next
+    })
+  }
+
+  function toggleAll(modelNames: string[], checked: boolean) {
+    setSelected((current) => {
+      const next = new Set(current)
+      for (const name of modelNames) {
+        if (checked) {
+          next.add(name)
+        } else {
+          next.delete(name)
+        }
+      }
+      return next
+    })
+  }
+
+  function changeDiscount(modelName: string, value: number | null) {
+    setOverrides((current) => {
+      const next = new Map(current)
+      next.set(modelName, value)
+      return next
+    })
+  }
+
+  function applyBatchDiscount(value: number | null) {
+    setOverrides((current) => {
+      const next = new Map(current)
+      for (const row of filteredRows) {
+        next.set(row.model_name, value)
+      }
+      return next
+    })
+    setBatchOpen(false)
+  }
+
+  function openDetail(row: PriceSheetRow) {
+    setDetailRow(row)
+    setDetailOpen(true)
+  }
 
   if (metaQuery.isLoading) {
     return (
@@ -123,20 +225,62 @@ export function PriceSheet() {
       <ErrorState
         title={t('Failed to load the price sheet.')}
         description={
-          quoteQuery.error instanceof Error ? quoteQuery.error.message : undefined
+          quoteQuery.error instanceof Error
+            ? quoteQuery.error.message
+            : undefined
         }
         onRetry={() => void quoteQuery.refetch()}
         className='min-h-[260px]'
       />
     )
-  } else {
+  } else if (displayRows.length === 0) {
     content = (
       <div className='border-border text-muted-foreground rounded-lg border border-dashed px-4 py-10 text-center text-sm'>
-        {t('{{count}} models in the quote for {{date}}', {
-          count: quoteQuery.data?.rows.length ?? 0,
-          date,
-        })}
+        {t('No models in the quote.')}
       </div>
+    )
+  } else {
+    content = (
+      <>
+        <div className='flex flex-wrap items-center justify-between gap-3'>
+          <PriceSheetFilters
+            filters={filters}
+            counts={counts}
+            sources={sources}
+            onChange={setFilters}
+          />
+          <Button
+            variant='outline'
+            size='sm'
+            onClick={() => setBatchOpen(true)}
+            disabled={filteredRows.length === 0}
+          >
+            {t('Batch discount')} ({filteredRows.length})
+          </Button>
+        </div>
+
+        {quote?.discount_warning ? (
+          <p className='text-xs text-amber-600 dark:text-amber-400'>
+            {quote.discount_warning}
+          </p>
+        ) : null}
+        {quote && quote.snapshot_dates.local !== date ? (
+          <p className='text-muted-foreground text-xs'>
+            {t('Using snapshot from {{date}}', {
+              date: quote.snapshot_dates.local,
+            })}
+          </p>
+        ) : null}
+
+        <PriceSheetTable
+          rows={filteredRows}
+          selected={selected}
+          onToggle={toggleRow}
+          onToggleAll={toggleAll}
+          onDiscountChange={changeDiscount}
+          onOpenDetail={openDetail}
+        />
+      </>
     )
   }
 
@@ -170,6 +314,18 @@ export function PriceSheet() {
       </div>
 
       {content}
+
+      <PriceSheetDetailDrawer
+        row={detailRow}
+        open={detailOpen}
+        onOpenChange={setDetailOpen}
+      />
+      <BatchDiscountDialog
+        open={batchOpen}
+        onOpenChange={setBatchOpen}
+        count={filteredRows.length}
+        onApply={applyBatchDiscount}
+      />
     </div>
   )
 }
