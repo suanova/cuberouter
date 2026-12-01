@@ -23,11 +23,12 @@ package price_sheet_setting
 import "github.com/QuantumNous/new-api/setting/config"
 
 // PriceSheetSetting holds the credentials of the price sheet purchase
-// sources. Field names ending in api_key are filtered from the generic
-// option listing, so neither key ever reaches the browser.
+// sources. The AstraFlow key is the platform model API key (the same Bearer
+// key the AstraFlow channel uses for inference); it reads the full model list
+// and pricing from GET https://api.modelverse.cn/v1/models. The key name ends
+// in api_key, so the generic option listing filters it from responses.
 type PriceSheetSetting struct {
-	AstraflowPublicApiKey  string `json:"astraflow_public_api_key"`
-	AstraflowPrivateApiKey string `json:"astraflow_private_api_key"`
+	AstraflowApiKey string `json:"astraflow_api_key"`
 }
 
 var priceSheetSetting = PriceSheetSetting{}
@@ -41,8 +42,7 @@ func Get() *PriceSheetSetting {
 	return &priceSheetSetting
 }
 
-// Configured reports whether both AstraFlow API keys are present.
+// Configured reports whether the AstraFlow API key is present.
 func Configured() bool {
-	return priceSheetSetting.AstraflowPublicApiKey != "" &&
-		priceSheetSetting.AstraflowPrivateApiKey != ""
+	return priceSheetSetting.AstraflowApiKey != ""
 }

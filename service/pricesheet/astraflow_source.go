@@ -30,8 +30,10 @@ import (
 
 const astraflowSourceKey = "astraflow"
 
-// astraflowSource adapts the AstraFlow (星图) UCloud modelverse price list to
-// the purchase-source interface.
+// astraflowSource adapts the AstraFlow (星图) model API price list to the
+// purchase-source interface. It authenticates with the platform model API key
+// (the same Bearer key the channel uses), which returns the full catalog with
+// embedded pricing — no UCloud console key pair involved.
 type astraflowSource struct{}
 
 func (astraflowSource) Key() string   { return astraflowSourceKey }
@@ -39,29 +41,28 @@ func (astraflowSource) Label() string { return "星图" }
 func (astraflowSource) Enabled() bool { return price_sheet_setting.Configured() }
 
 func (astraflowSource) Fetch(ctx context.Context) ([]SourceModel, error) {
-	setting := price_sheet_setting.Get()
-	client := astraflow.NewClient(astraflow.Credential{
-		PublicKey:  setting.AstraflowPublicApiKey,
-		PrivateKey: setting.AstraflowPrivateApiKey,
-	})
-	groups, err := client.FetchAllModelPrices(ctx)
+	client := astraflow.NewClient(price_sheet_setting.Get().AstraflowApiKey)
+	models, err := client.FetchModelPricings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("price sheet: fetch astraflow prices: %w", err)
 	}
 
-	models := make([]SourceModel, 0, len(groups))
-	for _, group := range groups {
-		models = append(models, convertAstraflowModel(group))
+	converted := make([]SourceModel, 0, len(models))
+	for _, model := range models {
+		converted = append(converted, convertAstraflowModel(model))
 	}
-	return models, nil
+	return converted, nil
 }
 
-func convertAstraflowModel(group astraflow.ModelPriceGroup) SourceModel {
-	converted := SourceModel{
-		ModelName:    group.ModelName,
-		Manufacturer: group.Manufacturer,
-	}
-	for _, tier := range group.Tiers {
+// ValidateAstraflowKey checks a candidate API key against the upstream model
+// list so the settings save path can reject invalid keys immediately.
+func ValidateAstraflowKey(ctx context.Context, apiKey string) error {
+	return astraflow.NewClient(apiKey).Validate(ctx)
+}
+
+func convertAstraflowModel(model astraflow.ModelPricing) SourceModel {
+	converted := SourceModel{ModelName: model.ID}
+	for _, tier := range model.Pricing {
 		convertedTier := SourceTier{Condition: tier.Condition}
 		for _, rate := range tier.Rates {
 			unit := rate.UnitEn

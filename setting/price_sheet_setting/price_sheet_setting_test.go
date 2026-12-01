@@ -28,28 +28,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// resetSetting restores the package-level settings after a test mutates them.
+// resetSetting restores the package-level setting after a test mutates it.
 func resetSetting(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
-		setting := Get()
-		setting.AstraflowPublicApiKey = ""
-		setting.AstraflowPrivateApiKey = ""
+		Get().AstraflowApiKey = ""
 	})
 }
 
-func TestConfiguredRequiresBothKeys(t *testing.T) {
+func TestConfiguredRequiresApiKey(t *testing.T) {
 	resetSetting(t)
 
-	setting := Get()
-	setting.AstraflowPublicApiKey = ""
-	setting.AstraflowPrivateApiKey = ""
+	Get().AstraflowApiKey = ""
 	assert.False(t, Configured())
 
-	setting.AstraflowPublicApiKey = "pub"
-	assert.False(t, Configured())
-
-	setting.AstraflowPrivateApiKey = "priv"
+	Get().AstraflowApiKey = "sk-astraflow"
 	assert.True(t, Configured())
 }
 
@@ -60,18 +53,15 @@ func TestRegisteredOptionKeys(t *testing.T) {
 		return nil
 	}))
 
-	assert.Contains(t, keys, "price_sheet_setting.astraflow_public_api_key")
-	assert.Contains(t, keys, "price_sheet_setting.astraflow_private_api_key")
+	assert.Contains(t, keys, "price_sheet_setting.astraflow_api_key")
 }
 
-func TestLoadFromDBRestoresKeys(t *testing.T) {
+func TestLoadFromDBRestoresApiKey(t *testing.T) {
 	resetSetting(t)
 
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"price_sheet_setting.astraflow_public_api_key":  "pub-from-db",
-		"price_sheet_setting.astraflow_private_api_key": "priv-from-db",
+		"price_sheet_setting.astraflow_api_key": "sk-from-db",
 	}))
 
-	assert.Equal(t, "pub-from-db", Get().AstraflowPublicApiKey)
-	assert.Equal(t, "priv-from-db", Get().AstraflowPrivateApiKey)
+	assert.Equal(t, "sk-from-db", Get().AstraflowApiKey)
 }

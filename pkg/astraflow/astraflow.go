@@ -18,26 +18,18 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-// Package astraflow is a minimal client for the UCloud public API gateway
-// (https://api.ucloud.cn) that reads the AstraFlow (星图) modelverse model
-// square prices. It mirrors the request/signature flow of
-// github.com/ucloud/ucloud-sdk-go with stdlib only:
-//
-//   - POST the API base URL with application/x-www-form-urlencoded body;
-//   - every request carries Action + PublicKey + Signature plus business params;
-//   - signature = SHA1(key-sorted "name+value" concatenation + privateKey),
-//     lowercase hex, computed over the raw (unescaped) params.
+// Package astraflow reads the AstraFlow (星图/Modelverse) model list and its
+// embedded pricing with the platform model API key (the same Bearer key the
+// AstraFlow channel uses for inference). No UCloud console key pair is needed:
+// GET https://api.modelverse.cn/v1/models returns every model the key can see
+// with a Condition/Rates pricing array in CNY.
 package astraflow
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -46,67 +38,36 @@ import (
 )
 
 const (
-	// DefaultBaseURL is the UCloud public API gateway.
-	DefaultBaseURL = "https://api.ucloud.cn"
-	// pageSize is the page size used by FetchAllModelPrices.
-	pageSize = 100
-	// requestTimeout bounds one API request.
+	// DefaultBaseURL is the AstraFlow model API endpoint.
+	DefaultBaseURL = "https://api.modelverse.cn"
+	// requestTimeout bounds one model-list request.
 	requestTimeout = 30 * time.Second
-	// modelPricesAction is the modelverse model-square price action.
-	modelPricesAction = "GetUFSquareModelPrices"
+	// modelsPath is the OpenAI-compatible model list path.
+	modelsPath = "/v1/models"
 )
 
-// Credential is the API key pair from https://console.ucloud.cn/uaccount/api_manage.
-type Credential struct {
-	PublicKey  string
-	PrivateKey string
-}
-
-// Client is a signed-form API client. Create with NewClient.
+// Client is an AstraFlow model API client authenticated with a model API key.
 type Client struct {
 	baseURL    string
-	credential Credential
+	apiKey     string
 	httpClient *http.Client
 }
 
-// NewClient returns a client against the default UCloud gateway.
-func NewClient(cred Credential) *Client {
-	return NewClientWithBaseURL(DefaultBaseURL, cred)
+// NewClient returns a client against the default model API endpoint.
+func NewClient(apiKey string) *Client {
+	return NewClientWithBaseURL(DefaultBaseURL, apiKey)
 }
 
-// NewClientWithBaseURL returns a client against an explicit gateway (tests).
-func NewClientWithBaseURL(baseURL string, cred Credential) *Client {
+// NewClientWithBaseURL returns a client against an explicit endpoint (tests).
+func NewClientWithBaseURL(baseURL, apiKey string) *Client {
 	return &Client{
-		baseURL:    baseURL,
-		credential: cred,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		apiKey:     apiKey,
 		httpClient: &http.Client{Timeout: requestTimeout},
 	}
 }
 
-// Sign computes the UCloud API signature over params: keys sorted ascending,
-// each concatenated as name+value without URL escaping, private key appended
-// at the tail, SHA1 encoded as lowercase hex.
-func Sign(params map[string]string, privateKey string) string {
-	keys := make([]string, 0, len(params))
-	for k := range params {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	var b strings.Builder
-	for _, k := range keys {
-		b.WriteString(k)
-		b.WriteString(params[k])
-	}
-	b.WriteString(privateKey)
-
-	sum := sha1.Sum([]byte(b.String()))
-	return hex.EncodeToString(sum[:])
-}
-
-// FlexibleFloat accepts both JSON numbers and numeric strings: the modelverse
-// API schema declares some price fields as strings, but real responses carry
-// numbers.
+// FlexibleFloat accepts both JSON numbers and numeric strings for prices.
 type FlexibleFloat float64
 
 // UnmarshalJSON implements json.Unmarshaler.
@@ -119,7 +80,7 @@ func (f *FlexibleFloat) UnmarshalJSON(b []byte) error {
 	}
 	n, err := strconv.ParseFloat(s, 64)
 	if err != nil {
-		return fmt.Errorf("astraflow: parse %q as float: %w", s, err)
+		return err
 	}
 	*f = FlexibleFloat(n)
 	return nil
@@ -136,98 +97,88 @@ type PriceRate struct {
 	UnitEn        string        `json:"UnitEn"`
 }
 
-// PriceTier is one context-length or resolution pricing tier.
+// PriceTier is one context-length, resolution or variant pricing tier.
 type PriceTier struct {
 	Condition   string      `json:"Condition"`
 	Description string      `json:"Description"`
 	Rates       []PriceRate `json:"Rates"`
 }
 
-// ModelPriceGroup is one matched model with its pricing tiers.
-type ModelPriceGroup struct {
-	Manufacturer string      `json:"Manufacturer"`
-	ModelID      string      `json:"ModelId"`
-	ModelName    string      `json:"ModelName"`
-	Tiers        []PriceTier `json:"Tiers"`
+// ModelPricing is one model entry of GET /v1/models.
+type ModelPricing struct {
+	ID      string      `json:"id"`
+	Object  string      `json:"object"`
+	OwnedBy string      `json:"owned_by"`
+	Pricing []PriceTier `json:"pricing"`
 }
 
-// ModelPricesResponse is the GetUFSquareModelPrices response payload.
-type ModelPricesResponse struct {
-	Models     []ModelPriceGroup `json:"Models"`
-	TotalCount int               `json:"TotalCount"`
+// ModelListResponse is the GET /v1/models payload.
+type ModelListResponse struct {
+	Object string         `json:"object"`
+	Data   []ModelPricing `json:"data"`
 }
 
-// envelope is the common response frame of the UCloud public API.
-type envelope struct {
-	RetCode int    `json:"RetCode"`
-	Action  string `json:"Action"`
-	Message string `json:"Message"`
-}
-
-// FetchAllModelPrices walks Offset/Limit pages until TotalCount is covered
-// and returns every matched model price group.
-func (c *Client) FetchAllModelPrices(ctx context.Context) ([]ModelPriceGroup, error) {
-	var all []ModelPriceGroup
-	for offset := 0; ; offset += pageSize {
-		params := map[string]string{
-			"Offset": strconv.Itoa(offset),
-			"Limit":  strconv.Itoa(pageSize),
-		}
-		body, err := c.call(ctx, modelPricesAction, params)
-		if err != nil {
-			return nil, err
-		}
-		var res ModelPricesResponse
-		if err := common.Unmarshal(body, &res); err != nil {
-			return nil, fmt.Errorf("astraflow: %s: decode payload: %w", modelPricesAction, err)
-		}
-		all = append(all, res.Models...)
-		if len(res.Models) == 0 || len(all) >= res.TotalCount {
-			break
-		}
-	}
-	return all, nil
-}
-
-// call sends a signed POST form request for the given action and returns the
-// raw response body after validating the RetCode envelope.
-func (c *Client) call(ctx context.Context, action string, params map[string]string) ([]byte, error) {
-	payload := make(map[string]string, len(params)+3)
-	for k, v := range params {
-		payload[k] = v
-	}
-	payload["Action"] = action
-	payload["PublicKey"] = c.credential.PublicKey
-	payload["Signature"] = Sign(payload, c.credential.PrivateKey)
-
-	form := url.Values{}
-	for k, v := range payload {
-		form.Set(k, v)
+// FetchModelPricings returns every model visible to the API key with its
+// pricing tiers. Models without pricing entries are dropped.
+func (c *Client) FetchModelPricings(ctx context.Context) ([]ModelPricing, error) {
+	body, err := c.fetch(ctx)
+	if err != nil {
+		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, strings.NewReader(form.Encode()))
+	var response ModelListResponse
+	if err := common.Unmarshal(body, &response); err != nil {
+		return nil, fmt.Errorf("astraflow: list models: decode payload: %w (body: %s)", err, truncate(string(body)))
+	}
+
+	models := make([]ModelPricing, 0, len(response.Data))
+	for _, model := range response.Data {
+		if len(model.Pricing) == 0 {
+			continue
+		}
+		models = append(models, model)
+	}
+	return models, nil
+}
+
+// Validate checks that the API key can read the model list. It is used by the
+// settings save path so an invalid key fails immediately with the upstream's
+// message instead of surfacing later as a failed sync.
+func (c *Client) Validate(ctx context.Context) error {
+	body, err := c.fetch(ctx)
+	if err != nil {
+		return err
+	}
+	var response ModelListResponse
+	if err := common.Unmarshal(body, &response); err != nil {
+		return fmt.Errorf("astraflow: validate key: decode payload: %w (body: %s)", err, truncate(string(body)))
+	}
+	return nil
+}
+
+// fetch performs the authenticated model-list request and returns the body.
+func (c *Client) fetch(ctx context.Context) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+modelsPath, nil)
 	if err != nil {
 		return nil, fmt.Errorf("astraflow: build request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("astraflow: %s: %w", action, err)
+		return nil, fmt.Errorf("astraflow: list models: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("astraflow: %s: read body: %w", action, err)
+		return nil, fmt.Errorf("astraflow: list models: read body: %w", err)
 	}
-
-	var env envelope
-	if err := common.Unmarshal(body, &env); err != nil {
-		return nil, fmt.Errorf("astraflow: %s: decode response: %w (body: %s)", action, err, truncate(string(body)))
-	}
-	if env.RetCode != 0 {
-		return nil, fmt.Errorf("astraflow: %s: retcode=%d: %s", action, env.RetCode, env.Message)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("astraflow: list models: http %d: %s", resp.StatusCode, truncate(string(body)))
 	}
 	return body, nil
 }

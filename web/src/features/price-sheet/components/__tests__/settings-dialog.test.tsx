@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -33,8 +33,7 @@ vi.mock('../../api', async (importOriginal) => {
 })
 
 const configuredSettings = {
-  astraflow_public_api_key: 'pub-1',
-  astraflow_private_api_key_set: true,
+  astraflow_api_key_set: true,
 }
 
 beforeEach(() => {
@@ -46,7 +45,7 @@ beforeEach(() => {
 })
 
 describe('PriceSheetSettingsDialog', () => {
-  test('shows the keep-unchanged placeholder when a private key is configured', () => {
+  test('shows the keep-unchanged placeholder when a key is configured', () => {
     render(
       <PriceSheetSettingsDialog
         open
@@ -61,7 +60,7 @@ describe('PriceSheetSettingsDialog', () => {
     ).toBeInTheDocument()
   })
 
-  test('saving with a blank private key omits it from the payload', async () => {
+  test('saving with a blank key omits it from the payload', async () => {
     const onSaved = vi.fn()
     render(
       <PriceSheetSettingsDialog
@@ -75,10 +74,30 @@ describe('PriceSheetSettingsDialog', () => {
     await userEvent.click(screen.getByRole('button', { name: /Save/ }))
 
     await waitFor(() => {
-      expect(updatePriceSheetSettings).toHaveBeenCalledWith({
-        astraflow_public_api_key: 'pub-1',
-      })
+      expect(updatePriceSheetSettings).toHaveBeenCalledWith({})
     })
     expect(onSaved).toHaveBeenCalled()
+  })
+
+  test('saving a new key sends it to the backend', async () => {
+    render(
+      <PriceSheetSettingsDialog
+        open
+        onOpenChange={vi.fn()}
+        settings={configuredSettings}
+        onSaved={vi.fn()}
+      />
+    )
+
+    fireEvent.change(screen.getByLabelText('API key'), {
+      target: { value: 'sk-new-key' },
+    })
+    await userEvent.click(screen.getByRole('button', { name: /Save/ }))
+
+    await waitFor(() => {
+      expect(updatePriceSheetSettings).toHaveBeenCalledWith({
+        astraflow_api_key: 'sk-new-key',
+      })
+    })
   })
 })

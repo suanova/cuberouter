@@ -308,28 +308,51 @@ var chargeItemLabels = map[string]string{
 	"output":                  "输出",
 	"output_text_tokens":      "输出",
 	"output_video_tokens":     "视频输出",
+	"input_video_tokens":      "视频输入",
 	"cache":                   "缓存读取",
 	"cache_read_tokens":       "缓存读取",
+	"cache_write_tokens":      "缓存写入",
 	"cache_write_5m_tokens":   "缓存写入（5m）",
 	"cache_write_1h_tokens":   "缓存写入（1h）",
+	"cache_write_12h_tokens":  "缓存写入（12h）",
 	"cache_storage_1h_tokens": "缓存存储（1h）",
 	"input_text_tokens":       "文本输入",
 	"input_image_tokens":      "图像输入",
 	"output_image_tokens":     "图像输出",
 	"cache_read_image_tokens": "图像缓存读取",
 	"input_image_count":       "图片输入数量",
+	"image_count":             "图片数量",
 	"input_video_duration":    "视频输入时长",
 	"video_duration":          "视频生成时长",
+	"audio_count":             "音频数量",
+	"request_count":           "请求次数",
+	"web_search_count":        "联网搜索",
+	"web_fetch_count":         "网页抓取",
 }
 
 // UnitText translates purchase-source units to display units; "" means the
-// column header already carries the unit (token pricing).
+// column header already carries the unit (token pricing) or the unit is
+// unknown.
 func UnitText(unit string) string {
 	switch strings.ToLower(unit) {
-	case "image", "images":
-		return "张"
+	case "million tokens", "token", "tokens":
+		return ""
 	case "second", "seconds":
 		return "秒"
+	case "minute", "minutes":
+		return "分钟"
+	case "hour", "hours":
+		return "小时"
+	case "time", "count", "times":
+		return "次"
+	case "image", "images":
+		return "张"
+	case "character", "characters":
+		return "字符"
+	case "page", "pages":
+		return "页"
+	case "million pixels", "megapixel", "megapixels":
+		return "百万像素"
 	default:
 		return ""
 	}

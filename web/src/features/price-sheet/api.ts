@@ -69,8 +69,7 @@ export async function getPriceSheetSettings(): Promise<
 }
 
 export async function updatePriceSheetSettings(payload: {
-  astraflow_public_api_key?: string
-  astraflow_private_api_key?: string
+  astraflow_api_key?: string
 }): Promise<ApiEnvelope<PriceSheetSettings>> {
   const response = await api.put('/api/price_sheet/settings', payload)
   return response.data

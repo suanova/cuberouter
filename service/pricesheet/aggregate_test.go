@@ -237,3 +237,38 @@ func TestBuildQuoteSourceDetailHasNonNullTiers(t *testing.T) {
 	assert.NotNil(t, rows[0].SourceDetail.Tiers)
 	assert.Empty(t, rows[0].SourceDetail.Tiers)
 }
+
+func TestUnitTextMapsUpstreamUnits(t *testing.T) {
+	cases := map[string]string{
+		"Million Tokens": "",
+		"Second":         "秒",
+		"Minute":         "分钟",
+		"Hour":           "小时",
+		"Time":           "次",
+		"Image":          "张",
+		"Character":      "字符",
+		"Page":           "页",
+		"Million Pixels": "百万像素",
+		"":               "",
+	}
+	for unit, want := range cases {
+		assert.Equal(t, want, UnitText(unit), unit)
+	}
+}
+
+func TestChargeItemLabelMapsUpstreamItems(t *testing.T) {
+	cases := map[string]string{
+		"request_count":          "请求次数",
+		"audio_count":            "音频数量",
+		"image_count":            "图片数量",
+		"web_search_count":       "联网搜索",
+		"web_fetch_count":        "网页抓取",
+		"cache_write_tokens":     "缓存写入",
+		"cache_write_12h_tokens": "缓存写入（12h）",
+		"output_text_tokens":     "输出",
+		"unknown_item":           "unknown_item",
+	}
+	for item, want := range cases {
+		assert.Equal(t, want, ChargeItemLabel(item), item)
+	}
+}

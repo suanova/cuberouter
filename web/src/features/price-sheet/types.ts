@@ -126,8 +126,7 @@ export type DiscountUploadPreview = {
 }
 
 export type PriceSheetSettings = {
-  astraflow_public_api_key: string
-  astraflow_private_api_key_set: boolean
+  astraflow_api_key_set: boolean
 }
 
 export type PriceSheetSyncTrigger = {

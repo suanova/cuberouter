@@ -21,6 +21,8 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,13 +40,21 @@ import (
 func resetPriceSheetSetting(t *testing.T) {
 	t.Helper()
 	setting := price_sheet_setting.Get()
-	originalPublic, originalPrivate := setting.AstraflowPublicApiKey, setting.AstraflowPrivateApiKey
+	originalKey := setting.AstraflowApiKey
 	t.Cleanup(func() {
-		setting.AstraflowPublicApiKey = originalPublic
-		setting.AstraflowPrivateApiKey = originalPrivate
+		setting.AstraflowApiKey = originalKey
 	})
-	setting.AstraflowPublicApiKey = ""
-	setting.AstraflowPrivateApiKey = ""
+	setting.AstraflowApiKey = ""
+}
+
+// stubPriceSheetKeyValidation replaces the upstream check for handler tests.
+func stubPriceSheetKeyValidation(t *testing.T, validate func(ctx context.Context, apiKey string) error) {
+	t.Helper()
+	original := validatePriceSheetKey
+	t.Cleanup(func() {
+		validatePriceSheetKey = original
+	})
+	validatePriceSheetKey = validate
 }
 
 func callPriceSheetHandler(t *testing.T, handler gin.HandlerFunc, method, path, body string) *httptest.ResponseRecorder {
@@ -58,62 +68,108 @@ func callPriceSheetHandler(t *testing.T, handler gin.HandlerFunc, method, path, 
 	return recorder
 }
 
-func TestGetPriceSheetSettingsNeverReturnsPrivateKey(t *testing.T) {
+func TestGetPriceSheetSettingsNeverReturnsApiKey(t *testing.T) {
 	newPriceSheetControllerTestDB(t)
 	resetPriceSheetSetting(t)
-	price_sheet_setting.Get().AstraflowPublicApiKey = "pub-A"
-	price_sheet_setting.Get().AstraflowPrivateApiKey = "priv-secret-A"
+	price_sheet_setting.Get().AstraflowApiKey = "sk-secret-astraflow-key"
 
 	recorder := callPriceSheetHandler(t, GetPriceSheetSettings, http.MethodGet, "/api/price_sheet/settings", "")
 
 	require.Equal(t, http.StatusOK, recorder.Code)
-	assert.NotContains(t, recorder.Body.String(), "priv-secret-A")
+	assert.NotContains(t, recorder.Body.String(), "sk-secret-astraflow-key")
 
 	var payload struct {
 		Success bool `json:"success"`
 		Data    struct {
-			Public     string `json:"astraflow_public_api_key"`
-			PrivateSet bool   `json:"astraflow_private_api_key_set"`
+			ApiKeySet bool `json:"astraflow_api_key_set"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 	require.True(t, payload.Success)
-	assert.Equal(t, "pub-A", payload.Data.Public)
-	assert.True(t, payload.Data.PrivateSet)
+	assert.True(t, payload.Data.ApiKeySet)
 }
 
-func TestUpdatePriceSheetSettingsKeepsEmptyPrivateKey(t *testing.T) {
+func TestUpdatePriceSheetSettingsKeepsKeyOnEmptyInput(t *testing.T) {
 	newPriceSheetControllerTestDB(t)
 	resetPriceSheetSetting(t)
 	setting := price_sheet_setting.Get()
-	setting.AstraflowPublicApiKey = "pub-old"
-	setting.AstraflowPrivateApiKey = "priv-A"
+	setting.AstraflowApiKey = "sk-existing"
 
-	recorder := callPriceSheetHandler(t, UpdatePriceSheetSettings, http.MethodPut, "/api/price_sheet/settings",
-		`{"astraflow_public_api_key":"pub-new","astraflow_private_api_key":""}`)
+	validations := 0
+	stubPriceSheetKeyValidation(t, func(context.Context, string) error {
+		validations++
+		return nil
+	})
+
+	recorder := callPriceSheetHandler(t, UpdatePriceSheetSettings, http.MethodPut,
+		"/api/price_sheet/settings", `{"astraflow_api_key":""}`)
 
 	var payload struct {
 		Success bool `json:"success"`
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 	require.True(t, payload.Success, recorder.Body.String())
-	assert.Equal(t, "pub-new", setting.AstraflowPublicApiKey)
-	assert.Equal(t, "priv-A", setting.AstraflowPrivateApiKey)
+	assert.Equal(t, "sk-existing", setting.AstraflowApiKey)
+	assert.Zero(t, validations, "empty key must not hit the upstream validator")
 }
 
-func TestGetOptionsFiltersPriceSheetKeys(t *testing.T) {
+func TestUpdatePriceSheetSettingsValidatesAndStores(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+	resetPriceSheetSetting(t)
+	setting := price_sheet_setting.Get()
+
+	var validated string
+	stubPriceSheetKeyValidation(t, func(_ context.Context, apiKey string) error {
+		validated = apiKey
+		return nil
+	})
+
+	recorder := callPriceSheetHandler(t, UpdatePriceSheetSettings, http.MethodPut,
+		"/api/price_sheet/settings", `{"astraflow_api_key":"sk-new-key"}`)
+
+	var payload struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	require.True(t, payload.Success, recorder.Body.String())
+	assert.Equal(t, "sk-new-key", validated)
+	assert.Equal(t, "sk-new-key", setting.AstraflowApiKey)
+}
+
+func TestUpdatePriceSheetSettingsRejectsInvalidKey(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+	resetPriceSheetSetting(t)
+	setting := price_sheet_setting.Get()
+	setting.AstraflowApiKey = "sk-existing"
+
+	stubPriceSheetKeyValidation(t, func(context.Context, string) error {
+		return errors.New("Validate Certification failed")
+	})
+
+	recorder := callPriceSheetHandler(t, UpdatePriceSheetSettings, http.MethodPut,
+		"/api/price_sheet/settings", `{"astraflow_api_key":"sk-bad-key"}`)
+
+	var payload struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	assert.False(t, payload.Success)
+	assert.NotEmpty(t, payload.Message)
+	assert.Equal(t, "sk-existing", setting.AstraflowApiKey)
+}
+
+func TestGetOptionsFiltersPriceSheetKey(t *testing.T) {
 	newPriceSheetControllerTestDB(t)
 	resetPriceSheetSetting(t)
 
-	require.NoError(t, model.UpdateOption("price_sheet_setting.astraflow_public_api_key", "pub-option-value"))
-	require.NoError(t, model.UpdateOption("price_sheet_setting.astraflow_private_api_key", "priv-option-value"))
+	require.NoError(t, model.UpdateOption("price_sheet_setting.astraflow_api_key", "sk-option-value"))
 
 	recorder := callPriceSheetHandler(t, GetOptions, http.MethodGet, "/api/option/", "")
 
 	body := recorder.Body.String()
-	assert.NotContains(t, body, "price_sheet_setting.astraflow_public_api_key")
-	assert.NotContains(t, body, "price_sheet_setting.astraflow_private_api_key")
-	assert.NotContains(t, body, "priv-option-value")
+	assert.NotContains(t, body, "price_sheet_setting.astraflow_api_key")
+	assert.NotContains(t, body, "sk-option-value")
 }
 
 func TestTriggerSyncRequiresConfiguredCredentials(t *testing.T) {
@@ -134,9 +190,7 @@ func TestTriggerSyncRequiresConfiguredCredentials(t *testing.T) {
 func TestTriggerSyncEnqueuesAndDedups(t *testing.T) {
 	newPriceSheetControllerTestDB(t)
 	resetPriceSheetSetting(t)
-	setting := price_sheet_setting.Get()
-	setting.AstraflowPublicApiKey = "pub"
-	setting.AstraflowPrivateApiKey = "priv"
+	price_sheet_setting.Get().AstraflowApiKey = "sk-configured"
 
 	type triggerPayload struct {
 		Success bool `json:"success"`
@@ -170,8 +224,6 @@ func TestPriceSheetSyncHandlerSettings(t *testing.T) {
 	assert.Equal(t, 24*time.Hour, handler.Interval())
 	assert.Nil(t, handler.NewPayload())
 
-	setting := price_sheet_setting.Get()
-	setting.AstraflowPublicApiKey = "pub"
-	setting.AstraflowPrivateApiKey = "priv"
+	price_sheet_setting.Get().AstraflowApiKey = "sk-configured"
 	assert.True(t, handler.Enabled())
 }

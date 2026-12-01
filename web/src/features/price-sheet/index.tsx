@@ -334,7 +334,7 @@ export function PriceSheet() {
   if (needsSetup) {
     content = (
       <div className='border-border text-muted-foreground rounded-lg border border-dashed px-4 py-10 text-center text-sm'>
-        {t('AstraFlow API keys are not configured.')}
+        {t('AstraFlow API key is not configured.')}
       </div>
     )
   } else if (noSnapshot) {

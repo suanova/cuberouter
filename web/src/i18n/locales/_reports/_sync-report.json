@@ -1,22 +1,22 @@
 {
-  "base": "en.json",
+  "base": "zh-TW.json",
   "locales": {
     "en": {
       "file": "en.json",
-      "missingCount": 0,
-      "extrasCount": 0,
+      "missingCount": 5,
+      "extrasCount": 4,
       "untranslatedCount": 0
     },
     "zh-TW": {
       "file": "zh-TW.json",
-      "missingCount": 21,
+      "missingCount": 0,
       "extrasCount": 0,
-      "untranslatedCount": 82
+      "untranslatedCount": 0
     },
     "zh": {
       "file": "zh.json",
-      "missingCount": 0,
-      "extrasCount": 0,
+      "missingCount": 5,
+      "extrasCount": 4,
       "untranslatedCount": 18
     }
   }

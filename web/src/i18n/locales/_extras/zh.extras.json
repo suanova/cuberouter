@@ -1,0 +1,6 @@
+{
+  "translation.AstraFlow API key is not configured.": "尚未配置星图 API 密钥。",
+  "translation.AstraFlow API key": "星图 API 密钥",
+  "translation.The platform model API key used by the AstraFlow channel. The key is never shown again after saving.": "星图渠道使用的平台模型 API Key；保存后不再显示。",
+  "translation.Enter the API key": "输入 API 密钥"
+}

@@ -37,7 +37,7 @@
 
 - 不影响现有计费/网关路径：报价单只读价目配置，不写入 ratio/price/expr。
 - 多节点环境下不得重复拉取或并发写坏快照。
-- 星图私钥不得回传到浏览器。
+- 星图 API Key 不得回传到浏览器。
 
 ## 3. 约束
 
@@ -83,9 +83,9 @@ service/pricesheet/                  业务核心
   sync.go                            拉取 → 快照落库（单事务）
   discount.go                        折扣单 xlsx 解析（移植 ps）
   export.go                          报价单 xlsx 导出（移植 ps）
-pkg/astraflow/                       UCloud 签名 + modelverse 客户端
+pkg/astraflow/                       AstraFlow model API 客户端（Bearer key + /v1/models）
 model/price_sheet.go                 两张表 + 查询/替换
-setting/price_sheet_setting/         配置组（星图密钥）
+setting/price_sheet_setting/         配置组（星图 API Key）
 web/src/routes/_authenticated/price-sheet/index.tsx
 web/src/features/price-sheet/        页面与逻辑
 ```
@@ -155,8 +155,8 @@ type Rate struct {
 ```
 
 - 注册表按注册顺序保存 source；聚合时同一本地模型按注册顺序匹配（当前只有星图，无歧义）。
-- 星图适配器把 UCloud modelverse 响应转成 `SourceModel`（保留 charge item / unit / condition /
-  manufacturer，价格单位按上游返回的 CNY）。
+- 星图适配器把 `GET /v1/models` 响应转成 `SourceModel`（保留 charge item / unit / condition，
+  价格单位按上游返回的 CNY；该接口不返回 manufacturer）。
 - 未来阿里/京东/蚂蚁接入：新增实现 + `init()` 注册；来源标签、快照、详情抽屉、导出自动生效。
 - 本地独有模型的来源分类本期保持 ps 规则：后缀 `-a` → 阿里、`-j` → 京东、`-m` → 蚂蚁、其余 → 其他。
   未来可由采购源声明自己的「本地模型匹配规则」，本期不做。
@@ -165,11 +165,12 @@ type Rate struct {
 
 移植 ps 的 `ucloud` + `astraflow` 两个包，合并为 `pkg/astraflow`：
 
-- UCloud 公网 API：`POST https://api.ucloud.cn`，form-urlencoded。
-- 签名：参数名升序拼接 `name+value`（不转义）+ privateKey，SHA1 小写 hex。
-- `Action=GetUFSquareModelPrices`，`Offset/Limit` 分页（pageSize=100，按 `TotalCount` 拉全量）。
-- `Price` 兼容 number/string（`FlexibleFloat`）。
-- 响应包络 `RetCode != 0` 视为错误，错误信息带 Action/Message。
+- 使用平台模型 API Key（与星图渠道一致的 Bearer key）：`GET https://api.modelverse.cn/v1/models`。
+- 带有效 key 返回该账号可见的全量模型（实测 295 个），每个模型带 `pricing`
+  （`Condition` / `Rates` / `ChargeItem` / `Price` / `Currency` / `Unit` / `UnitEn`，CNY）。
+- 匿名请求只返回区域子集（实测 137 个、无 claude/gpt/gemini）；无效 key 返回 400
+  `Validate Certification failed`。
+- `Price` 兼容 JSON 数值与字符串（`FlexibleFloat`）。
 - 30s 超时；错误信息截断 500 字符。
 
 ## 9. 本站价目推导（service/pricesheet/local.go）
@@ -277,7 +278,7 @@ type VideoPriceRow struct {
 - 新增 system task 类型 `price_sheet_sync`（`model/system_task.go` 常量）。
 - 实现 `ScheduledSystemTaskHandler`，在 `controller/system_task_handlers.go` 注册：
   - `Type()` = `price_sheet_sync`
-  - `Enabled()` = 星图公钥与私钥均已配置
+  - `Enabled()` = 星图 API Key 已配置
   - `Interval()` = 24h
   - `NewPayload()` = nil
   - `Run()`：拉星图 → 生成本站价目 → 单事务写两个 source 的当日快照；失败写 task error
@@ -296,8 +297,8 @@ type VideoPriceRow struct {
 | POST | `/api/price_sheet/export` | AdminAuth | `{date, models[], discounts{}}` → xlsx 流 |
 | POST | `/api/price_sheet/discounts` | AdminAuth | multipart `file` → 解析预览（并落库） |
 | POST | `/api/price_sheet/sync` | AdminAuth | 触发同步 → `{task_id}` |
-| GET | `/api/price_sheet/settings` | RootAuth | `{astraflow_public_api_key, astraflow_private_api_key_set}`（不回传私钥） |
-| PUT | `/api/price_sheet/settings` | RootAuth | 更新公钥/私钥；私钥留空 = 保持不变 |
+| GET | `/api/price_sheet/settings` | RootAuth | `{astraflow_api_key_set}`（不回传 key） |
+| PUT | `/api/price_sheet/settings` | RootAuth | `{astraflow_api_key}`；留空 = 保持不变；保存前调用 `/v1/models` 校验 key |
 
 - 请求体/上传大小限制；错误信息走 i18n（en/zh）。
 - 报价日期解析：每个 source 取 ≤ 所选日期的最近快照（无当日快照时沿用之前最近一日，与 ps 一致），
@@ -318,7 +319,7 @@ type VideoPriceRow struct {
 - 折扣列可编辑（临时生效，不落库）；批量设置对当前筛选结果的临时折扣；行内「详情」打开右侧抽屉，
   对比采购源全档位与本站价目（✓/✗/—）。
 - 空状态：未配置凭证（root 显示配置引导）、无快照（提示等待同步或手动同步）、所选日期无折扣数据 warning。
-- 设置弹窗仅 root 可见：UCloud API 公钥/私钥（私钥 password 输入，留空不变）、保存后刷新 meta。
+- 设置弹窗仅 root 可见：星图 API Key（password 输入，留空不变，保存时上游校验）、保存后刷新 meta。
 - 同步状态：meta 返回最近任务状态（pending/running/succeeded/failed + error），页面提示并可刷新。
 - i18n：新增 key 写入 `web/src/i18n/locales/en.json` 与 `zh.json`，按需跑 `bun run i18n:sync` 补 zh-TW。
 - 系统任务面板：`web/src/features/system-info/components/system-tasks-panel.tsx` 的 `TYPE_LABEL`
@@ -330,9 +331,10 @@ type VideoPriceRow struct {
   - `astraflow_public_api_key`（string）
   - `astraflow_private_api_key`（string）
 - 存 `options` 表；`GetOptions` 的敏感后缀过滤已覆盖 `api_key`，不会把密钥回传给前端。
-- GET 设置只返回公钥与「私钥已配置」布尔；私钥永不回传。
+- GET 设置只返回「已配置」布尔；key 永不回传。
 - PUT：空字符串表示不修改；写入后 `model.UpdateOption` 触发热更新。
-- 凭证来源：UCloud 控制台 API Key（public/private key）。页面内给出申请说明的 i18n 文案。
+- 凭证来源：星图渠道使用的平台模型 API Key（`.requirements/20261119-astraflow.md` 中同款，长期有效）。
+  设置保存时先请求一次 `/v1/models` 校验，无效 key 立即报错。
 
 ## 16. Excel
 
@@ -364,7 +366,7 @@ type VideoPriceRow struct {
   占位 ratio 排除。
 - `discount`：表头定位、日期列、空单元格、非法数字报错；用 excelize 现场生成 fixture。
 - `controller`：路由权限（AdminAuth/RootAuth）回归测试（参考 `router/capacity_router_test.go`）；
-  设置接口不回传私钥；为空私钥保留旧值。
+  设置接口不回传 key；为空输入保留旧值；无效 key 保存报错。
 - `sync`：快照单事务替换、失败不落半边。
 
 ### 数据库验证（必须记录版本与命令）
@@ -390,7 +392,7 @@ type VideoPriceRow struct {
 
 - 仅新增表与配置项，无破坏性迁移；AutoMigrate 自动建表。
 - 回滚：回退代码即可，新表保留不影响旧版本运行。
-- 首次上线步骤：部署 → root 配置星图密钥 → 手动触发同步 → 验证报价单与导出。
+- 首次上线步骤：部署 → root 配置星图 API Key → 手动触发同步 → 验证报价单与导出。
 
 ## 20. 留给实现者的决定
 
@@ -410,3 +412,13 @@ type VideoPriceRow struct {
    计价优先级与真实计费一致：表达式 → 图片按张 → 视频按秒 → 按次 → 倍率。
 5. **报价日期**：取 ≤ 所选日期的最近快照；页面展示实际使用的日期，默认最新可用快照日。
 
+
+## 22. 变更记录：星图数据源改用渠道 API Key（2026-12-01）
+
+- 原方案使用 UCloud 控制台 API 公私钥签名调用 `GetUFSquareModelPrices`；实测 `GET https://api.modelverse.cn/v1/models`
+  携带星图渠道的模型 API Key（Bearer）即可返回该账号可见的全量模型与 `pricing`（295 个、CNY），
+  匿名请求只返回区域子集（137 个、无 claude/gpt/gemini）。
+- 因此星图采购源改为「渠道 key + `/v1/models`」，不再需要 UCloud 公私钥，也不保留方场兜底；
+  设置项合并为单一 `astraflow_api_key`，保存时调用 `/v1/models` 校验，无效 key 立即报错。
+- E2E（真实 key）：同步成功写入 295 条 astraflow 快照；报价 294 行（291 not_in_local、2 ok、1 mismatch），
+  视频模型按 `视频生成时长 1.2/秒` 展示，导出 xlsx 正常。

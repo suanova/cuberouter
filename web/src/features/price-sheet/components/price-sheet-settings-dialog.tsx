@@ -45,26 +45,18 @@ type PriceSheetSettingsDialogProps = {
 
 export function PriceSheetSettingsDialog(props: PriceSheetSettingsDialogProps) {
   const { t } = useTranslation()
-  const [publicKey, setPublicKey] = useState('')
-  const [privateKey, setPrivateKey] = useState('')
+  const [apiKey, setApiKey] = useState('')
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     if (!props.open) return
-    setPublicKey(props.settings?.astraflow_public_api_key ?? '')
-    setPrivateKey('')
+    setApiKey('')
   }, [props.open, props.settings])
 
   async function save() {
-    const payload: {
-      astraflow_public_api_key?: string
-      astraflow_private_api_key?: string
-    } = {}
-    if (publicKey !== '') {
-      payload.astraflow_public_api_key = publicKey
-    }
-    if (privateKey !== '') {
-      payload.astraflow_private_api_key = privateKey
+    const payload: { astraflow_api_key?: string } = {}
+    if (apiKey !== '') {
+      payload.astraflow_api_key = apiKey
     }
 
     setSaving(true)
@@ -89,41 +81,27 @@ export function PriceSheetSettingsDialog(props: PriceSheetSettingsDialogProps) {
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{t('AstraFlow API keys')}</DialogTitle>
+          <DialogTitle>{t('AstraFlow API key')}</DialogTitle>
           <DialogDescription>
             {t(
-              'Keys from the UCloud console API key page. The private key is never shown again after saving.'
+              'The platform model API key used by the AstraFlow channel. The key is never shown again after saving.'
             )}
           </DialogDescription>
         </DialogHeader>
 
-        <div className='space-y-3'>
-          <div className='space-y-1'>
-            <Label htmlFor='price-sheet-public-key'>
-              {t('Public API key')}
-            </Label>
-            <Input
-              id='price-sheet-public-key'
-              value={publicKey}
-              onChange={(event) => setPublicKey(event.target.value)}
-            />
-          </div>
-          <div className='space-y-1'>
-            <Label htmlFor='price-sheet-private-key'>
-              {t('Private API key')}
-            </Label>
-            <Input
-              id='price-sheet-private-key'
-              type='password'
-              value={privateKey}
-              onChange={(event) => setPrivateKey(event.target.value)}
-              placeholder={
-                props.settings?.astraflow_private_api_key_set
-                  ? t('Configured — leave blank to keep unchanged')
-                  : t('Enter the private API key')
-              }
-            />
-          </div>
+        <div className='space-y-1'>
+          <Label htmlFor='price-sheet-api-key'>{t('API key')}</Label>
+          <Input
+            id='price-sheet-api-key'
+            type='password'
+            value={apiKey}
+            onChange={(event) => setApiKey(event.target.value)}
+            placeholder={
+              props.settings?.astraflow_api_key_set
+                ? t('Configured — leave blank to keep unchanged')
+                : t('Enter the API key')
+            }
+          />
         </div>
 
         <DialogFooter>

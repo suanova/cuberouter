@@ -31,74 +31,75 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSign(t *testing.T) {
-	params := map[string]string{
-		"Action":    "GetUFSquareModelPrices",
-		"Limit":     "100",
-		"Offset":    "0",
-		"PublicKey": "pub",
-	}
-	require.Equal(t, "f40350e8ffc8e7ef708a6bce044fa774288c4adb", Sign(params, "secret"))
-}
-
-func TestFetchAllModelPricesPaginatesAndParsesPrices(t *testing.T) {
-	var requests int
+func TestFetchModelPricingsSendsBearerAndParsesPricing(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, r.ParseForm())
-		requests++
-
-		form := map[string]string{}
-		for key := range r.PostForm {
-			form[key] = r.PostForm.Get(key)
-		}
-		assert.Equal(t, "GetUFSquareModelPrices", form["Action"])
-		assert.Equal(t, "pub", form["PublicKey"])
-		assert.Equal(t, "100", form["Limit"])
-		signature := form["Signature"]
-		require.NotEmpty(t, signature)
-		delete(form, "Signature")
-		assert.Equal(t, Sign(form, "secret"), signature, "request must carry a valid UCloud signature")
+		assert.Equal(t, "/v1/models", r.URL.Path)
+		assert.Equal(t, "Bearer channel-key", r.Header.Get("Authorization"))
 
 		w.Header().Set("Content-Type", "application/json")
-		switch form["Offset"] {
-		case "0":
-			fmt.Fprint(w, `{"RetCode":0,"TotalCount":3,"Models":[
-				{"ModelName":"model-a","Manufacturer":"acme","Tiers":[{"Condition":"base","Rates":[{"ChargeItem":"input","Price":"2.5","Unit":"token"}]}]},
-				{"ModelName":"model-b","Tiers":[{"Condition":"base","Rates":[{"ChargeItem":"output","Price":3,"Unit":"token"}]}]}
-			]}`)
-		case "100":
-			fmt.Fprint(w, `{"RetCode":0,"TotalCount":3,"Models":[
-				{"ModelName":"model-c","Tiers":[]}
-			]}`)
-		default:
-			t.Fatalf("unexpected offset %q", form["Offset"])
-		}
+		fmt.Fprint(w, `{
+			"object":"list",
+			"data":[
+				{"id":"claude-opus-5-5","object":"model","owned_by":"UCloud_UModelverse","pricing":[
+					{"Condition":"默认","Rates":[
+						{"ChargeItem":"input","Price":28.8,"Currency":"CNY","Unit":"百万 Token","UnitEn":"Million Tokens"},
+						{"ChargeItem":"output_text_tokens","Price":"144","Currency":"CNY","Unit":"百万 Token","UnitEn":"Million Tokens"}
+					]}
+				]},
+				{"id":"wan3.0-video","pricing":[
+					{"Condition":"1080p","Rates":[
+						{"ChargeItem":"video_duration","Price":1.2,"Currency":"CNY","Unit":"秒","UnitEn":"Second"}
+					]}
+				]}
+			]
+		}`)
 	}))
 	defer server.Close()
 
-	client := NewClientWithBaseURL(server.URL, Credential{PublicKey: "pub", PrivateKey: "secret"})
-	models, err := client.FetchAllModelPrices(context.Background())
+	client := NewClientWithBaseURL(server.URL, "channel-key")
+	models, err := client.FetchModelPricings(context.Background())
 	require.NoError(t, err)
-	require.Len(t, models, 3)
-	assert.Equal(t, "model-a", models[0].ModelName)
-	assert.Equal(t, "acme", models[0].Manufacturer)
-	require.Len(t, models[0].Tiers, 1)
-	require.Len(t, models[0].Tiers[0].Rates, 1)
-	assert.Equal(t, float64(2.5), float64(models[0].Tiers[0].Rates[0].Price))
-	assert.Equal(t, float64(3), float64(models[1].Tiers[0].Rates[0].Price))
-	assert.Equal(t, "model-c", models[2].ModelName)
-	assert.Equal(t, 2, requests)
+	require.Len(t, models, 2)
+
+	assert.Equal(t, "claude-opus-5-5", models[0].ID)
+	require.Len(t, models[0].Pricing, 1)
+	require.Len(t, models[0].Pricing[0].Rates, 2)
+	assert.Equal(t, float64(28.8), float64(models[0].Pricing[0].Rates[0].Price))
+	assert.Equal(t, float64(144), float64(models[0].Pricing[0].Rates[1].Price))
+	assert.Equal(t, "Million Tokens", models[0].Pricing[0].Rates[0].UnitEn)
+
+	assert.Equal(t, "wan3.0-video", models[1].ID)
+	assert.Equal(t, "1080p", models[1].Pricing[0].Condition)
+	assert.Equal(t, float64(1.2), float64(models[1].Pricing[0].Rates[0].Price))
 }
 
-func TestCallReturnsErrorOnNonZeroRetCode(t *testing.T) {
+func TestFetchModelPricingsReturnsErrorOnAuthFailure(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"RetCode":1,"Message":"bad key"}`)
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"message":"Validate Certification failed","type":"invalid_request_error","code":"auth_error"}}`)
 	}))
 	defer server.Close()
 
-	client := NewClientWithBaseURL(server.URL, Credential{PublicKey: "pub", PrivateKey: "secret"})
-	_, err := client.FetchAllModelPrices(context.Background())
+	client := NewClientWithBaseURL(server.URL, "bad-key")
+	_, err := client.FetchModelPricings(context.Background())
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "bad key")
+	assert.Contains(t, err.Error(), "400")
+	assert.Contains(t, err.Error(), "Validate Certification failed")
+}
+
+func TestValidateKey(t *testing.T) {
+	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"object":"list","data":[]}`)
+	}))
+	defer okServer.Close()
+	require.NoError(t, NewClientWithBaseURL(okServer.URL, "channel-key").Validate(context.Background()))
+
+	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"message":"Validate Certification failed"}}`)
+	}))
+	defer badServer.Close()
+	err := NewClientWithBaseURL(badServer.URL, "bad-key").Validate(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Validate Certification failed")
 }

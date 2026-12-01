@@ -263,36 +263,35 @@ func respondPriceSheetQuoteError(c *gin.Context, err error) {
 	common.ApiError(c, err)
 }
 
-// GetPriceSheetSettings returns the AstraFlow public key and whether the
-// private key is configured. The private key itself is never sent back.
+// validatePriceSheetKey is a seam so handler tests can avoid the upstream
+// network; production uses the AstraFlow model-list validation.
+var validatePriceSheetKey = pricesheet.ValidateAstraflowKey
+
+// GetPriceSheetSettings reports whether the AstraFlow API key is configured.
+// The key itself is never sent back.
 func GetPriceSheetSettings(c *gin.Context) {
-	setting := price_sheet_setting.Get()
 	common.ApiSuccess(c, gin.H{
-		"astraflow_public_api_key":      setting.AstraflowPublicApiKey,
-		"astraflow_private_api_key_set": setting.AstraflowPrivateApiKey != "",
+		"astraflow_api_key_set": price_sheet_setting.Get().AstraflowApiKey != "",
 	})
 }
 
-// UpdatePriceSheetSettings updates the AstraFlow keys. Absent or empty
-// fields keep their current values (the UI leaves the private key blank to
-// mean "unchanged").
+// UpdatePriceSheetSettings validates and stores the AstraFlow model API key.
+// Absent or empty fields keep the current value (the UI leaves the key blank
+// to mean "unchanged").
 func UpdatePriceSheetSettings(c *gin.Context) {
 	var req struct {
-		AstraflowPublicApiKey  *string `json:"astraflow_public_api_key"`
-		AstraflowPrivateApiKey *string `json:"astraflow_private_api_key"`
+		AstraflowApiKey *string `json:"astraflow_api_key"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	if req.AstraflowPublicApiKey != nil && *req.AstraflowPublicApiKey != "" {
-		if err := model.UpdateOption("price_sheet_setting.astraflow_public_api_key", *req.AstraflowPublicApiKey); err != nil {
-			common.ApiError(c, err)
+	if req.AstraflowApiKey != nil && *req.AstraflowApiKey != "" {
+		if err := validatePriceSheetKey(c.Request.Context(), *req.AstraflowApiKey); err != nil {
+			common.ApiErrorI18n(c, i18n.MsgPriceSheetInvalidKey, map[string]any{"Error": err.Error()})
 			return
 		}
-	}
-	if req.AstraflowPrivateApiKey != nil && *req.AstraflowPrivateApiKey != "" {
-		if err := model.UpdateOption("price_sheet_setting.astraflow_private_api_key", *req.AstraflowPrivateApiKey); err != nil {
+		if err := model.UpdateOption("price_sheet_setting.astraflow_api_key", *req.AstraflowApiKey); err != nil {
 			common.ApiError(c, err)
 			return
 		}

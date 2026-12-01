@@ -1,0 +1,6 @@
+{
+  "translation.AstraFlow API key is not configured.": "AstraFlow API key is not configured.",
+  "translation.AstraFlow API key": "AstraFlow API key",
+  "translation.The platform model API key used by the AstraFlow channel. The key is never shown again after saving.": "The platform model API key used by the AstraFlow channel. The key is never shown again after saving.",
+  "translation.Enter the API key": "Enter the API key"
+}
