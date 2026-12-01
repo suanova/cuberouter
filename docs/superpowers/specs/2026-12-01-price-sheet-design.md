@@ -220,7 +220,9 @@ type VideoPriceRow struct {
      `billingexpr.LookupTaskUsageSchema`（Go 任务适配器注册）。
    - 枚举字段（`Enum` 非空，如分辨率）逐个组合；每个组合下：
      - 全部数值字段取 0 求值 → 固定费用 `C0`；
-     - 单个数值字段取 1、其余取 0 求值 → `C1`，该字段单价 `USD = (C1 - C0) / 1e6`；
+     - 单个数值字段取 1、其余取 0 求值 → `C1`，该字段单价 `USD = C1 - C0`；
+     - 任务表达式输出即美元成本，引擎不做 `/1e6`（与 token 表达式不同，见
+       `pkg/billingexpr/expr.md`「Task Usage Expressions」）。
    - 输出为 `UnitPrices` 多行收费项：`标签 - 枚举组合：元/单位`（单位映射 `second→秒`、`count→次`、
      `token→token`、`credit→积分`）；`C0 > 0` 时另加 `固定费用：元/次`。
    - 用量阶梯按最小用量（1 单位）取基准档；时间条件按快照时刻求值——这是展示口径的近似，
