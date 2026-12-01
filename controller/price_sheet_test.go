@@ -59,6 +59,7 @@ func newPriceSheetControllerTestDB(t *testing.T) *gorm.DB {
 		&model.PriceSheetDiscount{},
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
+		&model.Option{},
 	))
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = originalDB, originalLogDB

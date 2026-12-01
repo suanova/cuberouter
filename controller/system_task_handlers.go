@@ -9,7 +9,9 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/pricesheet"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/price_sheet_setting"
 )
 
 // RegisterScheduledSystemTasks wires the periodic channel test, upstream model
@@ -22,6 +24,30 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
+	service.RegisterSystemTaskHandler(priceSheetSyncHandler{})
+}
+
+// priceSheetSyncHandler runs the daily AstraFlow + local price snapshot job.
+type priceSheetSyncHandler struct{}
+
+func (priceSheetSyncHandler) Type() string { return model.SystemTaskTypePriceSheetSync }
+
+func (priceSheetSyncHandler) Enabled() bool { return price_sheet_setting.Configured() }
+
+func (priceSheetSyncHandler) Interval() time.Duration { return 24 * time.Hour }
+
+func (priceSheetSyncHandler) NewPayload() any { return nil }
+
+func (priceSheetSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := pricesheet.RunSync(ctx, pricesheet.SyncDeps{
+		Sources:   pricesheet.EnabledSources(),
+		LoadLocal: pricesheet.LoadLocalModels,
+	})
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, result, nil)
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and

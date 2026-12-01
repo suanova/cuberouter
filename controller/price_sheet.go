@@ -31,7 +31,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/pricesheet"
+	"github.com/QuantumNous/new-api/setting/price_sheet_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -255,4 +257,59 @@ func respondPriceSheetQuoteError(c *gin.Context, err error) {
 		return
 	}
 	common.ApiError(c, err)
+}
+
+// GetPriceSheetSettings returns the AstraFlow public key and whether the
+// private key is configured. The private key itself is never sent back.
+func GetPriceSheetSettings(c *gin.Context) {
+	setting := price_sheet_setting.Get()
+	common.ApiSuccess(c, gin.H{
+		"astraflow_public_api_key":      setting.AstraflowPublicApiKey,
+		"astraflow_private_api_key_set": setting.AstraflowPrivateApiKey != "",
+	})
+}
+
+// UpdatePriceSheetSettings updates the AstraFlow keys. Absent or empty
+// fields keep their current values (the UI leaves the private key blank to
+// mean "unchanged").
+func UpdatePriceSheetSettings(c *gin.Context) {
+	var req struct {
+		AstraflowPublicApiKey  *string `json:"astraflow_public_api_key"`
+		AstraflowPrivateApiKey *string `json:"astraflow_private_api_key"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	if req.AstraflowPublicApiKey != nil && *req.AstraflowPublicApiKey != "" {
+		if err := model.UpdateOption("price_sheet_setting.astraflow_public_api_key", *req.AstraflowPublicApiKey); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	if req.AstraflowPrivateApiKey != nil && *req.AstraflowPrivateApiKey != "" {
+		if err := model.UpdateOption("price_sheet_setting.astraflow_private_api_key", *req.AstraflowPrivateApiKey); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	GetPriceSheetSettings(c)
+}
+
+// TriggerPriceSheetSync enqueues one price_sheet_sync system task. An active
+// task of the same type is returned instead of creating a duplicate.
+func TriggerPriceSheetSync(c *gin.Context) {
+	if !price_sheet_setting.Configured() {
+		common.ApiErrorI18n(c, i18n.MsgPriceSheetNotConfigured)
+		return
+	}
+	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypePriceSheetSync, nil)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"task_id": task.TaskID,
+		"created": created,
+	})
 }
