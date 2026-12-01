@@ -227,3 +227,13 @@ func TestApplyDiscountRecomputesAndClears(t *testing.T) {
 	assert.Nil(t, unitRow.Discount)
 	assert.Empty(t, unitRow.DealItems)
 }
+
+func TestBuildQuoteSourceDetailHasNonNullTiers(t *testing.T) {
+	sources := starSources(SourceModel{ModelName: "no-tiers"})
+
+	rows := BuildQuote(sources, nil, nil)
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].SourceDetail)
+	assert.NotNil(t, rows[0].SourceDetail.Tiers)
+	assert.Empty(t, rows[0].SourceDetail.Tiers)
+}

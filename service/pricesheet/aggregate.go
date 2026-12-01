@@ -267,6 +267,7 @@ func buildSourceDetail(sourceModel SourceModel) *SourceDetail {
 	detail := &SourceDetail{
 		ModelName:    sourceModel.ModelName,
 		Manufacturer: sourceModel.Manufacturer,
+		Tiers:        make([]SourceTier, 0, len(sourceModel.Tiers)),
 	}
 	for _, tier := range sourceModel.Tiers {
 		copied := SourceTier{Condition: tier.Condition}

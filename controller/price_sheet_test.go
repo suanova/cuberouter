@@ -198,3 +198,50 @@ func TestExportQuoteReturnsXLSX(t *testing.T) {
 	defer file.Close()
 	assert.Equal(t, "报价单", file.GetSheetName(0))
 }
+
+func TestQuoteRejectsMalformedDate(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+
+	recorder := callPriceSheetHandler(t, GeneratePriceSheetQuote, http.MethodPost,
+		"/api/price_sheet/quote", `{"date":"abc"}`)
+
+	var payload struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	assert.False(t, payload.Success)
+	assert.NotEmpty(t, payload.Message)
+}
+
+func TestUploadDiscountsRejectsHeaderOnlySheetWithoutWiping(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+	require.NoError(t, model.ReplacePriceSheetDiscounts("0714", map[string]float64{"kept": 0.9}, 1))
+
+	file := excelize.NewFile()
+	defer file.Close()
+	sheet := file.GetSheetName(0)
+	require.NoError(t, file.SetCellValue(sheet, "A1", "模型名字"))
+	require.NoError(t, file.SetCellValue(sheet, "B1", "最低折扣0714"))
+	buffer, err := file.WriteToBuffer()
+	require.NoError(t, err)
+
+	body, contentType := multipartRequestBody(t, "empty.xlsx", buffer.Bytes())
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/discounts", body)
+	context.Request.Header.Set("Content-Type", contentType)
+	context.Set("id", 1)
+
+	UploadPriceSheetDiscounts(context)
+
+	var payload struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	assert.False(t, payload.Success)
+
+	discounts, err := model.PriceSheetDiscounts("0714")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"kept": 0.9}, discounts)
+}

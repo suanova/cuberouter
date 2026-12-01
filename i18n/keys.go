@@ -201,6 +201,7 @@ const (
 // Price sheet related messages
 const (
 	MsgPriceSheetDateRequired        = "pricesheet.date_required"
+	MsgPriceSheetInvalidDate         = "pricesheet.invalid_date"
 	MsgPriceSheetSnapshotMissing     = "pricesheet.snapshot_missing"
 	MsgPriceSheetNotConfigured       = "pricesheet.not_configured"
 	MsgPriceSheetDiscountParseFailed = "pricesheet.discount_parse_failed"

@@ -68,6 +68,11 @@ func ParseDiscountSheet(data []byte) (*DiscountSheet, error) {
 	if headerIndex < 0 {
 		return nil, fmt.Errorf("price sheet: no %q column found in the first 8 rows", discountModelNameHeader)
 	}
+	if len(dateColumns) == 0 {
+		// A sheet without any 最低折扣MMDD column carries no usable discount
+		// data; accepting it would report success while storing nothing.
+		return nil, fmt.Errorf("price sheet: no 最低折扣MMDD column found in the first 8 rows")
+	}
 
 	sheet := &DiscountSheet{Discounts: make(map[string]map[string]float64, len(dateColumns))}
 	for _, column := range dateColumns {
@@ -98,6 +103,11 @@ func ParseDiscountSheet(data []byte) (*DiscountSheet, error) {
 			}
 			sheet.Discounts[column.mmdd][model] = discount
 		}
+	}
+	if sheet.ModelCount == 0 {
+		// A header-only template would replace every date column with an
+		// empty set, silently wiping previously stored discounts.
+		return nil, fmt.Errorf("price sheet: discount sheet has no model rows")
 	}
 	return sheet, nil
 }

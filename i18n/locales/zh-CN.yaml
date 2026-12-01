@@ -361,6 +361,7 @@ custom_oauth.provider_id_field_invalid: "无法从提供商响应中提取用户
 organization.quota_data_time_span_too_long: "时间跨度不能超过 1 个月"
 
 # Price sheet messages
+pricesheet.invalid_date: "报价日期无效（应为 YYYY-MM-DD）"
 pricesheet.date_required: "请选择报价日期"
 pricesheet.snapshot_missing: "所选日期没有可用的报价快照，请先执行同步"
 pricesheet.not_configured: "尚未配置星图 API 密钥"

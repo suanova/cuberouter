@@ -57,6 +57,12 @@ func LoadLocalModels() ([]LocalModel, error) {
 // replaces all (today, source) rows in one transaction. A failing source aborts
 // the run before anything is written, so a day never keeps half a snapshot.
 func RunSync(ctx context.Context, deps SyncDeps) (SyncResult, error) {
+	if len(deps.Sources) == 0 {
+		// A sync without a purchase source produces half a snapshot; fail
+		// loudly so the task panel shows it instead of a local-only success.
+		return SyncResult{}, fmt.Errorf("price sheet: no purchase source is enabled on this node")
+	}
+
 	date := BusinessDate(time.Now())
 	payloads := make(map[string]map[string]string, len(deps.Sources)+1)
 	counts := make(map[string]int, len(deps.Sources)+1)

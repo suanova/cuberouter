@@ -120,3 +120,19 @@ func TestRunSyncAbortsWithoutPartialWrites(t *testing.T) {
 		assert.Empty(t, rows, source)
 	}
 }
+
+func TestRunSyncFailsWithoutEnabledSources(t *testing.T) {
+	setupPriceSheetServiceDB(t)
+
+	_, err := RunSync(context.Background(), SyncDeps{
+		Sources: nil,
+		LoadLocal: func() ([]LocalModel, error) {
+			return []LocalModel{{ModelName: "local-model", Input: 1, Output: 2}}, nil
+		},
+	})
+	require.Error(t, err)
+
+	_, localRows, readErr := model.LatestPriceSheetSnapshots(LocalSourceKey, BusinessDate(time.Now()))
+	require.NoError(t, readErr)
+	assert.Empty(t, localRows)
+}

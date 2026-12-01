@@ -60,6 +60,7 @@ export function PriceSheetDetailDrawer(props: PriceSheetDetailDrawerProps) {
   const { t } = useTranslation()
   const row = props.row
   const local = row?.local_detail
+  const sourceTiers = row?.source_detail?.tiers ?? []
   const sourcePriceIn = row?.price_in
   const sourcePriceOut = row?.price_out
 
@@ -85,14 +86,12 @@ export function PriceSheetDetailDrawer(props: PriceSheetDetailDrawerProps) {
               <h3 className='text-sm font-semibold'>{t('Purchase source')}</h3>
               {row.source_detail ? (
                 <div className='space-y-3'>
-                  {row.source_detail.tiers.map((tier) => (
+                  {sourceTiers.map((tier) => (
                     <div
                       key={JSON.stringify(tier)}
                       className='space-y-1'
                     >
-                      {row.source_detail !== undefined &&
-                      row.source_detail.tiers.length > 1 &&
-                      tier.condition ? (
+                      {sourceTiers.length > 1 && tier.condition ? (
                         <p className='text-muted-foreground text-xs'>
                           {tier.condition}
                         </p>

@@ -49,6 +49,7 @@ import {
   filterRows,
   type PriceSheetFilters as PriceSheetFiltersValue,
 } from './lib/filters'
+import { syncTerminalStatus } from './lib/sync-status'
 import type { DiscountUploadPreview, PriceSheetRow } from './types'
 
 const INITIAL_FILTERS: PriceSheetFiltersValue = {
@@ -78,6 +79,7 @@ export function PriceSheet() {
   const [uploadPreview, setUploadPreview] =
     useState<DiscountUploadPreview | null>(null)
   const [syncPolling, setSyncPolling] = useState(false)
+  const [syncTaskId, setSyncTaskId] = useState('')
 
   const metaQuery = useQuery({
     queryKey: ['price-sheet', 'meta'],
@@ -156,19 +158,18 @@ export function PriceSheet() {
   }, [syncPolling, refetchMeta])
 
   const refetchQuote = quoteQuery.refetch
-  const lastSyncStatus = meta?.last_sync?.status
+  const terminalSyncStatus = syncTerminalStatus(meta?.last_sync, syncTaskId)
   const lastSyncError = meta?.last_sync?.error
   useEffect(() => {
-    if (!syncPolling) return
-    if (lastSyncStatus !== 'succeeded' && lastSyncStatus !== 'failed') return
+    if (!syncPolling || terminalSyncStatus === null) return
     setSyncPolling(false)
-    if (lastSyncStatus === 'succeeded') {
+    if (terminalSyncStatus === 'succeeded') {
       toast.success(t('Sync finished.'))
       void refetchQuote()
       return
     }
     toast.error(lastSyncError || t('Sync failed.'))
-  }, [syncPolling, lastSyncStatus, lastSyncError, refetchQuote, t])
+  }, [syncPolling, terminalSyncStatus, lastSyncError, refetchQuote, t])
 
   const displayRows = useMemo(() => {
     const rows = quote?.rows ?? []
@@ -290,7 +291,10 @@ export function PriceSheet() {
       if (!response.success) {
         throw new Error(response.message || t('Sync failed.'))
       }
-      setSyncPolling(true)
+      const taskId = response.data?.task_id ?? ''
+      setSyncTaskId(taskId)
+      setSyncPolling(taskId !== '')
+      void refetchMeta()
       toast.info(
         t('Sync triggered. The snapshot appears when the task finishes.')
       )

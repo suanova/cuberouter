@@ -103,3 +103,23 @@ func TestParseDiscountSheetCountsNonEmptyModels(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, sheet.ModelCount)
 }
+
+func TestParseDiscountSheetRejectsMissingDateColumns(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"模型名字"},
+		{"qwen3-coder"},
+	})
+
+	_, err := ParseDiscountSheet(data)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "最低折扣")
+}
+
+func TestParseDiscountSheetRejectsHeaderOnlySheet(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"模型名字", "最低折扣0714"},
+	})
+
+	_, err := ParseDiscountSheet(data)
+	require.Error(t, err)
+}

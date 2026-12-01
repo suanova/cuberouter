@@ -252,6 +252,10 @@ func UploadPriceSheetDiscounts(c *gin.Context) {
 }
 
 func respondPriceSheetQuoteError(c *gin.Context, err error) {
+	if errors.Is(err, pricesheet.ErrPriceSheetInvalidDate) {
+		common.ApiErrorI18n(c, i18n.MsgPriceSheetInvalidDate)
+		return
+	}
 	if errors.Is(err, pricesheet.ErrPriceSheetSnapshotMissing) {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetSnapshotMissing)
 		return

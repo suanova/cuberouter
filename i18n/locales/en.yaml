@@ -360,6 +360,7 @@ custom_oauth.provider_id_field_invalid: "Could not extract user ID from provider
 organization.quota_data_time_span_too_long: "Time span cannot exceed 1 month"
 
 # Price sheet messages
+pricesheet.invalid_date: "Invalid quote date (expected YYYY-MM-DD)"
 pricesheet.date_required: "Price sheet date is required"
 pricesheet.snapshot_missing: "No price snapshot is available on or before this date; run a sync first"
 pricesheet.not_configured: "AstraFlow API keys are not configured"

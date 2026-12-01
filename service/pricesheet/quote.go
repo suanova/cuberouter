@@ -35,6 +35,10 @@ import (
 // snapshot for a required source; controllers map it to an i18n message.
 var ErrPriceSheetSnapshotMissing = errors.New("price sheet snapshot missing")
 
+// ErrPriceSheetInvalidDate marks a quote date that is not a valid
+// YYYY-MM-DD calendar date.
+var ErrPriceSheetInvalidDate = errors.New("price sheet invalid date")
+
 // QuoteResult is the full output of a quote request.
 type QuoteResult struct {
 	Date              string            `json:"date"`
@@ -48,6 +52,16 @@ type QuoteResult struct {
 // GenerateQuote builds the quote for a date: latest snapshots on or before the
 // date, nearest discount column on or before it, then aggregation.
 func GenerateQuote(ctx context.Context, date string, sources []PurchaseSource) (*QuoteResult, error) {
+	// Quote dates are YYYY-MM-DD keys; validate before any slicing so a
+	// malformed date can never panic or silently select another day.
+	if len(date) != 10 {
+		return nil, fmt.Errorf("%w: %q", ErrPriceSheetInvalidDate, date)
+	}
+	parsedDate, err := time.Parse("2006-01-02", date)
+	if err != nil || parsedDate.Format("2006-01-02") != date {
+		return nil, fmt.Errorf("%w: %q", ErrPriceSheetInvalidDate, date)
+	}
+
 	localDate, localRows, err := model.LatestPriceSheetSnapshots(LocalSourceKey, date)
 	if err != nil {
 		return nil, err

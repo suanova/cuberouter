@@ -152,3 +152,13 @@ func TestPreviewDiscountCountsMatches(t *testing.T) {
 	assert.Equal(t, 1, matched)
 	assert.Equal(t, []string{"ghost"}, unmatched)
 }
+
+func TestGenerateQuoteRejectsMalformedDates(t *testing.T) {
+	setupPriceSheetServiceDB(t)
+
+	for _, date := range []string{"abc", "2026-1", "2026-13-40", "2026-1-02"} {
+		_, err := GenerateQuote(context.Background(), date, nil)
+		require.Error(t, err, date)
+		assert.True(t, errors.Is(err, ErrPriceSheetInvalidDate), date)
+	}
+}
