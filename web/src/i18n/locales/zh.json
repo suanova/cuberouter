@@ -6504,6 +6504,27 @@
     "Apply": "应用",
     "Batch discount": "批量设置折扣",
     "Using snapshot from {{date}}": "使用 {{date}} 的快照",
-    "No models in the quote.": "报价单中没有模型。"
+    "No models in the quote.": "报价单中没有模型。",
+    "Sync now": "立即同步",
+    "Syncing…": "同步中…",
+    "Upload discount sheet": "上传折扣单",
+    "Export Excel ({{count}} selected)": "导出 Excel（已选 {{count}}）",
+    "Export Excel (current filter)": "导出 Excel（当前筛选）",
+    "AstraFlow API keys": "星图 API 密钥",
+    "Keys from the UCloud console API key page. The private key is never shown again after saving.": "在 UCloud 控制台 API 密钥页面创建；私钥保存后不再显示。",
+    "Public API key": "公钥",
+    "Private API key": "私钥",
+    "Configured — leave blank to keep unchanged": "已配置 — 留空保持不变",
+    "Enter the private API key": "输入私钥",
+    "Saving…": "保存中…",
+    "Settings saved.": "设置已保存。",
+    "Failed to save settings.": "保存设置失败。",
+    "Sync triggered. The snapshot appears when the task finishes.": "已触发同步，任务完成后快照生效。",
+    "Sync finished.": "同步完成。",
+    "Sync failed.": "同步失败。",
+    "Upload failed.": "上传失败。",
+    "Export failed.": "导出失败。",
+    "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched": "折扣单预览：匹配 {{matched}} 个，未匹配 {{unmatched}} 个",
+    "Price sheet sync": "报价单同步"
   }
 }

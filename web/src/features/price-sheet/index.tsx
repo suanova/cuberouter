@@ -20,16 +20,28 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
-import { generatePriceSheetQuote, getPriceSheetMeta } from './api'
+import {
+  exportPriceSheetQuote,
+  generatePriceSheetQuote,
+  getPriceSheetMeta,
+  getPriceSheetSettings,
+  triggerPriceSheetSync,
+  uploadPriceSheetDiscounts,
+} from './api'
+import { PriceSheetSettingsDialog } from './components/price-sheet-settings-dialog'
 import { BatchDiscountDialog } from './components/batch-discount-dialog'
 import { PriceSheetDetailDrawer } from './components/price-sheet-detail-drawer'
 import { PriceSheetFilters } from './components/price-sheet-filters'
 import { PriceSheetTable } from './components/price-sheet-table'
+import { PriceSheetToolbar } from './components/price-sheet-toolbar'
 import { pickDefaultDate } from './lib/dates'
 import { applyRowDiscount } from './lib/discount'
 import {
@@ -37,7 +49,7 @@ import {
   filterRows,
   type PriceSheetFilters as PriceSheetFiltersValue,
 } from './lib/filters'
-import type { PriceSheetRow } from './types'
+import type { DiscountUploadPreview, PriceSheetRow } from './types'
 
 const INITIAL_FILTERS: PriceSheetFiltersValue = {
   status: 'all',
@@ -45,8 +57,14 @@ const INITIAL_FILTERS: PriceSheetFiltersValue = {
   search: '',
 }
 
+const SYNC_POLL_INTERVAL_MS = 5000
+
 export function PriceSheet() {
   const { t } = useTranslation()
+  const canManageSettings = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
+
   const [date, setDate] = useState('')
   const [filters, setFilters] = useState<PriceSheetFiltersValue>(INITIAL_FILTERS)
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -56,6 +74,10 @@ export function PriceSheet() {
   const [detailRow, setDetailRow] = useState<PriceSheetRow | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [uploadPreview, setUploadPreview] =
+    useState<DiscountUploadPreview | null>(null)
+  const [syncPolling, setSyncPolling] = useState(false)
 
   const metaQuery = useQuery({
     queryKey: ['price-sheet', 'meta'],
@@ -102,12 +124,51 @@ export function PriceSheet() {
     },
   })
 
+  const settingsQuery = useQuery({
+    queryKey: ['price-sheet', 'settings'],
+    enabled: settingsOpen && canManageSettings,
+    queryFn: async () => {
+      const response = await getPriceSheetSettings()
+      if (!response.success || !response.data) {
+        throw new Error(
+          response.message || t('Failed to load the price sheet.')
+        )
+      }
+      return response.data
+    },
+  })
+
   const quote = quoteQuery.data
   useEffect(() => {
     setSelected(new Set())
     setOverrides(new Map())
     setFilters(INITIAL_FILTERS)
+    setUploadPreview(null)
   }, [quote?.date])
+
+  const refetchMeta = metaQuery.refetch
+  useEffect(() => {
+    if (!syncPolling) return
+    const interval = setInterval(() => {
+      void refetchMeta()
+    }, SYNC_POLL_INTERVAL_MS)
+    return () => clearInterval(interval)
+  }, [syncPolling, refetchMeta])
+
+  const refetchQuote = quoteQuery.refetch
+  const lastSyncStatus = meta?.last_sync?.status
+  const lastSyncError = meta?.last_sync?.error
+  useEffect(() => {
+    if (!syncPolling) return
+    if (lastSyncStatus !== 'succeeded' && lastSyncStatus !== 'failed') return
+    setSyncPolling(false)
+    if (lastSyncStatus === 'succeeded') {
+      toast.success(t('Sync finished.'))
+      void refetchQuote()
+      return
+    }
+    toast.error(lastSyncError || t('Sync failed.'))
+  }, [syncPolling, lastSyncStatus, lastSyncError, refetchQuote, t])
 
   const displayRows = useMemo(() => {
     const rows = quote?.rows ?? []
@@ -127,6 +188,11 @@ export function PriceSheet() {
     () => [...new Set(displayRows.map((row) => row.source))],
     [displayRows]
   )
+
+  const exportLabel =
+    selected.size > 0
+      ? t('Export Excel ({{count}} selected)', { count: selected.size })
+      : t('Export Excel (current filter)')
 
   function toggleRow(modelName: string) {
     setSelected((current) => {
@@ -176,6 +242,61 @@ export function PriceSheet() {
   function openDetail(row: PriceSheetRow) {
     setDetailRow(row)
     setDetailOpen(true)
+  }
+
+  async function handleUpload(file: File) {
+    try {
+      const response = await uploadPriceSheetDiscounts(file)
+      if (!response.success || !response.data) {
+        throw new Error(response.message || t('Upload failed.'))
+      }
+      setUploadPreview(response.data)
+      await refetchMeta()
+      await refetchQuote()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t('Upload failed.'))
+    }
+  }
+
+  async function handleExport() {
+    if (date === '') return
+    const models =
+      selected.size > 0
+        ? displayRows
+            .filter((row) => selected.has(row.model_name))
+            .map((row) => row.model_name)
+        : filteredRows.map((row) => row.model_name)
+    const discounts: Record<string, number | null> = {}
+    overrides.forEach((value, modelName) => {
+      discounts[modelName] = value
+    })
+
+    try {
+      const result = await exportPriceSheetQuote({ date, models, discounts })
+      const url = URL.createObjectURL(result.blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = result.filename ?? `price-sheet-${date}.xlsx`
+      anchor.click()
+      URL.revokeObjectURL(url)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t('Export failed.'))
+    }
+  }
+
+  async function handleSync() {
+    try {
+      const response = await triggerPriceSheetSync()
+      if (!response.success) {
+        throw new Error(response.message || t('Sync failed.'))
+      }
+      setSyncPolling(true)
+      toast.info(
+        t('Sync triggered. The snapshot appears when the task finishes.')
+      )
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t('Sync failed.'))
+    }
   }
 
   if (metaQuery.isLoading) {
@@ -259,6 +380,20 @@ export function PriceSheet() {
           </Button>
         </div>
 
+        {uploadPreview ? (
+          <p className='text-muted-foreground text-xs'>
+            {t(
+              'Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched',
+              {
+                matched: uploadPreview.matched,
+                unmatched: uploadPreview.unmatched.length,
+              }
+            )}
+            {uploadPreview.unmatched.length > 0
+              ? ` — ${uploadPreview.unmatched.join(', ')}`
+              : ''}
+          </p>
+        ) : null}
         {quote?.discount_warning ? (
           <p className='text-xs text-amber-600 dark:text-amber-400'>
             {quote.discount_warning}
@@ -295,23 +430,18 @@ export function PriceSheet() {
         </p>
       </header>
 
-      <div className='flex flex-wrap items-end gap-3'>
-        <label className='flex flex-col gap-1 text-sm'>
-          <span className='text-muted-foreground'>{t('Quote date')}</span>
-          <select
-            value={date}
-            disabled={noSnapshot}
-            onChange={(event) => setDate(event.target.value)}
-            className='border-input bg-background h-9 min-w-40 rounded-md border px-3 text-sm disabled:opacity-50'
-          >
-            {availableDates.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
+      <PriceSheetToolbar
+        date={date}
+        dates={availableDates}
+        onDateChange={setDate}
+        canManageSettings={canManageSettings}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onUpload={(file) => void handleUpload(file)}
+        onExport={() => void handleExport()}
+        exportLabel={exportLabel}
+        onSync={() => void handleSync()}
+        syncing={syncPolling}
+      />
 
       {content}
 
@@ -325,6 +455,12 @@ export function PriceSheet() {
         onOpenChange={setBatchOpen}
         count={filteredRows.length}
         onApply={applyBatchDiscount}
+      />
+      <PriceSheetSettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        settings={settingsQuery.data ?? null}
+        onSaved={() => void refetchMeta()}
       />
     </div>
   )
