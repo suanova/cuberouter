@@ -1,0 +1,410 @@
+# 模型报价单（Price Sheet）设计
+
+- 日期：2026-12-01
+- 来源：把 `../cuberouter-ps`（CubeRouter Price Sheet 独立工具）并入本仓库
+- 使用者：root / admin
+
+## 1. 背景与目标
+
+销售/运营需要一份「模型报价单」：把采购源（目前只有星图 AstraFlow）的挂牌价与本站售价对比，
+套用折扣单，生成带折扣的报价并导出 Excel。现有 `cuberouter-ps` 已把业务规则跑通，但它是独立工具
+（Go+Gin+SQLite+React/AntD，固定账号登录），数据与本站价目脱节。本次将其核心能力原样迁入本仓库，
+成为 root/admin 的页面与后台任务。
+
+为什么选「本站价目」作为对比基准：ps 原来登录远端 CubeRouter 管理 API 拉售价，但那套 API 形状
+（`input_price_cny` 等）在本仓库不存在；本站价格是 `model_ratio` / `tiered_expr` / `video_prices` /
+`image_prices` 体系。报价单必须反映本站真实在售价，因此对比基准改为「本站价目快照」。
+
+## 2. 目标 / 非目标 / 反目标
+
+### 目标
+
+1. root/admin 可访问的报价单页面；root 可配置星图凭证。
+2. 每日自动拉取星图报价并生成本站价目快照（多节点只执行一次），支持手动同步。
+3. 报价单：按日期取快照、折扣单上传解析、折扣应用、筛选、行内临时折扣编辑、批量设置折扣、
+   详情对比抽屉、勾选/按筛选导出 Excel。
+4. 采购源可扩展：星图是第一个采购源；阿里/京东/蚂蚁等以后按同一接口接入，不改表结构与页面骨架。
+
+### 非目标
+
+- 本期不接入阿里/京东/蚂蚁的采购价接口。
+- 不迁移 ps 的历史快照/折扣数据（ps 数据仅 2026-08-20~09-01，新工具从接入当天积累）。
+- 不在报价单页面编辑本地定价（仍走系统设置）。
+- 不做用户侧/公开页面。
+- 不按分组倍率比对：列表价一律用「基础列表价」（不含 group ratio、不含用户折扣）。
+
+### 反目标
+
+- 不影响现有计费/网关路径：报价单只读价目配置，不写入 ratio/price/expr。
+- 多节点环境下不得重复拉取或并发写坏快照。
+- 星图私钥不得回传到浏览器。
+
+## 3. 约束
+
+- 三库兼容：SQLite / MySQL >= 5.7.8 / PostgreSQL >= 9.6；GORM AutoMigrate 幂等。
+- JSON 统一走 `common.Marshal` / `common.Unmarshal*`，不直接调用 `encoding/json`。
+- 新文件必须带 AGPL 头（`Copyright (C) 2023-2026 QuantumNous` + `Copyright (C) 2026 CubeRouter`）；
+  web 新文件手动照抄许可头，不要整仓跑 `bun run copyright`。
+- 后端 i18n（en/zh）：新增面向用户的 API 错误信息走 `i18n` 常量。
+- 前端：React 19 + Rsbuild + Base UI + Tailwind + TanStack Router/Query/Table；bun；文案全部 i18n。
+- 路由由 `SetApiRouter` 同时挂到 `/api`、`/api/v1`、`/api/v2`。
+- 新增 Go 依赖：`github.com/xuri/excelize/v2`（纯 Go，xlsx 解析与导出）。
+
+## 4. 方案选择（已与需求方确认）
+
+### 4.1 对比基准
+
+- A. 本站自身价目（选定）：快照本站 `model.GetPricing()` 推导 CNY 价格。
+- B. 保留远端 CubeRouter 管理 API：本仓库无该 API，依赖外部平台，排除。
+- C. A+B：成本高，本期不做。
+
+### 4.2 实现形态
+
+- 1. 原生嵌入（选定）：Go 服务端完成拉取、聚合、Excel 解析/导出；前端只做展示与交互。
+- 2. 前端聚合：核心规则双端实现、无法服务端测试，排除。
+- 3. 独立子服务挂反代：不算 porting，排除。
+
+### 4.3 采购源扩展
+
+定义 `PurchaseSource` 接口 + 注册表；星图第一个实现。快照表按 `source` 存，聚合按
+「本地模型匹配到的采购源」比对，未来接入阿里/京东/蚂蚁时只新增 source 实现，不改表结构与页面骨架。
+
+## 5. 总体架构
+
+```
+router/api-router.go                 /api/price_sheet/*（AdminAuth；设置 RootAuth）
+controller/price_sheet.go            HTTP handlers
+controller/system_task_handlers.go   price_sheet_sync 调度 handler
+service/pricesheet/                  业务核心
+  types.go                           归一化数据结构 + PurchaseSource 接口 + 注册表
+  astraflow_source.go                星图采购源适配器
+  aggregate.go                       聚合/一致性/折扣（移植 ps）
+  local.go                           本站价目推导（ratio/expr/video/image → CNY）
+  sync.go                            拉取 → 快照落库（单事务）
+  discount.go                        折扣单 xlsx 解析（移植 ps）
+  export.go                          报价单 xlsx 导出（移植 ps）
+pkg/astraflow/                       UCloud 签名 + modelverse 客户端
+model/price_sheet.go                 两张表 + 查询/替换
+setting/price_sheet_setting/         配置组（星图密钥）
+web/src/routes/_authenticated/price-sheet/index.tsx
+web/src/features/price-sheet/        页面与逻辑
+```
+
+## 6. 数据模型
+
+两张新表，加入 `model/main.go` 的 AutoMigrate 列表。
+
+### 6.1 `price_sheet_snapshots`
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| id | 自增主键 | |
+| date | varchar(10) | `YYYY-MM-DD`，固定 **UTC+8** 日期键 |
+| source | varchar(32) | 采购源 key：`astraflow` / `local`（扩展：`ali`、`jd`、`ant`…） |
+| model_name | varchar(191) | 原始模型名（不归一化） |
+| payload | text | 归一化 JSON（采购源为 `SourceModel`，本地为 `LocalModel`） |
+| created_at | datetime | |
+
+唯一索引 `(date, source, model_name)`。
+
+### 6.2 `price_sheet_discounts`
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| id | 自增主键 | |
+| date_col | varchar(4) | 折扣单日期列 `MMDD` |
+| model_name | varchar(191) | 折扣单里的模型名（原样） |
+| value | double | 折扣乘数（0.65 = 6.5 折） |
+| uploaded_at | bigint | 上传时间戳（`common.GetTimestamp()`） |
+| uploaded_by | int | 上传管理员用户 id（审计） |
+
+唯一索引 `(date_col, model_name)`。原始 xlsx 不入库：只保留解析后的折扣值。
+
+### 6.3 写入语义
+
+- 快照：`(date, source)` 全量替换，事务内 delete + batch insert；重复执行幂等。
+- 同步任务一次写入 `astraflow` 与 `local` 两个 source，**同一事务**提交：任一失败则当天两者都不落库，
+  避免「半边快照」导致报价单日期不一致。
+- 折扣：上传时按 `MMDD` 全量替换（同一日期多份以最近上传为准）。
+
+## 7. 采购源扩展设计
+
+```go
+// service/pricesheet/types.go
+type PurchaseSource interface {
+    Key() string                 // 快照 source key，如 "astraflow"
+    Label() string               // 展示标签，如 "星图"
+    Enabled() bool               // 凭证已配置等
+    Fetch(ctx context.Context) ([]SourceModel, error)
+}
+
+type SourceModel struct {
+    ModelName    string `json:"model_name"`
+    Manufacturer string `json:"manufacturer,omitempty"`
+    Tiers        []Tier `json:"tiers"`
+}
+type Tier struct {
+    Condition string `json:"condition"`
+    Rates     []Rate `json:"rates"`
+}
+type Rate struct {
+    ChargeItem string  `json:"charge_item"`
+    Price      float64 `json:"price"`
+    Unit       string  `json:"unit,omitempty"`
+}
+```
+
+- 注册表按注册顺序保存 source；聚合时同一本地模型按注册顺序匹配（当前只有星图，无歧义）。
+- 星图适配器把 UCloud modelverse 响应转成 `SourceModel`（保留 charge item / unit / condition /
+  manufacturer，价格单位按上游返回的 CNY）。
+- 未来阿里/京东/蚂蚁接入：新增实现 + `init()` 注册；来源标签、快照、详情抽屉、导出自动生效。
+- 本地独有模型的来源分类本期保持 ps 规则：后缀 `-a` → 阿里、`-j` → 京东、`-m` → 蚂蚁、其余 → 其他。
+  未来可由采购源声明自己的「本地模型匹配规则」，本期不做。
+
+## 8. 星图客户端（pkg/astraflow）
+
+移植 ps 的 `ucloud` + `astraflow` 两个包，合并为 `pkg/astraflow`：
+
+- UCloud 公网 API：`POST https://api.ucloud.cn`，form-urlencoded。
+- 签名：参数名升序拼接 `name+value`（不转义）+ privateKey，SHA1 小写 hex。
+- `Action=GetUFSquareModelPrices`，`Offset/Limit` 分页（pageSize=100，按 `TotalCount` 拉全量）。
+- `Price` 兼容 number/string（`FlexibleFloat`）。
+- 响应包络 `RetCode != 0` 视为错误，错误信息带 Action/Message。
+- 30s 超时；错误信息截断 500 字符。
+
+## 9. 本站价目推导（service/pricesheet/local.go）
+
+数据源：`model.GetPricing()`（站点价目缓存，1 分钟 TTL；只含有可用分组的启用模型）。
+对每个模型生成 `LocalModel`（价格一律换算为 **CNY**，汇率用 `operation_setting.USDExchangeRate`，
+默认 7.3）：
+
+```go
+type LocalModel struct {
+    ModelName      string          `json:"model_name"`
+    Provider       string          `json:"provider,omitempty"`   // vendor 名（可空）
+    Input          float64         `json:"input"`                // 元/1M token
+    Output         float64         `json:"output"`
+    CacheRead      float64         `json:"cache_read"`
+    CacheWrite     float64         `json:"cache_write"`
+    ImageInput     float64         `json:"image_input"`          // 图片输入倍率价（本站语义）
+    AudioInput     float64         `json:"audio_input"`
+    AudioOutput    float64         `json:"audio_output"`
+    UnitPrices     []UnitPriceItem `json:"unit_prices,omitempty"`     // 按次/按秒/按张/任务明细（元/单位）
+    VideoPrices    []VideoPriceRow `json:"video_prices,omitempty"`    // 详情展示用：分辨率 + 正常/谷时（元/秒）
+    UnresolvedExpr bool            `json:"unresolved_expr,omitempty"`
+}
+type UnitPriceItem struct {
+    Label string  `json:"label"` // 按次 / 视频生成 - 720P / 图片 - standard / seconds（秒）
+    Price float64 `json:"price"`
+    Unit  string  `json:"unit"`  // "次" / "秒" / "张" / "token" / "积分"
+}
+type VideoPriceRow struct {
+    Resolution string  `json:"resolution"`
+    Normal     float64 `json:"normal"`   // 元/秒
+    OffPeak    float64 `json:"off_peak"` // 元/秒
+}
+```
+
+推导规则（计价优先级与真实计费一致：表达式 → 图片按张 → 视频按秒 → 按次 → 倍率）：
+
+1. **纳入条件**：模型至少满足其一——配置了 model ratio、model price、`tiered_expr` 表达式、
+   视频价表、图片价表。仅占位 ratio（37.5）的模型不纳入，避免假价格。
+2. **token 型 tiered_expr**：表达式不含 `u(...)` 用量事实时，用 `billingexpr.RunExpr` 分别按
+   1000 token 采样各 lane（`p` / `c` / `cr` / `cc` / `img` / `ai` / `ao`）。
+   换算口径：`RunExpr` 返回值 `R` 满足 `USD = R / 1e6`（结算 quota = R / 1e6 × QuotaPerUnit），
+   因此采样 1000 token 时 `USD/1M = R / 1000`，`元/1M = R / 1000 × USDExchangeRate`。
+   时间敏感表达式（峰谷）按快照时刻求值；请求条件规则（`|||`）无请求上下文时取基准值。
+3. **任务型 tiered_expr**（`billing_expr` 使用 `u("seconds")` / `u("units")` 等用量事实，
+   如 wan3 / seedance / kling 等任务模型）：按 schema 合成用量事实求值，不做表达式文本解析。
+   - schema 解析顺序与后端校验一致：插件注册表（经 task 模型别名解析）→
+     `billingexpr.LookupTaskUsageSchema`（Go 任务适配器注册）。
+   - 枚举字段（`Enum` 非空，如分辨率）逐个组合；每个组合下：
+     - 全部数值字段取 0 求值 → 固定费用 `C0`；
+     - 单个数值字段取 1、其余取 0 求值 → `C1`，该字段单价 `USD = (C1 - C0) / 1e6`；
+   - 输出为 `UnitPrices` 多行收费项：`标签 - 枚举组合：元/单位`（单位映射 `second→秒`、`count→次`、
+     `token→token`、`credit→积分`）；`C0 > 0` 时另加 `固定费用：元/次`。
+   - 用量阶梯按最小用量（1 单位）取基准档；时间条件按快照时刻求值——这是展示口径的近似，
+     文档与详情抽屉注明。
+   - schema 缺失或求值失败：模型仍纳入快照，标记 `expr_unresolved`，列表价显示
+     「按表达式计费」（不可核对），并记录日志。
+4. **ratio 模型**：`input = model_ratio × 2 × USDExchangeRate`；
+   `output = input × completion_ratio`；`cache_read = input × cache_ratio`；
+   `cache_write = input × create_cache_ratio`；`image_input = input × image_ratio`；
+   `audio_input = input × audio_ratio`；`audio_output = input × audio_ratio × audio_completion_ratio`。
+5. **按次计费**：`model_price × USDExchangeRate` 元/次，写一条 `UnitPrices{按次, 元/次, 次}`，`Input/Output` 为空。
+6. **视频价表**：`UnitPrices` 每分辨率一行（normal 价，元/秒）；`VideoPrices` 保留正常/谷时双价供详情展示。
+7. **图片价表**：`UnitPrices` 每档位/分辨率一行（元/张）。
+8. 同一模型配置了多种价格时，按上面的优先级只取第一个命中的形态，与真实计费一致。
+9. 字段语义按本站口径标注：`image_ratio` 是图片**输入**倍率，`audio_ratio × audio_completion_ratio`
+   是音频**输出**价；不复用 ps 远端 API 的 `image_output/audio_output` 语义。
+
+## 10. 聚合规则（service/pricesheet/aggregate.go，移植 ps）
+
+- **模型匹配**：采购源模型名去掉最后一个 `/` 前缀并小写，与本地模型名小写后严格相等；
+  不做日期后缀/别名模糊匹配。
+- **匹配到采购源的本地模型**：来源 = 该采购源标签（星图）。
+  比较采购源默认档（第一档）的 `input` / `output` 与本地 `Input` / `Output`：
+  - 两侧都取到 input/output 时，先各自四舍五入到 4 位小数再严格相等 → 一致。
+    （本地价格由「系数 = 元价 ÷ 7.3」反推，四舍五入可吸收 349.99996 vs 350、
+    0.2799988 vs 0.28 这类系数取整误差；4 位与导出展示精度一致。）
+  - 四舍五入后不等 → `price_mismatch`，tooltip 给出两侧价格；
+  - 任一侧没有 input/output 收费项（视频/图片/语音等按次/按单位计费，或本地为
+    `按表达式计费`/按次/价表形态）→ **跳过一致性判定**，不标警告，只在详情并列展示。
+  - 采购源默认档没有 input/output 时，列表价显示默认档实际收费项（0 值省略，带单位 `/秒`、`/张`）。
+- **本地独有模型**：按后缀分类来源（阿里/京东/蚂蚁/其他），价格取本地，不参与比对。
+  没有 input/output 的本地模型（按次 / 按秒 / 按张 / 任务表达式）用本地的收费项
+  （`按次 X/次`、`视频生成 X/秒`、`图片 X/张`、任务明细行）填充列表价与折后价，逐项 × 折扣；
+  无法提取的任务表达式显示 `按表达式计费`。
+- **采购源独有模型**：来源 = 采购源标签，标记 `not_in_local`（未录入本站），价格取采购源默认档。
+- **折扣**：折扣单模型名与行模型名同一归一化规则匹配；无折扣 → 折扣/折后价显示 `-`；
+  按次/按单位模型逐收费项 × 折扣。
+- 输出 `Row` 字段与 ps 对齐：`model_name / source / status / price_in / price_out / discount /
+  discounted_in / discounted_out / price_items / deal_items / mismatch_msg / source_detail / local_detail`。
+
+## 11. 折扣单（service/pricesheet/discount.go）
+
+- 格式与 ps 相同：`模型名字` 列 + 多个 `最低折扣MMDD` 列；空单元格 = 无折扣。
+- 解析：扫描前 8 行找表头；列值为数字；模型名去空白；统计数据行数。
+- 上传（multipart，≤5MB）：解析成功后按每个 `MMDD` 全量替换落库，返回
+  `date_columns / stored / model_count / matched / unmatched` 预览（与最新快照比对，归一化名匹配）。
+  原始 xlsx 不入库，解析结果即丢弃；只保存解析后的 `(date_col, model_name, value)` 行。
+- 日期列选择：取 ≤ 报价日 `MMDD` 的最近一列；全部晚于报价日时取最早列并提示；无任何折扣数据时给出 warning。
+
+## 12. 同步任务（price_sheet_sync）
+
+- 新增 system task 类型 `price_sheet_sync`（`model/system_task.go` 常量）。
+- 实现 `ScheduledSystemTaskHandler`，在 `controller/system_task_handlers.go` 注册：
+  - `Type()` = `price_sheet_sync`
+  - `Enabled()` = 星图公钥与私钥均已配置
+  - `Interval()` = 24h
+  - `NewPayload()` = nil
+  - `Run()`：拉星图 → 生成本站价目 → 单事务写两个 source 的当日快照；失败写 task error
+- 调度语义：调度器在「无历史任务」时启动后立即创建一次（≈ 启动即拉取）；此后距上次运行满 24h 再跑，
+  不精确对齐 00:00（系统任务框架按间隔判定，接受轻微漂移）。
+- 手动触发：`POST /api/price_sheet/sync` → `service.EnqueueSystemTask("price_sheet_sync", nil)`；
+  同类型已有活跃任务时直接返回该任务，不重复拉取。
+- 日期键固定 UTC+8（`time.FixedZone("CST", 8*3600)`）：容器时区不影响快照日期。
+
+## 13. API 与权限
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/api/price_sheet/meta` | AdminAuth | today、可用快照日期（按 source）、折扣列、采购源列表、最近同步任务状态、是否已配置凭证 |
+| POST | `/api/price_sheet/quote` | AdminAuth | `{date}` → 报价单 rows |
+| POST | `/api/price_sheet/export` | AdminAuth | `{date, models[], discounts{}}` → xlsx 流 |
+| POST | `/api/price_sheet/discounts` | AdminAuth | multipart `file` → 解析预览（并落库） |
+| POST | `/api/price_sheet/sync` | AdminAuth | 触发同步 → `{task_id}` |
+| GET | `/api/price_sheet/settings` | RootAuth | `{astraflow_public_api_key, astraflow_private_api_key_set}`（不回传私钥） |
+| PUT | `/api/price_sheet/settings` | RootAuth | 更新公钥/私钥；私钥留空 = 保持不变 |
+
+- 请求体/上传大小限制；错误信息走 i18n（en/zh）。
+- 报价日期解析：每个 source 取 ≤ 所选日期的最近快照（无当日快照时沿用之前最近一日，与 ps 一致），
+  响应中的 `snapshot_dates` 返回各 source 实际使用的日期，页面展示该日期；
+  日期选择器默认最新可用快照日（有当日快照则为当日）。
+- 设置写入使用配置组 `price_sheet_setting`（见 §15），通过 `model.UpdateOption` 落库并热更新。
+
+## 14. 前端（web）
+
+- 路由：`web/src/routes/_authenticated/price-sheet/index.tsx`，`beforeLoad` 用 `isAdmin(role)` 守卫
+  （admin 与 root 可见）。
+- 侧边栏：admin 分组新增「报价单」入口（lucide `FileSpreadsheet`），不加入 sidebar module 开关。
+- 功能目录：`web/src/features/price-sheet/`
+  - `api.ts`、`types.ts`、`index.tsx`
+  - `components/`：工具条（日期、同步、上传折扣、设置、导出）、筛选行、报价表格、详情抽屉、批量折扣弹窗、设置弹窗
+  - `lib/`：折扣编辑/重算、筛选、格式化（移植 ps 的展示规则）
+- 表格：TanStack Table + 现有 `Table` 组件；本地筛选/搜索；勾选跨筛选保留（按模型名）。
+- 折扣列可编辑（临时生效，不落库）；批量设置对当前筛选结果的临时折扣；行内「详情」打开右侧抽屉，
+  对比采购源全档位与本站价目（✓/✗/—）。
+- 空状态：未配置凭证（root 显示配置引导）、无快照（提示等待同步或手动同步）、所选日期无折扣数据 warning。
+- 设置弹窗仅 root 可见：UCloud API 公钥/私钥（私钥 password 输入，留空不变）、保存后刷新 meta。
+- 同步状态：meta 返回最近任务状态（pending/running/succeeded/failed + error），页面提示并可刷新。
+- i18n：新增 key 写入 `web/src/i18n/locales/en.json` 与 `zh.json`，按需跑 `bun run i18n:sync` 补 zh-TW。
+- 系统任务面板：`web/src/features/system-info/components/system-tasks-panel.tsx` 的 `TYPE_LABEL`
+  增加 `price_sheet_sync` → `Price sheet sync`。
+
+## 15. 设置与密钥
+
+- 新增 `setting/price_sheet_setting` 配置组（`config.GlobalConfig.Register`）：
+  - `astraflow_public_api_key`（string）
+  - `astraflow_private_api_key`（string）
+- 存 `options` 表；`GetOptions` 的敏感后缀过滤已覆盖 `api_key`，不会把密钥回传给前端。
+- GET 设置只返回公钥与「私钥已配置」布尔；私钥永不回传。
+- PUT：空字符串表示不修改；写入后 `model.UpdateOption` 触发热更新。
+- 凭证来源：UCloud 控制台 API Key（public/private key）。页面内给出申请说明的 i18n 文案。
+
+## 16. Excel
+
+- 解析：`excelize.OpenReader`，上限 5MB；只读第一个 sheet；表头定位与 ps 相同（前 8 行）。
+- 导出：与 ps 格式一致（业务模板，固定中文表头，不随 UI 语言变化）：
+  - 标题行「模型需求清单」合并 A1:F1；表头：序号 / 模型名称 / 列表价（元/百万Token）/ 折扣 /
+    成交价（元/百万Token）/ 备注。
+  - 列表价与成交价多行文本（每收费项一行），成交价 = 列表价 × 折扣；0 值省略；收费项按输入 → 缓存 →
+    输出排序；多档位 token 模型带档位条件，视频/图片/按次/任务明细带单位。
+  - 本地独有的按次/按秒/按张/任务明细模型同样逐收费项多行展示（如 `按次：5/次`、
+    `视频生成 - 720p：0.25/秒`、`固定费用：1/次`）。
+  - 无折扣模型成交价 `-`；备注列留空。
+  - 列宽/行高/自动换行与 ps 一致。
+  - 文件名 `price-sheet-<date>.xlsx`。
+- 导出范围：传了 `models` 按传入顺序导出勾选行；未传导出当前全量（页面筛选由前端在传参时决定）。
+
+## 17. 可观测性
+
+- 同步任务在「System Info → System Tasks」面板可见，失败信息写入 task.error。
+- meta 暴露最近同步状态，页面无需 root 权限即可看到。
+- 星图拉取/表达式求值失败 `logger.LogWarn`（不打印密钥）。
+
+## 18. 测试与验证
+
+### 后端单测（testify require/assert，表驱动）
+
+- `aggregate`：名称归一化、匹配/不一致/未录入/本地独有后缀分类、折扣应用、按单位收费项、浮点相等。
+- `local`：ratio 推导、tiered_expr lane 采样（含 `len` 档位条件落第一档）、按次、视频/图片价表、
+  占位 ratio 排除。
+- `discount`：表头定位、日期列、空单元格、非法数字报错；用 excelize 现场生成 fixture。
+- `controller`：路由权限（AdminAuth/RootAuth）回归测试（参考 `router/capacity_router_test.go`）；
+  设置接口不回传私钥；为空私钥保留旧值。
+- `sync`：快照单事务替换、失败不落半边。
+
+### 数据库验证（必须记录版本与命令）
+
+- SQLite、MySQL 5.7.x、PostgreSQL 9.6+（至少一个支持版本；用到版本差异时覆盖最低版本）：
+  - 新库启动 AutoMigrate 建表；连续启动两次验证幂等；
+  - 由最新发布版本创建的代表库升级后启动，验证既有数据不受影响；
+  - 快照替换/查询、折扣唯一索引冲突路径在三库各跑一遍。
+
+### 前端
+
+- `lib` 纯逻辑单测：折扣编辑重算、筛选、导出行选择、格式化。
+- 组件测试：设置弹窗仅 root 可见、折扣编辑/批量设置行为、空状态。
+- `bun run typecheck`、受影响文件 lint、相关 vitest。
+
+### 端到端
+
+- 本地测试站（`127.0.0.1:3000`，DB `/tmp/dbq/one-api.db`）：root 配置星图凭证 → 手动同步 →
+  生成报价单 → 导出 xlsx 并核对格式与数值。
+- 星图真实凭证不入库、不提交（使用本地未跟踪文件/环境变量）。
+
+## 19. 发布与回滚
+
+- 仅新增表与配置项，无破坏性迁移；AutoMigrate 自动建表。
+- 回滚：回退代码即可，新表保留不影响旧版本运行。
+- 首次上线步骤：部署 → root 配置星图密钥 → 手动触发同步 → 验证报价单与导出。
+
+## 20. 留给实现者的决定
+
+- 前端组件拆分粒度、表格分页/虚拟滚动阈值、抽屉布局细节。
+- i18n 文案措辞与 key 命名。
+- 未来采购源的本地模型匹配规则、多个采购源命中同一模型时的优先级策略（本期注册顺序即优先级）。
+- 导出 Excel 的行高/列宽微调（以 ps 输出为准）。
+
+## 21. 评审问题处理记录（2026-12-01）
+
+1. **任务类模型（任务型 tiered_expr）**：纳入（需求方确认）。按 schema 合成用量事实求值，
+   见 §9.3；无法提取时标记 `expr_unresolved`、列表显示「按表达式计费」。
+2. **对比容差**：四舍五入到 4 位小数后比较；任一侧缺少 input/output 时跳过一致性判定。
+3. **tiered_expr 换算**：`USD = R / 1e6`；采样 1000 token 时 `元/1M = R / 1000 × 汇率`
+   （修正了初稿的 ×1000 笔误）。
+4. **本地独有的按次/按秒/按张/任务模型**：用本地收费项多行展示、逐项折扣、导出同格式；
+   计价优先级与真实计费一致：表达式 → 图片按张 → 视频按秒 → 按次 → 倍率。
+5. **报价日期**：取 ≤ 所选日期的最近快照；页面展示实际使用的日期，默认最新可用快照日。
+
