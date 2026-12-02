@@ -137,3 +137,12 @@ func TestGetReconciliationReport(t *testing.T) {
 	assert.NotNil(t, empty)
 	assert.Len(t, empty, 0)
 }
+
+func TestLocalDayStartSecondsTruncatesToLocalMidnight(t *testing.T) {
+	loc := time.Local
+	midnight := time.Date(2026, 12, 2, 0, 0, 0, 0, loc).Unix()
+	require.Equal(t, midnight, LocalDayStartSeconds(midnight))
+	require.Equal(t, midnight, LocalDayStartSeconds(midnight+86399))
+	require.Equal(t, midnight, LocalDayStartSeconds(
+		time.Date(2026, 12, 2, 15, 4, 5, 0, loc).Unix()))
+}
