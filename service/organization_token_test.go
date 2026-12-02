@@ -697,36 +697,74 @@ func TestOrganizationTokenMemberCanUpdateOwnResponsibleKeyButCannotTransfer(t *t
 	require.NotZero(t, updated.UpdatedAt)
 }
 
-func TestOrganizationTokenMemberCannotManageKeyCreatedByOthers(t *testing.T) {
+func TestOrganizationTokenMemberManagesHandedOverPrivateKey(t *testing.T) {
 	admin, member, organization := createOrganizationTokenTestOrg(t)
-	created, err := CreateOrganizationToken(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "handed-over", ExpiredTime: -1, ResponsibleUserId: member.Id})
+	created, err := CreateOrganizationToken(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "handed-over", ExpiredTime: -1, UnlimitedQuota: true, ResponsibleUserId: member.Id})
 	require.NoError(t, err)
 	require.Equal(t, admin.Id, created.CreatorUserId)
 	require.Equal(t, member.Id, created.ResponsibleUserId)
 
-	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{Name: "renamed", Status: common.TokenStatusDisabled, ExpiredTime: -1, RemainQuota: 10})
-	require.ErrorContains(t, err, "permission denied")
-
-	require.ErrorContains(t, DeleteOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id), "permission denied")
-
-	_, err = BatchDeleteOrganizationTokens(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenBatchDeleteRequest{Ids: []int{created.Id}, IdempotencyKey: testOrganizationIdempotencyKey(t, "batch-delete")})
-	require.ErrorContains(t, err, "permission denied")
-
-	var stored model.Token
-	require.NoError(t, model.DB.First(&stored, created.Id).Error)
-	require.Equal(t, "handed-over", stored.Name)
-	require.Equal(t, common.TokenStatusEnabled, stored.Status)
-	require.False(t, stored.DeletedAt.Valid)
-
-	// 使用者仍能看到这把 Key —— 能用，只是不能改。
-	tokens, total, err := ListOrganizationTokens(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenListRequest{Limit: 20})
+	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+		Name: "renamed", Status: common.TokenStatusEnabled,
+		ExpiredTime: 4102444800, RemainQuota: 77, UnlimitedQuota: false,
+		ModelLimitsEnabled: true, ModelLimits: "gpt-4o",
+		AllowIps: ptrString("10.0.0.1"), Group: "default", CrossGroupRetry: true,
+	})
 	require.NoError(t, err)
-	require.EqualValues(t, 1, total)
-	require.Len(t, tokens, 1)
-	require.Equal(t, created.Id, tokens[0].Id)
+	require.Equal(t, "renamed", updated.Name)
+	require.False(t, updated.UnlimitedQuota)
+	require.Equal(t, 77, updated.RemainQuota)
+	require.EqualValues(t, 4102444800, updated.ExpiredTime)
+	require.True(t, updated.ModelLimitsEnabled)
+	require.Equal(t, "gpt-4o", updated.ModelLimits)
+	require.Equal(t, "10.0.0.1", *updated.AllowIps)
+	require.Equal(t, "default", updated.Group)
+	require.True(t, updated.CrossGroupRetry)
+
+	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+		Name: updated.Name, Status: common.TokenStatusEnabled, ExpiredTime: 4102444800, RemainQuota: 77, UnlimitedQuota: false,
+		AllowIps: ptrString("10.0.0.1"), Group: "default",
+		Visibility: model.TokenVisibilityPublic,
+	})
+	require.ErrorContains(t, err, "permission denied")
+
+	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+		Name: updated.Name, Status: common.TokenStatusEnabled, ExpiredTime: 4102444800, RemainQuota: 77, UnlimitedQuota: false,
+		AllowIps: ptrString("10.0.0.1"), Group: "default",
+		ResponsibleUserId: admin.Id,
+	})
+	require.ErrorContains(t, err, "permission denied")
+
+	require.NoError(t, DeleteOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id))
 }
 
-func TestOrganizationTokenCreatorKeepsManageAndViewAfterHandover(t *testing.T) {
+func TestOrganizationTokenMemberUpdateAcceptsEffectiveStatusFromList(t *testing.T) {
+	admin, member, organization := createOrganizationTokenTestOrg(t)
+	created, err := CreateOrganizationToken(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "expired-edit", ExpiredTime: -1, UnlimitedQuota: true, ResponsibleUserId: member.Id})
+	require.NoError(t, err)
+	expiredAt := common.GetTimestamp() - 60
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", created.Id).Update("expired_time", expiredAt).Error)
+
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{name: "expired", status: common.TokenStatusExpired},
+		{name: "exhausted", status: common.TokenStatusExhausted},
+	} {
+		updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+			Name: "renamed-" + tc.name, Status: tc.status, ExpiredTime: expiredAt, UnlimitedQuota: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "renamed-"+tc.name, updated.Name)
+
+		var stored model.Token
+		require.NoError(t, model.DB.First(&stored, created.Id).Error)
+		require.Equal(t, common.TokenStatusEnabled, stored.Status)
+	}
+}
+
+func TestOrganizationTokenCreatorLosesAccessAfterHandover(t *testing.T) {
 	admin, member, organization := createOrganizationTokenTestOrg(t)
 	other := createServiceTestUser(t, "org-token-handover-target", common.RoleCommonUser)
 	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: other.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
@@ -735,20 +773,21 @@ func TestOrganizationTokenCreatorKeepsManageAndViewAfterHandover(t *testing.T) {
 	_, err = TransferOrganizationTokenResponsibility(admin.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, other.Id, "handover")
 	require.NoError(t, err)
 
-	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "handover-renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
-	require.NoError(t, err)
-	require.Equal(t, "handover-renamed", updated.Name)
-	require.Equal(t, other.Id, updated.ResponsibleUserId)
+	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "by-creator", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+	require.ErrorContains(t, err, "permission denied")
+	require.ErrorContains(t, DeleteOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id), "permission denied")
+	_, err = GetOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id)
+	require.Error(t, err)
 
 	tokens, total, err := ListOrganizationTokens(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenListRequest{Limit: 20})
 	require.NoError(t, err)
-	require.EqualValues(t, 1, total)
-	require.Len(t, tokens, 1)
-	require.Equal(t, token.Id, tokens[0].Id)
+	require.EqualValues(t, 0, total)
+	require.Empty(t, tokens)
 
-	// 被转交的使用者只能用，不能改。
-	_, err = UpdateOrganizationToken(other.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "by-user", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
-	require.ErrorContains(t, err, "permission denied")
+	updated, err := UpdateOrganizationToken(other.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "holder-renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+	require.NoError(t, err)
+	require.Equal(t, "holder-renamed", updated.Name)
+	require.Equal(t, other.Id, updated.ResponsibleUserId)
 }
 
 func TestOrganizationTokenMemberCannotUpdateResponsiblePublicKey(t *testing.T) {
@@ -1382,4 +1421,49 @@ func TestOrganizationTokenMemberBatchDeletesHandedOverPrivateKey(t *testing.T) {
 	var auditCount int64
 	require.NoError(t, model.DB.Model(&model.OrganizationAuditLog{}).Where("organization_id = ? AND action_type = ? AND target_id = ?", organization.Id, organizationAuditActionTokenDelete, token.Id).Count(&auditCount).Error)
 	require.EqualValues(t, 1, auditCount)
+}
+
+func TestOrganizationTokenHolderScopeExternalDatabase(t *testing.T) {
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.User{}, &model.Organization{}, &model.OrganizationMember{},
+		&model.OrganizationDisableRecord{}, &model.OrganizationAuditLog{},
+		&model.Token{}, &model.OrganizationTokenSystemBlocker{},
+		&model.OrganizationIdempotencyRecord{},
+	))
+
+	suffix := common.GetUUID()
+	owner := model.User{Username: "ext-holder-owner-" + suffix, Password: "password", DisplayName: "ext-holder-owner", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "eho-" + suffix}
+	member := model.User{Username: "ext-holder-member-" + suffix, Password: "password", DisplayName: "ext-holder-member", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "ehm-" + suffix}
+	require.NoError(t, db.Create(&owner).Error)
+	require.NoError(t, db.Create(&member).Error)
+	organization, err := CreateOrganization(owner.Id, CreateOrganizationRequest{Name: "External Holder Scope " + suffix})
+	require.NoError(t, err)
+	require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: member.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+	t.Cleanup(func() {
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationIdempotencyRecord{}).Error)
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationAuditLog{}).Error)
+		require.NoError(t, db.Unscoped().Where("organization_id = ? AND scope_type = ?", organization.Id, model.TokenScopeOrganization).Delete(&model.Token{}).Error)
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationMember{}).Error)
+		require.NoError(t, db.Where("id = ?", organization.Id).Delete(&model.Organization{}).Error)
+		require.NoError(t, db.Unscoped().Delete(&model.User{}, []int{owner.Id, member.Id}).Error)
+	})
+
+	token, err := CreateOrganizationToken(owner.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "external-holder", ExpiredTime: -1, UnlimitedQuota: true, ResponsibleUserId: member.Id})
+	require.NoError(t, err)
+
+	tokens, total, err := ListOrganizationTokens(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Len(t, tokens, 1)
+	require.Equal(t, token.Id, tokens[0].Id)
+
+	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "external-renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 5, UnlimitedQuota: false})
+	require.NoError(t, err)
+	require.Equal(t, "external-renamed", updated.Name)
+	require.Equal(t, 5, updated.RemainQuota)
+
+	count, err := BatchDeleteOrganizationTokens(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenBatchDeleteRequest{Ids: []int{token.Id}, IdempotencyKey: "external-holder-delete-" + suffix})
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
 }

@@ -261,32 +261,26 @@ func TestOrganizationTokenMemberBatchCreateAppliesDefaultsForSingleKey(t *testin
 	assertMemberDefaultToken(t, result.Tokens[0], true, 0)
 }
 
-func TestOrganizationTokenMemberUpdatePreservesRestrictedFields(t *testing.T) {
+func TestOrganizationTokenMemberUpdateChangesOperationalFields(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	created, err := CreateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "member-edit"})
 	require.NoError(t, err)
 
-	// 模拟管理员代建/存量 Key 上的自定义受控字段。
-	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", created.Id).Updates(map[string]any{
-		"unlimited_quota": true, "expired_time": 123, "remain_quota": 456,
-		"model_limits_enabled": true, "model_limits": "m1",
-		"allow_ips": "1.2.3.4", "cross_group_retry": true,
-	}).Error)
-
 	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
 		Name: "renamed", Status: common.TokenStatusEnabled,
-		UnlimitedQuota: false, RemainQuota: 999, ExpiredTime: 999,
+		UnlimitedQuota: false, RemainQuota: 999, ExpiredTime: 4102444800,
 		ModelLimitsEnabled: false, ModelLimits: "", AllowIps: ptrString(""), CrossGroupRetry: false,
 	})
 	require.NoError(t, err)
 	require.Equal(t, "renamed", updated.Name)
-	require.True(t, updated.UnlimitedQuota)
-	require.EqualValues(t, 123, updated.ExpiredTime)
-	require.Equal(t, 456, updated.RemainQuota)
-	require.True(t, updated.ModelLimitsEnabled)
-	require.Equal(t, "m1", updated.ModelLimits)
-	require.Equal(t, "1.2.3.4", *updated.AllowIps)
-	require.True(t, updated.CrossGroupRetry)
+	require.False(t, updated.UnlimitedQuota)
+	require.Equal(t, 999, updated.RemainQuota)
+	require.EqualValues(t, 4102444800, updated.ExpiredTime)
+	require.False(t, updated.ModelLimitsEnabled)
+	require.Empty(t, updated.ModelLimits)
+	require.NotNil(t, updated.AllowIps)
+	require.Empty(t, *updated.AllowIps)
+	require.False(t, updated.CrossGroupRetry)
 }
 
 func TestOrganizationTokenMemberDefaultsExternalDatabase(t *testing.T) {

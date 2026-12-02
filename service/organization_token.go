@@ -821,17 +821,6 @@ func UpdateOrganizationToken(operatorUserId, organizationId int, accessMode stri
 		if err := ensureOrganizationTokenVisibilityAllowed(actor.Capabilities.CanManageAllTokens, req.Visibility); err != nil {
 			return err
 		}
-		if isRestrictedOrganizationTokenActor(actor) {
-			req.ExpiredTime = token.ExpiredTime
-			req.RemainQuota = token.RemainQuota
-			req.UnlimitedQuota = token.UnlimitedQuota
-			req.ModelLimitsEnabled = token.ModelLimitsEnabled
-			req.ModelLimits = token.ModelLimits
-			req.AllowIps = token.AllowIps
-			req.Group = token.Group
-			req.CrossGroupRetry = token.CrossGroupRetry
-			req.ResponsibleUserId = token.ResponsibleUserId
-		}
 		if err := validateOrganizationTokenRequest(req, true); err != nil {
 			return err
 		}
@@ -1141,7 +1130,11 @@ func validateOrganizationTokenRequest(req OrganizationTokenRequest, requireStatu
 	if len(name) > 50 {
 		return errors.New("token name too long")
 	}
-	if requireStatus && req.Status != common.TokenStatusEnabled && req.Status != common.TokenStatusDisabled {
+	// 列表返回的是有效状态：过期 Key 是 3，耗尽 Key 是 4。编辑表单会把行上的
+	// 状态原样回传，更新时接受它们但视为“不改变启停”——只有 1/2 触发动作。
+	if requireStatus &&
+		req.Status != common.TokenStatusEnabled && req.Status != common.TokenStatusDisabled &&
+		req.Status != common.TokenStatusExpired && req.Status != common.TokenStatusExhausted {
 		return errors.New("invalid token status")
 	}
 	if !req.UnlimitedQuota {
