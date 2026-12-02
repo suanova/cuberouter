@@ -375,6 +375,54 @@ describe('ApiKeysTable', () => {
     )
   })
 
+  test('lets a member disable a handed-over private organization key', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 7,
+      username: 'member',
+      role: 1,
+    })
+    getSelfApiKeysMock.mockResolvedValue({
+      success: true,
+      data: {
+        items: [{ ...memberOrganizationKey, creator_user_id: 99 }],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      },
+    })
+    renderTable()
+
+    const row = await findRow('My org key')
+    expect(
+      within(row).getByRole('button', { name: 'Disable' })
+    ).toBeInTheDocument()
+  })
+
+  test('offers no actions for a private organization key held by someone else', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 7,
+      username: 'member',
+      role: 1,
+    })
+    getSelfApiKeysMock.mockResolvedValue({
+      success: true,
+      data: {
+        items: [{ ...memberOrganizationKey, responsible_user_id: 99 }],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      },
+    })
+    renderTable()
+
+    const row = await findRow('My org key')
+    expect(
+      within(row).queryByRole('button', { name: 'Disable' })
+    ).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Delete' })).toBeNull()
+  })
+
   test('copies an organization key directly from the list', async () => {
     renderTable()
 

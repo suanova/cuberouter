@@ -80,14 +80,16 @@ export function DataTableRowActions<TData>({
   const isOrganizationKey = apiKey.scope_type === 'organization'
   const isEnabled = apiKey.status === API_KEY_STATUS.ENABLED
   const [isTogglingStatus, setIsTogglingStatus] = useState(false)
-  // A member may switch off a key they created, but a public key belongs to the
-  // organization and stays with its administrators. Deletion is deliberately
-  // absent here: the key is the organization's, not the member's.
+  // A member may switch off a private key they hold, whether they created it or
+  // it was handed to them; a public key belongs to the organization and stays
+  // with its administrators. Deletion is deliberately absent here: the key is
+  // the organization's, not the member's.
+  const organizationKeyResponsibleUserId = apiKey.responsible_user_id || 0
   const canToggleOrganizationKey =
     isOrganizationKey &&
     apiKey.visibility === 'private' &&
-    apiKey.creator_user_id !== undefined &&
-    apiKey.creator_user_id === currentUserId
+    organizationKeyResponsibleUserId > 0 &&
+    organizationKeyResponsibleUserId === currentUserId
 
   const openView = () => {
     setCurrentRow(apiKey)
