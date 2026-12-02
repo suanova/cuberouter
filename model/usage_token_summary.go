@@ -22,6 +22,7 @@ package model
 
 import (
 	"errors"
+	"sort"
 
 	"github.com/QuantumNous/new-api/common"
 
@@ -56,6 +57,28 @@ func (scope TokenUsageScope) apply(query *gorm.DB) *gorm.DB {
 	default:
 		return query.Where("(token_id IN ? OR (token_id IN ? AND actor_user_id = ?))", scope.AllTokenIDs, scope.SelfTokenIDs, scope.ActorUserID)
 	}
+}
+
+// TokenIDs 返回 scope 覆盖的全部 token id（两组去重后升序）。
+func (scope TokenUsageScope) TokenIDs() []int {
+	seen := make(map[int]struct{}, len(scope.AllTokenIDs)+len(scope.SelfTokenIDs))
+	ids := make([]int, 0, len(scope.AllTokenIDs)+len(scope.SelfTokenIDs))
+	for _, id := range scope.AllTokenIDs {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, id := range scope.SelfTokenIDs {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	return ids
 }
 
 // SumTokenLogUsageQuota 按 token_id 聚合文本/费用日志的净花费（consume 减
