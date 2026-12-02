@@ -213,6 +213,18 @@ export function DataTableRowActions<TData>({
         <ActionButton label={t('View')} onClick={openView}>
           <Eye />
         </ActionButton>
+        {canManageOwnOrganizationKey && (
+          <ActionButton
+            label={t('Delete')}
+            onClick={() => {
+              setCurrentRow(apiKey)
+              setOpen('delete')
+            }}
+            className='text-destructive hover:text-destructive'
+          >
+            <Trash2 />
+          </ActionButton>
+        )}
       </div>
     )
   }

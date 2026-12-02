@@ -972,10 +972,12 @@ export async function updateOrganizationToken(
 export async function deleteOrganizationToken(
   surface: OrganizationSurface,
   organizationId: number,
-  tokenId: number
+  tokenId: number,
+  options: { accountContextId?: number } = {}
 ): Promise<ApiEnvelope> {
   const res = await api.delete(
-    `${organizationResourceBase(surface, organizationId)}/tokens/${tokenId}`
+    `${organizationResourceBase(surface, organizationId)}/tokens/${tokenId}`,
+    organizationAccountContextRequest(options.accountContextId)
   )
   return res.data
 }

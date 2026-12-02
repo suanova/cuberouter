@@ -22,9 +22,9 @@ import { useQuery } from '@tanstack/react-query'
 import { getOrganizationGroupSource } from '@/features/organization/api'
 import { OrganizationTokenFormDialog } from '@/features/organization/components/organization-token-form-dialog'
 import { buildOrganizationGroupOptions } from '@/features/organization/lib'
-import type { OrganizationTokenRow } from '@/features/organization/types'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { toOrganizationTokenRow } from '../lib'
 import type { ApiKey } from '../types'
 
 type OrganizationKeyEditDialogProps = {
@@ -33,35 +33,6 @@ type OrganizationKeyEditDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   onSaved: () => Promise<unknown> | unknown
-}
-
-/** The organization token shape the edit form reads, from the personal list row. */
-function toOrganizationTokenRow(apiKey: ApiKey): OrganizationTokenRow {
-  return {
-    id: apiKey.id,
-    user_id: apiKey.responsible_user_id ?? 0,
-    key: apiKey.key,
-    key_preview: apiKey.key_preview,
-    status: apiKey.status,
-    name: apiKey.name,
-    created_time: apiKey.created_time,
-    accessed_time: apiKey.accessed_time,
-    expired_time: apiKey.expired_time,
-    remain_quota: apiKey.remain_quota,
-    unlimited_quota: apiKey.unlimited_quota,
-    model_limits_enabled: apiKey.model_limits_enabled,
-    model_limits: apiKey.model_limits ?? '',
-    allow_ips: apiKey.allow_ips ?? '',
-    used_quota: apiKey.used_quota,
-    group: apiKey.group ?? '',
-    cross_group_retry: Boolean(apiKey.cross_group_retry),
-    scope_type: apiKey.scope_type,
-    organization_id: apiKey.organization_id,
-    organization_name: apiKey.organization_name,
-    visibility: apiKey.visibility ?? 'private',
-    creator_user_id: apiKey.creator_user_id,
-    responsible_user_id: apiKey.responsible_user_id,
-  }
 }
 
 /**
