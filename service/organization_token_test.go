@@ -689,7 +689,7 @@ func TestOrganizationTokenMemberCanUpdateOwnResponsibleKeyButCannotTransfer(t *t
 	token, err := CreateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "before", ExpiredTime: -1})
 	require.NoError(t, err)
 
-	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "after", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "after", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10, OriginalRemainQuota: ptrInt(0)})
 
 	require.NoError(t, err)
 	require.Equal(t, "after", updated.Name)
@@ -707,7 +707,8 @@ func TestOrganizationTokenMemberManagesHandedOverPrivateKey(t *testing.T) {
 	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
 		Name: "renamed", Status: common.TokenStatusEnabled,
 		ExpiredTime: 4102444800, RemainQuota: 77, UnlimitedQuota: false,
-		ModelLimitsEnabled: true, ModelLimits: "gpt-4o",
+		OriginalRemainQuota: ptrInt(0),
+		ModelLimitsEnabled:  true, ModelLimits: "gpt-4o",
 		AllowIps: ptrString("10.0.0.1"), Group: "default", CrossGroupRetry: true,
 	})
 	require.NoError(t, err)
@@ -789,10 +790,22 @@ func TestOrganizationTokenUpdatePreservesQuotaConsumedAfterSnapshot(t *testing.T
 	require.Equal(t, 600, updated.RemainQuota, "an explicit quota change must be written")
 
 	updated, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
-		Name: "renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 500,
+		Name: "renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 600,
 	})
 	require.NoError(t, err)
-	require.Equal(t, 500, updated.RemainQuota, "a request without a snapshot keeps the existing write behavior")
+	require.Equal(t, 600, updated.RemainQuota, "a snapshot-less request may submit the stored value unchanged")
+
+	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+		Name: "renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 500,
+	})
+	require.ErrorContains(t, err, "original_remain_quota is required", "a snapshot-less quota change must be refused")
+
+	updated, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+		Name: "renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1,
+		RemainQuota: 0, UnlimitedQuota: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 600, updated.RemainQuota, "an unlimited request keeps the live remain for when the cap returns")
 }
 
 func TestOrganizationTokenCreatorLosesAccessAfterHandover(t *testing.T) {
@@ -815,7 +828,7 @@ func TestOrganizationTokenCreatorLosesAccessAfterHandover(t *testing.T) {
 	require.EqualValues(t, 0, total)
 	require.Empty(t, tokens)
 
-	updated, err := UpdateOrganizationToken(other.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "holder-renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+	updated, err := UpdateOrganizationToken(other.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "holder-renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10, OriginalRemainQuota: ptrInt(0)})
 	require.NoError(t, err)
 	require.Equal(t, "holder-renamed", updated.Name)
 	require.Equal(t, other.Id, updated.ResponsibleUserId)
@@ -863,7 +876,7 @@ func TestOrganizationTokenMemberCannotEnableKeyDisabledByOwnerOrAdmin(t *testing
 			}
 			token, err := CreateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: tc.username, ExpiredTime: -1, RemainQuota: 10})
 			require.NoError(t, err)
-			_, err = UpdateOrganizationToken(disabler.Id, organization.Id, disablerAccessMode, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusDisabled, ExpiredTime: -1, RemainQuota: 10})
+			_, err = UpdateOrganizationToken(disabler.Id, organization.Id, disablerAccessMode, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusDisabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 			require.NoError(t, err)
 			var blocker model.OrganizationTokenSystemBlocker
 			require.NoError(t, model.DB.Where("token_id = ? AND reason = ? AND status = ?", token.Id, organizationTokenBlockerReasonManualDisabled, model.OrganizationTokenBlockerStatusActive).First(&blocker).Error)
@@ -874,11 +887,11 @@ func TestOrganizationTokenMemberCannotEnableKeyDisabledByOwnerOrAdmin(t *testing
 				require.Equal(t, organizationTokenBlockerClearanceOrganizationAdmin, blocker.ClearanceLevel)
 			}
 
-			_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+			_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 
 			require.ErrorIs(t, err, ErrOrganizationTokenEnableForbidden)
 			if tc.platformRole != 0 {
-				_, err = UpdateOrganizationToken(owner.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+				_, err = UpdateOrganizationToken(owner.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 				require.ErrorIs(t, err, ErrOrganizationTokenEnableForbidden)
 			}
 			var stored model.Token
@@ -886,7 +899,7 @@ func TestOrganizationTokenMemberCannotEnableKeyDisabledByOwnerOrAdmin(t *testing
 			require.Equal(t, common.TokenStatusDisabled, stored.Status)
 			require.Equal(t, member.Id, stored.ResponsibleUserId)
 
-			_, err = UpdateOrganizationToken(disabler.Id, organization.Id, disablerAccessMode, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+			_, err = UpdateOrganizationToken(disabler.Id, organization.Id, disablerAccessMode, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 			require.NoError(t, err)
 			require.NoError(t, model.DB.First(&stored, token.Id).Error)
 			require.Equal(t, common.TokenStatusEnabled, stored.Status)
@@ -940,7 +953,7 @@ func TestOrganizationTokenEnableReturnsActionableBlockerError(t *testing.T) {
 			tc.addBlocker(t, owner, member, organization, token)
 
 			operator := tc.operator(owner, member)
-			_, err = UpdateOrganizationToken(operator.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+			_, err = UpdateOrganizationToken(operator.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 
 			require.ErrorIs(t, err, tc.wantErr)
 			var stored model.Token
@@ -958,14 +971,14 @@ func TestOrganizationTokenMemberCanEnableKeyDisabledBySelf(t *testing.T) {
 	token, err := CreateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "member-self-disabled-key", ExpiredTime: -1, RemainQuota: 10})
 	require.NoError(t, err)
 
-	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusDisabled, ExpiredTime: -1, RemainQuota: 10})
+	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusDisabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 	require.NoError(t, err)
 	var blocker model.OrganizationTokenSystemBlocker
 	require.NoError(t, model.DB.Where("token_id = ? AND reason = ? AND status = ?", token.Id, organizationTokenBlockerReasonManualDisabled, model.OrganizationTokenBlockerStatusActive).First(&blocker).Error)
 	require.Equal(t, member.Id, blocker.OperatorUserId)
 	require.Equal(t, organizationTokenBlockerClearanceMember, blocker.ClearanceLevel)
 
-	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+	_, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 
 	require.NoError(t, err)
 	var stored model.Token
@@ -984,7 +997,7 @@ func TestOrganizationTokenManualDisableWhileSystemBlockedKeepsKeyDisabledAfterSy
 	require.NoError(t, ensureOrganizationTokenSystemBlockerWithTx(model.DB, token, organizationTokenBlockerReasonOrganizationPlatform, organizationTokenBlockerRefTypeDisableRecord, 1, admin.Id, organizationTokenBlockerClearancePlatform, now))
 	require.NoError(t, reconcileOrganizationTokenSystemBlockerWithTx(model.DB, token, now))
 
-	_, err = UpdateOrganizationToken(admin.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusDisabled, ExpiredTime: -1, RemainQuota: 10})
+	_, err = UpdateOrganizationToken(admin.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: token.Name, Status: common.TokenStatusDisabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 	require.NoError(t, err)
 
 	var manualBlocker model.OrganizationTokenSystemBlocker
@@ -1072,7 +1085,7 @@ func TestOrganizationTokenUpdateRenamesExistingKey(t *testing.T) {
 	token, err := CreateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "original-name", ExpiredTime: -1})
 	require.NoError(t, err)
 
-	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "attempted-rename", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10})
+	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, token.Id, OrganizationTokenRequest{Name: "attempted-rename", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true})
 
 	require.NoError(t, err)
 	require.Equal(t, "attempted-rename", updated.Name)

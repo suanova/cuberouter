@@ -61,6 +61,7 @@ public Key 不变：所有成员可查看、使用；仅管理员可编辑/删�
     - 活跃成员校验
   - `validateOrganizationTokenRequest`：更新时允许 3/4 通过（不改变启停）。
   - 更新时若 `original_remain_quota` 等于提交的 `remain_quota`（表单载入值未被改动），保留库中当前 `remain_quota`：用量在对话框打开后仍在扣减，直接回写快照会把已消耗的额度退回去。
+  - 未携带快照的请求只有在提交额度等于库中当前值时才允许；不同则返回 400（`original_remain_quota is required when changing the token quota`），避免旧客户端用陈旧行值静默退回额度。`unlimited` 请求保留库中余量，防止再次开启上限时退回。
 - Delete 代码无需改动，策略放开即生效；单删/批删行为一致。
 
 ### 前端
@@ -82,7 +83,7 @@ public Key 不变：所有成员可查看、使用；仅管理员可编辑/删�
   - `/keys` 编辑/删除组织 Key 时复用组织的 `OrganizationTokenFormDialog` / `OrganizationTokenDeleteDialog`；把个人列表行映射成组织 Token 行。
   - 写请求和分组读取都带 `accountContextId`（`X-Account-Context-*`），因为该页的账户上下文是个人。
 - 文案：组织 Key 区注释、个人 Key 页注释同步；无新增 i18n key，除非实现时发现需要。
-- 编辑与启停请求携带 `original_remain_quota`（表单/列表载入时的额度），让后端识别“额度未被改动”并保留实时余量。
+- 编辑与启停请求携带 `original_remain_quota`（表单/列表载入时的额度），让后端识别“额度未被改动”并保留实时余量；未携带快照的额度变更会被拒绝。
 
 ### 测试
 

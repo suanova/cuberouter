@@ -810,11 +810,6 @@ func UpdateOrganizationToken(operatorUserId, organizationId int, accessMode stri
 			return err
 		}
 		affectedKey = token.Key
-		// 用量会在编辑对话框打开后继续扣减 remain_quota；提交值等于表单载入值
-		// 说明用户没改额度，保留库中当前值，避免改名/启停把已消耗的额度退回去。
-		if req.OriginalRemainQuota != nil && *req.OriginalRemainQuota == req.RemainQuota {
-			req.RemainQuota = token.RemainQuota
-		}
 		if !actor.Capabilities.CanManageAllTokens {
 			if !organizationPolicyCanManageTokenResource(actor, token) {
 				return errors.New("permission denied")
@@ -825,6 +820,20 @@ func UpdateOrganizationToken(operatorUserId, organizationId int, accessMode stri
 		}
 		if err := ensureOrganizationTokenVisibilityAllowed(actor.Capabilities.CanManageAllTokens, req.Visibility); err != nil {
 			return err
+		}
+		// 用量会在编辑对话框打开后继续扣减 remain_quota。提交值等于表单载入值
+		// （original_remain_quota）说明用户没改额度，保留库中当前值，避免改名/
+		// 启停把已消耗的额度退回去。没有快照的旧请求只有在提交值与库中一致时
+		// 才允许；不同则拒绝，避免旧客户端用陈旧行值静默退回额度。unlimited
+		// 请求忽略额度，同样保留库中余量，防止再次开启上限时退回。
+		if req.UnlimitedQuota {
+			req.RemainQuota = token.RemainQuota
+		} else if req.OriginalRemainQuota != nil {
+			if *req.OriginalRemainQuota == req.RemainQuota {
+				req.RemainQuota = token.RemainQuota
+			}
+		} else if req.RemainQuota != token.RemainQuota {
+			return errors.New("original_remain_quota is required when changing the token quota")
 		}
 		if err := validateOrganizationTokenRequest(req, true); err != nil {
 			return err

@@ -65,6 +65,10 @@ func ptrString(value string) *string {
 	return &value
 }
 
+func ptrInt(value int) *int {
+	return &value
+}
+
 func assertMemberDefaultToken(t *testing.T, token *model.Token, wantUnlimited bool, wantQuota int) {
 	t.Helper()
 	assert.Equal(t, wantUnlimited, token.UnlimitedQuota)
@@ -269,7 +273,8 @@ func TestOrganizationTokenMemberUpdateChangesOperationalFields(t *testing.T) {
 	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
 		Name: "renamed", Status: common.TokenStatusEnabled,
 		UnlimitedQuota: false, RemainQuota: 999, ExpiredTime: 4102444800,
-		ModelLimitsEnabled: false, ModelLimits: "", AllowIps: ptrString(""), CrossGroupRetry: false,
+		OriginalRemainQuota: ptrInt(0),
+		ModelLimitsEnabled:  false, ModelLimits: "", AllowIps: ptrString(""), CrossGroupRetry: false,
 	})
 	require.NoError(t, err)
 	require.Equal(t, "renamed", updated.Name)
