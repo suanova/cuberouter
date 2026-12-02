@@ -442,8 +442,8 @@ owner 不能被禁用、移除或退出，必须先完成所有权转交。
 组织 Key 必须具备清晰的产品归属：
 
 - 归属于某个组织。
-- 有创建者（owner），记录谁创建了该 Key，并持有该 Key 的管理权限。
-- 有使用者（原责任人），用于归因和成员维度展示；Key 的权限判断以创建者为准。
+- 有创建者（owner），记录谁创建了该 Key，用于归属与审计，不授予管理权限。
+- 有使用者（原责任人），用于归因、成员维度展示和权限判断；private Key 的查看与管理以当前使用者为准。
 - 有可见性，用于控制普通成员能否查看。
 - 有独立额度和状态，用于控制该 Key 的可用性。
 
@@ -453,13 +453,14 @@ owner 不能被禁用、移除或退出，必须先完成所有权转交。
 
 组织 Key visibility：
 
-- `private`：仅使用者、创建者和具备管理权限的角色可见。
+- `private`：仅当前使用者和具备管理权限的角色可见。
 - `public`：组织内成员可见。
 
 规则：
 
-- member 可查看本组织全部 public Key，以及自己使用和自己创建的 private Key。
-- member 只能管理自己创建的 private Key；使用者身份不授予管理权。
+- member 可查看本组织全部 public Key，以及自己担任使用者的 private Key。
+- member 可管理自己担任使用者的 private Key（编辑、启停、删除）；创建者身份不授予管理权。
+- 转交后旧创建者/旧使用者立即失去该 Key 的查看与管理。
 - member 只能担任 private Key 的使用者。
 - public Key 的使用者必须是组织 owner 或 admin；member 不能创建 public Key，也不能担任 public Key 使用者。
 - owner/admin 可以管理本组织全部 Key，包括 member 创建的 Key。

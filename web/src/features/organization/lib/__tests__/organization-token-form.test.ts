@@ -204,6 +204,29 @@ describe('transformOrganizationTokenFormToPayload', () => {
     expect(payload.responsible_user_id).toBe(9)
   })
 
+  test('an edit reports the quota the form was loaded with', () => {
+    const stored = token({ remain_quota: 5_000_000, unlimited_quota: false })
+    const payload = transformOrganizationTokenFormToPayload(
+      {
+        ...ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES,
+        unlimited_quota: false,
+        remain_quota_dollars: quotaUnitsToDollars(5_000_000),
+      },
+      { ...MEMBER, editing: stored }
+    )
+
+    expect(payload.original_remain_quota).toBe(5_000_000)
+  })
+
+  test('a new key carries no quota snapshot', () => {
+    const payload = transformOrganizationTokenFormToPayload(
+      ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES,
+      MANAGER
+    )
+
+    expect(payload.original_remain_quota).toBeUndefined()
+  })
+
   test('the name is trimmed', () => {
     const payload = transformOrganizationTokenFormToPayload(
       { ...ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES, name: '  ci key  ' },
@@ -287,6 +310,7 @@ describe('buildOrganizationTokenStatusPayload', () => {
       status: 2,
       expired_time: 1_800_000_000,
       remain_quota: 5_000_000,
+      original_remain_quota: 5_000_000,
       unlimited_quota: false,
       model_limits_enabled: true,
       model_limits: 'gpt-4o',

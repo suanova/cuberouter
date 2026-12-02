@@ -179,6 +179,9 @@ export function transformOrganizationTokenFormToPayload(
     remain_quota: values.unlimited_quota
       ? 0
       : parseQuotaFromDollars(values.remain_quota_dollars ?? 0),
+    // The form's quota is a snapshot from when it opened; usage keeps lowering
+    // the live value. The backend keeps the stored quota when this matches.
+    original_remain_quota: editing?.remain_quota,
     unlimited_quota: values.unlimited_quota,
     model_limits_enabled: values.model_limits.length > 0,
     model_limits: values.model_limits.join(','),
@@ -215,6 +218,7 @@ export function buildOrganizationTokenStatusPayload(
     status,
     expired_time: token.expired_time,
     remain_quota: token.remain_quota,
+    original_remain_quota: token.remain_quota,
     unlimited_quota: token.unlimited_quota,
     model_limits_enabled: token.model_limits_enabled,
     model_limits: token.model_limits,

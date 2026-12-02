@@ -28,7 +28,6 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-
 import { updateOrganizationToken } from '@/features/organization/api'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -134,6 +133,7 @@ export function DataTableRowActions<TData>({
             status: newStatus,
             expired_time: apiKey.expired_time,
             remain_quota: apiKey.remain_quota,
+            original_remain_quota: apiKey.remain_quota,
             unlimited_quota: apiKey.unlimited_quota,
             model_limits_enabled: apiKey.model_limits_enabled,
             model_limits: apiKey.model_limits ?? '',
@@ -153,9 +153,7 @@ export function DataTableRowActions<TData>({
           )
           triggerRefresh()
         } else {
-          toast.error(
-            result.message || t('Failed to update organization key')
-          )
+          toast.error(result.message || t('Failed to update organization key'))
         }
         return
       }

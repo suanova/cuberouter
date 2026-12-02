@@ -370,6 +370,7 @@ describe('ApiKeysTable', () => {
         status: 2,
         visibility: 'private',
         responsible_user_id: 7,
+        original_remain_quota: 500_000,
       }),
       { accountContextId: 9 }
     )
@@ -416,9 +417,7 @@ describe('ApiKeysTable', () => {
     renderTable()
 
     const row = await findRow('My org key')
-    expect(
-      within(row).queryByRole('button', { name: 'Disable' })
-    ).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Disable' })).toBeNull()
     expect(within(row).queryByRole('button', { name: 'Edit' })).toBeNull()
     expect(within(row).queryByRole('button', { name: 'Delete' })).toBeNull()
   })
@@ -544,9 +543,7 @@ describe('ApiKeysTable all-users scope', () => {
     await userEvent.click(
       within(row).getByRole('button', { name: 'Copy API key' })
     )
-    await waitFor(() =>
-      expect(fetchAdminTokenKeyMock).toHaveBeenCalledWith(11)
-    )
+    await waitFor(() => expect(fetchAdminTokenKeyMock).toHaveBeenCalledWith(11))
     await waitFor(() =>
       expect(copyToClipboardMock).toHaveBeenCalledWith('sk-alice-full-key')
     )
@@ -554,7 +551,9 @@ describe('ApiKeysTable all-users scope', () => {
     row = await findRow('Alice key')
     await userEvent.click(within(row).getByRole('button', { name: 'Delete' }))
     const dialog = await screen.findByRole('alertdialog')
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Delete' })
+    )
     await waitFor(() => expect(deleteAdminApiKeyMock).toHaveBeenCalledWith(11))
   })
 })

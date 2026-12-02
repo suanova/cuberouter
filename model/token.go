@@ -16,21 +16,24 @@ type Token struct {
 	Key    string `json:"key" gorm:"type:varchar(128);uniqueIndex"`
 	// KeyPreview 是脱敏后的 key，只用于展示，不落库。
 	// 组织 Key 的完整 secret 会按操作者权限返回，前端列表需要同时拿到可展示的掩码。
-	KeyPreview         string  `json:"key_preview,omitempty" gorm:"-"`
-	Status             int     `json:"status" gorm:"default:1"`
-	Name               string  `json:"name" gorm:"index" `
-	CreatedTime        int64   `json:"created_time" gorm:"bigint"`
-	AccessedTime       int64   `json:"accessed_time" gorm:"bigint"`
-	ExpiredTime        int64   `json:"expired_time" gorm:"bigint;default:-1"` // -1 means never expired
-	RemainQuota        int     `json:"remain_quota" gorm:"default:0"`
-	UnlimitedQuota     bool    `json:"unlimited_quota"`
-	ModelLimitsEnabled bool    `json:"model_limits_enabled"`
-	ModelLimits        string  `json:"model_limits" gorm:"type:text"`
-	AllowIps           *string `json:"allow_ips" gorm:"default:''"`
-	UsedQuota          int     `json:"used_quota" gorm:"default:0"` // used quota
-	Group              string  `json:"group" gorm:"default:''"`
-	CrossGroupRetry    bool    `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
-	AutoGroups         string  `json:"-" gorm:"type:text"`
+	KeyPreview string `json:"key_preview,omitempty" gorm:"-"`
+	// OriginalRemainQuota 是编辑表单载入时的额度，仅用于区分“没改额度”和“显式改额度”，
+	// 不落库。额度会被用量持续扣减，直接回写表单快照会把已消耗的额度退回去。
+	OriginalRemainQuota *int    `json:"-" gorm:"-"`
+	Status              int     `json:"status" gorm:"default:1"`
+	Name                string  `json:"name" gorm:"index" `
+	CreatedTime         int64   `json:"created_time" gorm:"bigint"`
+	AccessedTime        int64   `json:"accessed_time" gorm:"bigint"`
+	ExpiredTime         int64   `json:"expired_time" gorm:"bigint;default:-1"` // -1 means never expired
+	RemainQuota         int     `json:"remain_quota" gorm:"default:0"`
+	UnlimitedQuota      bool    `json:"unlimited_quota"`
+	ModelLimitsEnabled  bool    `json:"model_limits_enabled"`
+	ModelLimits         string  `json:"model_limits" gorm:"type:text"`
+	AllowIps            *string `json:"allow_ips" gorm:"default:''"`
+	UsedQuota           int     `json:"used_quota" gorm:"default:0"` // used quota
+	Group               string  `json:"group" gorm:"default:''"`
+	CrossGroupRetry     bool    `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
+	AutoGroups          string  `json:"-" gorm:"type:text"`
 
 	ScopeType         string `json:"scope_type" gorm:"type:varchar(16);index;index:idx_tokens_org_scope_responsible,priority:1;default:'personal'"`
 	ScopeId           int    `json:"scope_id" gorm:"index;default:0"`

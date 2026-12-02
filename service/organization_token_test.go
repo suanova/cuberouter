@@ -764,6 +764,37 @@ func TestOrganizationTokenMemberUpdateAcceptsEffectiveStatusFromList(t *testing.
 	}
 }
 
+func TestOrganizationTokenUpdatePreservesQuotaConsumedAfterSnapshot(t *testing.T) {
+	admin, member, organization := createOrganizationTokenTestOrg(t)
+	created, err := CreateOrganizationToken(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "quota-snapshot", ExpiredTime: -1, RemainQuota: 500, UnlimitedQuota: false, ResponsibleUserId: member.Id})
+	require.NoError(t, err)
+
+	// Usage lowers the live remaining quota after the edit form was loaded.
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", created.Id).Update("remain_quota", 400).Error)
+
+	loadedQuota := 500
+	updated, err := UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+		Name: "renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1,
+		RemainQuota: 500, OriginalRemainQuota: &loadedQuota,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "renamed", updated.Name)
+	require.Equal(t, 400, updated.RemainQuota, "an unchanged quota submission must keep the live value")
+
+	updated, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+		Name: "renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1,
+		RemainQuota: 600, OriginalRemainQuota: &loadedQuota,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 600, updated.RemainQuota, "an explicit quota change must be written")
+
+	updated, err = UpdateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, created.Id, OrganizationTokenRequest{
+		Name: "renamed", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 500,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 500, updated.RemainQuota, "a request without a snapshot keeps the existing write behavior")
+}
+
 func TestOrganizationTokenCreatorLosesAccessAfterHandover(t *testing.T) {
 	admin, member, organization := createOrganizationTokenTestOrg(t)
 	other := createServiceTestUser(t, "org-token-handover-target", common.RoleCommonUser)

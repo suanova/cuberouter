@@ -850,6 +850,8 @@ export interface OrganizationTokenPayload {
   status?: number
   expired_time?: number
   remain_quota?: number
+  /** The quota the edit form loaded; lets the backend keep the live value when unchanged. */
+  original_remain_quota?: number
   unlimited_quota?: boolean
   model_limits_enabled?: boolean
   model_limits?: string

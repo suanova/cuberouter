@@ -810,6 +810,11 @@ func UpdateOrganizationToken(operatorUserId, organizationId int, accessMode stri
 			return err
 		}
 		affectedKey = token.Key
+		// 用量会在编辑对话框打开后继续扣减 remain_quota；提交值等于表单载入值
+		// 说明用户没改额度，保留库中当前值，避免改名/启停把已消耗的额度退回去。
+		if req.OriginalRemainQuota != nil && *req.OriginalRemainQuota == req.RemainQuota {
+			req.RemainQuota = token.RemainQuota
+		}
 		if !actor.Capabilities.CanManageAllTokens {
 			if !organizationPolicyCanManageTokenResource(actor, token) {
 				return errors.New("permission denied")

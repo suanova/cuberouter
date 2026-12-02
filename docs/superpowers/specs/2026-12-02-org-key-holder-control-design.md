@@ -60,6 +60,7 @@ public Key 不变：所有成员可查看、使用；仅管理员可编辑/删�
     - 组织分组校验（`validateOrganizationTokenGroup`）
     - 活跃成员校验
   - `validateOrganizationTokenRequest`：更新时允许 3/4 通过（不改变启停）。
+  - 更新时若 `original_remain_quota` 等于提交的 `remain_quota`（表单载入值未被改动），保留库中当前 `remain_quota`：用量在对话框打开后仍在扣减，直接回写快照会把已消耗的额度退回去。
 - Delete 代码无需改动，策略放开即生效；单删/批删行为一致。
 
 ### 前端
@@ -77,6 +78,7 @@ public Key 不变：所有成员可查看、使用；仅管理员可编辑/删�
 - `web/src/features/keys/components/data-table-row-actions.tsx`
   - 个人 Key 页的组织 Key 启停从 `creator_user_id` 改为 `responsible_user_id`（private）。
 - 文案：组织 Key 区注释、个人 Key 页注释同步；无新增 i18n key，除非实现时发现需要。
+- 编辑与启停请求携带 `original_remain_quota`（表单/列表载入时的额度），让后端识别“额度未被改动”并保留实时余量。
 
 ### 测试
 

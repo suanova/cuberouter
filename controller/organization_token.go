@@ -30,18 +30,19 @@ import (
 )
 
 type organizationTokenRequest struct {
-	Name               string  `json:"name"`
-	Status             int     `json:"status"`
-	ExpiredTime        int64   `json:"expired_time"`
-	RemainQuota        int     `json:"remain_quota"`
-	UnlimitedQuota     bool    `json:"unlimited_quota"`
-	ModelLimitsEnabled bool    `json:"model_limits_enabled"`
-	ModelLimits        string  `json:"model_limits"`
-	AllowIps           *string `json:"allow_ips"`
-	Group              string  `json:"group"`
-	CrossGroupRetry    bool    `json:"cross_group_retry"`
-	Visibility         string  `json:"visibility"`
-	ResponsibleUserId  int     `json:"responsible_user_id"`
+	Name                string  `json:"name"`
+	Status              int     `json:"status"`
+	ExpiredTime         int64   `json:"expired_time"`
+	RemainQuota         int     `json:"remain_quota"`
+	OriginalRemainQuota *int    `json:"original_remain_quota"`
+	UnlimitedQuota      bool    `json:"unlimited_quota"`
+	ModelLimitsEnabled  bool    `json:"model_limits_enabled"`
+	ModelLimits         string  `json:"model_limits"`
+	AllowIps            *string `json:"allow_ips"`
+	Group               string  `json:"group"`
+	CrossGroupRetry     bool    `json:"cross_group_retry"`
+	Visibility          string  `json:"visibility"`
+	ResponsibleUserId   int     `json:"responsible_user_id"`
 }
 
 type organizationTokenBatchCreateRequest struct {
@@ -213,18 +214,19 @@ func UpdateOrganizationTokenResponsibility(c *gin.Context) {
 
 func (req organizationTokenRequest) toServiceRequest() service.OrganizationTokenRequest {
 	return service.OrganizationTokenRequest{
-		Name:               req.Name,
-		Status:             req.Status,
-		ExpiredTime:        req.ExpiredTime,
-		RemainQuota:        req.RemainQuota,
-		UnlimitedQuota:     req.UnlimitedQuota,
-		ModelLimitsEnabled: req.ModelLimitsEnabled,
-		ModelLimits:        req.ModelLimits,
-		AllowIps:           req.AllowIps,
-		Group:              req.Group,
-		CrossGroupRetry:    req.CrossGroupRetry,
-		Visibility:         req.Visibility,
-		ResponsibleUserId:  req.ResponsibleUserId,
+		Name:                req.Name,
+		Status:              req.Status,
+		ExpiredTime:         req.ExpiredTime,
+		RemainQuota:         req.RemainQuota,
+		OriginalRemainQuota: req.OriginalRemainQuota,
+		UnlimitedQuota:      req.UnlimitedQuota,
+		ModelLimitsEnabled:  req.ModelLimitsEnabled,
+		ModelLimits:         req.ModelLimits,
+		AllowIps:            req.AllowIps,
+		Group:               req.Group,
+		CrossGroupRetry:     req.CrossGroupRetry,
+		Visibility:          req.Visibility,
+		ResponsibleUserId:   req.ResponsibleUserId,
 	}
 }
 
