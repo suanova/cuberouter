@@ -237,10 +237,12 @@ func TokenKeyColumn() string {
 }
 
 // SelfOrganizationTokensQuery returns the organization keys the user may use:
-// public keys, keys they are responsible for, and keys they created, across
-// the active organizations they belong to. This is the personal API Keys view;
-// an organization owner/administrator is treated like any other member here and
-// keeps the full organization key list in the organization detail page.
+// public keys and keys they are responsible for, across the active
+// organizations they belong to. Control follows the responsible member; a key
+// they created but handed to someone else is not theirs to see any more. This
+// is the personal API Keys view; an organization owner/administrator is treated
+// like any other member here and keeps the full organization key list in the
+// organization detail page.
 func SelfOrganizationTokensQuery(userId int) *gorm.DB {
 	memberOrganizationIds := DB.Table("organization_members").
 		Select("organization_members.organization_id").
@@ -250,8 +252,7 @@ func SelfOrganizationTokensQuery(userId int) *gorm.DB {
 	return DB.Model(&Token{}).
 		Where("scope_type = ? AND organization_id IN (?)", TokenScopeOrganization, memberOrganizationIds).
 		Where(DB.Where("visibility = ?", TokenVisibilityPublic).
-			Or("responsible_user_id = ?", userId).
-			Or("creator_user_id = ?", userId))
+			Or("responsible_user_id = ?", userId))
 }
 
 // sanitizeLikePattern 校验并清洗用户输入的 LIKE 搜索模式。
