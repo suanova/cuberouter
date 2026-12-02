@@ -58,7 +58,7 @@
 
 用 GET 而不是 POST：这是只读聚合，且 `AdminAuth` 会对 POST/PUT/PATCH/DELETE 执行通用管理审计——POST 版本会在每次翻页/筛选时写一条 `LogTypeManage` 记录。GET 与 `AdminListTokens` 同属跨用户读接口（该列表本来就返回 key 的额度字段），不逐次审计。`token_ids` 放 query，≤100 个 id（与 `GetTokenKeysBatch` 上限一致），URL 长度安全。
 
-- 非法/空参数 400（`MsgInvalidParams` / `MsgBatchTooMany`）。
+- 非法/空参数返回 HTTP 200 且 `success: false`（仓库惯例），经 `common.ApiErrorI18n` 返回 `MsgInvalidParams` / `MsgBatchTooMany`。
 - 去重；非调用者可见的 id **静默忽略**（不泄露存在性）。
 
 响应：

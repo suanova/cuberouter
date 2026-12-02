@@ -89,4 +89,24 @@ describe('ApiKeyUsageCell', () => {
     expect(screen.getByText('Today')).toBeInTheDocument()
     expect(screen.getAllByText('-').length).toBe(2)
   })
+
+  test('clamps the progress bar for zero and over-used totals', () => {
+    const { rerender } = render(
+      <ApiKeyUsageCell apiKey={apiKey({ used_quota: 0, remain_quota: 0 })} />
+    )
+    expect(screen.getByRole('progressbar')).toHaveAttribute(
+      'aria-valuenow',
+      '0'
+    )
+
+    rerender(
+      <ApiKeyUsageCell
+        apiKey={apiKey({ used_quota: 2_000_000, remain_quota: -1_000_000 })}
+      />
+    )
+    expect(screen.getByRole('progressbar')).toHaveAttribute(
+      'aria-valuenow',
+      '100'
+    )
+  })
 })

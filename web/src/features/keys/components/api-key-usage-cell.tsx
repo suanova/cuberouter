@@ -59,7 +59,10 @@ export function ApiKeyUsageCell(props: ApiKeyUsageCellProps) {
         </span>
       </div>
       {props.apiKey.unlimited_quota ? null : (
-        <Progress value={percent} className='h-1.5' />
+        <Progress
+          value={percent}
+          className='[&_[data-slot=progress-track]]:h-1.5'
+        />
       )}
     </div>
   )

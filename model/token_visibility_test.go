@@ -43,6 +43,7 @@ func TestListSelfVisibleTokenIDsIncludesPersonalAndUsableOrganizationKeys(t *tes
 	personal := Token{UserId: user.Id, Key: "k-personal", Name: "personal", ScopeType: TokenScopePersonal}
 	publicOrg := Token{UserId: other.Id, Key: "k-public", Name: "public", ScopeType: TokenScopeOrganization, OrganizationId: org.Id, Visibility: TokenVisibilityPublic}
 	responsibleOrg := Token{UserId: user.Id, Key: "k-resp", Name: "responsible", ScopeType: TokenScopeOrganization, OrganizationId: org.Id, Visibility: TokenVisibilityPrivate, ResponsibleUserId: user.Id, CreatorUserId: other.Id}
+	createdOrg := Token{UserId: other.Id, Key: "k-created", Name: "created", ScopeType: TokenScopeOrganization, OrganizationId: org.Id, Visibility: TokenVisibilityPrivate, ResponsibleUserId: other.Id, CreatorUserId: user.Id}
 	foreignOrg := Token{UserId: other.Id, Key: "k-foreign", Name: "foreign", ScopeType: TokenScopeOrganization, OrganizationId: org.Id, Visibility: TokenVisibilityPrivate, ResponsibleUserId: other.Id, CreatorUserId: other.Id}
 	foreignPersonal := Token{UserId: other.Id, Key: "k-other", Name: "other-personal", ScopeType: TokenScopePersonal}
 	// 逐条创建：GORM 在新版 SQLite 方言下的批量插入不会把自增 ID 回填到结构体，
@@ -50,14 +51,15 @@ func TestListSelfVisibleTokenIDsIncludesPersonalAndUsableOrganizationKeys(t *tes
 	require.NoError(t, DB.Create(&personal).Error)
 	require.NoError(t, DB.Create(&publicOrg).Error)
 	require.NoError(t, DB.Create(&responsibleOrg).Error)
+	require.NoError(t, DB.Create(&createdOrg).Error)
 	require.NoError(t, DB.Create(&foreignOrg).Error)
 	require.NoError(t, DB.Create(&foreignPersonal).Error)
 
-	ids := []int{personal.Id, publicOrg.Id, responsibleOrg.Id, foreignOrg.Id, foreignPersonal.Id}
+	ids := []int{personal.Id, publicOrg.Id, responsibleOrg.Id, createdOrg.Id, foreignOrg.Id, foreignPersonal.Id}
 	visible, err := ListSelfVisibleTokenIDs(user.Id, ids)
 	require.NoError(t, err)
 	sort.Ints(visible)
-	require.Equal(t, []int{personal.Id, publicOrg.Id, responsibleOrg.Id}, visible)
+	require.Equal(t, []int{personal.Id, publicOrg.Id, responsibleOrg.Id, createdOrg.Id}, visible)
 }
 
 func TestListAdminVisibleTokenIDsFollowsRoleHierarchy(t *testing.T) {

@@ -329,6 +329,15 @@ describe('ApiKeysTable', () => {
     expect(within(organizationRow).getAllByText('-').length).toBe(2)
   })
 
+  test('keeps the list and shows dashes when the cost summary request fails', async () => {
+    getSelfTokenUsageSummaryMock.mockRejectedValue(new Error('summary failed'))
+    renderTable()
+
+    const personalRow = await findRow('Personal key')
+    expect(within(personalRow).getAllByText('-').length).toBe(2)
+    await screen.findByText('Team key')
+  })
+
   test('shows read-only details for an organization key', async () => {
     renderTable()
 
@@ -489,6 +498,28 @@ describe('ApiKeysTable all-users scope', () => {
     for (const name of ['Disable', 'View', 'Delete']) {
       expect(within(row).getByRole('button', { name })).toBeInTheDocument()
     }
+  })
+
+  test('shows the cost column with the admin usage summary', async () => {
+    getAdminTokenUsageSummaryMock.mockResolvedValue({
+      success: true,
+      data: {
+        items: [
+          { token_id: 11, today_quota: 123_456, last_30d_quota: 7_246_900 },
+        ],
+      },
+    })
+    renderAllTable()
+
+    expect(
+      screen.getByRole('columnheader', { name: 'Cost' })
+    ).toBeInTheDocument()
+    const row = await findRow('Alice key')
+    await waitFor(() => {
+      expect(within(row).getByText(formatQuota(123_456))).toBeInTheDocument()
+      expect(within(row).getByText(formatQuota(7_246_900))).toBeInTheDocument()
+    })
+    expect(getAdminTokenUsageSummaryMock).toHaveBeenCalledWith([11])
   })
 
   test('sends the username filter to the admin endpoint', async () => {

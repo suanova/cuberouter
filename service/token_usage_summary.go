@@ -54,6 +54,9 @@ func GetAdminTokenUsageSummary(op AdminTokenOperator, tokenIds []int) ([]dto.Tok
 	if op.UserId <= 0 {
 		return nil, errors.New("invalid admin token operator")
 	}
+	if op.Role < common.RoleAdminUser {
+		return nil, ErrAdminTokenForbidden
+	}
 	visible, err := model.ListAdminVisibleTokenIDs(op.UserId, op.Role, normalizeTokenUsageIDs(tokenIds))
 	if err != nil {
 		return nil, err
@@ -114,6 +117,10 @@ func resolveSelfTokenUsageScope(userId int, visible []int) (model.TokenUsageScop
 // tokenUsageSummaryAt 汇总三类来源在 [今天 00:00 - 29 天, now] 的花费，
 // 按 token id 升序返回并对 scope 内没有用量的 Key 零填充。
 func tokenUsageSummaryAt(scope model.TokenUsageScope, now int64) ([]dto.TokenUsageSummaryItem, error) {
+	tokenIDs := scope.TokenIDs()
+	if len(tokenIDs) == 0 {
+		return []dto.TokenUsageSummaryItem{}, nil
+	}
 	todayStart := model.LocalDayStartSeconds(now)
 	start := todayStart - 29*86400
 
@@ -146,7 +153,6 @@ func tokenUsageSummaryAt(scope model.TokenUsageScope, now int64) ([]dto.TokenUsa
 	}
 	merge(midjourneyRows)
 
-	tokenIDs := scope.TokenIDs()
 	result := make([]dto.TokenUsageSummaryItem, 0, len(tokenIDs))
 	for _, tokenID := range tokenIDs {
 		if item, ok := items[tokenID]; ok {

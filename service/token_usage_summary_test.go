@@ -22,31 +22,31 @@ package service
 
 import (
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/require"
 )
 
 func TestGetSelfTokenUsageSummaryMergesAllSources(t *testing.T) {
 	db := newSelfUsageTestDB(t)
-	now := time.Now()
-	todayStart := model.LocalDayStartSeconds(now.Unix())
+	now := common.GetTimestamp()
+	todayStart := model.LocalDayStartSeconds(now)
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7", Quota: 1000, AffCode: "u7"}).Error)
 	require.NoError(t, db.Create(&model.Token{Id: 11, UserId: 7, Key: "k11", Name: "k11", ScopeType: model.TokenScopePersonal}).Error)
 	require.NoError(t, db.Create(&[]model.Log{
-		{TokenId: 11, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: todayStart + 60, ModelName: "gpt-4o", Quota: 100},
-		{TokenId: 11, ActorUserId: 7, Type: model.LogTypeRefund, UsageSource: model.LogUsageSourceText, CreatedAt: todayStart + 120, ModelName: "gpt-4o", Quota: 20},
+		{TokenId: 11, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: now, ModelName: "gpt-4o", Quota: 100},
+		{TokenId: 11, ActorUserId: 7, Type: model.LogTypeRefund, UsageSource: model.LogUsageSourceText, CreatedAt: now, ModelName: "gpt-4o", Quota: 20},
 		{TokenId: 11, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: todayStart - 10*86400, ModelName: "gpt-4o", Quota: 200},
 	}).Error)
 	require.NoError(t, db.Create(&model.Task{
 		TaskID: "t1", TokenId: 11, UserId: 7, ActorUserId: 7, Status: model.TaskStatusSuccess,
-		SubmitTime: todayStart + 60, Quota: 40,
+		SubmitTime: now, Quota: 40,
 	}).Error)
 	require.NoError(t, db.Create(&model.Midjourney{
 		TokenId: 11, UserId: 7, ActorUserId: 7, Status: "SUCCESS",
-		SubmitTime: (todayStart + 60) * 1000, Quota: 30,
+		SubmitTime: now * 1000, Quota: 30,
 	}).Error)
 
 	items, err := GetSelfTokenUsageSummary(7, []int{11})
@@ -74,23 +74,23 @@ func TestGetSelfTokenUsageSummaryDropsInvisibleTokensAndZeroFillsVisible(t *test
 
 func TestGetSelfTokenUsageSummaryScopesOrganizationKeyToPlainMember(t *testing.T) {
 	db := newSelfUsageTestDB(t)
-	todayStart := model.LocalDayStartSeconds(time.Now().Unix())
+	now := common.GetTimestamp()
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7", Quota: 1000, AffCode: "u7"}).Error)
 	require.NoError(t, db.Create(&model.User{Id: 8, Username: "u8", Quota: 1000, AffCode: "u8"}).Error)
 	require.NoError(t, db.Create(&model.Organization{Id: 9, Name: "Acme", Slug: "acme", OwnerUserId: 99, Status: model.OrganizationStatusActive}).Error)
 	require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: 9, UserId: 7, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
 	require.NoError(t, db.Create(&model.Token{Id: 33, UserId: 99, Key: "k33", Name: "org-key", ScopeType: model.TokenScopeOrganization, OrganizationId: 9, Visibility: model.TokenVisibilityPublic, ResponsibleUserId: 99, CreatorUserId: 99}).Error)
 	require.NoError(t, db.Create(&[]model.Log{
-		{TokenId: 33, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: todayStart + 60, ModelName: "gpt-4o", Quota: 100},
-		{TokenId: 33, ActorUserId: 8, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: todayStart + 60, ModelName: "gpt-4o", Quota: 500},
+		{TokenId: 33, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: now, ModelName: "gpt-4o", Quota: 100},
+		{TokenId: 33, ActorUserId: 8, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: now, ModelName: "gpt-4o", Quota: 500},
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Task{
-		{TaskID: "t7", TokenId: 33, UserId: 7, ActorUserId: 7, Status: model.TaskStatusSuccess, SubmitTime: todayStart + 60, Quota: 20},
-		{TaskID: "t8", TokenId: 33, UserId: 8, ActorUserId: 8, Status: model.TaskStatusSuccess, SubmitTime: todayStart + 60, Quota: 100},
+		{TaskID: "t7", TokenId: 33, UserId: 7, ActorUserId: 7, Status: model.TaskStatusSuccess, SubmitTime: now, Quota: 20},
+		{TaskID: "t8", TokenId: 33, UserId: 8, ActorUserId: 8, Status: model.TaskStatusSuccess, SubmitTime: now, Quota: 100},
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Midjourney{
-		{TokenId: 33, UserId: 7, ActorUserId: 7, Status: "SUCCESS", SubmitTime: (todayStart + 60) * 1000, Quota: 10},
-		{TokenId: 33, UserId: 8, ActorUserId: 8, Status: "SUCCESS", SubmitTime: (todayStart + 60) * 1000, Quota: 50},
+		{TokenId: 33, UserId: 7, ActorUserId: 7, Status: "SUCCESS", SubmitTime: now * 1000, Quota: 10},
+		{TokenId: 33, UserId: 8, ActorUserId: 8, Status: "SUCCESS", SubmitTime: now * 1000, Quota: 50},
 	}).Error)
 
 	items, err := GetSelfTokenUsageSummary(7, []int{33})
@@ -102,7 +102,7 @@ func TestGetSelfTokenUsageSummaryScopesOrganizationKeyToPlainMember(t *testing.T
 
 func TestGetSelfTokenUsageSummaryShowsWholeKeyToWideViewer(t *testing.T) {
 	db := newSelfUsageTestDB(t)
-	todayStart := model.LocalDayStartSeconds(time.Now().Unix())
+	now := common.GetTimestamp()
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7", Quota: 1000, AffCode: "u7"}).Error)
 	require.NoError(t, db.Create(&model.User{Id: 8, Username: "u8", Quota: 1000, AffCode: "u8"}).Error)
 	require.NoError(t, db.Create(&model.User{Id: 99, Username: "owner", Quota: 1000, AffCode: "owner"}).Error)
@@ -110,8 +110,8 @@ func TestGetSelfTokenUsageSummaryShowsWholeKeyToWideViewer(t *testing.T) {
 	require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: 9, UserId: 99, Role: model.OrganizationRoleOwner, Status: model.OrganizationMemberStatusActive}).Error)
 	require.NoError(t, db.Create(&model.Token{Id: 33, UserId: 99, Key: "k33", Name: "org-key", ScopeType: model.TokenScopeOrganization, OrganizationId: 9, Visibility: model.TokenVisibilityPublic, ResponsibleUserId: 99, CreatorUserId: 99}).Error)
 	require.NoError(t, db.Create(&[]model.Log{
-		{TokenId: 33, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: todayStart + 60, ModelName: "gpt-4o", Quota: 100},
-		{TokenId: 33, ActorUserId: 8, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: todayStart + 60, ModelName: "gpt-4o", Quota: 500},
+		{TokenId: 33, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: now, ModelName: "gpt-4o", Quota: 100},
+		{TokenId: 33, ActorUserId: 8, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: now, ModelName: "gpt-4o", Quota: 500},
 	}).Error)
 
 	items, err := GetSelfTokenUsageSummary(99, []int{33})
@@ -123,13 +123,13 @@ func TestGetSelfTokenUsageSummaryShowsWholeKeyToWideViewer(t *testing.T) {
 
 func TestGetAdminTokenUsageSummaryUsesAdminVisibility(t *testing.T) {
 	db := newSelfUsageTestDB(t)
-	todayStart := model.LocalDayStartSeconds(time.Now().Unix())
+	now := common.GetTimestamp()
 	require.NoError(t, db.Create(&model.User{Id: 1, Username: "root", Quota: 1000, Role: common.RoleRootUser, AffCode: "root"}).Error)
 	require.NoError(t, db.Create(&model.User{Id: 2, Username: "user", Quota: 1000, Role: common.RoleCommonUser, AffCode: "user"}).Error)
 	require.NoError(t, db.Create(&model.Token{Id: 44, UserId: 2, Key: "k44", Name: "user-key", ScopeType: model.TokenScopePersonal}).Error)
 	require.NoError(t, db.Create(&model.Log{
 		TokenId: 44, ActorUserId: 2, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText,
-		CreatedAt: todayStart + 60, ModelName: "gpt-4o", Quota: 70,
+		CreatedAt: now, ModelName: "gpt-4o", Quota: 70,
 	}).Error)
 
 	rootItems, err := GetAdminTokenUsageSummary(AdminTokenOperator{UserId: 1, Role: common.RoleRootUser}, []int{44})
@@ -137,7 +137,22 @@ func TestGetAdminTokenUsageSummaryUsesAdminVisibility(t *testing.T) {
 	require.Len(t, rootItems, 1)
 	require.Equal(t, 70, rootItems[0].TodayQuota)
 
-	adminItems, err := GetAdminTokenUsageSummary(AdminTokenOperator{UserId: 1, Role: common.RoleCommonUser}, []int{44})
+	_, err = GetAdminTokenUsageSummary(AdminTokenOperator{UserId: 1, Role: common.RoleCommonUser}, []int{44})
+	require.ErrorIs(t, err, ErrAdminTokenForbidden)
+}
+
+func TestTokenUsageSummaryReturnsEmptyWhenNothingVisible(t *testing.T) {
+	db := newSelfUsageTestDB(t)
+	now := common.GetTimestamp()
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7", Quota: 1000, AffCode: "u7"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 8, Username: "u8", Quota: 1000, AffCode: "u8"}).Error)
+	require.NoError(t, db.Create(&model.Token{Id: 22, UserId: 8, Key: "k22", Name: "k22", ScopeType: model.TokenScopePersonal}).Error)
+	require.NoError(t, db.Create(&model.Log{
+		TokenId: 22, ActorUserId: 8, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText,
+		CreatedAt: now, ModelName: "gpt-4o", Quota: 70,
+	}).Error)
+
+	items, err := GetSelfTokenUsageSummary(7, []int{22})
 	require.NoError(t, err)
-	require.Empty(t, adminItems)
+	require.Equal(t, []dto.TokenUsageSummaryItem{}, items)
 }
