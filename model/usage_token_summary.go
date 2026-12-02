@@ -90,7 +90,7 @@ func SumTokenLogUsageQuota(scope TokenUsageScope, startTs, endTs, todayStartTs i
 			"COALESCE(SUM(CASE WHEN type = ? THEN quota WHEN type = ? THEN -quota ELSE 0 END), 0) AS last_30d_quota, "+
 			"COALESCE(SUM(CASE WHEN created_at >= ? AND type = ? THEN quota WHEN created_at >= ? AND type = ? THEN -quota ELSE 0 END), 0) AS today_quota",
 			LogTypeConsume, LogTypeRefund, todayStartTs, LogTypeConsume, todayStartTs, LogTypeRefund)
-	query = applySelfUsageLogRowConditions(query, startTs, endTs)
+	query = applyTokenUsageSummaryLogRowConditions(query, startTs, endTs)
 	if err := query.Group("token_id").Scan(&rows).Error; err != nil {
 		common.SysError("failed to query token usage logs: " + err.Error())
 		return nil, errors.New("查询用量失败")

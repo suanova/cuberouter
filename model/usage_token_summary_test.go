@@ -135,3 +135,28 @@ func TestSumTokenLogUsageQuotaAppliesActorFilterOnlyToSelfOnlyTokens(t *testing.
 	require.Equal(t, 600, sums[1].TodayQuota)
 	require.Equal(t, 20, sums[2].TodayQuota)
 }
+
+// Key 费用列只查近 30 天，跳过 other 里的 legacy task 标记过滤；用量页仍保留它们。
+// 这个测试把两套条件的差异固定下来：带标记的 text 行在费用列计入、在用量页排除。
+func TestTokenUsageSummaryLogConditionsSkipLegacyTaskMarkers(t *testing.T) {
+	db := newTokenUsageSummaryTestDB(t)
+	ts := int64(1796169600)
+	require.NoError(t, db.Create(&[]Log{
+		{TokenId: 1, ActorUserId: 7, Type: LogTypeConsume, UsageSource: LogUsageSourceText, CreatedAt: ts + 60, ModelName: "gpt-4o"},
+		{TokenId: 1, ActorUserId: 7, Type: LogTypeConsume, UsageSource: LogUsageSourceText, CreatedAt: ts + 120, ModelName: "wan3.0-video", Other: `{"task_id":"legacy"}`},
+	}).Error)
+
+	var usageCount, summaryCount int64
+	require.NoError(t, applySelfUsageLogRowConditions(db.Model(&Log{}), ts, ts+3600).Count(&usageCount).Error)
+	require.NoError(t, applyTokenUsageSummaryLogRowConditions(db.Model(&Log{}), ts, ts+3600).Count(&summaryCount).Error)
+	require.Equal(t, int64(1), usageCount)
+	require.Equal(t, int64(2), summaryCount)
+}
+
+func TestEnsureTokenUsageLogIndexesCreatesIdempotently(t *testing.T) {
+	db := newTokenUsageSummaryTestDB(t)
+	require.False(t, db.Migrator().HasIndex(&Log{}, tokenUsageLogIndex))
+	require.NoError(t, ensureTokenUsageLogIndexes(db))
+	require.True(t, db.Migrator().HasIndex(&Log{}, tokenUsageLogIndex))
+	require.NoError(t, ensureTokenUsageLogIndexes(db))
+}
