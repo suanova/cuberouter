@@ -61,6 +61,7 @@ export function ApiKeyUsageCell(props: ApiKeyUsageCellProps) {
       {props.apiKey.unlimited_quota ? null : (
         <Progress
           value={percent}
+          aria-label={t('Quota')}
           className='[&_[data-slot=progress-track]]:h-1.5'
         />
       )}

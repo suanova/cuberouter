@@ -139,10 +139,13 @@ func TestGetReconciliationReport(t *testing.T) {
 }
 
 func TestLocalDayStartSecondsTruncatesToLocalMidnight(t *testing.T) {
-	loc := time.Local
-	midnight := time.Date(2026, 12, 2, 0, 0, 0, 0, loc).Unix()
+	previousLocal := time.Local
+	time.Local = time.FixedZone("test-fixed", 8*3600)
+	t.Cleanup(func() { time.Local = previousLocal })
+
+	midnight := time.Date(2026, 12, 2, 0, 0, 0, 0, time.Local).Unix()
 	require.Equal(t, midnight, LocalDayStartSeconds(midnight))
 	require.Equal(t, midnight, LocalDayStartSeconds(midnight+86399))
 	require.Equal(t, midnight, LocalDayStartSeconds(
-		time.Date(2026, 12, 2, 15, 4, 5, 0, loc).Unix()))
+		time.Date(2026, 12, 2, 15, 4, 5, 0, time.Local).Unix()))
 }

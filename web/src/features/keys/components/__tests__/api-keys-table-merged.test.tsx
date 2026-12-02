@@ -198,19 +198,22 @@ beforeEach(() => {
   deleteAdminApiKeyMock.mockReset()
 })
 
-function renderTable(): void {
+let currentClient: QueryClient | null = null
+
+function renderTable(): QueryClient {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  currentClient = client
   render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <ApiKeysProvider>
         <ApiKeysTable />
         <ApiKeysDialogs />
       </ApiKeysProvider>
     </QueryClientProvider>
   )
+  return client
 }
 
 function AllScopeSwitcher() {
@@ -220,12 +223,12 @@ function AllScopeSwitcher() {
 }
 
 function renderAllTable(): void {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  currentClient = client
   render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <ApiKeysProvider>
         <AllScopeSwitcher />
         <ApiKeysTable />
@@ -236,18 +239,27 @@ function renderAllTable(): void {
 }
 
 async function findRow(name: string): Promise<HTMLElement> {
-  let previousHtml: string | null = null
-  return waitFor(() => {
-    const cell = screen.getByText(name)
-    const row = cell.closest('tr')
-    if (!row) throw new Error(`row for ${name} not found`)
-    const html = row.outerHTML
-    if (html !== previousHtml) {
-      previousHtml = html
-      throw new Error(`row for ${name} is still updating`)
-    }
-    return row
+  // The cost summary resolves after the list and re-renders the row cells;
+  // wait for the page's summary query to settle so the returned row is not
+  // replaced mid-test. The disabled empty-ids query stays pending forever, so
+  // only queries for a non-empty page of ids count.
+  await waitFor(() => {
+    const client = currentClient
+    if (!client) return
+    const queries = client
+      .getQueryCache()
+      .findAll({ queryKey: ['keys-usage-summary'] })
+    const active = queries.filter((query) => {
+      const ids = query.queryKey[3]
+      return typeof ids === 'string' && ids.length > 0
+    })
+    expect(active.length).toBeGreaterThan(0)
+    expect(active.every((query) => query.state.status !== 'pending')).toBe(true)
   })
+  const cell = await screen.findByText(name)
+  const row = cell.closest('tr')
+  if (!row) throw new Error(`row for ${name} not found`)
+  return row
 }
 
 describe('ApiKeysTable', () => {
@@ -321,6 +333,7 @@ describe('ApiKeysTable', () => {
   test('renders per-key cost usage and falls back for keys without a summary', async () => {
     renderTable()
     await screen.findByText('Personal key')
+    await screen.findByText(formatQuota(7_246_900))
     const personalRow = await findRow('Personal key')
     expect(
       within(personalRow).getByText(formatQuota(7_246_900))
@@ -514,11 +527,10 @@ describe('ApiKeysTable all-users scope', () => {
     expect(
       screen.getByRole('columnheader', { name: 'Cost' })
     ).toBeInTheDocument()
+    await screen.findByText(formatQuota(123_456))
     const row = await findRow('Alice key')
-    await waitFor(() => {
-      expect(within(row).getByText(formatQuota(123_456))).toBeInTheDocument()
-      expect(within(row).getByText(formatQuota(7_246_900))).toBeInTheDocument()
-    })
+    expect(within(row).getByText(formatQuota(123_456))).toBeInTheDocument()
+    expect(within(row).getByText(formatQuota(7_246_900))).toBeInTheDocument()
     expect(getAdminTokenUsageSummaryMock).toHaveBeenCalledWith([11])
   })
 

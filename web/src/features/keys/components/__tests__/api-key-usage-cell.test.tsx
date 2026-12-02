@@ -68,7 +68,9 @@ describe('ApiKeyUsageCell', () => {
     expect(
       screen.getByText(`${formatQuota(1_000_000)} / ${formatQuota(4_000_000)}`)
     ).toBeInTheDocument()
-    expect(screen.getByRole('progressbar')).toBeInTheDocument()
+    expect(
+      screen.getByRole('progressbar', { name: 'Quota' })
+    ).toBeInTheDocument()
   })
 
   test('shows unlimited keys without quota progress', () => {
