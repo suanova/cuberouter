@@ -27,6 +27,7 @@ import type {
   GetSelfApiKeysParams,
   ApiKeyFormData,
   TokenAutoGroupsConfig,
+  TokenUsageSummaryResponse,
 } from './types'
 
 // ============================================================================
@@ -146,6 +147,27 @@ export async function fetchTokenKey(
   id: number
 ): Promise<{ success: boolean; message?: string; data?: { key: string } }> {
   const res = await api.post(`/api/token/${id}/key`)
+  return res.data
+}
+
+// Get today's and the last 30 days' spend for the caller's visible keys.
+export async function getSelfTokenUsageSummary(
+  tokenIds: number[]
+): Promise<TokenUsageSummaryResponse> {
+  const res = await api.get('/api/token/usage-summary', {
+    params: { token_ids: tokenIds.join(',') },
+  })
+  return res.data
+}
+
+// Get today's and the last 30 days' spend for the keys visible to an
+// administrator.
+export async function getAdminTokenUsageSummary(
+  tokenIds: number[]
+): Promise<TokenUsageSummaryResponse> {
+  const res = await api.get('/api/admin/token/usage-summary', {
+    params: { token_ids: tokenIds.join(',') },
+  })
   return res.data
 }
 
