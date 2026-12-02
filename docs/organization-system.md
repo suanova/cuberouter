@@ -76,6 +76,11 @@ usage is attributed to — and responsibility can be moved with
 `PATCH /:id/tokens/:tokenId/responsible-user`; the previous responsible user's keys are re-checked
 when a membership ends.
 
+Control follows the responsible user: a private key's view, edit, enable/disable and delete all
+belong to the current `responsible_user_id`. A transfer moves that control with the key — the
+previous responsible user and the creator lose access immediately — and `creator_user_id` is kept
+only as attribution and audit data. Public keys remain administrator-managed.
+
 Because an organization key must stop working the moment its owner, its responsible user or the
 organization itself is disabled, there is a separate **system blocker** table
 (`organization_token_system_blockers`). `ReconcileOrganizationTokenBlockers` re-derives the blockers
