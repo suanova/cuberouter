@@ -708,9 +708,11 @@ func ensureTokenUsageLogIndexes(db *gorm.DB) error {
 	case "clickhouse":
 		return nil
 	case "postgres":
-		// CONCURRENTLY 不能在事务里执行；被拒时退化为普通建索引（会锁写，但能完成）。
+		// CONCURRENTLY 不能在事务里执行；只有这一种失败才退化为普通建索引
+		// （会锁写，但能完成）。取消/超时等其他失败直接返回，避免在启动路径上
+		// 悄悄触发一次阻塞写入的 DDL。
 		err = db.Exec("CREATE INDEX CONCURRENTLY IF NOT EXISTS " + tokenUsageLogIndex + " ON logs (token_id, created_at)").Error
-		if err != nil && !db.Migrator().HasIndex(&Log{}, tokenUsageLogIndex) {
+		if err != nil && strings.Contains(err.Error(), "cannot run inside a transaction block") {
 			err = db.Exec("CREATE INDEX IF NOT EXISTS " + tokenUsageLogIndex + " ON logs (token_id, created_at)").Error
 		}
 	case "mysql":
