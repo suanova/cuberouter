@@ -163,6 +163,7 @@ const adminPersonalKey = apiKey({
 
 beforeEach(() => {
   mobileViewport = false
+  window.localStorage.clear()
   updateOrganizationTokenMock.mockReset()
   search.value = {
     page: 1,
@@ -262,6 +263,17 @@ async function findRow(name: string): Promise<HTMLElement> {
   return row
 }
 
+async function openViewMenu(): Promise<void> {
+  // Row actions are also named "View"; the column menu is the dropdown trigger.
+  const trigger = screen
+    .getAllByRole('button', { name: 'View' })
+    .find(
+      (button) => button.getAttribute('data-slot') === 'dropdown-menu-trigger'
+    )
+  if (!trigger) throw new Error('View menu trigger not found')
+  await userEvent.click(trigger)
+}
+
 describe('ApiKeysTable', () => {
   test('renders personal and organization keys in one table', async () => {
     renderTable()
@@ -349,6 +361,43 @@ describe('ApiKeysTable', () => {
     const personalRow = await findRow('Personal key')
     expect(within(personalRow).getAllByText('-').length).toBe(2)
     await screen.findByText('Team key')
+  })
+
+  test('offers billing account and cost in the View menu and hides cost', async () => {
+    renderTable()
+    await screen.findByText('Personal key')
+
+    await openViewMenu()
+    expect(
+      await screen.findByRole('menuitemcheckbox', { name: 'Billing Account' })
+    ).toHaveAttribute('aria-checked', 'true')
+    const costToggle = await screen.findByRole('menuitemcheckbox', {
+      name: 'Cost',
+    })
+    expect(costToggle).toHaveAttribute('aria-checked', 'true')
+
+    await userEvent.click(costToggle)
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('columnheader', { name: 'Cost' })
+      ).not.toBeInTheDocument()
+    })
+  })
+
+  test('hides the billing account column from the View menu', async () => {
+    renderTable()
+    await screen.findByText('Personal key')
+
+    await openViewMenu()
+    const billingToggle = await screen.findByRole('menuitemcheckbox', {
+      name: 'Billing Account',
+    })
+    await userEvent.click(billingToggle)
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('columnheader', { name: 'Billing Account' })
+      ).not.toBeInTheDocument()
+    })
   })
 
   test('shows read-only details for an organization key', async () => {

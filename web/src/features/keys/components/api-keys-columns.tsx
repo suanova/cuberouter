@@ -91,6 +91,7 @@ export function useApiKeysColumns(
         ),
       enableSorting: false,
       size: 140,
+      meta: { togglable: true },
     },
     {
       id: 'cost',
@@ -103,7 +104,7 @@ export function useApiKeysColumns(
       ),
       enableSorting: false,
       size: 200,
-      meta: { mobileHidden: true },
+      meta: { mobileHidden: true, togglable: true },
     },
     {
       accessorKey: 'created_time',

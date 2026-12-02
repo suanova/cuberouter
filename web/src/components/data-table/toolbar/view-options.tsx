@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { type Table } from '@tanstack/react-table'
+import type { Table } from '@tanstack/react-table'
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -45,7 +45,9 @@ export function DataTableViewOptions<TData>({
         .getAllColumns()
         .filter(
           (column) =>
-            typeof column.accessorFn !== 'undefined' && column.getCanHide()
+            column.getCanHide() &&
+            (typeof column.accessorFn !== 'undefined' ||
+              column.columnDef.meta?.togglable === true)
         ),
     [table]
   )

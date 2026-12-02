@@ -29,5 +29,7 @@ declare module '@tanstack/react-table' {
     mobileBadge?: boolean // status badge alongside title (right)
     mobileHidden?: boolean // hide this column on mobile entirely
     mobileOrder?: number // lower values appear first in card field area
+    // Data columns without an accessor still belong in the View menu.
+    togglable?: boolean
   }
 }
