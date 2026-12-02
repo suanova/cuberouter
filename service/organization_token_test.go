@@ -1350,3 +1350,36 @@ func TestOrganizationTokenStoredExpiredKeyStaysFilterable(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 0, enabledTotal)
 }
+
+func TestOrganizationTokenMemberSeesHandedOverKeyButNotCreatorOnlyKey(t *testing.T) {
+	admin, member, organization := createOrganizationTokenTestOrg(t)
+	other := createServiceTestUser(t, "org-token-holder-list-other", common.RoleCommonUser)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: other.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+
+	handed, err := CreateOrganizationToken(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "handed", ExpiredTime: -1, UnlimitedQuota: true, ResponsibleUserId: member.Id})
+	require.NoError(t, err)
+	memberCreated, err := CreateOrganizationToken(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "member-created", ExpiredTime: -1})
+	require.NoError(t, err)
+	_, err = TransferOrganizationTokenResponsibility(admin.Id, organization.Id, OrganizationAccessModeWorkspace, memberCreated.Id, other.Id, "handover")
+	require.NoError(t, err)
+
+	tokens, total, err := ListOrganizationTokens(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Len(t, tokens, 1)
+	require.Equal(t, handed.Id, tokens[0].Id)
+}
+
+func TestOrganizationTokenMemberBatchDeletesHandedOverPrivateKey(t *testing.T) {
+	admin, member, organization := createOrganizationTokenTestOrg(t)
+	token, err := CreateOrganizationToken(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenRequest{Name: "handed-delete", ExpiredTime: -1, UnlimitedQuota: true, ResponsibleUserId: member.Id})
+	require.NoError(t, err)
+
+	count, err := BatchDeleteOrganizationTokens(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationTokenBatchDeleteRequest{Ids: []int{token.Id}, IdempotencyKey: testOrganizationIdempotencyKey(t, "handed-batch-delete")})
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+
+	var auditCount int64
+	require.NoError(t, model.DB.Model(&model.OrganizationAuditLog{}).Where("organization_id = ? AND action_type = ? AND target_id = ?", organization.Id, organizationAuditActionTokenDelete, token.Id).Count(&auditCount).Error)
+	require.EqualValues(t, 1, auditCount)
+}

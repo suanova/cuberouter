@@ -133,7 +133,9 @@ func ListOrganizationTokens(operatorUserId, organizationId int, accessMode strin
 	}
 	query := model.DB.Model(&model.Token{}).Where("scope_type = ? AND organization_id = ?", model.TokenScopeOrganization, organizationId)
 	if !actor.Capabilities.CanViewOrganizationWideData {
-		query = query.Where("(visibility <> ? AND (responsible_user_id = ? OR creator_user_id = ?)) OR visibility = ?", model.TokenVisibilityPublic, operatorUserId, operatorUserId, model.TokenVisibilityPublic)
+		// 控制权跟随使用者：普通成员只看自己负责的 private Key 与 public Key；
+		// 创建者身份只做归属展示，不再给予可见性。
+		query = query.Where("(visibility <> ? AND responsible_user_id = ?) OR visibility = ?", model.TokenVisibilityPublic, operatorUserId, model.TokenVisibilityPublic)
 	} else if req.ResponsibleUserId > 0 {
 		query = query.Where("responsible_user_id = ?", req.ResponsibleUserId)
 	}
@@ -1028,7 +1030,8 @@ func BatchDeleteOrganizationTokens(operatorUserId, organizationId int, accessMod
 		}
 		query = query.Where("scope_type = ? AND organization_id = ? AND id IN ?", model.TokenScopeOrganization, organizationId, ids)
 		if !actor.Capabilities.CanManageAllTokens {
-			query = query.Where("creator_user_id = ? AND visibility = ?", operatorUserId, model.TokenVisibilityPrivate)
+			// 批量删除与单删同权：使用者可删除自己负责的 private Key。
+			query = query.Where("responsible_user_id = ? AND visibility = ?", operatorUserId, model.TokenVisibilityPrivate)
 		}
 		var tokens []model.Token
 		if err := query.Find(&tokens).Error; err != nil {
