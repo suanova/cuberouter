@@ -106,6 +106,12 @@ type OrganizationTokenFormDialogProps = {
    */
   isOrganizationMember: boolean
   groupOptions: OrganizationGroupOption[]
+  /**
+   * The organization account context to name on a write made outside its
+   * workspace (the personal API Keys page). The write endpoint compares the
+   * request context with the organization in the path.
+   */
+  accountContextId?: number
   /** Reload the list after a write that changed it. */
   onSaved: () => Promise<unknown> | unknown
 }
@@ -309,12 +315,20 @@ export function OrganizationTokenFormDialog(
     })
 
     if (isUpdate && editing) {
-      const result = await updateOrganizationToken(
-        surface,
-        props.organizationId,
-        editing.id,
-        payload
-      )
+      const result = props.accountContextId
+        ? await updateOrganizationToken(
+            surface,
+            props.organizationId,
+            editing.id,
+            payload,
+            { accountContextId: props.accountContextId }
+          )
+        : await updateOrganizationToken(
+            surface,
+            props.organizationId,
+            editing.id,
+            payload
+          )
       if (!result.success) {
         toast.error(result.message || t('Failed to save organization key'))
         return
@@ -326,12 +340,25 @@ export function OrganizationTokenFormDialog(
         props.canManageAllTokens &&
         isOrganizationTokenHandover(editing, values.responsible_user_id)
       ) {
-        await updateOrganizationTokenResponsibility(
-          surface,
-          props.organizationId,
-          editing.id,
-          { responsible_user_id: Number(values.responsible_user_id) }
-        )
+        const responsibility = {
+          responsible_user_id: Number(values.responsible_user_id),
+        }
+        if (props.accountContextId) {
+          await updateOrganizationTokenResponsibility(
+            surface,
+            props.organizationId,
+            editing.id,
+            responsibility,
+            { accountContextId: props.accountContextId }
+          )
+        } else {
+          await updateOrganizationTokenResponsibility(
+            surface,
+            props.organizationId,
+            editing.id,
+            responsibility
+          )
+        }
       }
       toast.success(t('Organization key updated'))
       props.onOpenChange(false)

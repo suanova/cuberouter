@@ -40,6 +40,7 @@ import { ApiKeysTable } from '../api-keys-table'
 
 const search = vi.hoisted(() => ({ value: {} as Record<string, unknown> }))
 const updateOrganizationTokenMock = vi.hoisted(() => vi.fn())
+const getOrganizationGroupSourceMock = vi.hoisted(() => vi.fn())
 const navigate = vi.hoisted(() => vi.fn())
 const routeApi = vi.hoisted(() => ({
   useSearch: () => search.value,
@@ -54,6 +55,7 @@ vi.mock('@tanstack/react-router', async (importOriginal) => ({
 vi.mock('@/features/organization/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/features/organization/api')>()),
   updateOrganizationToken: updateOrganizationTokenMock,
+  getOrganizationGroupSource: getOrganizationGroupSourceMock,
 }))
 
 vi.mock('@/lib/copy-to-clipboard', () => ({
@@ -157,6 +159,10 @@ const adminPersonalKey = apiKey({
 beforeEach(() => {
   mobileViewport = false
   updateOrganizationTokenMock.mockReset()
+  getOrganizationGroupSourceMock.mockReset().mockResolvedValue({
+    success: true,
+    data: {},
+  })
   search.value = {
     page: 1,
     pageSize: 20,
@@ -335,7 +341,7 @@ describe('ApiKeysTable', () => {
     ).not.toBeInTheDocument()
   })
 
-  test('lets a member disable their own private organization key, without edit or delete', async () => {
+  test('lets a member edit and disable their own private organization key, without delete', async () => {
     useAuthStore.getState().auth.setUser({
       id: 7,
       username: 'member',
@@ -354,7 +360,9 @@ describe('ApiKeysTable', () => {
     renderTable()
 
     const row = await findRow('My org key')
-    expect(within(row).queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(
+      within(row).getByRole('button', { name: 'Edit' })
+    ).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'Delete' })).toBeNull()
 
     await userEvent.click(within(row).getByRole('button', { name: 'Disable' }))
@@ -373,6 +381,41 @@ describe('ApiKeysTable', () => {
         original_remain_quota: 500_000,
       }),
       { accountContextId: 9 }
+    )
+  })
+
+  test('edits a held organization key from the personal page', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 7,
+      username: 'member',
+      role: 1,
+    })
+    getSelfApiKeysMock.mockResolvedValue({
+      success: true,
+      data: {
+        items: [memberOrganizationKey],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      },
+    })
+    updateOrganizationTokenMock.mockResolvedValue({ success: true })
+    renderTable()
+
+    const row = await findRow('My org key')
+    await userEvent.click(within(row).getByRole('button', { name: 'Edit' }))
+
+    expect(await screen.findByText('Edit organization key')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() =>
+      expect(updateOrganizationTokenMock).toHaveBeenCalledWith(
+        'member',
+        9,
+        5,
+        expect.objectContaining({ name: 'My org key' }),
+        { accountContextId: 9 }
+      )
     )
   })
 
@@ -396,6 +439,9 @@ describe('ApiKeysTable', () => {
     const row = await findRow('My org key')
     expect(
       within(row).getByRole('button', { name: 'Disable' })
+    ).toBeInTheDocument()
+    expect(
+      within(row).getByRole('button', { name: 'Edit' })
     ).toBeInTheDocument()
   })
 

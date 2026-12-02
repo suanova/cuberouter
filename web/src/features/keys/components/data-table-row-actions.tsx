@@ -79,12 +79,12 @@ export function DataTableRowActions<TData>({
   const isOrganizationKey = apiKey.scope_type === 'organization'
   const isEnabled = apiKey.status === API_KEY_STATUS.ENABLED
   const [isTogglingStatus, setIsTogglingStatus] = useState(false)
-  // A member may switch off a private key they hold, whether they created it or
-  // it was handed to them; a public key belongs to the organization and stays
-  // with its administrators. Deletion is deliberately absent here: the key is
-  // the organization's, not the member's.
+  // A member may edit and switch off a private key they hold, whether they
+  // created it or it was handed to them; a public key belongs to the
+  // organization and stays with its administrators. Deletion is deliberately
+  // absent here: the key is the organization's, not the member's.
   const organizationKeyResponsibleUserId = apiKey.responsible_user_id || 0
-  const canToggleOrganizationKey =
+  const canManageOwnOrganizationKey =
     isOrganizationKey &&
     apiKey.visibility === 'private' &&
     organizationKeyResponsibleUserId > 0 &&
@@ -185,7 +185,7 @@ export function DataTableRowActions<TData>({
   if (isOrganizationKey) {
     return (
       <div className='-ml-1.5 flex items-center gap-1'>
-        {canToggleOrganizationKey && (
+        {canManageOwnOrganizationKey && (
           <ActionButton
             label={toggleLabel}
             onClick={() => void handleToggleStatus()}
@@ -197,6 +197,17 @@ export function DataTableRowActions<TData>({
             }
           >
             {statusIcon}
+          </ActionButton>
+        )}
+        {canManageOwnOrganizationKey && (
+          <ActionButton
+            label={t('Edit')}
+            onClick={() => {
+              setCurrentRow(apiKey)
+              setOpen('update')
+            }}
+          >
+            <Edit />
           </ActionButton>
         )}
         <ActionButton label={t('View')} onClick={openView}>

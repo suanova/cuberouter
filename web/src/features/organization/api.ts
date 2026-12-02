@@ -184,9 +184,13 @@ export async function transferOrganizationOwner(
 }
 
 export async function getOrganizationGroups(
-  organizationId: number
+  organizationId: number,
+  options: { accountContextId?: number } = {}
 ): Promise<OrganizationGroupsResponse> {
-  const res = await api.get(`/api/organizations/${organizationId}/groups`)
+  const res = await api.get(
+    `/api/organizations/${organizationId}/groups`,
+    organizationAccountContextRequest(options.accountContextId)
+  )
   return res.data
 }
 
@@ -219,9 +223,10 @@ export async function listPlatformGroups(): Promise<
  */
 export async function getOrganizationGroupSource(
   surface: OrganizationSurface,
-  organizationId: number
+  organizationId: number,
+  options: { accountContextId?: number } = {}
 ): Promise<OrganizationGroupsResponse> {
-  if (surface !== 'admin') return getOrganizationGroups(organizationId)
+  if (surface !== 'admin') return getOrganizationGroups(organizationId, options)
 
   const res = await listPlatformGroups()
   const names = res.data ?? []
@@ -1001,11 +1006,13 @@ export async function updateOrganizationTokenResponsibility(
   surface: OrganizationSurface,
   organizationId: number,
   tokenId: number,
-  data: { responsible_user_id: number; reason?: string }
+  data: { responsible_user_id: number; reason?: string },
+  options: { accountContextId?: number } = {}
 ): Promise<OrganizationApiResponse<OrganizationTokenRow>> {
   const res = await api.patch(
     `${organizationResourceBase(surface, organizationId)}/tokens/${tokenId}/responsible-user`,
-    data
+    data,
+    organizationAccountContextRequest(options.accountContextId)
   )
   return res.data
 }

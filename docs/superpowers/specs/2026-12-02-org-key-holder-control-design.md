@@ -14,13 +14,13 @@
 - 创建者退化为纯历史归属字段（Owner 列、审计、报表用），不再是权限判定的输入；转交后旧创建者/旧使用者立即失去查看和管理。
 - 使用者可编辑全部运营字段：名称、启停、额度、有效期、模型限制、IP 白名单、分组、跨组重试。
 - 管理员（`CanManageAllTokens`）保持全权，与今天一致。
+- 普通成员在个人 API Keys 页（`/keys`）直接编辑自己持有的组织 Key：组织中心只对 owner/admin 展示，普通成员没有其他入口；该页复用组织 Key 编辑表单，写请求与分组读取都携带组织账户上下文。
 
 非目标：
 
 - public Key 的成员管理（仍只能管理员创建和管理，使用者必须是 owner/admin）。
 - 成员创建表单的字段（成员创建仍只提交名称，服务端填默认值；创建后可自行调整）。
 - 组织级 Key 硬策略（如强制 IP 白名单、最大有效期、单 Key 额度上限）——目前没有，本次不做。
-- 个人 Key 页新增组织 Key 的编辑入口（该页保留查看 + 启停；完整编辑在组织工作区）。
 
 ## 2. 决策
 
@@ -77,6 +77,11 @@ public Key 不变：所有成员可查看、使用；仅管理员可编辑/删�
   - 编辑已过期 Key 时表单会载入过去的到期时间；schema 改为可配置（创建时仍拒绝过去的到期时间，编辑时允许原样回传），否则持有人无法给过期 Key 改名/改配置。
 - `web/src/features/keys/components/data-table-row-actions.tsx`
   - 个人 Key 页的组织 Key 启停从 `creator_user_id` 改为 `responsible_user_id`（private）。
+  - 同一判定下新增「编辑」入口：组织中心对普通成员隐藏，`/keys` 是他们唯一的组织 Key 管理面。
+- `web/src/features/keys/components/organization-key-edit-dialog.tsx` + `api-keys-dialogs.tsx`
+  - `/keys` 编辑组织 Key 时复用 `OrganizationTokenFormDialog`；把个人列表行映射成组织 Token 行。
+  - 写请求和分组读取都带 `accountContextId`（`X-Account-Context-*`），因为该页的账户上下文是个人。
+  - 删除入口仍不放在个人页（Key 属于组织）。
 - 文案：组织 Key 区注释、个人 Key 页注释同步；无新增 i18n key，除非实现时发现需要。
 - 编辑与启停请求携带 `original_remain_quota`（表单/列表载入时的额度），让后端识别“额度未被改动”并保留实时余量。
 
