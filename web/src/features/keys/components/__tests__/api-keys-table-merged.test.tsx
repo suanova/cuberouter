@@ -24,13 +24,16 @@ import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { copyToClipboard } from '@/lib/copy-to-clipboard'
+import { formatQuota } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
   deleteAdminApiKey,
   fetchAdminTokenKey,
   getAdminApiKeys,
+  getAdminTokenUsageSummary,
   getSelfApiKeys,
+  getSelfTokenUsageSummary,
   updateAdminApiKeyStatus,
 } from '../../api'
 import type { ApiKey } from '../../types'
@@ -64,6 +67,8 @@ vi.mock('../../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../api')>()),
   getSelfApiKeys: vi.fn(),
   getAdminApiKeys: vi.fn(),
+  getSelfTokenUsageSummary: vi.fn(),
+  getAdminTokenUsageSummary: vi.fn(),
   fetchAdminTokenKey: vi.fn(),
   updateAdminApiKeyStatus: vi.fn(),
   deleteAdminApiKey: vi.fn(),
@@ -71,6 +76,8 @@ vi.mock('../../api', async (importOriginal) => ({
 
 const getSelfApiKeysMock = vi.mocked(getSelfApiKeys)
 const getAdminApiKeysMock = vi.mocked(getAdminApiKeys)
+const getSelfTokenUsageSummaryMock = vi.mocked(getSelfTokenUsageSummary)
+const getAdminTokenUsageSummaryMock = vi.mocked(getAdminTokenUsageSummary)
 const fetchAdminTokenKeyMock = vi.mocked(fetchAdminTokenKey)
 const updateAdminApiKeyStatusMock = vi.mocked(updateAdminApiKeyStatus)
 const deleteAdminApiKeyMock = vi.mocked(deleteAdminApiKey)
@@ -176,6 +183,16 @@ beforeEach(() => {
     },
   })
   getAdminApiKeysMock.mockReset()
+  getSelfTokenUsageSummaryMock.mockReset().mockResolvedValue({
+    success: true,
+    data: {
+      items: [{ token_id: 1, today_quota: 0, last_30d_quota: 7_246_900 }],
+    },
+  })
+  getAdminTokenUsageSummaryMock.mockReset().mockResolvedValue({
+    success: true,
+    data: { items: [] },
+  })
   fetchAdminTokenKeyMock.mockReset()
   updateAdminApiKeyStatusMock.mockReset()
   deleteAdminApiKeyMock.mockReset()
@@ -219,10 +236,18 @@ function renderAllTable(): void {
 }
 
 async function findRow(name: string): Promise<HTMLElement> {
-  const cell = await screen.findByText(name)
-  const row = cell.closest('tr')
-  if (!row) throw new Error(`row for ${name} not found`)
-  return row
+  let previousHtml: string | null = null
+  return waitFor(() => {
+    const cell = screen.getByText(name)
+    const row = cell.closest('tr')
+    if (!row) throw new Error(`row for ${name} not found`)
+    const html = row.outerHTML
+    if (html !== previousHtml) {
+      previousHtml = html
+      throw new Error(`row for ${name} is still updating`)
+    }
+    return row
+  })
 }
 
 describe('ApiKeysTable', () => {
@@ -237,6 +262,7 @@ describe('ApiKeysTable', () => {
       'Status',
       'API Key',
       'Billing Account',
+      'Cost',
       'Created',
       'Last Used',
       'Actions',
@@ -290,6 +316,17 @@ describe('ApiKeysTable', () => {
     expect(
       within(personalRow).queryByRole('button', { name: 'Open menu' })
     ).not.toBeInTheDocument()
+  })
+
+  test('renders per-key cost usage and falls back for keys without a summary', async () => {
+    renderTable()
+    await screen.findByText('Personal key')
+    const personalRow = await findRow('Personal key')
+    expect(
+      within(personalRow).getByText(formatQuota(7_246_900))
+    ).toBeInTheDocument()
+    const organizationRow = await findRow('Team key')
+    expect(within(organizationRow).getAllByText('-').length).toBe(2)
   })
 
   test('shows read-only details for an organization key', async () => {
@@ -496,9 +533,7 @@ describe('ApiKeysTable all-users scope', () => {
     await userEvent.click(
       within(row).getByRole('button', { name: 'Copy API key' })
     )
-    await waitFor(() =>
-      expect(fetchAdminTokenKeyMock).toHaveBeenCalledWith(11)
-    )
+    await waitFor(() => expect(fetchAdminTokenKeyMock).toHaveBeenCalledWith(11))
     await waitFor(() =>
       expect(copyToClipboardMock).toHaveBeenCalledWith('sk-alice-full-key')
     )
@@ -506,7 +541,9 @@ describe('ApiKeysTable all-users scope', () => {
     row = await findRow('Alice key')
     await userEvent.click(within(row).getByRole('button', { name: 'Delete' }))
     const dialog = await screen.findByRole('alertdialog')
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Delete' })
+    )
     await waitFor(() => expect(deleteAdminApiKeyMock).toHaveBeenCalledWith(11))
   })
 })

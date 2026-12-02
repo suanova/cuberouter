@@ -24,14 +24,18 @@ import { toIntlLocale } from '@/i18n/languages'
 import dayjs from '@/lib/dayjs'
 
 import { API_KEY_STATUSES } from '../constants'
-import type { ApiKey } from '../types'
+import type { ApiKey, TokenUsageSummary } from '../types'
 import { ApiKeyTimestampCell } from './api-key-timestamp-cell'
+import { ApiKeyUsageCell } from './api-key-usage-cell'
 import { ApiKeyCell } from './api-keys-cells'
 import { DataTableRowActions } from './data-table-row-actions'
 
 export function useApiKeysColumns(
   now: number,
-  options: { allUsers: boolean }
+  options: {
+    allUsers: boolean
+    usageByTokenId: Record<number, TokenUsageSummary>
+  }
 ): ColumnDef<ApiKey>[] {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -89,6 +93,19 @@ export function useApiKeysColumns(
       size: 140,
     },
     {
+      id: 'cost',
+      header: t('Cost'),
+      cell: ({ row }) => (
+        <ApiKeyUsageCell
+          apiKey={row.original}
+          summary={options.usageByTokenId[row.original.id]}
+        />
+      ),
+      enableSorting: false,
+      size: 200,
+      meta: { mobileHidden: true },
+    },
+    {
       accessorKey: 'created_time',
       header: t('Created'),
       cell: ({ row }) => (
@@ -139,7 +156,9 @@ export function useApiKeysColumns(
       header: t('Owner'),
       cell: ({ row }) => (
         <span className='truncate font-medium'>
-          {row.original.owner_username || row.original.owner_display_name || '-'}
+          {row.original.owner_username ||
+            row.original.owner_display_name ||
+            '-'}
         </span>
       ),
       enableSorting: false,
