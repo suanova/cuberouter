@@ -23,6 +23,7 @@ import { parseQuotaFromDollars, quotaUnitsToDollars } from '@/lib/format'
 
 import type { OrganizationTokenRow } from '../../types'
 import {
+  buildOrganizationTokenFormSchema,
   buildOrganizationTokenStatusPayload,
   isOrganizationTokenHandover,
   ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES,
@@ -318,7 +319,10 @@ describe('isOrganizationTokenHandover', () => {
 
   test('the owner column decides when the responsible column is empty', () => {
     expect(
-      isOrganizationTokenHandover(token({ responsible_user_id: 0, user_id: 9 }), 9)
+      isOrganizationTokenHandover(
+        token({ responsible_user_id: 0, user_id: 9 }),
+        9
+      )
     ).toBe(false)
   })
 })
@@ -386,9 +390,21 @@ describe('organizationTokenFormSchema', () => {
     expect(organizationTokenFormSchema.safeParse(valid).success).toBe(true)
   })
 
+  test('editing keeps a past expiry so an already-expired key stays editable', () => {
+    const schema = buildOrganizationTokenFormSchema({ allowPastExpiry: true })
+
+    expect(
+      schema.safeParse({
+        ...valid,
+        expired_time: new Date(Date.now() - 1000),
+      }).success
+    ).toBe(true)
+  })
+
   test('a batch is between one and a hundred keys', () => {
     expect(
-      organizationTokenFormSchema.safeParse({ ...valid, token_count: 0 }).success
+      organizationTokenFormSchema.safeParse({ ...valid, token_count: 0 })
+        .success
     ).toBe(false)
     expect(
       organizationTokenFormSchema.safeParse({ ...valid, token_count: 101 })

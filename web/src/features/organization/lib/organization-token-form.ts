@@ -27,52 +27,63 @@ import type { OrganizationTokenRow } from '../types'
 /** The backend refuses a batch larger than this; see `organization_token.go`. */
 export const ORGANIZATION_TOKEN_MAX_BATCH = 100
 
-export const organizationTokenFormSchema = z
-  .object({
-    name: z.string().trim().min(1, 'Key name is required'),
-    /** How many keys to create at once. Ignored when editing. */
-    token_count: z
-      .number()
-      .int()
-      .min(1, 'Create at least one key')
-      .max(
-        ORGANIZATION_TOKEN_MAX_BATCH,
-        `Create at most ${ORGANIZATION_TOKEN_MAX_BATCH} keys at once`
-      ),
-    visibility: z.enum(['private', 'public']),
-    responsible_user_id: z.number().optional(),
-    unlimited_quota: z.boolean(),
-    remain_quota_dollars: z.number().optional(),
-    /** Absent means the key never expires. */
-    expired_time: z.date().optional(),
-    model_limits: z.array(z.string()),
-    allow_ips: z.string().optional(),
-    group: z.string().optional(),
-    cross_group_retry: z.boolean(),
-  })
-  .superRefine((values, ctx) => {
-    if (
-      !values.unlimited_quota &&
-      (values.remain_quota_dollars === undefined ||
-        values.remain_quota_dollars < 0)
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['remain_quota_dollars'],
-        message: 'Quota must be zero or greater',
-      })
-    }
+export function buildOrganizationTokenFormSchema(
+  options: { allowPastExpiry?: boolean } = {}
+) {
+  return z
+    .object({
+      name: z.string().trim().min(1, 'Key name is required'),
+      /** How many keys to create at once. Ignored when editing. */
+      token_count: z
+        .number()
+        .int()
+        .min(1, 'Create at least one key')
+        .max(
+          ORGANIZATION_TOKEN_MAX_BATCH,
+          `Create at most ${ORGANIZATION_TOKEN_MAX_BATCH} keys at once`
+        ),
+      visibility: z.enum(['private', 'public']),
+      responsible_user_id: z.number().optional(),
+      unlimited_quota: z.boolean(),
+      remain_quota_dollars: z.number().optional(),
+      /** Absent means the key never expires. */
+      expired_time: z.date().optional(),
+      model_limits: z.array(z.string()),
+      allow_ips: z.string().optional(),
+      group: z.string().optional(),
+      cross_group_retry: z.boolean(),
+    })
+    .superRefine((values, ctx) => {
+      if (
+        !values.unlimited_quota &&
+        (values.remain_quota_dollars === undefined ||
+          values.remain_quota_dollars < 0)
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['remain_quota_dollars'],
+          message: 'Quota must be zero or greater',
+        })
+      }
 
-    // A key that expires in the past is dead the moment it is created, and the
-    // picker defaults its time to midnight, so this is easy to do by accident.
-    if (values.expired_time && values.expired_time.getTime() <= Date.now()) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['expired_time'],
-        message: 'Expiration time must be later than now',
-      })
-    }
-  })
+      // A key that expires in the past is dead the moment it is created, and the
+      // picker defaults its time to midnight, so this is easy to do by accident.
+      // Editing an existing key must round-trip a stored past deadline.
+      if (
+        !options.allowPastExpiry &&
+        values.expired_time &&
+        values.expired_time.getTime() <= Date.now()
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['expired_time'],
+          message: 'Expiration time must be later than now',
+        })
+      }
+    })
+}
+
+export const organizationTokenFormSchema = buildOrganizationTokenFormSchema()
 
 export type OrganizationTokenFormValues = z.infer<
   typeof organizationTokenFormSchema

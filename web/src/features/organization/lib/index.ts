@@ -166,6 +166,7 @@ export {
 } from './organization-token'
 
 export {
+  buildOrganizationTokenFormSchema,
   buildOrganizationTokenStatusPayload,
   isOrganizationTokenHandover,
   organizationTokenFormSchema,
