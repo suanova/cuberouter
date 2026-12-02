@@ -329,7 +329,8 @@ func buildSelfUsageChartPoints(rows []usageRow, granularity string) []dto.SelfUs
 // what the caller can actually see and use: models enabled for their groups
 // (narrowed by member model access) plus the models their own rows mention, so
 // a retired model stays filterable from the table it appears in. Personal keys
-// and organization keys they are allowed to view fill the key dropdown. It is
+// and organization keys they are allowed to view fill the key dropdown, plus
+// keys deleted after their rows were billed. It is
 // independent of the current table filters so the lists do not collapse to the
 // current selection.
 func collectSelfUsageFilterOptions(actorUserId int, user *model.User, merged []usageRow) (dto.SelfUsageFilterOptions, error) {
@@ -362,6 +363,7 @@ func collectSelfUsageFilterOptions(actorUserId int, user *model.User, merged []u
 		Models: models,
 		Tokens: make([]dto.SelfUsageTokenOption, 0),
 	}
+	tokensById := make(map[int]dto.SelfUsageTokenOption)
 
 	var personalTokens []model.Token
 	if err := model.DB.
@@ -373,7 +375,7 @@ func collectSelfUsageFilterOptions(actorUserId int, user *model.User, merged []u
 	}
 	for _, token := range personalTokens {
 		if token.Name != "" {
-			options.Tokens = append(options.Tokens, dto.SelfUsageTokenOption{Id: token.Id, Name: token.Name})
+			tokensById[token.Id] = dto.SelfUsageTokenOption{Id: token.Id, Name: token.Name}
 		}
 	}
 
@@ -384,8 +386,8 @@ func collectSelfUsageFilterOptions(actorUserId int, user *model.User, merged []u
 		query := model.DB.Model(&model.Token{}).
 			Where("scope_type = ? AND organization_id = ?", model.TokenScopeOrganization, organization.Id)
 		if !organization.Capabilities.CanViewOrganizationWideData {
-			query = query.Where("(visibility <> ? AND (responsible_user_id = ? OR creator_user_id = ?)) OR visibility = ?",
-				model.TokenVisibilityPublic, actorUserId, actorUserId, model.TokenVisibilityPublic)
+			query = query.Where("(visibility <> ? AND responsible_user_id = ?) OR visibility = ?",
+				model.TokenVisibilityPublic, actorUserId, model.TokenVisibilityPublic)
 		}
 		var orgTokens []model.Token
 		if err := query.Select("id, name").Order("name, id").Find(&orgTokens).Error; err != nil {
@@ -393,14 +395,35 @@ func collectSelfUsageFilterOptions(actorUserId int, user *model.User, merged []u
 		}
 		for _, token := range orgTokens {
 			if token.Name != "" {
-				options.Tokens = append(options.Tokens, dto.SelfUsageTokenOption{
+				tokensById[token.Id] = dto.SelfUsageTokenOption{
 					Id:               token.Id,
 					Name:             token.Name,
 					OrganizationId:   organization.Id,
 					OrganizationName: organization.Name,
-				})
+				}
 			}
 		}
+	}
+
+	// A key deleted after its rows were billed is gone from the Token table but
+	// still names the rows it produced; keep it filterable from the table the
+	// rows appear in, the same way the organization usage page does.
+	for _, row := range merged {
+		if row.TokenID <= 0 || row.TokenName == "" {
+			continue
+		}
+		if _, ok := tokensById[row.TokenID]; ok {
+			continue
+		}
+		tokensById[row.TokenID] = dto.SelfUsageTokenOption{
+			Id:               row.TokenID,
+			Name:             row.TokenName,
+			OrganizationId:   row.OrganizationID,
+			OrganizationName: row.OrganizationName,
+		}
+	}
+	for _, token := range tokensById {
+		options.Tokens = append(options.Tokens, token)
 	}
 
 	sort.Slice(options.Tokens, func(i, j int) bool {

@@ -223,6 +223,13 @@ func TestGetSelfUsageReturnsVisibleModelsAndUsableTokens(t *testing.T) {
 		{Id: 3, UserId: actor, Name: "org-mine", Key: "sk-orgmine", ScopeType: model.TokenScopeOrganization, OrganizationId: 909, Visibility: model.TokenVisibilityPrivate, ResponsibleUserId: actor},
 		{Id: 4, UserId: 708, Name: "org-other", Key: "sk-orgother", ScopeType: model.TokenScopeOrganization, OrganizationId: 909, Visibility: model.TokenVisibilityPrivate, ResponsibleUserId: 708},
 		{Id: 5, UserId: 709, Name: "foreign-org-key", Key: "sk-foreign", ScopeType: model.TokenScopeOrganization, OrganizationId: 910, Visibility: model.TokenVisibilityPublic},
+		{Id: 6, UserId: 708, Name: "org-created-only", Key: "sk-orgcreated", ScopeType: model.TokenScopeOrganization, OrganizationId: 909, Visibility: model.TokenVisibilityPrivate, ResponsibleUserId: 708, CreatorUserId: actor},
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.Log{
+		UserId: actor, ActorUserId: actor, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText,
+		CreatedAt: time.Now().Unix(), ModelName: "gpt-4o", TokenId: 55, TokenName: "retired-key",
+		BillingAccountType: model.AccountContextTypeOrganization, OrganizationId: 909, OrganizationName: "Acme",
+		RequestId: "retired-1", Quota: 1,
 	}).Error)
 
 	got, err := GetSelfUsage(SelfUsageQuery{
@@ -238,6 +245,7 @@ func TestGetSelfUsageReturnsVisibleModelsAndUsableTokens(t *testing.T) {
 		{Id: 3, Name: "org-mine", OrganizationId: 909, OrganizationName: "Acme"},
 		{Id: 2, Name: "org-public", OrganizationId: 909, OrganizationName: "Acme"},
 		{Id: 1, Name: "personal-key"},
+		{Id: 55, Name: "retired-key", OrganizationId: 909, OrganizationName: "Acme"},
 	}, got.FilterOptions.Tokens)
 }
 
