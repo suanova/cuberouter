@@ -257,7 +257,7 @@ func TestOrganizationPolicyAccessModeCapabilities(t *testing.T) {
 func TestEvaluateOrganizationPolicyResourceVisibility(t *testing.T) {
 	t.Parallel()
 
-	t.Run("member can view but not manage a private token they only use", func(t *testing.T) {
+	t.Run("member can view and manage a private token they hold", func(t *testing.T) {
 		t.Parallel()
 		input := baseOrganizationPolicyInput(21, common.RoleCommonUser, model.OrganizationRoleMember, OrganizationAccessModeWorkspace)
 		input.Resource = OrganizationPolicyResource{Type: OrganizationPolicyResourceToken, OwnerUserId: 26, ResponsibleUserId: 21, Visibility: model.TokenVisibilityPrivate}
@@ -266,10 +266,10 @@ func TestEvaluateOrganizationPolicyResourceVisibility(t *testing.T) {
 
 		require.True(t, decision.Allowed)
 		require.True(t, decision.HasCapability(OrganizationCapabilityViewResource))
-		require.False(t, decision.HasCapability(OrganizationCapabilityManageResource))
+		require.True(t, decision.HasCapability(OrganizationCapabilityManageResource))
 	})
 
-	t.Run("member can view and manage a private token they created, even after handing it over", func(t *testing.T) {
+	t.Run("member loses view and management after handing a token over", func(t *testing.T) {
 		t.Parallel()
 		input := baseOrganizationPolicyInput(27, common.RoleCommonUser, model.OrganizationRoleMember, OrganizationAccessModeWorkspace)
 		input.Resource = OrganizationPolicyResource{Type: OrganizationPolicyResourceToken, OwnerUserId: 27, ResponsibleUserId: 28, Visibility: model.TokenVisibilityPrivate}
@@ -277,8 +277,8 @@ func TestEvaluateOrganizationPolicyResourceVisibility(t *testing.T) {
 		decision := EvaluateOrganizationPolicy(input)
 
 		require.True(t, decision.Allowed)
-		require.True(t, decision.HasCapability(OrganizationCapabilityViewResource))
-		require.True(t, decision.HasCapability(OrganizationCapabilityManageResource))
+		require.False(t, decision.HasCapability(OrganizationCapabilityViewResource))
+		require.False(t, decision.HasCapability(OrganizationCapabilityManageResource))
 	})
 
 	t.Run("disabled organization management mode cannot manage even a token the actor created", func(t *testing.T) {
