@@ -44,6 +44,7 @@ import { PriceSheetTable } from './components/price-sheet-table'
 import { PriceSheetToolbar } from './components/price-sheet-toolbar'
 import { pickDefaultDate } from './lib/dates'
 import { applyRowDiscount } from './lib/discount'
+import { resolveExportModels } from './lib/export-models'
 import {
   countByStatus,
   filterRows,
@@ -261,12 +262,11 @@ export function PriceSheet() {
 
   async function handleExport() {
     if (date === '') return
-    const models =
-      selected.size > 0
-        ? displayRows
-            .filter((row) => selected.has(row.model_name))
-            .map((row) => row.model_name)
-        : filteredRows.map((row) => row.model_name)
+    const models = resolveExportModels(displayRows, filteredRows, selected)
+    if (models === null) {
+      toast.info(t('No models to export.'))
+      return
+    }
     const discounts: Record<string, number | null> = {}
     overrides.forEach((value, modelName) => {
       discounts[modelName] = value

@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import axios from 'axios'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -32,6 +33,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { handleServerError } from '@/lib/handle-server-error'
 
 import { updatePriceSheetSettings } from '../api'
 import type { PriceSheetSettings } from '../types'
@@ -47,11 +49,11 @@ export function PriceSheetSettingsDialog(props: PriceSheetSettingsDialogProps) {
   const { t } = useTranslation()
   const [apiKey, setApiKey] = useState('')
   const [saving, setSaving] = useState(false)
+  const settingsLoaded = props.settings !== null
 
   useEffect(() => {
-    if (!props.open) return
-    setApiKey('')
-  }, [props.open, props.settings])
+    if (props.open) setApiKey('')
+  }, [props.open])
 
   async function save() {
     const payload: { astraflow_api_key?: string } = {}
@@ -69,12 +71,23 @@ export function PriceSheetSettingsDialog(props: PriceSheetSettingsDialogProps) {
       props.onSaved()
       props.onOpenChange(false)
     } catch (error) {
+      if (axios.isAxiosError(error)) {
+        handleServerError(error)
+        return
+      }
       toast.error(
         error instanceof Error ? error.message : t('Failed to save settings.')
       )
     } finally {
       setSaving(false)
     }
+  }
+
+  let placeholder = t('Enter the API key')
+  if (!settingsLoaded) {
+    placeholder = t('Loading price sheet…')
+  } else if (props.settings?.astraflow_api_key_set) {
+    placeholder = t('Configured — leave blank to keep unchanged')
   }
 
   return (
@@ -95,12 +108,9 @@ export function PriceSheetSettingsDialog(props: PriceSheetSettingsDialogProps) {
             id='price-sheet-api-key'
             type='password'
             value={apiKey}
+            disabled={!settingsLoaded}
             onChange={(event) => setApiKey(event.target.value)}
-            placeholder={
-              props.settings?.astraflow_api_key_set
-                ? t('Configured — leave blank to keep unchanged')
-                : t('Enter the API key')
-            }
+            placeholder={placeholder}
           />
         </div>
 
@@ -112,7 +122,10 @@ export function PriceSheetSettingsDialog(props: PriceSheetSettingsDialogProps) {
           >
             {t('Cancel')}
           </Button>
-          <Button onClick={() => void save()} disabled={saving}>
+          <Button
+            onClick={() => void save()}
+            disabled={saving || !settingsLoaded}
+          >
             {saving ? t('Saving…') : t('Save')}
           </Button>
         </DialogFooter>

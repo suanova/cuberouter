@@ -47,7 +47,11 @@ export function BatchDiscountDialog(props: BatchDiscountDialogProps) {
   }, [props.open])
 
   const parsed = draft.trim() === '' ? null : Number(draft)
-  const valid = parsed !== null && Number.isFinite(parsed) && parsed >= 0
+  const valid =
+    parsed !== null &&
+    Number.isFinite(parsed) &&
+    parsed >= 0 &&
+    parsed <= 1
 
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>

@@ -100,4 +100,18 @@ describe('PriceSheetSettingsDialog', () => {
       })
     })
   })
+
+  test('disables editing until settings have loaded', () => {
+    render(
+      <PriceSheetSettingsDialog
+        open
+        onOpenChange={vi.fn()}
+        settings={null}
+        onSaved={vi.fn()}
+      />
+    )
+
+    expect(screen.getByLabelText('API key')).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Save/ })).toBeDisabled()
+  })
 })

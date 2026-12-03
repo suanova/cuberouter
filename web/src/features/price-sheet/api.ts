@@ -17,6 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import i18next from 'i18next'
+
 import { api } from '@/lib/api'
 
 import type {
@@ -109,7 +111,7 @@ export async function exportPriceSheetQuote(payload: {
     envelope = null
   }
   if (envelope && envelope.success === false) {
-    throw new Error(envelope.message || 'Export failed')
+    throw new Error(envelope.message || i18next.t('Export failed.'))
   }
 
   const disposition = response.headers?.['content-disposition'] as

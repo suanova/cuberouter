@@ -182,10 +182,15 @@ export function PriceSheetTable(props: PriceSheetTableProps) {
                   value={row.discount ?? ''}
                   onChange={(event) => {
                     const raw = event.target.value
-                    props.onDiscountChange(
-                      row.model_name,
-                      raw === '' ? null : Number(raw)
-                    )
+                    if (raw === '') {
+                      props.onDiscountChange(row.model_name, null)
+                      return
+                    }
+                    const value = Number(raw)
+                    if (!Number.isFinite(value) || value < 0 || value > 1) {
+                      return
+                    }
+                    props.onDiscountChange(row.model_name, value)
                   }}
                   aria-label={`${t('Discount for')} ${row.model_name}`}
                   className='h-8 w-20'

@@ -61,6 +61,7 @@ export function PriceSheetFilters(props: PriceSheetFiltersProps) {
             variant={
               props.filters.status === option.value ? 'default' : 'outline'
             }
+            aria-pressed={props.filters.status === option.value}
             onClick={() =>
               props.onChange({ ...props.filters, status: option.value })
             }

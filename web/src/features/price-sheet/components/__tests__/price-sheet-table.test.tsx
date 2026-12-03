@@ -113,3 +113,14 @@ describe('PriceSheetTable', () => {
     expect(props.onDiscountChange).toHaveBeenLastCalledWith('qwen3-coder', null)
   })
 })
+
+test('ignores discount values outside the 0..1 range', () => {
+  const { props } = renderTable()
+  const input = screen.getByLabelText(/Discount for qwen3-coder/)
+
+  fireEvent.change(input, { target: { value: '-0.5' } })
+  expect(props.onDiscountChange).not.toHaveBeenCalled()
+
+  fireEvent.change(input, { target: { value: '1.5' } })
+  expect(props.onDiscountChange).not.toHaveBeenCalled()
+})
