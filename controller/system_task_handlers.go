@@ -26,14 +26,15 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(priceSheetSyncHandler{})
 }
 
-// priceSheetSyncHandler runs the daily AstraFlow + local price snapshot job.
+// priceSheetSyncHandler runs the AstraFlow + local price snapshot job every
+// two weeks.
 type priceSheetSyncHandler struct{}
 
 func (priceSheetSyncHandler) Type() string { return model.SystemTaskTypePriceSheetSync }
 
 func (priceSheetSyncHandler) Enabled() bool { return len(pricesheet.EnabledSources()) > 0 }
 
-func (priceSheetSyncHandler) Interval() time.Duration { return 24 * time.Hour }
+func (priceSheetSyncHandler) Interval() time.Duration { return 14 * 24 * time.Hour }
 
 func (priceSheetSyncHandler) NewPayload() any { return nil }
 

@@ -175,13 +175,13 @@ func TestUploadDiscountsStoresAndPreviews(t *testing.T) {
 	var payload struct {
 		Success bool `json:"success"`
 		Data    struct {
-			Source       string   `json:"source"`
-			SourceLabel  string   `json:"source_label"`
-			DateColumns  []string `json:"date_columns"`
-			Stored       []string `json:"stored"`
-			ModelCount   int      `json:"model_count"`
-			Matched      int      `json:"matched"`
-			Unmatched    []string `json:"unmatched"`
+			Source      string   `json:"source"`
+			SourceLabel string   `json:"source_label"`
+			DateColumns []string `json:"date_columns"`
+			Stored      []string `json:"stored"`
+			ModelCount  int      `json:"model_count"`
+			Matched     int      `json:"matched"`
+			Unmatched   []string `json:"unmatched"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
@@ -401,7 +401,7 @@ func TestPriceSheetSyncHandlerEnabledFollowsAstraflowChannel(t *testing.T) {
 
 	assert.Equal(t, model.SystemTaskTypePriceSheetSync, handler.Type())
 	assert.False(t, handler.Enabled())
-	assert.Equal(t, 24*time.Hour, handler.Interval())
+	assert.Equal(t, 14*24*time.Hour, handler.Interval())
 	assert.Nil(t, handler.NewPayload())
 
 	createEnabledAstraflowChannel(t, db)
