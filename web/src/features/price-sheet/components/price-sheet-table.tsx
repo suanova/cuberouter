@@ -132,7 +132,7 @@ export function PriceSheetTable(props: PriceSheetTableProps) {
   const someSelected = visibleKeys.some((key) => props.selected.has(key))
 
   return (
-    <div className='overflow-x-auto rounded-md border'>
+    <div className='shrink-0 overflow-x-auto rounded-md border'>
       <Table className='min-w-[960px]'>
         <TableHeader>
           <TableRow className='bg-muted/40 hover:bg-muted/40'>

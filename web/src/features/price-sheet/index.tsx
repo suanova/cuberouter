@@ -18,7 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -36,6 +36,7 @@ import {
 import { BatchDiscountDialog } from './components/batch-discount-dialog'
 import { PriceSheetDetailDrawer } from './components/price-sheet-detail-drawer'
 import { PriceSheetFilters } from './components/price-sheet-filters'
+import { PriceSheetPagination } from './components/price-sheet-pagination'
 import { PriceSheetTable } from './components/price-sheet-table'
 import { PriceSheetToolbar } from './components/price-sheet-toolbar'
 import { pickDefaultDate } from './lib/dates'
@@ -44,6 +45,7 @@ import { resolveExportRowKeys } from './lib/export-rows'
 import {
   countByStatus,
   filterRows,
+  purchaseSources,
   type PriceSheetFilters as PriceSheetFiltersValue,
 } from './lib/filters'
 import { syncTerminalStatus } from './lib/sync-status'
@@ -51,10 +53,12 @@ import type { DiscountUploadPreview, PriceSheetRow } from './types'
 
 const INITIAL_FILTERS: PriceSheetFiltersValue = {
   status: 'all',
+  source: '',
   search: '',
 }
 
 const SYNC_POLL_INTERVAL_MS = 5000
+const PAGE_SIZE = 20
 
 export function PriceSheet() {
   const { t } = useTranslation()
@@ -62,6 +66,8 @@ export function PriceSheet() {
   const [date, setDate] = useState('')
   const [filters, setFilters] =
     useState<PriceSheetFiltersValue>(INITIAL_FILTERS)
+  const [page, setPage] = useState(1)
+  const pageRootRef = useRef<HTMLDivElement>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [overrides, setOverrides] = useState<Map<string, number | null>>(
     new Map()
@@ -159,15 +165,49 @@ export function PriceSheet() {
     )
   }, [quote?.rows, overrides])
 
-  const filteredRows = useMemo(
-    () => filterRows(displayRows, filters),
-    [displayRows, filters]
+  const sources = useMemo(() => purchaseSources(displayRows), [displayRows])
+  useEffect(() => {
+    if (sources.length === 0) return
+    setFilters((current) =>
+      sources.includes(current.source)
+        ? current
+        : { ...current, source: sources[0] }
+    )
+  }, [sources])
+
+  const sourceRows = useMemo(
+    () =>
+      filters.source === ''
+        ? displayRows
+        : displayRows.filter((row) => row.source === filters.source),
+    [displayRows, filters.source]
   )
-  const counts = useMemo(() => countByStatus(displayRows), [displayRows])
+  const visibleRows = useMemo(
+    () => filterRows(sourceRows, filters),
+    [sourceRows, filters]
+  )
+  const visibleCounts = useMemo(() => countByStatus(sourceRows), [sourceRows])
   const discountableRows = useMemo(
-    () => filteredRows.filter((row) => row.discount_allowed),
-    [filteredRows]
+    () => visibleRows.filter((row) => row.discount_allowed),
+    [visibleRows]
   )
+  const totalPages = Math.max(1, Math.ceil(visibleRows.length / PAGE_SIZE))
+  const currentPage = Math.min(page, totalPages)
+  const pagedRows = useMemo(
+    () =>
+      visibleRows.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
+    [visibleRows, currentPage]
+  )
+
+  useEffect(() => {
+    setPage(1)
+    pageRootRef.current?.scrollTo({ top: 0 })
+  }, [filters, quote?.date])
+
+  function changePage(nextPage: number) {
+    setPage(nextPage)
+    pageRootRef.current?.scrollTo({ top: 0 })
+  }
 
   const exportLabel =
     selected.size > 0
@@ -240,7 +280,7 @@ export function PriceSheet() {
 
   async function handleExport() {
     if (date === '') return
-    const rowKeys = resolveExportRowKeys(displayRows, filteredRows, selected)
+    const rowKeys = resolveExportRowKeys(displayRows, visibleRows, selected)
     if (rowKeys === null) {
       toast.info(t('No models to export.'))
       return
@@ -352,7 +392,8 @@ export function PriceSheet() {
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <PriceSheetFilters
             filters={filters}
-            counts={counts}
+            counts={visibleCounts}
+            sources={sources}
             onChange={setFilters}
           />
           <Button
@@ -394,19 +435,28 @@ export function PriceSheet() {
         ) : null}
 
         <PriceSheetTable
-          rows={filteredRows}
+          rows={pagedRows}
           selected={selected}
           onToggle={toggleRow}
           onToggleAll={toggleAll}
           onDiscountChange={changeDiscount}
           onOpenDetail={openDetail}
         />
+        <PriceSheetPagination
+          page={currentPage}
+          pageSize={PAGE_SIZE}
+          total={visibleRows.length}
+          onPageChange={changePage}
+        />
       </>
     )
   }
 
   return (
-    <div className='flex flex-1 flex-col gap-4 p-4 sm:p-6'>
+    <div
+      ref={pageRootRef}
+      className='flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-6'
+    >
       <header className='flex flex-col gap-1'>
         <h1 className='text-xl font-semibold'>{t('Price Sheet')}</h1>
         <p className='text-muted-foreground text-sm'>

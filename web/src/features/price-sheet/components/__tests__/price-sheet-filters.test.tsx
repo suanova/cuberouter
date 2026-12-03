@@ -28,8 +28,9 @@ describe('PriceSheetFilters', () => {
     const onChange = vi.fn()
     render(
       <PriceSheetFilters
-        filters={{ status: 'all', search: '' }}
+        filters={{ status: 'all', source: '星图', search: '' }}
         counts={{ all: 2, ok: 1, price_mismatch: 1, not_in_local: 0 }}
+        sources={['星图']}
         onChange={onChange}
       />
     )
@@ -48,5 +49,22 @@ describe('PriceSheetFilters', () => {
     expect(onChange).toHaveBeenCalledWith(
       expect.objectContaining({ status: 'price_mismatch' })
     )
+  })
+
+  test('lists only supported sources and has no all-sources option', () => {
+    render(
+      <PriceSheetFilters
+        filters={{ status: 'all', source: '星图', search: '' }}
+        counts={{ all: 2, ok: 1, price_mismatch: 1, not_in_local: 0 }}
+        sources={['星图']}
+        onChange={vi.fn()}
+      />
+    )
+
+    expect(screen.getByRole('combobox', { name: 'Source' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: '星图' })).toBeInTheDocument()
+    expect(
+      screen.queryByRole('option', { name: 'All sources' })
+    ).not.toBeInTheDocument()
   })
 })

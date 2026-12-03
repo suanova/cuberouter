@@ -20,7 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import type { PriceSheetRow } from '../../types'
-import { countByStatus, filterRows } from '../filters'
+import { countByStatus, filterRows, purchaseSources } from '../filters'
 
 const rows: PriceSheetRow[] = [
   {
@@ -54,16 +54,40 @@ describe('countByStatus', () => {
   })
 })
 
+describe('purchaseSources', () => {
+  test('lists purchase sources and skips rows without one', () => {
+    expect(purchaseSources(rows)).toEqual(['星图'])
+  })
+})
+
 describe('filterRows', () => {
   test('filters by status', () => {
-    const filtered = filterRows(rows, { status: 'price_mismatch', search: '' })
+    const filtered = filterRows(rows, {
+      status: 'price_mismatch',
+      source: '',
+      search: '',
+    })
     expect(filtered.map((row) => row.model_name)).toEqual(['deepseek-v4-pro'])
   })
 
-  test('matches the search case-insensitively and combines with status', () => {
-    expect(filterRows(rows, { status: 'all', search: 'QWEN' })).toHaveLength(1)
-    expect(filterRows(rows, { status: 'ok', search: 'deepseek' })).toHaveLength(
-      0
-    )
+  test('filters by source', () => {
+    const filtered = filterRows(rows, {
+      status: 'all',
+      source: '星图',
+      search: '',
+    })
+    expect(filtered.map((row) => row.model_name)).toEqual([
+      'Qwen3-Coder',
+      'deepseek-v4-pro',
+    ])
+  })
+
+  test('matches the search case-insensitively and combines with other filters', () => {
+    expect(
+      filterRows(rows, { status: 'all', source: '', search: 'QWEN' })
+    ).toHaveLength(1)
+    expect(
+      filterRows(rows, { status: 'ok', source: '星图', search: 'deepseek' })
+    ).toHaveLength(0)
   })
 })
