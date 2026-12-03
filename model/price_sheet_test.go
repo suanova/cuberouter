@@ -199,9 +199,14 @@ func TestPriceSheetStoreConfiguredDatabases(t *testing.T) {
 			assert.Equal(t, `{"p":1}`, rows[0].Payload)
 
 			require.NoError(t, ReplacePriceSheetDiscounts("astraflow", "0714", map[string]float64{"m1": 0.9}, 5))
+			require.NoError(t, ReplacePriceSheetDiscounts("ali", "0714", map[string]float64{"m1": 0.5}, 5))
 			discounts, err := PriceSheetDiscounts("astraflow", "0714")
 			require.NoError(t, err)
 			assert.Equal(t, map[string]float64{"m1": 0.9}, discounts)
+
+			aliDiscounts, err := PriceSheetDiscounts("ali", "0714")
+			require.NoError(t, err)
+			assert.Equal(t, map[string]float64{"m1": 0.5}, aliDiscounts)
 		})
 	}
 }
