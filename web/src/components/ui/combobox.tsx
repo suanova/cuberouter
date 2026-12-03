@@ -362,6 +362,9 @@ function useComboboxAnchor() {
   return React.useRef<HTMLDivElement | null>(null)
 }
 
+export type ComboboxChangeEventDetails =
+  ComboboxPrimitive.Root.ChangeEventDetails
+
 export {
   Combobox,
   ComboboxInput,
