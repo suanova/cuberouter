@@ -324,6 +324,7 @@
     "Search by key name...": "按 Key 名称搜索...",
     "Search the platform user directory.": "搜索平台用户目录。",
     "Search username, display name, or email": "搜索用户名、显示名称或邮箱",
+    "Select a model": "选择模型",
     "Select a member": "选择成员",
     "Select an organization": "选择组织",
     "Select allowed models; leave empty for no limit": "选择允许调用的模型；留空表示不限制",
