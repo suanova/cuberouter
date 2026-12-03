@@ -525,12 +525,6 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 			priceSheetRoute.POST("/discounts", controller.UploadPriceSheetDiscounts)
 			priceSheetRoute.POST("/sync", controller.TriggerPriceSheetSync)
 		}
-		priceSheetSettingsRoute := apiRouter.Group("/price_sheet/settings")
-		priceSheetSettingsRoute.Use(middleware.RootAuth())
-		{
-			priceSheetSettingsRoute.GET("", controller.GetPriceSheetSettings)
-			priceSheetSettingsRoute.PUT("", controller.UpdatePriceSheetSettings)
-		}
 
 		// Deployments (model deployment management)
 		deploymentsRoute := apiRouter.Group("/deployments")

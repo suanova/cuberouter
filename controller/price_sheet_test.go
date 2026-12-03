@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/pricesheet"
 	"github.com/gin-gonic/gin"
@@ -48,11 +49,13 @@ func newPriceSheetControllerTestDB(t *testing.T) *gorm.DB {
 	originalDB, originalLogDB := model.DB, model.LOG_DB
 	originalOptions := common.OptionMap
 	originalRedis := common.RedisEnabled
+	originalMemoryCache := common.MemoryCacheEnabled
 	originalMainType, originalLogType := common.MainDatabaseType(), common.LogDatabaseType()
 
 	model.DB, model.LOG_DB = db, db
 	common.OptionMap = map[string]string{}
 	common.RedisEnabled = false
+	common.MemoryCacheEnabled = false
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	require.NoError(t, db.AutoMigrate(
 		&model.PriceSheetSnapshot{},
@@ -60,14 +63,37 @@ func newPriceSheetControllerTestDB(t *testing.T) *gorm.DB {
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
 		&model.Option{},
+		&model.Channel{},
 	))
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = originalDB, originalLogDB
 		common.OptionMap = originalOptions
 		common.RedisEnabled = originalRedis
+		common.MemoryCacheEnabled = originalMemoryCache
 		common.SetDatabaseTypes(originalMainType, originalLogType)
 	})
 	return db
+}
+
+func callPriceSheetHandler(t *testing.T, handler gin.HandlerFunc, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+	context.Request.Header.Set("Content-Type", "application/json")
+	handler(context)
+	return recorder
+}
+
+func createEnabledAstraflowChannel(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	require.NoError(t, db.Create(&model.Channel{
+		Type:   constant.ChannelTypeAstraFlow,
+		Status: common.ChannelStatusEnabled,
+		Key:    "sk-astraflow-channel-key",
+		Name:   "astraflow-price-source",
+	}).Error)
 }
 
 func multipartRequestBody(t *testing.T, filename string, content []byte) (*bytes.Buffer, string) {
@@ -316,4 +342,58 @@ func TestUploadDiscountsSkipsEmptyDateColumns(t *testing.T) {
 	kept, err := model.PriceSheetDiscounts("0715")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"kept": 0.8}, kept)
+}
+
+func TestTriggerSyncRequiresAstraflowChannel(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+
+	recorder := callPriceSheetHandler(t, TriggerPriceSheetSync, http.MethodPost, "/api/price_sheet/sync", "")
+
+	var payload struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	assert.False(t, payload.Success)
+	assert.NotEmpty(t, payload.Message)
+}
+
+func TestTriggerSyncEnqueuesAndDedupsWithAstraflowChannel(t *testing.T) {
+	db := newPriceSheetControllerTestDB(t)
+	createEnabledAstraflowChannel(t, db)
+
+	type triggerPayload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			TaskID  string `json:"task_id"`
+			Created bool   `json:"created"`
+		} `json:"data"`
+	}
+
+	first := callPriceSheetHandler(t, TriggerPriceSheetSync, http.MethodPost, "/api/price_sheet/sync", "")
+	var firstPayload triggerPayload
+	require.NoError(t, common.Unmarshal(first.Body.Bytes(), &firstPayload))
+	require.True(t, firstPayload.Success, first.Body.String())
+	assert.NotEmpty(t, firstPayload.Data.TaskID)
+	assert.True(t, firstPayload.Data.Created)
+
+	second := callPriceSheetHandler(t, TriggerPriceSheetSync, http.MethodPost, "/api/price_sheet/sync", "")
+	var secondPayload triggerPayload
+	require.NoError(t, common.Unmarshal(second.Body.Bytes(), &secondPayload))
+	require.True(t, secondPayload.Success, second.Body.String())
+	assert.Equal(t, firstPayload.Data.TaskID, secondPayload.Data.TaskID)
+	assert.False(t, secondPayload.Data.Created)
+}
+
+func TestPriceSheetSyncHandlerEnabledFollowsAstraflowChannel(t *testing.T) {
+	db := newPriceSheetControllerTestDB(t)
+	handler := priceSheetSyncHandler{}
+
+	assert.Equal(t, model.SystemTaskTypePriceSheetSync, handler.Type())
+	assert.False(t, handler.Enabled())
+	assert.Equal(t, 24*time.Hour, handler.Interval())
+	assert.Nil(t, handler.NewPayload())
+
+	createEnabledAstraflowChannel(t, db)
+	assert.True(t, handler.Enabled())
 }

@@ -51,11 +51,11 @@ func TestPriceSheetRoutesRegistered(t *testing.T) {
 			http.MethodPost + " " + prefix + "/price_sheet/export",
 			http.MethodPost + " " + prefix + "/price_sheet/discounts",
 			http.MethodPost + " " + prefix + "/price_sheet/sync",
-			http.MethodGet + " " + prefix + "/price_sheet/settings",
-			http.MethodPut + " " + prefix + "/price_sheet/settings",
 		} {
 			assert.Containsf(t, routes, route, "price sheet 路由缺失: %s", route)
 		}
+		assert.NotContainsf(t, routes, http.MethodGet+" "+prefix+"/price_sheet/settings",
+			"price sheet 不再提供独立设置接口")
 	}
 }
 
@@ -63,7 +63,6 @@ type priceSheetRouterFixture struct {
 	engine   *gin.Engine
 	adminPAT string
 	userPAT  string
-	rootPAT  string
 }
 
 // newPriceSheetRouterFixture builds a real gin engine over a private SQLite
@@ -103,6 +102,7 @@ func newPriceSheetRouterFixture(t *testing.T) priceSheetRouterFixture {
 	database = model.DB
 	require.NoError(t, database.AutoMigrate(
 		&model.User{},
+		&model.Channel{},
 		&model.PriceSheetSnapshot{},
 		&model.PriceSheetDiscount{},
 		&model.SystemTask{},
@@ -112,7 +112,6 @@ func newPriceSheetRouterFixture(t *testing.T) priceSheetRouterFixture {
 	fixture := priceSheetRouterFixture{
 		adminPAT: "pricesheet-admin-pat-01",
 		userPAT:  "pricesheet-user-pat-0001",
-		rootPAT:  "pricesheet-root-pat-0001",
 	}
 	require.NoError(t, database.Create(&model.User{
 		Username:    "pricesheet-admin",
@@ -127,13 +126,6 @@ func newPriceSheetRouterFixture(t *testing.T) priceSheetRouterFixture {
 		Status:      common.UserStatusEnabled,
 		AffCode:     "psuser0001",
 		AccessToken: &fixture.userPAT,
-	}).Error)
-	require.NoError(t, database.Create(&model.User{
-		Username:    "pricesheet-root",
-		Role:        common.RoleRootUser,
-		Status:      common.UserStatusEnabled,
-		AffCode:     "psroot0001",
-		AccessToken: &fixture.rootPAT,
 	}).Error)
 
 	fixture.engine = gin.New()
@@ -171,34 +163,6 @@ func TestPriceSheetRequiresAdmin(t *testing.T) {
 				require.True(t, ok, "success bool missing")
 				assert.True(t, success)
 			}
-		})
-	}
-}
-
-// TestPriceSheetSettingsRequiresRoot asserts the settings group is root-only:
-// admin and common users are forbidden, root is allowed.
-func TestPriceSheetSettingsRequiresRoot(t *testing.T) {
-	fixture := newPriceSheetRouterFixture(t)
-
-	testCases := []struct {
-		name       string
-		authHeader string
-		wantStatus int
-	}{
-		{name: "missing credential rejected", wantStatus: http.StatusUnauthorized},
-		{name: "common user forbidden", authHeader: "Bearer " + fixture.userPAT, wantStatus: http.StatusForbidden},
-		{name: "admin forbidden", authHeader: "Bearer " + fixture.adminPAT, wantStatus: http.StatusForbidden},
-		{name: "root allowed", authHeader: "Bearer " + fixture.rootPAT, wantStatus: http.StatusOK},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			request := httptest.NewRequest(http.MethodGet, "/api/price_sheet/settings", nil)
-			if tc.authHeader != "" {
-				request.Header.Set("Authorization", tc.authHeader)
-			}
-			fixture.engine.ServeHTTP(recorder, request)
-			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
 		})
 	}
 }

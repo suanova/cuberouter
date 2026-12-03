@@ -22,17 +22,16 @@ import { describe, expect, test, vi } from 'vitest'
 
 import { PriceSheetToolbar } from '../price-sheet-toolbar'
 
-function renderToolbar(overrides: {
-  canManageSettings?: boolean
-  exportLabel?: string
-  syncing?: boolean
-} = {}) {
+function renderToolbar(
+  overrides: {
+    exportLabel?: string
+    syncing?: boolean
+  } = {}
+) {
   const props = {
     date: '2026-12-01',
     dates: ['2026-12-01'],
     onDateChange: vi.fn(),
-    canManageSettings: overrides.canManageSettings ?? false,
-    onOpenSettings: vi.fn(),
     onUpload: vi.fn(),
     onExport: vi.fn(),
     exportLabel: overrides.exportLabel ?? 'Export Excel (current filter)',
@@ -44,22 +43,6 @@ function renderToolbar(overrides: {
 }
 
 describe('PriceSheetToolbar', () => {
-  test('hides the settings button from admins', () => {
-    renderToolbar({ canManageSettings: false })
-
-    expect(
-      screen.queryByRole('button', { name: /Settings/ })
-    ).not.toBeInTheDocument()
-  })
-
-  test('shows the settings button to root', () => {
-    renderToolbar({ canManageSettings: true })
-
-    expect(
-      screen.getByRole('button', { name: /Settings/ })
-    ).toBeInTheDocument()
-  })
-
   test('renders the caller-provided export label', () => {
     renderToolbar({ exportLabel: 'Export Excel (3 selected)' })
 

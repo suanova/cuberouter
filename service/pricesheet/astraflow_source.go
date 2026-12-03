@@ -23,25 +23,40 @@ package pricesheet
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/astraflow"
-	"github.com/QuantumNous/new-api/setting/price_sheet_setting"
 )
 
 const astraflowSourceKey = "astraflow"
 
 // astraflowSource adapts the AstraFlow (星图) model API price list to the
-// purchase-source interface. It authenticates with the platform model API key
-// (the same Bearer key the channel uses), which returns the full catalog with
-// embedded pricing — no UCloud console key pair involved.
+// purchase-source interface. Credentials come from the enabled AstraFlow
+// channel itself: its key is the platform model API key (the same Bearer key
+// used for inference), and GET /v1/models returns the full catalog with
+// embedded pricing — no separate price-sheet credential is configured.
 type astraflowSource struct{}
 
 func (astraflowSource) Key() string   { return astraflowSourceKey }
 func (astraflowSource) Label() string { return "星图" }
-func (astraflowSource) Enabled() bool { return price_sheet_setting.Configured() }
+func (astraflowSource) Enabled() bool {
+	_, _, ok := enabledAstraflowChannel()
+	return ok
+}
 
 func (astraflowSource) Fetch(ctx context.Context) ([]SourceModel, error) {
-	client := astraflow.NewClient(price_sheet_setting.Get().AstraflowApiKey)
+	channel, apiKey, ok := enabledAstraflowChannel()
+	if !ok {
+		return nil, fmt.Errorf("price sheet: no enabled AstraFlow channel")
+	}
+	baseURL := channel.GetBaseURL()
+	if baseURL == "" {
+		baseURL = astraflow.DefaultBaseURL
+	}
+
+	client := astraflow.NewClientWithBaseURL(baseURL, apiKey)
 	models, err := client.FetchModelPricings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("price sheet: fetch astraflow prices: %w", err)
@@ -54,10 +69,23 @@ func (astraflowSource) Fetch(ctx context.Context) ([]SourceModel, error) {
 	return converted, nil
 }
 
-// ValidateAstraflowKey checks a candidate API key against the upstream model
-// list so the settings save path can reject invalid keys immediately.
-func ValidateAstraflowKey(ctx context.Context, apiKey string) error {
-	return astraflow.NewClient(apiKey).Validate(ctx)
+// enabledAstraflowChannel returns the lowest-id enabled AstraFlow channel that
+// carries a usable key, plus that key. Sites with several AstraFlow channels
+// therefore always read the same price list.
+func enabledAstraflowChannel() (*model.Channel, string, bool) {
+	channels, err := model.GetEnabledChannelsByType(constant.ChannelTypeAstraFlow)
+	if err != nil {
+		return nil, "", false
+	}
+	for _, channel := range channels {
+		for _, key := range channel.GetKeys() {
+			key = strings.TrimSpace(key)
+			if key != "" {
+				return channel, key, true
+			}
+		}
+	}
+	return nil, "", false
 }
 
 func convertAstraflowModel(model astraflow.ModelPricing) SourceModel {

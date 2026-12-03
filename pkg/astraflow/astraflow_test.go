@@ -86,20 +86,3 @@ func TestFetchModelPricingsReturnsErrorOnAuthFailure(t *testing.T) {
 	assert.Contains(t, err.Error(), "400")
 	assert.Contains(t, err.Error(), "Validate Certification failed")
 }
-
-func TestValidateKey(t *testing.T) {
-	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"object":"list","data":[]}`)
-	}))
-	defer okServer.Close()
-	require.NoError(t, NewClientWithBaseURL(okServer.URL, "channel-key").Validate(context.Background()))
-
-	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprint(w, `{"error":{"message":"Validate Certification failed"}}`)
-	}))
-	defer badServer.Close()
-	err := NewClientWithBaseURL(badServer.URL, "bad-key").Validate(context.Background())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "Validate Certification failed")
-}

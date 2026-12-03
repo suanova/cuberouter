@@ -6509,11 +6509,8 @@
     "Upload discount sheet": "上傳折扣單",
     "Export Excel ({{count}} selected)": "匯出 Excel（已選 {{count}}）",
     "Export Excel (current filter)": "匯出 Excel（目前篩選）",
-    "Configured — leave blank to keep unchanged": "已設定 — 留空保持不變",
     "Enter the private API key": "Enter the private API key",
     "Saving…": "儲存中…",
-    "Settings saved.": "設定已儲存。",
-    "Failed to save settings.": "儲存設定失敗。",
     "Sync triggered. The snapshot appears when the task finishes.": "已觸發同步，任務完成後快照生效。",
     "Sync finished.": "同步完成。",
     "Sync failed.": "同步失敗。",
@@ -6521,10 +6518,7 @@
     "Export failed.": "匯出失敗。",
     "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched": "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched",
     "Price sheet sync": "報價單同步",
-    "AstraFlow API key is not configured.": "尚未設定星圖 API 金鑰。",
-    "AstraFlow API key": "星圖 API 金鑰",
-    "The platform model API key used by the AstraFlow channel. The key is never shown again after saving.": "星圖渠道使用的平台模型 API Key；儲存後不再顯示。",
-    "Enter the API key": "輸入 API 金鑰",
+    "No enabled AstraFlow channel. Enable one under Channels first.": "沒有啟用的星圖（AstraFlow）渠道，請先在「渠道」中啟用。",
     "No models to export.": "沒有可匯出的模型。"
   }
 }

@@ -25,7 +25,6 @@ import type {
   DiscountUploadPreview,
   PriceSheetMeta,
   PriceSheetQuote,
-  PriceSheetSettings,
   PriceSheetSyncTrigger,
 } from './types'
 
@@ -35,7 +34,9 @@ interface ApiEnvelope<T> {
   data?: T
 }
 
-export async function getPriceSheetMeta(): Promise<ApiEnvelope<PriceSheetMeta>> {
+export async function getPriceSheetMeta(): Promise<
+  ApiEnvelope<PriceSheetMeta>
+> {
   const response = await api.get('/api/price_sheet/meta')
   return response.data
 }
@@ -60,20 +61,6 @@ export async function triggerPriceSheetSync(): Promise<
   ApiEnvelope<PriceSheetSyncTrigger>
 > {
   const response = await api.post('/api/price_sheet/sync')
-  return response.data
-}
-
-export async function getPriceSheetSettings(): Promise<
-  ApiEnvelope<PriceSheetSettings>
-> {
-  const response = await api.get('/api/price_sheet/settings')
-  return response.data
-}
-
-export async function updatePriceSheetSettings(payload: {
-  astraflow_api_key?: string
-}): Promise<ApiEnvelope<PriceSheetSettings>> {
-  const response = await api.put('/api/price_sheet/settings', payload)
   return response.data
 }
 

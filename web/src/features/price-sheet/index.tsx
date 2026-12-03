@@ -25,18 +25,14 @@ import { toast } from 'sonner'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
 
 import {
   exportPriceSheetQuote,
   generatePriceSheetQuote,
   getPriceSheetMeta,
-  getPriceSheetSettings,
   triggerPriceSheetSync,
   uploadPriceSheetDiscounts,
 } from './api'
-import { PriceSheetSettingsDialog } from './components/price-sheet-settings-dialog'
 import { BatchDiscountDialog } from './components/batch-discount-dialog'
 import { PriceSheetDetailDrawer } from './components/price-sheet-detail-drawer'
 import { PriceSheetFilters } from './components/price-sheet-filters'
@@ -63,12 +59,10 @@ const SYNC_POLL_INTERVAL_MS = 5000
 
 export function PriceSheet() {
   const { t } = useTranslation()
-  const canManageSettings = useAuthStore(
-    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
-  )
 
   const [date, setDate] = useState('')
-  const [filters, setFilters] = useState<PriceSheetFiltersValue>(INITIAL_FILTERS)
+  const [filters, setFilters] =
+    useState<PriceSheetFiltersValue>(INITIAL_FILTERS)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [overrides, setOverrides] = useState<Map<string, number | null>>(
     new Map()
@@ -76,7 +70,6 @@ export function PriceSheet() {
   const [detailRow, setDetailRow] = useState<PriceSheetRow | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [uploadPreview, setUploadPreview] =
     useState<DiscountUploadPreview | null>(null)
   const [syncPolling, setSyncPolling] = useState(false)
@@ -118,20 +111,6 @@ export function PriceSheet() {
     enabled: date !== '',
     queryFn: async () => {
       const response = await generatePriceSheetQuote(date)
-      if (!response.success || !response.data) {
-        throw new Error(
-          response.message || t('Failed to load the price sheet.')
-        )
-      }
-      return response.data
-    },
-  })
-
-  const settingsQuery = useQuery({
-    queryKey: ['price-sheet', 'settings'],
-    enabled: settingsOpen && canManageSettings,
-    queryFn: async () => {
-      const response = await getPriceSheetSettings()
       if (!response.success || !response.data) {
         throw new Error(
           response.message || t('Failed to load the price sheet.')
@@ -334,7 +313,7 @@ export function PriceSheet() {
   if (needsSetup) {
     content = (
       <div className='border-border text-muted-foreground rounded-lg border border-dashed px-4 py-10 text-center text-sm'>
-        {t('AstraFlow API key is not configured.')}
+        {t('No enabled AstraFlow channel. Enable one under Channels first.')}
       </div>
     )
   } else if (noSnapshot) {
@@ -438,8 +417,6 @@ export function PriceSheet() {
         date={date}
         dates={availableDates}
         onDateChange={setDate}
-        canManageSettings={canManageSettings}
-        onOpenSettings={() => setSettingsOpen(true)}
         onUpload={(file) => void handleUpload(file)}
         onExport={() => void handleExport()}
         exportLabel={exportLabel}
@@ -459,12 +436,6 @@ export function PriceSheet() {
         onOpenChange={setBatchOpen}
         count={filteredRows.length}
         onApply={applyBatchDiscount}
-      />
-      <PriceSheetSettingsDialog
-        open={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        settings={settingsQuery.data ?? null}
-        onSaved={() => void refetchMeta()}
       />
     </div>
   )

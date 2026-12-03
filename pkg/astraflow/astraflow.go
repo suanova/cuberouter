@@ -53,12 +53,8 @@ type Client struct {
 	httpClient *http.Client
 }
 
-// NewClient returns a client against the default model API endpoint.
-func NewClient(apiKey string) *Client {
-	return NewClientWithBaseURL(DefaultBaseURL, apiKey)
-}
-
-// NewClientWithBaseURL returns a client against an explicit endpoint (tests).
+// NewClientWithBaseURL returns a client against an explicit endpoint, such as
+// the AstraFlow channel's base_url (tests use it to stub the upstream).
 func NewClientWithBaseURL(baseURL, apiKey string) *Client {
 	return &Client{
 		baseURL:    strings.TrimRight(baseURL, "/"),
@@ -139,21 +135,6 @@ func (c *Client) FetchModelPricings(ctx context.Context) ([]ModelPricing, error)
 		models = append(models, model)
 	}
 	return models, nil
-}
-
-// Validate checks that the API key can read the model list. It is used by the
-// settings save path so an invalid key fails immediately with the upstream's
-// message instead of surfacing later as a failed sync.
-func (c *Client) Validate(ctx context.Context) error {
-	body, err := c.fetch(ctx)
-	if err != nil {
-		return err
-	}
-	var response ModelListResponse
-	if err := common.Unmarshal(body, &response); err != nil {
-		return fmt.Errorf("astraflow: validate key: decode payload: %w (body: %s)", err, truncate(string(body)))
-	}
-	return nil
 }
 
 // fetch performs the authenticated model-list request and returns the body.

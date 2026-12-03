@@ -19,7 +19,7 @@
 
 ### 目标
 
-1. root/admin 可访问的报价单页面；root 可配置星图凭证。
+1. root/admin 可访问的报价单页面；采购源凭证直接取站点内启用的星图（AstraFlow）渠道，无需单独配置。
 2. 每日自动拉取星图报价并生成本站价目快照（多节点只执行一次），支持手动同步。
 3. 报价单：按日期取快照、折扣单上传解析、折扣应用、筛选、行内临时折扣编辑、批量设置折扣、
    详情对比抽屉、勾选/按筛选导出 Excel。
@@ -72,7 +72,7 @@
 ## 5. 总体架构
 
 ```
-router/api-router.go                 /api/price_sheet/*（AdminAuth；设置 RootAuth）
+router/api-router.go                 /api/price_sheet/*（AdminAuth）
 controller/price_sheet.go            HTTP handlers
 controller/system_task_handlers.go   price_sheet_sync 调度 handler
 service/pricesheet/                  业务核心
@@ -85,7 +85,7 @@ service/pricesheet/                  业务核心
   export.go                          报价单 xlsx 导出（移植 ps）
 pkg/astraflow/                       AstraFlow model API 客户端（Bearer key + /v1/models）
 model/price_sheet.go                 两张表 + 查询/替换
-setting/price_sheet_setting/         配置组（星图 API Key）
+model/channel_cache.go               按类型读取启用渠道（星图凭证来源）
 web/src/routes/_authenticated/price-sheet/index.tsx
 web/src/features/price-sheet/        页面与逻辑
 ```
@@ -278,7 +278,7 @@ type VideoPriceRow struct {
 - 新增 system task 类型 `price_sheet_sync`（`model/system_task.go` 常量）。
 - 实现 `ScheduledSystemTaskHandler`，在 `controller/system_task_handlers.go` 注册：
   - `Type()` = `price_sheet_sync`
-  - `Enabled()` = 星图 API Key 已配置
+  - `Enabled()` = 存在启用的星图（AstraFlow，type 59）渠道
   - `Interval()` = 24h
   - `NewPayload()` = nil
   - `Run()`：拉星图 → 生成本站价目 → 单事务写两个 source 的当日快照；失败写 task error
@@ -292,19 +292,17 @@ type VideoPriceRow struct {
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| GET | `/api/price_sheet/meta` | AdminAuth | today、可用快照日期（按 source）、折扣列、采购源列表、最近同步任务状态、是否已配置凭证 |
+| GET | `/api/price_sheet/meta` | AdminAuth | today、可用快照日期（按 source）、折扣列、采购源列表、最近同步任务状态、是否已配置采购源（存在启用的星图渠道） |
 | POST | `/api/price_sheet/quote` | AdminAuth | `{date}` → 报价单 rows |
 | POST | `/api/price_sheet/export` | AdminAuth | `{date, models[], discounts{}}` → xlsx 流 |
 | POST | `/api/price_sheet/discounts` | AdminAuth | multipart `file` → 解析预览（并落库） |
-| POST | `/api/price_sheet/sync` | AdminAuth | 触发同步 → `{task_id}` |
-| GET | `/api/price_sheet/settings` | RootAuth | `{astraflow_api_key_set}`（不回传 key） |
-| PUT | `/api/price_sheet/settings` | RootAuth | `{astraflow_api_key}`；留空 = 保持不变；保存前调用 `/v1/models` 校验 key |
+| POST | `/api/price_sheet/sync` | AdminAuth | 触发同步 → `{task_id}`；无启用渠道时返回 not_configured |
 
 - 请求体/上传大小限制；错误信息走 i18n（en/zh）。
 - 报价日期解析：每个 source 取 ≤ 所选日期的最近快照（无当日快照时沿用之前最近一日，与 ps 一致），
   响应中的 `snapshot_dates` 返回各 source 实际使用的日期，页面展示该日期；
   日期选择器默认最新可用快照日（有当日快照则为当日）。
-- 设置写入使用配置组 `price_sheet_setting`（见 §15），通过 `model.UpdateOption` 落库并热更新。
+- 采购源凭证见 §15：从启用渠道解析，不再有独立的设置接口。
 
 ## 14. 前端（web）
 
@@ -313,28 +311,26 @@ type VideoPriceRow struct {
 - 侧边栏：admin 分组新增「报价单」入口（lucide `FileSpreadsheet`），不加入 sidebar module 开关。
 - 功能目录：`web/src/features/price-sheet/`
   - `api.ts`、`types.ts`、`index.tsx`
-  - `components/`：工具条（日期、同步、上传折扣、设置、导出）、筛选行、报价表格、详情抽屉、批量折扣弹窗、设置弹窗
+  - `components/`：工具条（日期、同步、上传折扣、导出）、筛选行、报价表格、详情抽屉、批量折扣弹窗
   - `lib/`：折扣编辑/重算、筛选、格式化（移植 ps 的展示规则）
 - 表格：TanStack Table + 现有 `Table` 组件；本地筛选/搜索；勾选跨筛选保留（按模型名）。
 - 折扣列可编辑（临时生效，不落库）；批量设置对当前筛选结果的临时折扣；行内「详情」打开右侧抽屉，
   对比采购源全档位与本站价目（✓/✗/—）。
-- 空状态：未配置凭证（root 显示配置引导）、无快照（提示等待同步或手动同步）、所选日期无折扣数据 warning。
-- 设置弹窗仅 root 可见：星图 API Key（password 输入，留空不变，保存时上游校验）、保存后刷新 meta。
+- 空状态：无启用星图渠道（提示先在渠道中启用）、无快照（提示等待同步或手动同步）、所选日期无折扣数据 warning。
 - 同步状态：meta 返回最近任务状态（pending/running/succeeded/failed + error），页面提示并可刷新。
 - i18n：新增 key 写入 `web/src/i18n/locales/en.json` 与 `zh.json`，按需跑 `bun run i18n:sync` 补 zh-TW。
 - 系统任务面板：`web/src/features/system-info/components/system-tasks-panel.tsx` 的 `TYPE_LABEL`
   增加 `price_sheet_sync` → `Price sheet sync`。
 
-## 15. 设置与密钥
+## 15. 采购源凭证
 
-- 新增 `setting/price_sheet_setting` 配置组（`config.GlobalConfig.Register`）：
-  - `astraflow_public_api_key`（string）
-  - `astraflow_private_api_key`（string）
-- 存 `options` 表；`GetOptions` 的敏感后缀过滤已覆盖 `api_key`，不会把密钥回传给前端。
-- GET 设置只返回「已配置」布尔；key 永不回传。
-- PUT：空字符串表示不修改；写入后 `model.UpdateOption` 触发热更新。
-- 凭证来源：星图渠道使用的平台模型 API Key（`.requirements/20261119-astraflow.md` 中同款，长期有效）。
-  设置保存时先请求一次 `/v1/models` 校验，无效 key 立即报错。
+- 不再维护独立的报价单凭证：星图采购源直接使用站点内**启用的 AstraFlow（type 59）渠道**的 key 与 base_url。
+- 选择规则：按渠道 id 升序取第一个启用且 key 非空的渠道；多 key 渠道取第一个 key。
+  base_url 取渠道配置，空时回落 `https://api.modelverse.cn`。
+- 该 key 即平台模型 API Key（与推理同款 Bearer），`GET {base_url}/v1/models` 返回账号可见的全量价目。
+- 无启用渠道时：`meta.configured=false`，页面提示先启用星图渠道；手动同步返回 not_configured；定时任务不调度。
+- 渠道 key 在渠道管理接口中本就以掩码展示，报价单不新增任何密钥回传面。
+- 未来新增采购源时由各自实现决定凭证来源，不引入全局设置组。
 
 ## 16. Excel
 
@@ -365,8 +361,9 @@ type VideoPriceRow struct {
 - `local`：ratio 推导、tiered_expr lane 采样（含 `len` 档位条件落第一档）、按次、视频/图片价表、
   占位 ratio 排除。
 - `discount`：表头定位、日期列、空单元格、非法数字报错；用 excelize 现场生成 fixture。
-- `controller`：路由权限（AdminAuth/RootAuth）回归测试（参考 `router/capacity_router_test.go`）；
-  设置接口不回传 key；为空输入保留旧值；无效 key 保存报错。
+- `astraflow_source`：启用渠道凭证选择（禁用/异类渠道忽略、最低 id、多 key 取首个）。
+- `controller`：路由权限（AdminAuth）回归测试；无启用渠道时手动同步拒绝、有渠道时入队去重；
+  同步 handler 的启用跟随渠道。
 - `sync`：快照单事务替换、失败不落半边。
 
 ### 数据库验证（必须记录版本与命令）
@@ -379,20 +376,20 @@ type VideoPriceRow struct {
 ### 前端
 
 - `lib` 纯逻辑单测：折扣编辑重算、筛选、导出行选择、格式化。
-- 组件测试：设置弹窗仅 root 可见、折扣编辑/批量设置行为、空状态。
+- 组件测试：工具条、折扣编辑/批量设置行为、空状态。
 - `bun run typecheck`、受影响文件 lint、相关 vitest。
 
 ### 端到端
 
-- 本地测试站（`127.0.0.1:3000`，DB `/tmp/dbq/one-api.db`）：root 配置星图凭证 → 手动同步 →
+- 本地测试站（`127.0.0.1:3000`，DB `/tmp/dbq/one-api.db`）：启用星图渠道（渠道 key 即凭证）→ 手动同步 →
   生成报价单 → 导出 xlsx 并核对格式与数值。
 - 星图真实凭证不入库、不提交（使用本地未跟踪文件/环境变量）。
 
 ## 19. 发布与回滚
 
-- 仅新增表与配置项，无破坏性迁移；AutoMigrate 自动建表。
+- 仅新增表，无破坏性迁移；AutoMigrate 自动建表。
 - 回滚：回退代码即可，新表保留不影响旧版本运行。
-- 首次上线步骤：部署 → root 配置星图 API Key → 手动触发同步 → 验证报价单与导出。
+- 首次上线步骤：部署 → 确认存在启用的星图渠道 → 手动触发同步 → 验证报价单与导出。
 
 ## 20. 留给实现者的决定
 
@@ -422,3 +419,12 @@ type VideoPriceRow struct {
   设置项合并为单一 `astraflow_api_key`，保存时调用 `/v1/models` 校验，无效 key 立即报错。
 - E2E（真实 key）：同步成功写入 295 条 astraflow 快照；报价 294 行（291 not_in_local、2 ok、1 mismatch），
   视频模型按 `视频生成时长 1.2/秒` 展示，导出 xlsx 正常。
+
+## 23. 变更记录：星图凭证取自渠道，移除独立设置（2026-12-03）
+
+- 本期只接星图，不再单独配置 `astraflow_api_key`：`setting/price_sheet_setting` 配置组、
+  root-only 设置接口与设置弹窗全部移除，`/api/price_sheet/*` 统一 AdminAuth。
+- 星图采购源凭证改为从站点内启用的 AstraFlow（type 59）渠道读取：按 id 升序取第一个启用且 key 非空的渠道，
+  多 key 渠道取第一个 key；base_url 取渠道配置，空时回落 `https://api.modelverse.cn`。
+- 无启用渠道时 `meta.configured=false`、手动同步返回 not_configured、定时任务不调度；页面提示先启用渠道。
+- 采购源扩展点不变：未来新增来源各自决定凭证来源，不改表结构与页面骨架。

@@ -36,24 +36,32 @@ import (
 
 // setupPriceSheetServiceDB swaps in a private SQLite database holding the
 // price sheet tables and restores the package-level globals on cleanup.
-func setupPriceSheetServiceDB(t *testing.T) {
+func setupPriceSheetServiceDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	previousMemoryCache := common.MemoryCacheEnabled
 
 	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/price-sheet-service.db"), &gorm.Config{})
 	require.NoError(t, err)
 	model.DB = db
 	model.LOG_DB = db
+	common.MemoryCacheEnabled = false
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	t.Cleanup(func() {
 		if sqlDB, closeErr := db.DB(); closeErr == nil {
 			_ = sqlDB.Close()
 		}
 		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.MemoryCacheEnabled = previousMemoryCache
 		common.SetDatabaseTypes(previousMainType, previousLogType)
 	})
-	require.NoError(t, db.AutoMigrate(&model.PriceSheetSnapshot{}, &model.PriceSheetDiscount{}))
+	require.NoError(t, db.AutoMigrate(
+		&model.PriceSheetSnapshot{},
+		&model.PriceSheetDiscount{},
+		&model.Channel{},
+	))
+	return db
 }
 
 type fakeSource struct {

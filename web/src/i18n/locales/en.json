@@ -6509,11 +6509,8 @@
     "Upload discount sheet": "Upload discount sheet",
     "Export Excel ({{count}} selected)": "Export Excel ({{count}} selected)",
     "Export Excel (current filter)": "Export Excel (current filter)",
-    "Configured — leave blank to keep unchanged": "Configured — leave blank to keep unchanged",
     "Enter the private API key": "Enter the private API key",
     "Saving…": "Saving…",
-    "Settings saved.": "Settings saved.",
-    "Failed to save settings.": "Failed to save settings.",
     "Sync triggered. The snapshot appears when the task finishes.": "Sync triggered. The snapshot appears when the task finishes.",
     "Sync finished.": "Sync finished.",
     "Sync failed.": "Sync failed.",
@@ -6521,10 +6518,7 @@
     "Export failed.": "Export failed.",
     "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched": "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched",
     "Price sheet sync": "Price sheet sync",
-    "AstraFlow API key is not configured.": "AstraFlow API key is not configured.",
-    "AstraFlow API key": "AstraFlow API key",
-    "The platform model API key used by the AstraFlow channel. The key is never shown again after saving.": "The platform model API key used by the AstraFlow channel. The key is never shown again after saving.",
-    "Enter the API key": "Enter the API key",
+    "No enabled AstraFlow channel. Enable one under Channels first.": "No enabled AstraFlow channel. Enable one under Channels first.",
     "No models to export.": "No models to export."
   }
 }

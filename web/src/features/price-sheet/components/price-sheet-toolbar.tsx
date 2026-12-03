@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Download, RefreshCw, Settings, Upload } from 'lucide-react'
+import { Download, RefreshCw, Upload } from 'lucide-react'
 import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -27,8 +27,6 @@ type PriceSheetToolbarProps = {
   date: string
   dates: string[]
   onDateChange: (date: string) => void
-  canManageSettings: boolean
-  onOpenSettings: () => void
   onUpload: (file: File) => void
   onExport: () => void
   exportLabel: string
@@ -97,17 +95,6 @@ export function PriceSheetToolbar(props: PriceSheetToolbarProps) {
           <Download aria-hidden='true' />
           {props.exportLabel}
         </Button>
-
-        {props.canManageSettings ? (
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={props.onOpenSettings}
-          >
-            <Settings aria-hidden='true' />
-            {t('Settings')}
-          </Button>
-        ) : null}
       </div>
     </div>
   )

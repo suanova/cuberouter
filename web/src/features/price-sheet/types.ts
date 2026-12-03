@@ -125,10 +125,6 @@ export type DiscountUploadPreview = {
   unmatched: string[]
 }
 
-export type PriceSheetSettings = {
-  astraflow_api_key_set: boolean
-}
-
 export type PriceSheetSyncTrigger = {
   task_id: string
   created: boolean

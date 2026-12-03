@@ -34,7 +34,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/pricesheet"
-	"github.com/QuantumNous/new-api/setting/price_sheet_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -280,46 +279,10 @@ func respondPriceSheetQuoteError(c *gin.Context, err error) {
 	common.ApiError(c, err)
 }
 
-// validatePriceSheetKey is a seam so handler tests can avoid the upstream
-// network; production uses the AstraFlow model-list validation.
-var validatePriceSheetKey = pricesheet.ValidateAstraflowKey
-
-// GetPriceSheetSettings reports whether the AstraFlow API key is configured.
-// The key itself is never sent back.
-func GetPriceSheetSettings(c *gin.Context) {
-	common.ApiSuccess(c, gin.H{
-		"astraflow_api_key_set": price_sheet_setting.Get().AstraflowApiKey != "",
-	})
-}
-
-// UpdatePriceSheetSettings validates and stores the AstraFlow model API key.
-// Absent or empty fields keep the current value (the UI leaves the key blank
-// to mean "unchanged").
-func UpdatePriceSheetSettings(c *gin.Context) {
-	var req struct {
-		AstraflowApiKey *string `json:"astraflow_api_key"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-		return
-	}
-	if req.AstraflowApiKey != nil && *req.AstraflowApiKey != "" {
-		if err := validatePriceSheetKey(c.Request.Context(), *req.AstraflowApiKey); err != nil {
-			common.ApiErrorI18n(c, i18n.MsgPriceSheetInvalidKey, map[string]any{"Error": err.Error()})
-			return
-		}
-		if err := model.UpdateOption("price_sheet_setting.astraflow_api_key", *req.AstraflowApiKey); err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	}
-	GetPriceSheetSettings(c)
-}
-
 // TriggerPriceSheetSync enqueues one price_sheet_sync system task. An active
 // task of the same type is returned instead of creating a duplicate.
 func TriggerPriceSheetSync(c *gin.Context) {
-	if !price_sheet_setting.Configured() {
+	if len(pricesheet.EnabledSources()) == 0 {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetNotConfigured)
 		return
 	}

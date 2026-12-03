@@ -11,7 +11,6 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/pricesheet"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/price_sheet_setting"
 )
 
 // RegisterScheduledSystemTasks wires the periodic channel test, upstream model
@@ -32,7 +31,7 @@ type priceSheetSyncHandler struct{}
 
 func (priceSheetSyncHandler) Type() string { return model.SystemTaskTypePriceSheetSync }
 
-func (priceSheetSyncHandler) Enabled() bool { return price_sheet_setting.Configured() }
+func (priceSheetSyncHandler) Enabled() bool { return len(pricesheet.EnabledSources()) > 0 }
 
 func (priceSheetSyncHandler) Interval() time.Duration { return 24 * time.Hour }
 
