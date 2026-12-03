@@ -267,8 +267,30 @@ describe('ModelDiscountEditor', () => {
     await user.type(screen.getByPlaceholderText('Search models...'), 'm2')
     await user.keyboard('{Escape}')
 
+    expect(screen.getByRole('combobox')).toHaveFocus()
     expect(onChange).not.toHaveBeenCalled()
     expect(screen.getByRole('combobox')).toHaveTextContent('m')
+  })
+
+  test('moves focus into the search box when the picker opens', async () => {
+    const user = userEvent.setup()
+    render(<EditorHarness initial={{ m: 0.8 }} />)
+
+    await user.click(screen.getByRole('combobox'))
+
+    expect(screen.getByPlaceholderText('Search models...')).toHaveFocus()
+  })
+
+  test('selects a filtered model with the keyboard', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<EditorHarness initial={{ m: 0.8 }} onChange={onChange} />)
+
+    await user.click(screen.getByRole('combobox'))
+    await user.type(screen.getByPlaceholderText('Search models...'), 'm2')
+    await user.keyboard('{Enter}')
+
+    expect(onChange).toHaveBeenLastCalledWith({ m2: 0.8 })
   })
 
   test('keeps a stored model that is missing from the enabled list', async () => {
