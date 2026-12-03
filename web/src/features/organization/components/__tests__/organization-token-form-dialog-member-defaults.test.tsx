@@ -57,7 +57,7 @@ const EDITED_KEY: OrganizationTokenRow = {
   created_time: 0,
   accessed_time: 0,
   expired_time: -1,
-  remain_quota: 20,
+  remain_quota: 500_000,
   unlimited_quota: false,
   model_limits_enabled: false,
   model_limits: '',
@@ -171,13 +171,30 @@ test('a member creating a key submits only the name', async () => {
   expect(await screen.findByText('Never expires')).toBeTruthy()
 })
 
-test('a member editing a key sees the stored limits read-only', () => {
+test('a member editing a key they hold sees every operational field', () => {
   renderDialog(EDITED_KEY, false)
+
+  expect(screen.getByLabelText('Name')).toBeTruthy()
+  expect(screen.getByText('Unlimited Quota')).toBeTruthy()
+  expect(screen.getByText('Expiration Time')).toBeTruthy()
+  expect(screen.getByText('Model Limits')).toBeTruthy()
+  expect(screen.getByText('IP limits')).toBeTruthy()
+  expect(screen.queryByText('Visibility')).toBeNull()
+  expect(screen.queryByText('Responsible user')).toBeNull()
+})
+
+test('a member editing a key held by someone else sees only the name and a read-only summary', () => {
+  renderDialog({ ...EDITED_KEY, responsible_user_id: 99 }, false)
 
   expect(screen.getByLabelText('Name')).toBeTruthy()
   expect(screen.queryByText('Unlimited Quota')).toBeNull()
   expect(screen.getByText('Quota')).toBeTruthy()
-  expect(screen.getByText('Never expires')).toBeTruthy()
+  expect(screen.getByText('Model Limits')).toBeTruthy()
+  expect(
+    screen.queryByRole('combobox', {
+      name: 'Select allowed models; leave empty for no limit',
+    })
+  ).toBeNull()
 })
 
 test('a member can rename a legacy key that already expired', async () => {
@@ -189,12 +206,23 @@ test('a member can rename a legacy key that already expired', async () => {
   })
 
   renderDialog(EXPIRED_KEY, false)
+  expect(screen.getByText('Expiration Time')).toBeTruthy()
   const nameInput = screen.getByLabelText('Name')
   await user.clear(nameInput)
   await user.type(nameInput, 'renamed')
   await user.click(screen.getByRole('button', { name: 'Save changes' }))
 
-  await waitFor(() => expect(updateMock).toHaveBeenCalled())
+  await waitFor(() =>
+    expect(updateMock).toHaveBeenCalledWith(
+      'member',
+      ORGANIZATION_ID,
+      EXPIRED_KEY.id,
+      expect.objectContaining({
+        name: 'renamed',
+        expired_time: EXPIRED_KEY.expired_time,
+      })
+    )
+  )
 })
 
 test('an admin still sees every configurable field', () => {

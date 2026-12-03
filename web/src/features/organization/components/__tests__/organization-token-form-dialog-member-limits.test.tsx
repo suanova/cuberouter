@@ -371,19 +371,22 @@ test('opens a second key on its own stored limits, not the previous edit', async
   await waitFor(() => expect(selectedModels()).toEqual(['m2']))
 })
 
-test('does not read a member allow-list or expose model limits for a member editing their own key', async () => {
+test('shows the model limits control for a member editing their own key, without reading the member allow-list', async () => {
   getMemberAccessMock.mockResolvedValue({
     access: RESTRICTED_ACCESS,
     models: OPERATOR_MODELS,
   })
-  renderDialog(editedKey(), { canManageAllTokens: false })
+  renderDialog(
+    { ...editedKey(), responsible_user_id: UNRESTRICTED_USER_ID },
+    { canManageAllTokens: false }
+  )
 
-  // A member has no administrator's view of a member allow-list and cannot
-  // change the key's model limits; the stored value is shown read-only.
+  // A member has no administrator's view of a member allow-list; their own
+  // effective allow-list already reached the picker through user models.
   expect(
-    screen.queryByRole('combobox', { name: MODEL_PLACEHOLDER })
-  ).not.toBeInTheDocument()
-  expect(screen.getByText('m1,m3')).toBeInTheDocument()
+    screen.getByRole('combobox', { name: MODEL_PLACEHOLDER })
+  ).toBeInTheDocument()
+  expect(selectedModels()).toEqual(['m1', 'm3'])
 
   await act(async () => undefined)
   expect(getMemberAccessMock).not.toHaveBeenCalled()

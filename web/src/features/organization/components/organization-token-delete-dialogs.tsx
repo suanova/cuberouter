@@ -35,6 +35,8 @@ type OrganizationTokenDeleteDialogProps = {
   organizationId: number
   /** The key to remove. `null` closes the dialog. */
   token: OrganizationTokenRow | null
+  /** The organization account context to name on a write made outside its workspace. */
+  accountContextId?: number
   onOpenChange: (open: boolean) => void
   onDeleted: () => Promise<unknown> | unknown
 }
@@ -61,7 +63,10 @@ export function OrganizationTokenDeleteDialog(
       const result = await deleteOrganizationToken(
         surface,
         props.organizationId,
-        token.id
+        token.id,
+        props.accountContextId
+          ? { accountContextId: props.accountContextId }
+          : {}
       )
       if (!result.success) {
         toast.error(result.message || t('Failed to delete organization key'))

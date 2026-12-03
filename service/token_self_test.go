@@ -77,20 +77,19 @@ func TestListSelfTokensOnlyReturnsUsableOrganizationKeys(t *testing.T) {
 		Limit: 20,
 	})
 	require.NoError(t, err)
-	require.EqualValues(t, 6, total)
-	require.Len(t, tokens, 6)
+	require.EqualValues(t, 5, total)
+	require.Len(t, tokens, 5)
 
 	byName := map[string]*model.Token{}
 	for _, token := range tokens {
 		byName[token.Name] = token
 	}
-	// Public, own private, and keys this member created are usable; another
-	// member's private key, a dissolved organization, and a foreign
-	// organization are not.
+	// Public and own private keys only: a key this member created but handed to
+	// someone else is no longer theirs to see.
 	assert.Contains(t, byName, "personal")
 	assert.Contains(t, byName, "acme-public")
 	assert.Contains(t, byName, "acme-mine")
-	assert.Contains(t, byName, "acme-bob")
+	assert.NotContains(t, byName, "acme-bob")
 	assert.Contains(t, byName, "beta-mine")
 	assert.Contains(t, byName, "acme-disabled")
 	assert.NotContains(t, byName, "acme-other")
@@ -136,8 +135,8 @@ func TestListSelfTokensCombinesPersonalAndUsableOrganizationKeys(t *testing.T) {
 
 	tokens, total, err := ListSelfTokens(101, SelfTokenListRequest{Limit: 20})
 	require.NoError(t, err)
-	assert.EqualValues(t, 6, total)
-	require.Len(t, tokens, 6)
+	assert.EqualValues(t, 5, total)
+	require.Len(t, tokens, 5)
 
 	byName := make(map[string]*model.Token, len(tokens))
 	for _, token := range tokens {
@@ -146,7 +145,7 @@ func TestListSelfTokensCombinesPersonalAndUsableOrganizationKeys(t *testing.T) {
 	require.Contains(t, byName, "personal")
 	require.Contains(t, byName, "acme-public")
 	require.Contains(t, byName, "acme-mine")
-	require.Contains(t, byName, "acme-bob")
+	require.NotContains(t, byName, "acme-bob")
 	require.Contains(t, byName, "beta-mine")
 	require.Contains(t, byName, "acme-disabled")
 	require.NotContains(t, byName, "acme-other")
@@ -169,8 +168,8 @@ func TestListSelfTokensFilters(t *testing.T) {
 		Visibility:     model.TokenVisibilityPrivate,
 	})
 	require.NoError(t, err)
-	assert.EqualValues(t, 2, total)
-	require.Len(t, tokens, 2)
+	assert.EqualValues(t, 1, total)
+	require.Len(t, tokens, 1)
 	for _, token := range tokens {
 		assert.Equal(t, 9, token.OrganizationId)
 		assert.Equal(t, model.TokenVisibilityPrivate, token.Visibility)
@@ -197,6 +196,6 @@ func TestListSelfTokensFilters(t *testing.T) {
 		Limit: 1,
 	})
 	require.NoError(t, err)
-	assert.EqualValues(t, 6, total)
+	assert.EqualValues(t, 5, total)
 	require.Len(t, tokens, 1)
 }

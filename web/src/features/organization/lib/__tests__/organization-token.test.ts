@@ -197,24 +197,27 @@ describe('getOrganizationTokenActionFlags', () => {
     ).toBe(true)
   })
 
-  test('a member may manage the keys they created', () => {
+  test('a member may manage the private keys they hold', () => {
     expect(getOrganizationTokenActionFlags(key, member)).toEqual({
       canEdit: true,
       canDelete: true,
       canCopy: true,
     })
+  })
+
+  test('a member loses control of a key after handing it over', () => {
     expect(
       getOrganizationTokenActionFlags(
         { ...key, responsible_user_id: 99 },
         member
       )
-    ).toEqual({ canEdit: true, canDelete: true, canCopy: true })
+    ).toEqual({ canEdit: false, canDelete: false, canCopy: false })
   })
 
-  test('a member who only uses a key may copy it but not change it', () => {
+  test('a member may manage a key handed to them by its former owner', () => {
     expect(
       getOrganizationTokenActionFlags({ ...key, creator_user_id: 99 }, member)
-    ).toEqual({ canEdit: false, canDelete: false, canCopy: true })
+    ).toEqual({ canEdit: true, canDelete: true, canCopy: true })
   })
 
   test('a member may copy a public key but not change it', () => {
@@ -250,13 +253,13 @@ describe('getOrganizationTokenActionFlags', () => {
     ).toEqual({ canEdit: true, canDelete: true, canCopy: true })
   })
 
-  test('the responsible-id fallback still counts for use, not for control', () => {
+  test('the responsible-id fallback counts for control, not only for use', () => {
     expect(
       getOrganizationTokenActionFlags(
         { ...key, responsible_user_id: 0, user_id: 7, creator_user_id: 99 },
         member
       )
-    ).toEqual({ canEdit: false, canDelete: false, canCopy: true })
+    ).toEqual({ canEdit: true, canDelete: true, canCopy: true })
   })
 
   test('read-only keeps copy, which is a read', () => {

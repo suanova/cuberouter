@@ -133,7 +133,9 @@ func ListOrganizationTokens(operatorUserId, organizationId int, accessMode strin
 	}
 	query := model.DB.Model(&model.Token{}).Where("scope_type = ? AND organization_id = ?", model.TokenScopeOrganization, organizationId)
 	if !actor.Capabilities.CanViewOrganizationWideData {
-		query = query.Where("(visibility <> ? AND (responsible_user_id = ? OR creator_user_id = ?)) OR visibility = ?", model.TokenVisibilityPublic, operatorUserId, operatorUserId, model.TokenVisibilityPublic)
+		// 控制权跟随使用者：普通成员只看自己负责的 private Key 与 public Key；
+		// 创建者身份只做归属展示，不再给予可见性。
+		query = query.Where("(visibility <> ? AND responsible_user_id = ?) OR visibility = ?", model.TokenVisibilityPublic, operatorUserId, model.TokenVisibilityPublic)
 	} else if req.ResponsibleUserId > 0 {
 		query = query.Where("responsible_user_id = ?", req.ResponsibleUserId)
 	}
@@ -819,16 +821,19 @@ func UpdateOrganizationToken(operatorUserId, organizationId int, accessMode stri
 		if err := ensureOrganizationTokenVisibilityAllowed(actor.Capabilities.CanManageAllTokens, req.Visibility); err != nil {
 			return err
 		}
-		if isRestrictedOrganizationTokenActor(actor) {
-			req.ExpiredTime = token.ExpiredTime
+		// 用量会在编辑对话框打开后继续扣减 remain_quota。提交值等于表单载入值
+		// （original_remain_quota）说明用户没改额度，保留库中当前值，避免改名/
+		// 启停把已消耗的额度退回去。没有快照的旧请求只有在提交值与库中一致时
+		// 才允许；不同则拒绝，避免旧客户端用陈旧行值静默退回额度。unlimited
+		// 请求忽略额度，同样保留库中余量，防止再次开启上限时退回。
+		if req.UnlimitedQuota {
 			req.RemainQuota = token.RemainQuota
-			req.UnlimitedQuota = token.UnlimitedQuota
-			req.ModelLimitsEnabled = token.ModelLimitsEnabled
-			req.ModelLimits = token.ModelLimits
-			req.AllowIps = token.AllowIps
-			req.Group = token.Group
-			req.CrossGroupRetry = token.CrossGroupRetry
-			req.ResponsibleUserId = token.ResponsibleUserId
+		} else if req.OriginalRemainQuota != nil {
+			if *req.OriginalRemainQuota == req.RemainQuota {
+				req.RemainQuota = token.RemainQuota
+			}
+		} else if req.RemainQuota != token.RemainQuota {
+			return errors.New("original_remain_quota is required when changing the token quota")
 		}
 		if err := validateOrganizationTokenRequest(req, true); err != nil {
 			return err
@@ -1028,7 +1033,8 @@ func BatchDeleteOrganizationTokens(operatorUserId, organizationId int, accessMod
 		}
 		query = query.Where("scope_type = ? AND organization_id = ? AND id IN ?", model.TokenScopeOrganization, organizationId, ids)
 		if !actor.Capabilities.CanManageAllTokens {
-			query = query.Where("creator_user_id = ? AND visibility = ?", operatorUserId, model.TokenVisibilityPrivate)
+			// 批量删除与单删同权：使用者可删除自己负责的 private Key。
+			query = query.Where("responsible_user_id = ? AND visibility = ?", operatorUserId, model.TokenVisibilityPrivate)
 		}
 		var tokens []model.Token
 		if err := query.Find(&tokens).Error; err != nil {
@@ -1138,7 +1144,11 @@ func validateOrganizationTokenRequest(req OrganizationTokenRequest, requireStatu
 	if len(name) > 50 {
 		return errors.New("token name too long")
 	}
-	if requireStatus && req.Status != common.TokenStatusEnabled && req.Status != common.TokenStatusDisabled {
+	// 列表返回的是有效状态：过期 Key 是 3，耗尽 Key 是 4。编辑表单会把行上的
+	// 状态原样回传，更新时接受它们但视为“不改变启停”——只有 1/2 触发动作。
+	if requireStatus &&
+		req.Status != common.TokenStatusEnabled && req.Status != common.TokenStatusDisabled &&
+		req.Status != common.TokenStatusExpired && req.Status != common.TokenStatusExhausted {
 		return errors.New("invalid token status")
 	}
 	if !req.UnlimitedQuota {

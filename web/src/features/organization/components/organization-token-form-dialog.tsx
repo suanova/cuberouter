@@ -20,7 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -63,7 +63,7 @@ import { useOrganizationTokenResponsibleOptions } from '../hooks/use-organizatio
 import {
   isOrganizationTokenHandover,
   organizationTokenErrorText,
-  organizationTokenFormSchema,
+  buildOrganizationTokenFormSchema,
   organizationTokenFullKey,
   organizationTokenOwnerName,
   organizationTokenVisibilityMeta,
@@ -106,6 +106,12 @@ type OrganizationTokenFormDialogProps = {
    */
   isOrganizationMember: boolean
   groupOptions: OrganizationGroupOption[]
+  /**
+   * The organization account context to name on a write made outside its
+   * workspace (the personal API Keys page). The write endpoint compares the
+   * request context with the organization in the path.
+   */
+  accountContextId?: number
   /** Reload the list after a write that changed it. */
   onSaved: () => Promise<unknown> | unknown
 }
@@ -133,11 +139,26 @@ export function OrganizationTokenFormDialog(
   // The backend exempts platform administrators from the member-only defaults
   // even when their workspace role does not carry `CanManageAllTokens`; the
   // form must not hide fields the server would accept.
-  const canConfigure =
+  const canConfigureCreate =
     props.canManageAllTokens || Boolean(props.isPlatformAdministrator)
+  // Control follows the responsible member: editing a private key they hold
+  // opens the same operational fields an administrator gets, while a key held
+  // by someone else stays name-only.
+  const editsOwnPrivateKey =
+    isUpdate &&
+    editing !== null &&
+    editing.visibility !== 'public' &&
+    responsibleUserIdOf(editing) === props.currentUserId
+  const showOperationalFields = isUpdate
+    ? canConfigureCreate || editsOwnPrivateKey
+    : canConfigureCreate
 
+  const formSchema = useMemo(
+    () => buildOrganizationTokenFormSchema({ allowPastExpiry: isUpdate }),
+    [isUpdate]
+  )
   const form = useForm<OrganizationTokenFormValues>({
-    resolver: zodResolver(organizationTokenFormSchema),
+    resolver: zodResolver(formSchema),
     defaultValues: ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES,
   })
 
@@ -160,7 +181,7 @@ export function OrganizationTokenFormDialog(
   const { data: models } = useQuery({
     queryKey: ['user-models'],
     queryFn: getUserModels,
-    enabled: props.open && canConfigure,
+    enabled: props.open && showOperationalFields,
     staleTime: 0,
   })
 
@@ -224,17 +245,16 @@ export function OrganizationTokenFormDialog(
               : undefined,
           group: '',
         }
-    if (!canConfigure) {
-      // The expiry field is hidden for members, so a stored deadline in the
-      // past would make the invisible schema refinement reject every save.
-      // The backend preserves the stored value; leave the field empty here.
+    if (!showOperationalFields) {
+      // The operational fields are hidden, so the form carries no deadline of
+      // its own; the backend keeps the stored value.
       defaults.expired_time = undefined
     }
     form.reset(defaults)
   }, [
     props.open,
     editing,
-    canConfigure,
+    showOperationalFields,
     props.canManageAllTokens,
     props.isOrganizationMember,
     props.currentUserId,
@@ -295,12 +315,20 @@ export function OrganizationTokenFormDialog(
     })
 
     if (isUpdate && editing) {
-      const result = await updateOrganizationToken(
-        surface,
-        props.organizationId,
-        editing.id,
-        payload
-      )
+      const result = props.accountContextId
+        ? await updateOrganizationToken(
+            surface,
+            props.organizationId,
+            editing.id,
+            payload,
+            { accountContextId: props.accountContextId }
+          )
+        : await updateOrganizationToken(
+            surface,
+            props.organizationId,
+            editing.id,
+            payload
+          )
       if (!result.success) {
         toast.error(result.message || t('Failed to save organization key'))
         return
@@ -312,12 +340,25 @@ export function OrganizationTokenFormDialog(
         props.canManageAllTokens &&
         isOrganizationTokenHandover(editing, values.responsible_user_id)
       ) {
-        await updateOrganizationTokenResponsibility(
-          surface,
-          props.organizationId,
-          editing.id,
-          { responsible_user_id: Number(values.responsible_user_id) }
-        )
+        const responsibility = {
+          responsible_user_id: Number(values.responsible_user_id),
+        }
+        if (props.accountContextId) {
+          await updateOrganizationTokenResponsibility(
+            surface,
+            props.organizationId,
+            editing.id,
+            responsibility,
+            { accountContextId: props.accountContextId }
+          )
+        } else {
+          await updateOrganizationTokenResponsibility(
+            surface,
+            props.organizationId,
+            editing.id,
+            responsibility
+          )
+        }
       }
       toast.success(t('Organization key updated'))
       props.onOpenChange(false)
@@ -326,7 +367,7 @@ export function OrganizationTokenFormDialog(
     }
 
     const count = values.token_count ?? 1
-    if (!canConfigure) {
+    if (!canConfigureCreate) {
       const result = await createOrganizationToken(props.organizationId, {
         name: values.name.trim(),
       })
@@ -465,7 +506,7 @@ export function OrganizationTokenFormDialog(
                 )}
               />
 
-              {!isUpdate && canConfigure ? (
+              {!isUpdate && canConfigureCreate ? (
                 <FormField
                   control={form.control}
                   name='token_count'
@@ -595,7 +636,7 @@ export function OrganizationTokenFormDialog(
               </div>
             ) : null}
 
-            {canConfigure ? (
+            {showOperationalFields ? (
               <>
                 <div className='space-y-4 rounded-lg border p-4'>
                   <FormField
@@ -817,7 +858,7 @@ export function OrganizationTokenFormDialog(
               </>
             ) : null}
 
-            {!canConfigure && !isUpdate ? (
+            {!canConfigureCreate && !isUpdate ? (
               <p className='text-muted-foreground text-sm'>
                 {t(
                   "Quota, expiration and model access are set by the organization's policy."
@@ -825,7 +866,7 @@ export function OrganizationTokenFormDialog(
               </p>
             ) : null}
 
-            {!canConfigure && isUpdate && editing ? (
+            {!showOperationalFields && isUpdate && editing ? (
               <dl className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm'>
                 <dt className='text-muted-foreground'>{t('Quota')}</dt>
                 <dd>

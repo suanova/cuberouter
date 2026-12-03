@@ -184,9 +184,13 @@ export async function transferOrganizationOwner(
 }
 
 export async function getOrganizationGroups(
-  organizationId: number
+  organizationId: number,
+  options: { accountContextId?: number } = {}
 ): Promise<OrganizationGroupsResponse> {
-  const res = await api.get(`/api/organizations/${organizationId}/groups`)
+  const res = await api.get(
+    `/api/organizations/${organizationId}/groups`,
+    organizationAccountContextRequest(options.accountContextId)
+  )
   return res.data
 }
 
@@ -219,9 +223,10 @@ export async function listPlatformGroups(): Promise<
  */
 export async function getOrganizationGroupSource(
   surface: OrganizationSurface,
-  organizationId: number
+  organizationId: number,
+  options: { accountContextId?: number } = {}
 ): Promise<OrganizationGroupsResponse> {
-  if (surface !== 'admin') return getOrganizationGroups(organizationId)
+  if (surface !== 'admin') return getOrganizationGroups(organizationId, options)
 
   const res = await listPlatformGroups()
   const names = res.data ?? []
@@ -850,6 +855,8 @@ export interface OrganizationTokenPayload {
   status?: number
   expired_time?: number
   remain_quota?: number
+  /** The quota the edit form loaded; lets the backend keep the live value when unchanged. */
+  original_remain_quota?: number
   unlimited_quota?: boolean
   model_limits_enabled?: boolean
   model_limits?: string
@@ -965,10 +972,12 @@ export async function updateOrganizationToken(
 export async function deleteOrganizationToken(
   surface: OrganizationSurface,
   organizationId: number,
-  tokenId: number
+  tokenId: number,
+  options: { accountContextId?: number } = {}
 ): Promise<ApiEnvelope> {
   const res = await api.delete(
-    `${organizationResourceBase(surface, organizationId)}/tokens/${tokenId}`
+    `${organizationResourceBase(surface, organizationId)}/tokens/${tokenId}`,
+    organizationAccountContextRequest(options.accountContextId)
   )
   return res.data
 }
@@ -999,11 +1008,13 @@ export async function updateOrganizationTokenResponsibility(
   surface: OrganizationSurface,
   organizationId: number,
   tokenId: number,
-  data: { responsible_user_id: number; reason?: string }
+  data: { responsible_user_id: number; reason?: string },
+  options: { accountContextId?: number } = {}
 ): Promise<OrganizationApiResponse<OrganizationTokenRow>> {
   const res = await api.patch(
     `${organizationResourceBase(surface, organizationId)}/tokens/${tokenId}/responsible-user`,
-    data
+    data,
+    organizationAccountContextRequest(options.accountContextId)
   )
   return res.data
 }

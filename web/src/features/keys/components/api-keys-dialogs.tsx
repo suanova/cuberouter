@@ -20,23 +20,47 @@ import { ApiKeyDetailSheet } from './api-keys-detail-sheet'
 import { ApiKeysDeleteDialog } from './api-keys-delete-dialog'
 import { ApiKeysMutateDrawer } from './api-keys-mutate-drawer'
 import { useApiKeys } from './api-keys-provider'
+import { OrganizationKeyDeleteDialog } from './organization-key-delete-dialog'
+import { OrganizationKeyEditDialog } from './organization-key-edit-dialog'
 
 export function ApiKeysDialogs() {
-  const { open, setOpen, currentRow } = useApiKeys()
+  const { open, setOpen, currentRow, triggerRefresh } = useApiKeys()
+  const isOrganizationEdit =
+    open === 'update' && currentRow?.scope_type === 'organization'
+  const isOrganizationDelete =
+    open === 'delete' && currentRow?.scope_type === 'organization'
 
   return (
     <>
       <ApiKeysMutateDrawer
-        open={open === 'create' || open === 'update'}
+        open={open === 'create' || (open === 'update' && !isOrganizationEdit)}
         onOpenChange={(isOpen) => !isOpen && setOpen(null)}
-        currentRow={open === 'update' ? currentRow || undefined : undefined}
+        currentRow={
+          open === 'update' && !isOrganizationEdit
+            ? currentRow || undefined
+            : undefined
+        }
+      />
+      <OrganizationKeyEditDialog
+        apiKey={isOrganizationEdit ? currentRow : null}
+        open={isOrganizationEdit}
+        onOpenChange={(isOpen) => !isOpen && setOpen(null)}
+        onSaved={triggerRefresh}
       />
       <ApiKeyDetailSheet
         open={open === 'view'}
         onOpenChange={(isOpen) => !isOpen && setOpen(null)}
         apiKey={currentRow}
       />
-      <ApiKeysDeleteDialog />
+      {isOrganizationDelete ? (
+        <OrganizationKeyDeleteDialog
+          apiKey={currentRow}
+          onOpenChange={(isOpen) => !isOpen && setOpen(null)}
+          onDeleted={triggerRefresh}
+        />
+      ) : (
+        <ApiKeysDeleteDialog />
+      )}
     </>
   )
 }

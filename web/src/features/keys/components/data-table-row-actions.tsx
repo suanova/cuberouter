@@ -28,7 +28,6 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-
 import { updateOrganizationToken } from '@/features/organization/api'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -80,14 +79,16 @@ export function DataTableRowActions<TData>({
   const isOrganizationKey = apiKey.scope_type === 'organization'
   const isEnabled = apiKey.status === API_KEY_STATUS.ENABLED
   const [isTogglingStatus, setIsTogglingStatus] = useState(false)
-  // A member may switch off a key they created, but a public key belongs to the
+  // A member may edit and switch off a private key they hold, whether they
+  // created it or it was handed to them; a public key belongs to the
   // organization and stays with its administrators. Deletion is deliberately
   // absent here: the key is the organization's, not the member's.
-  const canToggleOrganizationKey =
+  const organizationKeyResponsibleUserId = apiKey.responsible_user_id || 0
+  const canManageOwnOrganizationKey =
     isOrganizationKey &&
     apiKey.visibility === 'private' &&
-    apiKey.creator_user_id !== undefined &&
-    apiKey.creator_user_id === currentUserId
+    organizationKeyResponsibleUserId > 0 &&
+    organizationKeyResponsibleUserId === currentUserId
 
   const openView = () => {
     setCurrentRow(apiKey)
@@ -132,6 +133,7 @@ export function DataTableRowActions<TData>({
             status: newStatus,
             expired_time: apiKey.expired_time,
             remain_quota: apiKey.remain_quota,
+            original_remain_quota: apiKey.remain_quota,
             unlimited_quota: apiKey.unlimited_quota,
             model_limits_enabled: apiKey.model_limits_enabled,
             model_limits: apiKey.model_limits ?? '',
@@ -151,9 +153,7 @@ export function DataTableRowActions<TData>({
           )
           triggerRefresh()
         } else {
-          toast.error(
-            result.message || t('Failed to update organization key')
-          )
+          toast.error(result.message || t('Failed to update organization key'))
         }
         return
       }
@@ -185,7 +185,7 @@ export function DataTableRowActions<TData>({
   if (isOrganizationKey) {
     return (
       <div className='-ml-1.5 flex items-center gap-1'>
-        {canToggleOrganizationKey && (
+        {canManageOwnOrganizationKey && (
           <ActionButton
             label={toggleLabel}
             onClick={() => void handleToggleStatus()}
@@ -199,9 +199,32 @@ export function DataTableRowActions<TData>({
             {statusIcon}
           </ActionButton>
         )}
+        {canManageOwnOrganizationKey && (
+          <ActionButton
+            label={t('Edit')}
+            onClick={() => {
+              setCurrentRow(apiKey)
+              setOpen('update')
+            }}
+          >
+            <Edit />
+          </ActionButton>
+        )}
         <ActionButton label={t('View')} onClick={openView}>
           <Eye />
         </ActionButton>
+        {canManageOwnOrganizationKey && (
+          <ActionButton
+            label={t('Delete')}
+            onClick={() => {
+              setCurrentRow(apiKey)
+              setOpen('delete')
+            }}
+            className='text-destructive hover:text-destructive'
+          >
+            <Trash2 />
+          </ActionButton>
+        )}
       </div>
     )
   }

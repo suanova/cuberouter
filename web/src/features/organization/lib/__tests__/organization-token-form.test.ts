@@ -23,6 +23,7 @@ import { parseQuotaFromDollars, quotaUnitsToDollars } from '@/lib/format'
 
 import type { OrganizationTokenRow } from '../../types'
 import {
+  buildOrganizationTokenFormSchema,
   buildOrganizationTokenStatusPayload,
   isOrganizationTokenHandover,
   ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES,
@@ -203,6 +204,29 @@ describe('transformOrganizationTokenFormToPayload', () => {
     expect(payload.responsible_user_id).toBe(9)
   })
 
+  test('an edit reports the quota the form was loaded with', () => {
+    const stored = token({ remain_quota: 5_000_000, unlimited_quota: false })
+    const payload = transformOrganizationTokenFormToPayload(
+      {
+        ...ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES,
+        unlimited_quota: false,
+        remain_quota_dollars: quotaUnitsToDollars(5_000_000),
+      },
+      { ...MEMBER, editing: stored }
+    )
+
+    expect(payload.original_remain_quota).toBe(5_000_000)
+  })
+
+  test('a new key carries no quota snapshot', () => {
+    const payload = transformOrganizationTokenFormToPayload(
+      ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES,
+      MANAGER
+    )
+
+    expect(payload.original_remain_quota).toBeUndefined()
+  })
+
   test('the name is trimmed', () => {
     const payload = transformOrganizationTokenFormToPayload(
       { ...ORGANIZATION_TOKEN_FORM_DEFAULT_VALUES, name: '  ci key  ' },
@@ -286,6 +310,7 @@ describe('buildOrganizationTokenStatusPayload', () => {
       status: 2,
       expired_time: 1_800_000_000,
       remain_quota: 5_000_000,
+      original_remain_quota: 5_000_000,
       unlimited_quota: false,
       model_limits_enabled: true,
       model_limits: 'gpt-4o',
@@ -318,7 +343,10 @@ describe('isOrganizationTokenHandover', () => {
 
   test('the owner column decides when the responsible column is empty', () => {
     expect(
-      isOrganizationTokenHandover(token({ responsible_user_id: 0, user_id: 9 }), 9)
+      isOrganizationTokenHandover(
+        token({ responsible_user_id: 0, user_id: 9 }),
+        9
+      )
     ).toBe(false)
   })
 })
@@ -386,9 +414,21 @@ describe('organizationTokenFormSchema', () => {
     expect(organizationTokenFormSchema.safeParse(valid).success).toBe(true)
   })
 
+  test('editing keeps a past expiry so an already-expired key stays editable', () => {
+    const schema = buildOrganizationTokenFormSchema({ allowPastExpiry: true })
+
+    expect(
+      schema.safeParse({
+        ...valid,
+        expired_time: new Date(Date.now() - 1000),
+      }).success
+    ).toBe(true)
+  })
+
   test('a batch is between one and a hundred keys', () => {
     expect(
-      organizationTokenFormSchema.safeParse({ ...valid, token_count: 0 }).success
+      organizationTokenFormSchema.safeParse({ ...valid, token_count: 0 })
+        .success
     ).toBe(false)
     expect(
       organizationTokenFormSchema.safeParse({ ...valid, token_count: 101 })

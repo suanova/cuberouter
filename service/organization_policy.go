@@ -466,14 +466,13 @@ func applyTokenResourcePolicy(input OrganizationPolicyInput, decision Organizati
 	canViewAll := decision.HasCapability(OrganizationCapabilityViewMembersFull) || decision.HasCapability(OrganizationCapabilityManageOrganizationTokens)
 	canManageAll := !decision.ReadOnly && decision.HasCapability(OrganizationCapabilityManageOrganizationTokens)
 	isResponsible := input.Resource.ResponsibleUserId > 0 && input.Resource.ResponsibleUserId == input.CurrentUser.Id
-	isCreator := input.Resource.OwnerUserId > 0 && input.Resource.OwnerUserId == input.CurrentUser.Id
 	isPublic := input.Resource.Visibility == model.TokenVisibilityPublic
 	isPrivate := !isPublic
-	// 使用者（isResponsible）与创建者都能看到自己的 Key；而管理权只属于创建者——
-	// 转交只转移使用，不转移控制。管理权同样受 token 查看能力约束：禁用组织会摘掉
-	// 该能力，创建者分支不能把它恢复成可写。
-	canView := decision.HasCapability(OrganizationCapabilityViewOrganizationTokens) && (canViewAll || (isPrivate && (isResponsible || isCreator)) || isPublic)
-	canManage := canManageAll || (!decision.ReadOnly && decision.HasCapability(OrganizationCapabilityViewOrganizationTokens) && isCreator && input.Resource.Visibility != model.TokenVisibilityPublic)
+	// 控制权跟随使用者（responsible）：private Key 的查看、管理、启停、删除都归当前
+	// 使用者；创建者（creator_user_id）只做归属与审计，不再是权限来源。public Key
+	// 由管理员独占。管理权同样受 token 查看能力约束：禁用组织会摘掉该能力。
+	canView := decision.HasCapability(OrganizationCapabilityViewOrganizationTokens) && (canViewAll || isPublic || (isPrivate && isResponsible))
+	canManage := canManageAll || (!decision.ReadOnly && decision.HasCapability(OrganizationCapabilityViewOrganizationTokens) && isPrivate && isResponsible)
 	capabilities := dedupeCapabilities(decision.Capabilities...)
 	if canView {
 		capabilities = capabilities.with(OrganizationCapabilityViewResource)

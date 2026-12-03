@@ -216,14 +216,15 @@ export interface OrganizationTokenActionContext {
  * What the caller may do with one key, mirroring the checks in
  * `service/organization_token.go`.
  *
- * A plain member holds no organization-wide authority, so they may change only
- * the keys they created — being the member a key is handed to grants its use,
- * never its control, and a key they published is excluded even from that,
- * because publishing it was the act of giving up control. Copying is a read: it
- * survives `readOnly`, and a public key is copyable by anyone who can see it.
+ * Control follows the key's responsible member: a plain member may view, edit,
+ * enable, disable, delete and copy a private key they hold, whether they
+ * created it or it was handed to them. A key they created but handed over is
+ * no longer theirs to see or control. A public key is usable by everyone and
+ * editable by no ordinary member, so it stays copy-only for them. Copying is a
+ * read: it survives `readOnly`.
  *
- * A creator id of zero is treated as "nobody", never as a match: the field is
- * absent on a row that never went through the organization token path, and
+ * A responsible id of zero is treated as "nobody", never as a match: the field
+ * is absent on a row that never went through the organization token path, and
  * reading that as ownership would hand out authority over it.
  */
 export function getOrganizationTokenActionFlags(
@@ -237,8 +238,6 @@ export function getOrganizationTokenActionFlags(
   const responsibleUserId = token.responsible_user_id || token.user_id || 0
   const isResponsible =
     responsibleUserId > 0 && responsibleUserId === context.currentUserId
-  const creatorUserId = token.creator_user_id ?? 0
-  const isCreator = creatorUserId > 0 && creatorUserId === context.currentUserId
   const isPublic = token.visibility === 'public'
 
   if (context.canManageAllTokens) {
@@ -250,9 +249,9 @@ export function getOrganizationTokenActionFlags(
   }
 
   return {
-    canEdit: !context.readOnly && isCreator && !isPublic,
-    canDelete: !context.readOnly && isCreator && !isPublic,
-    canCopy: hasKey && (isResponsible || isCreator || isPublic),
+    canEdit: !context.readOnly && isResponsible && !isPublic,
+    canDelete: !context.readOnly && isResponsible && !isPublic,
+    canCopy: hasKey && (isResponsible || isPublic),
   }
 }
 

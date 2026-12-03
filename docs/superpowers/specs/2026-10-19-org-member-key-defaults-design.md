@@ -4,6 +4,12 @@
 > 默认额度的「剩余成员配额 / 1%」计算）、§5 步骤 3、§7 的默认额度提示与 §11 验收第 3 条
 > 已被 `2026-11-25-org-member-key-default-quota-design.md` 取代；其余默认值规则
 > （有效期、模型、IP、分组、可见性、批量）继续有效。
+>
+> **2026-12-02 更新：** 成员编辑字段范围已被
+> `2026-12-02-org-key-holder-control-design.md` 取代：使用者（responsible）可编辑自己
+> private Key 的全部运营字段并删除，创建者转交后失去查看与管理。§6 的「成员仍可
+> 创建/编辑/删除自己的组织 Key」、§7「普通成员 · 编辑」与 §8 第 10 条按新语义理解；
+> 成员创建规则（只填名称、服务端填默认值）不变。
 
 **Date:** 2026-10-19
 **Status:** Approved（2026-10-19；实现细节在 reviewer 后补充：平台管理员豁免、复用责任成员锁、幂等哈希保持原始请求）
@@ -167,7 +173,7 @@
 
 - 不新增路由，不改现有 API 形状；默认值由 `POST /api/organizations/:id/tokens`、`POST /api/organizations/:id/token-batches`、`PATCH /api/organizations/:id/tokens/:tokenId` 内部处理。
 - 不新增 capability；沿用 `CanManageAllTokens` 区分普通成员与管理角色。
-- 成员仍可创建/编辑/删除自己的组织 Key（现有 `organizationPolicyCanManageTokenResource` 规则不变）。
+- 成员创建 Key 仍只填名称、服务端填默认值；成员对自己负责的 private Key 的查看、编辑、启停、删除范围已由 `2026-12-02-org-key-holder-control-design.md` 取代（全部运营字段）。
 - 成员创建成功后 API 返回完整 Token（含实际 `remain_quota`、`expired_time`），前端据此展示结果。
 
 ## 7. 前端
@@ -182,9 +188,10 @@
   - 提交只发送 `{ name }`；服务端填默认值。
   - 始终调用单把创建接口，不调用批量接口。
   - 创建结果弹窗展示服务端返回的实际额度与「永不过期」，让成员知道拿到的规格。
-- **普通成员 · 编辑**
-  - 只渲染名称；启停沿用列表行现有操作；其余字段以只读摘要展示（额度、有效期、模型限制、分组）。
-  - 保存时表单把库中原值回传（现有 `transformOrganizationTokenFormToPayload`）；服务端仍会保留受限字段。状态切换走现有 `buildOrganizationTokenStatusPayload`。
+- **普通成员 · 编辑（已被 2026-12-02 设计取代）**
+  - 当前用户是该 Key 的使用者（private）时，渲染全部运营字段（额度、有效期、模型限制、IP、分组、跨分组重试）；可见性与责任人仍仅管理员。
+  - 非使用者编辑（正常情况下入口不出现）只渲染名称与只读摘要。
+  - 保存时表单回传全部字段；已过期的到期时间原样回传，服务端接受 3/4 有效状态且不改变启停。状态切换走现有 `buildOrganizationTokenStatusPayload`。
 - **管理员 / owner**
   - 现有表单完全不变（数量、可见性、责任人、额度、有效期、模型、IP、分组、跨分组重试都可配）。
 
@@ -214,7 +221,7 @@
 7. 成员创建时 `unlimited_quota / expired_time / model_limits / allow_ips / group / cross_group_retry / visibility / responsible_user_id` 全部被强制为默认值。
 8. 管理员/owner 创建同样的请求 → 字段原样保留（含无限额度、有效期、模型、分组、IP）。
 9. 成员批量创建 `token_count > 1` → 拒绝；`token_count == 1` → 正常默认值。
-10. 成员编辑 Key：尝试改额度/有效期/模型/分组/IP/无限额度 → 库中原值不变；改名称/启停成功。
+10. 成员编辑 Key（已被 2026-12-02 设计取代）：自己负责的 private Key 可改额度/有效期/模型/分组/IP；public 与责任人不可改；已过期 Key 可保存编辑。
 11. 管理员编辑 Key → 完整字段可改。
 12. 并发：建 Key 与计费同时发生，读取到的成员 `used_quota` 是最新值（锁行为测试）。
 13. 存量 Key 创建后不因新规则改变（可直接断言建 Key 前的行不变）。
