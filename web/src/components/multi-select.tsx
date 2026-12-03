@@ -33,6 +33,7 @@ import {
   ComboboxItem,
   ComboboxList,
   ComboboxValue,
+  type ComboboxChangeEventDetails,
   useComboboxAnchor,
 } from '@/components/ui/combobox'
 import { copyToClipboard } from '@/lib/copy-to-clipboard'
@@ -208,6 +209,22 @@ export function MultiSelect(props: MultiSelectProps) {
     }
   }
 
+  const handleOpenChange = (
+    nextOpen: boolean,
+    eventDetails: ComboboxChangeEventDetails
+  ) => {
+    // Base UI closes the popup when an item is picked while the search filters
+    // the list (its rule for an input outside the popup). In a multi-select
+    // that turns one search into a single pick: each further match would need
+    // the list reopened and the query retyped. Keep the list open instead — the
+    // pick clears the query, so the next match is one click away.
+    if (!nextOpen && eventDetails.reason === 'item-press') {
+      eventDetails.cancel()
+      return
+    }
+    setOpen(nextOpen)
+  }
+
   const handleCopyChip = React.useCallback(
     async (
       event: React.MouseEvent<HTMLButtonElement>,
@@ -262,7 +279,7 @@ export function MultiSelect(props: MultiSelectProps) {
       inputValue={inputValue}
       onInputValueChange={handleInputValueChange}
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={handleOpenChange}
       disabled={props.disabled}
     >
       <ComboboxChips
