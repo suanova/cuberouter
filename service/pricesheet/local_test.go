@@ -21,6 +21,7 @@ For commercial licensing, please contact support@quantumnous.com
 package pricesheet
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -176,4 +177,64 @@ func TestBuildLocalModelsMarksUnresolvedTaskExpr(t *testing.T) {
 	require.Len(t, models, 1)
 	assert.True(t, models[0].UnresolvedExpr)
 	assert.Empty(t, models[0].UnitPrices)
+}
+
+func TestBuildLocalModelsTaskInteractionMarksUnresolved(t *testing.T) {
+	models := BuildLocalModels([]model.Pricing{{
+		ModelName:   "widget",
+		BillingExpr: `tier("base", u("seconds") * u("units") * 0.4)`,
+		BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{
+			"seconds": {Type: "number", Unit: "second"},
+			"units":   {Type: "number", Unit: "count"},
+		},
+	}}, nil, 7.3)
+
+	require.Len(t, models, 1)
+	assert.True(t, models[0].UnresolvedExpr)
+	assert.Empty(t, models[0].UnitPrices)
+}
+
+func TestBuildLocalModelsEmptyPriceTablesFallThrough(t *testing.T) {
+	ratio_setting.InitRatioSettings()
+
+	models := BuildLocalModels([]model.Pricing{{
+		ModelName:       "gpt-4o",
+		ModelRatio:      1.25,
+		CompletionRatio: 4,
+		ImagePrices:     &ratio_setting.ImagePriceTable{},
+		VideoPrices:     &ratio_setting.VideoPriceTable{},
+	}}, nil, 7.3)
+
+	require.Len(t, models, 1)
+	assert.InDelta(t, 18.25, models[0].Input, 1e-9)
+	assert.Empty(t, models[0].UnitPrices)
+}
+
+func TestFillRatioPricesSkipsInvalidFactors(t *testing.T) {
+	negativeCache := -0.5
+	local := LocalModel{}
+	fillRatioPrices(&local, model.Pricing{
+		ModelRatio:      1,
+		CompletionRatio: -2,
+		CacheRatio:      &negativeCache,
+	}, 7.3)
+	assert.InDelta(t, 14.6, local.Input, 1e-9)
+	assert.Zero(t, local.Output)
+	assert.Zero(t, local.CacheRead)
+
+	invalid := LocalModel{}
+	fillRatioPrices(&invalid, model.Pricing{ModelRatio: math.NaN()}, 7.3)
+	assert.Zero(t, invalid.Input)
+}
+
+func TestBuildLocalModelsAcceptsFreePerRequestPrice(t *testing.T) {
+	models := BuildLocalModels([]model.Pricing{{
+		ModelName:  "free-per-request",
+		QuotaType:  1,
+		ModelPrice: 0,
+	}}, nil, 7.3)
+
+	require.Len(t, models, 1)
+	require.Len(t, models[0].UnitPrices, 1)
+	assert.Equal(t, UnitPriceItem{Label: "按次", Price: 0, Unit: "次"}, models[0].UnitPrices[0])
 }

@@ -199,6 +199,16 @@ func formatRowPrices(row Row) []priceLine {
 	return nil
 }
 
+// isMeaningfulTierCondition reports whether a tier condition distinguishes a
+// price line (e.g. a resolution) rather than naming the default tier.
+func isMeaningfulTierCondition(condition string) bool {
+	trimmed := strings.TrimSpace(condition)
+	if trimmed == "" || trimmed == "默认" {
+		return false
+	}
+	return !strings.EqualFold(trimmed, "base") && !strings.EqualFold(trimmed, "default")
+}
+
 func formatSourcePrices(tiers []SourceTier, discount *float64) []priceLine {
 	var lines []priceLine
 	multiTier := len(tiers) > 1
@@ -207,17 +217,18 @@ func formatSourcePrices(tiers []SourceTier, discount *float64) []priceLine {
 		sort.SliceStable(rates, func(i, j int) bool {
 			return itemSortKey(rates[i].ChargeItem) < itemSortKey(rates[j].ChargeItem)
 		})
+		condition := tierCond(tier.Condition)
 		for _, rate := range rates {
 			if rate.Price == 0 {
 				continue
 			}
 			label := ChargeItemLabel(rate.ChargeItem)
 			unit := UnitText(rate.Unit)
-			if multiTier {
+			if multiTier || isMeaningfulTierCondition(condition) {
 				if unit != "" {
-					label = fmt.Sprintf("%s - %s", label, tierCond(tier.Condition))
+					label = fmt.Sprintf("%s - %s", label, condition)
 				} else {
-					label = fmt.Sprintf("%s %s", label, tierCond(tier.Condition))
+					label = fmt.Sprintf("%s %s", label, condition)
 				}
 			}
 			lines = append(lines, priceLine{label: label, price: rate.Price, unit: unit, discount: discount})

@@ -30,6 +30,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // TestPriceSheetRoutesRegistered asserts the price sheet routes mount on all
@@ -77,12 +78,29 @@ func newPriceSheetRouterFixture(t *testing.T) priceSheetRouterFixture {
 	previousSQLitePath := common.SQLitePath
 	previousMasterNode := common.IsMasterNode
 	previousRedisEnabled := common.RedisEnabled
+
+	// Register restoration before mutating anything so a failed setup cannot
+	// leak the modified globals into later tests.
+	var database *gorm.DB
+	t.Cleanup(func() {
+		if database != nil {
+			if sqlDB, closeErr := database.DB(); closeErr == nil {
+				_ = sqlDB.Close()
+			}
+		}
+		model.DB = previousDB
+		common.SetDatabaseTypes(previousDatabaseType, previousLogDatabaseType)
+		common.SQLitePath = previousSQLitePath
+		common.IsMasterNode = previousMasterNode
+		common.RedisEnabled = previousRedisEnabled
+	})
+
 	common.SQLitePath = t.TempDir() + "/router-price-sheet.db"
 	common.IsMasterNode = false
 	common.RedisEnabled = false
 	t.Setenv("SQL_DSN", "")
 	require.NoError(t, model.InitDB())
-	database := model.DB
+	database = model.DB
 	require.NoError(t, database.AutoMigrate(
 		&model.User{},
 		&model.PriceSheetSnapshot{},
@@ -90,16 +108,6 @@ func newPriceSheetRouterFixture(t *testing.T) priceSheetRouterFixture {
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
 	))
-	t.Cleanup(func() {
-		sqlDB, closeErr := database.DB()
-		require.NoError(t, closeErr)
-		require.NoError(t, sqlDB.Close())
-		model.DB = previousDB
-		common.SetDatabaseTypes(previousDatabaseType, previousLogDatabaseType)
-		common.SQLitePath = previousSQLitePath
-		common.IsMasterNode = previousMasterNode
-		common.RedisEnabled = previousRedisEnabled
-	})
 
 	fixture := priceSheetRouterFixture{
 		adminPAT: "pricesheet-admin-pat-01",

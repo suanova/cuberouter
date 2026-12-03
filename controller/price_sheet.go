@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"time"
@@ -151,6 +152,15 @@ func ExportPriceSheetQuote(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
 		return
 	}
+	for modelName, discount := range req.Discounts {
+		if discount == nil {
+			continue
+		}
+		if math.IsNaN(*discount) || math.IsInf(*discount, 0) || *discount < 0 || *discount > 1 {
+			common.ApiErrorI18n(c, i18n.MsgPriceSheetInvalidDiscount, map[string]any{"Model": modelName})
+			return
+		}
+	}
 
 	result, err := pricesheet.GenerateQuote(c.Request.Context(), req.Date, pricesheet.EnabledSources())
 	if err != nil {
@@ -228,13 +238,20 @@ func UploadPriceSheetDiscounts(c *gin.Context) {
 	}
 
 	uploadedBy := c.GetInt("id")
+	columns := make(map[string]map[string]float64, len(sheet.DateColumns))
 	stored := make([]string, 0, len(sheet.DateColumns))
 	for _, mmdd := range sheet.DateColumns {
-		if err := model.ReplacePriceSheetDiscounts(mmdd, sheet.Discounts[mmdd], uploadedBy); err != nil {
-			common.ApiErrorI18n(c, i18n.MsgPriceSheetDiscountSaveFailed, map[string]any{"Error": err.Error()})
-			return
+		values := sheet.Discounts[mmdd]
+		if len(values) == 0 {
+			// A partially filled workbook must not wipe a column it does not carry.
+			continue
 		}
+		columns[mmdd] = values
 		stored = append(stored, mmdd)
+	}
+	if err := model.ReplacePriceSheetDiscountColumns(columns, uploadedBy); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgPriceSheetDiscountSaveFailed, map[string]any{"Error": err.Error()})
+		return
 	}
 
 	matched, unmatched, err := pricesheet.PreviewDiscount(c.Request.Context(), sheet, pricesheet.EnabledSources())

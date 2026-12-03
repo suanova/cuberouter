@@ -152,3 +152,26 @@ func mustCell(t *testing.T, file *excelize.File, cell string) string {
 	require.NoError(t, err)
 	return value
 }
+
+func TestExportQuoteXLSXKeepsSingleTierCondition(t *testing.T) {
+	row := Row{
+		ModelName: "wan-video",
+		Source:    "星图",
+		SourceDetail: &SourceDetail{
+			ModelName: "wan-video",
+			Tiers: []SourceTier{{
+				Condition: "720P",
+				Rates:     []SourceRate{{ChargeItem: "video_duration", Price: 0.25, Unit: "second"}},
+			}},
+		},
+	}
+
+	data, err := ExportQuoteXLSX([]Row{row})
+	require.NoError(t, err)
+
+	file, err := excelize.OpenReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer file.Close()
+
+	assert.Equal(t, "视频生成时长 - 720P：0.25/秒", mustCell(t, file, "C3"))
+}

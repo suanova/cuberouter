@@ -23,6 +23,7 @@ package pricesheet
 import (
 	"bytes"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -101,6 +102,9 @@ func ParseDiscountSheet(data []byte) (*DiscountSheet, error) {
 			if err != nil {
 				return nil, fmt.Errorf("price sheet: row %q column %q: %q is not a number", model, column.mmdd, value)
 			}
+			if discount < 0 || discount > 1 {
+				return nil, fmt.Errorf("price sheet: row %q column %q: discount %q out of range [0, 1]", model, column.mmdd, value)
+			}
 			sheet.Discounts[column.mmdd][model] = discount
 		}
 	}
@@ -108,6 +112,24 @@ func ParseDiscountSheet(data []byte) (*DiscountSheet, error) {
 		// A header-only template would replace every date column with an
 		// empty set, silently wiping previously stored discounts.
 		return nil, fmt.Errorf("price sheet: discount sheet has no model rows")
+	}
+	// Names that normalize to the same key would make the applied discount
+	// depend on map iteration order; reject the sheet instead.
+	for _, column := range dateColumns {
+		names := make([]string, 0, len(sheet.Discounts[column.mmdd]))
+		for model := range sheet.Discounts[column.mmdd] {
+			names = append(names, model)
+		}
+		sort.Strings(names)
+		seen := make(map[string]string, len(names))
+		for _, model := range names {
+			normalized := NormalizeModelName(model)
+			if existing, ok := seen[normalized]; ok && existing != model {
+				return nil, fmt.Errorf("price sheet: models %q and %q normalize to the same name in column %q",
+					existing, model, column.mmdd)
+			}
+			seen[normalized] = model
+		}
 	}
 	return sheet, nil
 }
@@ -127,6 +149,9 @@ func findDiscountHeader(rows [][]string) (headerIndex, nameColumn int, dateColum
 		limit = 8
 	}
 	for i := 0; i < limit; i++ {
+		// Only the row that carries 模型名字 defines the header; date-like
+		// cells in earlier rows are notes, not columns of this sheet.
+		rowDateColumns := make([]discountDateColumn, 0, 2)
 		for columnIndex, cell := range rows[i] {
 			cell = strings.TrimSpace(cell)
 			switch {
@@ -135,12 +160,12 @@ func findDiscountHeader(rows [][]string) (headerIndex, nameColumn int, dateColum
 			case strings.HasPrefix(cell, "最低折扣"):
 				mmdd := strings.TrimPrefix(cell, "最低折扣")
 				if len(mmdd) == 4 && isDigits(mmdd) {
-					dateColumns = append(dateColumns, discountDateColumn{index: columnIndex, mmdd: mmdd})
+					rowDateColumns = append(rowDateColumns, discountDateColumn{index: columnIndex, mmdd: mmdd})
 				}
 			}
 		}
 		if nameColumn >= 0 {
-			return i, nameColumn, dateColumns
+			return i, nameColumn, rowDateColumns
 		}
 	}
 	return -1, -1, nil

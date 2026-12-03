@@ -23,6 +23,7 @@ package pricesheet
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -92,7 +93,7 @@ func buildLocalModel(pricing model.Pricing, vendorNames map[int]string, usdToCny
 				"price sheet: model %s billing expression could not be evaluated", pricing.ModelName))
 		}
 		return local, true
-	case pricing.ImagePrices != nil:
+	case pricing.ImagePrices != nil && len(pricing.ImagePrices.Rows) > 0:
 		for _, row := range pricing.ImagePrices.Rows {
 			label := row.Tier
 			if label == "" {
@@ -105,7 +106,7 @@ func buildLocalModel(pricing model.Pricing, vendorNames map[int]string, usdToCny
 			})
 		}
 		return local, true
-	case pricing.VideoPrices != nil:
+	case pricing.VideoPrices != nil && len(pricing.VideoPrices.Rows) > 0:
 		for _, row := range pricing.VideoPrices.Rows {
 			normal := row.NormalPrice * usdToCny
 			local.VideoPrices = append(local.VideoPrices, VideoPriceRow{
@@ -120,7 +121,8 @@ func buildLocalModel(pricing model.Pricing, vendorNames map[int]string, usdToCny
 			})
 		}
 		return local, true
-	case pricing.QuotaType == 1 && pricing.ModelPrice > 0:
+	case pricing.QuotaType == 1:
+		// QuotaType 1 means a configured per-request price; 0 is a free model.
 		local.UnitPrices = []UnitPriceItem{{
 			Label: "按次",
 			Price: pricing.ModelPrice * usdToCny,
@@ -168,24 +170,49 @@ func fillTokenExprPrices(local *LocalModel, expr string, usdToCny float64) bool 
 }
 
 func fillRatioPrices(local *LocalModel, pricing model.Pricing, usdToCny float64) {
-	input := pricing.ModelRatio * 2 * usdToCny
+	input, ok := ratioPrice(pricing.ModelRatio, 2*usdToCny)
+	if !ok {
+		return
+	}
 	local.Input = input
-	local.Output = input * pricing.CompletionRatio
+	if output, ok := ratioPrice(input, pricing.CompletionRatio); ok {
+		local.Output = output
+	}
 	if pricing.CacheRatio != nil {
-		local.CacheRead = input * *pricing.CacheRatio
-	}
-	if pricing.CreateCacheRatio != nil {
-		local.CacheWrite = input * *pricing.CreateCacheRatio
-	}
-	if pricing.ImageRatio != nil {
-		local.ImageInput = input * *pricing.ImageRatio
-	}
-	if pricing.AudioRatio != nil {
-		local.AudioInput = input * *pricing.AudioRatio
-		if pricing.AudioCompletionRatio != nil {
-			local.AudioOutput = input * *pricing.AudioRatio * *pricing.AudioCompletionRatio
+		if value, ok := ratioPrice(input, *pricing.CacheRatio); ok {
+			local.CacheRead = value
 		}
 	}
+	if pricing.CreateCacheRatio != nil {
+		if value, ok := ratioPrice(input, *pricing.CreateCacheRatio); ok {
+			local.CacheWrite = value
+		}
+	}
+	if pricing.ImageRatio != nil {
+		if value, ok := ratioPrice(input, *pricing.ImageRatio); ok {
+			local.ImageInput = value
+		}
+	}
+	if pricing.AudioRatio != nil {
+		if value, ok := ratioPrice(input, *pricing.AudioRatio); ok {
+			local.AudioInput = value
+			if pricing.AudioCompletionRatio != nil {
+				if output, ok := ratioPrice(value, *pricing.AudioCompletionRatio); ok {
+					local.AudioOutput = output
+				}
+			}
+		}
+	}
+}
+
+// ratioPrice multiplies base by ratio and rejects non-finite or negative
+// results so a bad admin price config cannot produce negative quote lines.
+func ratioPrice(base, ratio float64) (float64, bool) {
+	value := base * ratio
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0, false
+	}
+	return value, true
 }
 
 // taskSchema resolves the usage fact schema of a task model: the pricing
@@ -259,6 +286,7 @@ func taskUnitPrices(expr string, schema map[string]usageSchemaField, usdToCny fl
 			items = append(items, UnitPriceItem{Label: label, Price: rawBaseline * usdToCny, Unit: "次"})
 		}
 
+		unitSum := 0.0
 		for _, key := range numberKeys {
 			withOne := cloneUsageFacts(facts)
 			withOne[key] = 1.0
@@ -268,6 +296,7 @@ func taskUnitPrices(expr string, schema map[string]usageSchemaField, usdToCny fl
 				return nil, false
 			}
 			unitUSD := rawUnit - rawBaseline
+			unitSum += unitUSD
 			if unitUSD == 0 {
 				continue
 			}
@@ -280,6 +309,26 @@ func taskUnitPrices(expr string, schema map[string]usageSchemaField, usdToCny fl
 				Price: unitUSD * usdToCny,
 				Unit:  taskUnitLabel(schema[key].Unit),
 			})
+		}
+
+		if len(numberKeys) > 1 {
+			// Terms that multiply two usage facts (u("seconds")*u("units"))
+			// contribute to none of the single-fact probes; detect the
+			// non-linearity and let the model fall back to "priced by
+			// expression" instead of quoting a price that omits the term.
+			withAll := cloneUsageFacts(facts)
+			for _, key := range numberKeys {
+				withAll[key] = 1.0
+			}
+			rawAll, _, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{},
+				billingexpr.RequestInput{Usage: withAll})
+			if err != nil {
+				return nil, false
+			}
+			tolerance := 1e-9 * math.Max(1, math.Abs(rawAll))
+			if math.Abs(rawAll-(rawBaseline+unitSum)) > tolerance {
+				return nil, false
+			}
 		}
 	}
 	return items, true

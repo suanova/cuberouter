@@ -233,7 +233,7 @@ func defaultTierPrices(tiers []SourceTier) (in, out *float64) {
 	for _, rate := range tiers[0].Rates {
 		price := rate.Price
 		switch rate.ChargeItem {
-		case "input":
+		case "input", "input_text_tokens":
 			in = &price
 		case "output", "output_text_tokens":
 			out = &price

@@ -272,3 +272,21 @@ func TestChargeItemLabelMapsUpstreamItems(t *testing.T) {
 		assert.Equal(t, want, ChargeItemLabel(item), item)
 	}
 }
+
+func TestBuildQuoteComparesInputTextTokensAlias(t *testing.T) {
+	sources := starSources(SourceModel{
+		ModelName: "m",
+		Tiers: []SourceTier{{
+			Condition: "base",
+			Rates: []SourceRate{
+				{ChargeItem: "input_text_tokens", Price: 6, Unit: "token"},
+				{ChargeItem: "output_text_tokens", Price: 24, Unit: "token"},
+			},
+		}},
+	})
+	local := []LocalModel{{ModelName: "m", Input: 7, Output: 24}}
+
+	rows := BuildQuote(sources, local, nil)
+	require.Len(t, rows, 1)
+	assert.Equal(t, StatusPriceMismatch, rows[0].Status)
+}

@@ -132,37 +132,55 @@ func PriceSheetSnapshotDates(source string) ([]string, error) {
 	return dates, nil
 }
 
-// ReplacePriceSheetDiscounts replaces every row of the MMDD date column with
-// the given values (the most recent upload wins).
-func ReplacePriceSheetDiscounts(dateCol string, values map[string]float64, uploadedBy int) error {
+// ReplacePriceSheetDiscountColumns replaces the given MMDD columns in one
+// transaction. Empty columns are skipped: a partially filled workbook must not
+// wipe discounts it does not carry.
+func ReplacePriceSheetDiscountColumns(columns map[string]map[string]float64, uploadedBy int) error {
+	dateCols := make([]string, 0, len(columns))
+	for dateCol, values := range columns {
+		if len(values) > 0 {
+			dateCols = append(dateCols, dateCol)
+		}
+	}
+	if len(dateCols) == 0 {
+		return nil
+	}
+	sort.Strings(dateCols)
+
 	return DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("date_col = ?", dateCol).Delete(&PriceSheetDiscount{}).Error; err != nil {
-			return fmt.Errorf("price sheet: clear discounts %s: %w", dateCol, err)
-		}
-		if len(values) == 0 {
-			return nil
-		}
-		names := make([]string, 0, len(values))
-		for name := range values {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		uploadedAt := common.GetTimestamp()
-		rows := make([]PriceSheetDiscount, 0, len(names))
-		for _, name := range names {
-			rows = append(rows, PriceSheetDiscount{
-				DateCol:    dateCol,
-				ModelName:  name,
-				Value:      values[name],
-				UploadedAt: uploadedAt,
-				UploadedBy: uploadedBy,
-			})
-		}
-		if err := tx.CreateInBatches(rows, 200).Error; err != nil {
-			return fmt.Errorf("price sheet: insert discounts %s: %w", dateCol, err)
+		for _, dateCol := range dateCols {
+			values := columns[dateCol]
+			if err := tx.Where("date_col = ?", dateCol).Delete(&PriceSheetDiscount{}).Error; err != nil {
+				return fmt.Errorf("price sheet: clear discounts %s: %w", dateCol, err)
+			}
+			names := make([]string, 0, len(values))
+			for name := range values {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			uploadedAt := common.GetTimestamp()
+			rows := make([]PriceSheetDiscount, 0, len(names))
+			for _, name := range names {
+				rows = append(rows, PriceSheetDiscount{
+					DateCol:    dateCol,
+					ModelName:  name,
+					Value:      values[name],
+					UploadedAt: uploadedAt,
+					UploadedBy: uploadedBy,
+				})
+			}
+			if err := tx.CreateInBatches(rows, 200).Error; err != nil {
+				return fmt.Errorf("price sheet: insert discounts %s: %w", dateCol, err)
+			}
 		}
 		return nil
 	})
+}
+
+// ReplacePriceSheetDiscounts replaces one MMDD date column (the most recent
+// upload wins). An empty value map leaves the stored column untouched.
+func ReplacePriceSheetDiscounts(dateCol string, values map[string]float64, uploadedBy int) error {
+	return ReplacePriceSheetDiscountColumns(map[string]map[string]float64{dateCol: values}, uploadedBy)
 }
 
 // PriceSheetDiscounts returns the model → discount map of one MMDD column.

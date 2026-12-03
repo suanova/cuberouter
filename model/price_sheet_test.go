@@ -196,3 +196,23 @@ func TestPriceSheetStoreConfiguredDatabases(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacePriceSheetDiscountColumnsSkipsEmptyColumns(t *testing.T) {
+	setupPriceSheetTestDB(t)
+
+	require.NoError(t, ReplacePriceSheetDiscounts("0714", map[string]float64{"a": 0.9}, 1))
+	require.NoError(t, ReplacePriceSheetDiscounts("0715", map[string]float64{"b": 0.8}, 1))
+
+	require.NoError(t, ReplacePriceSheetDiscountColumns(map[string]map[string]float64{
+		"0714": {"a": 0.7},
+		"0715": {},
+	}, 2))
+
+	updated, err := PriceSheetDiscounts("0714")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"a": 0.7}, updated)
+
+	kept, err := PriceSheetDiscounts("0715")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"b": 0.8}, kept)
+}

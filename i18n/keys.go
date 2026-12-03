@@ -209,6 +209,7 @@ const (
 	MsgPriceSheetFileTooLarge        = "pricesheet.file_too_large"
 	MsgPriceSheetFileReadFailed      = "pricesheet.file_read_failed"
 	MsgPriceSheetInvalidKey          = "pricesheet.invalid_key"
+	MsgPriceSheetInvalidDiscount     = "pricesheet.invalid_discount"
 )
 
 // Quota related messages

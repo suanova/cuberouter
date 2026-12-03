@@ -245,3 +245,75 @@ func TestUploadDiscountsRejectsHeaderOnlySheetWithoutWiping(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"kept": 0.9}, discounts)
 }
+
+func TestExportQuoteRejectsInvalidDiscounts(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+	require.NoError(t, model.ReplacePriceSheetSnapshots("2026-06-30", map[string]map[string]string{
+		pricesheet.LocalSourceKey: {
+			"m": `{"model_name":"m","input":1,"output":2}`,
+		},
+	}))
+
+	for _, body := range []string{
+		`{"date":"2026-12-01","discounts":{"m":-0.5}}`,
+		`{"date":"2026-12-01","discounts":{"m":1.5}}`,
+	} {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/export", strings.NewReader(body))
+		context.Request.Header.Set("Content-Type", "application/json")
+
+		ExportPriceSheetQuote(context)
+
+		var payload struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload), body)
+		assert.False(t, payload.Success, body)
+	}
+}
+
+func TestUploadDiscountsSkipsEmptyDateColumns(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+	require.NoError(t, model.ReplacePriceSheetDiscounts("0715", map[string]float64{"kept": 0.8}, 1))
+
+	file := excelize.NewFile()
+	defer file.Close()
+	sheet := file.GetSheetName(0)
+	require.NoError(t, file.SetCellValue(sheet, "A1", "模型名字"))
+	require.NoError(t, file.SetCellValue(sheet, "B1", "最低折扣0714"))
+	require.NoError(t, file.SetCellValue(sheet, "C1", "最低折扣0715"))
+	require.NoError(t, file.SetCellValue(sheet, "A2", "qwen3-coder"))
+	require.NoError(t, file.SetCellValue(sheet, "B2", 0.9))
+	buffer, err := file.WriteToBuffer()
+	require.NoError(t, err)
+
+	body, contentType := multipartRequestBody(t, "partial.xlsx", buffer.Bytes())
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/discounts", body)
+	context.Request.Header.Set("Content-Type", contentType)
+	context.Set("id", 2)
+
+	UploadPriceSheetDiscounts(context)
+
+	var payload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			DateColumns []string `json:"date_columns"`
+			Stored      []string `json:"stored"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	require.True(t, payload.Success, recorder.Body.String())
+	assert.Equal(t, []string{"0714", "0715"}, payload.Data.DateColumns)
+	assert.Equal(t, []string{"0714"}, payload.Data.Stored)
+
+	stored, err := model.PriceSheetDiscounts("0714")
+	require.NoError(t, err)
+	assert.InDelta(t, 0.9, stored["qwen3-coder"], 1e-9)
+
+	kept, err := model.PriceSheetDiscounts("0715")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"kept": 0.8}, kept)
+}

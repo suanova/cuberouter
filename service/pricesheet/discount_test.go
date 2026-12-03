@@ -123,3 +123,42 @@ func TestParseDiscountSheetRejectsHeaderOnlySheet(t *testing.T) {
 	_, err := ParseDiscountSheet(data)
 	require.Error(t, err)
 }
+
+func TestParseDiscountSheetRejectsOutOfRangeDiscount(t *testing.T) {
+	for _, value := range []any{-0.1, 1.2} {
+		data := buildDiscountXLSX(t, [][]any{
+			{"模型名字", "最低折扣0714"},
+			{"qwen3-coder", value},
+		})
+
+		_, err := ParseDiscountSheet(data)
+		require.Error(t, err, value)
+		assert.Contains(t, err.Error(), "out of range", value)
+	}
+}
+
+func TestParseDiscountSheetRejectsConflictingNormalizedNames(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"模型名字", "最低折扣0714"},
+		{"Qwen/X", 0.8},
+		{"X", 0.9},
+	})
+
+	_, err := ParseDiscountSheet(data)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "normalize")
+}
+
+func TestParseDiscountSheetUsesOnlyHeaderRowDateColumns(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"说明", "最低折扣0714"},
+		{"模型名字", "最低折扣0814"},
+		{"qwen3-coder", 0.8},
+	})
+
+	sheet, err := ParseDiscountSheet(data)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"0814"}, sheet.DateColumns)
+	assert.NotContains(t, sheet.Discounts, "0714")
+	assert.InDelta(t, 0.8, sheet.Discounts["0814"]["qwen3-coder"], 1e-9)
+}
