@@ -6481,7 +6481,6 @@
     "Generating quote…": "Generating quote…",
     "Failed to load the price sheet.": "Failed to load the price sheet.",
     "Quote date": "Quote date",
-    "AstraFlow API keys are not configured.": "AstraFlow API keys are not configured.",
     "No price snapshot yet. Run a sync first.": "No price snapshot yet. Run a sync first.",
     "{{count}} models in the quote for {{date}}": "{{count}} models in the quote for {{date}}",
     "List price": "List price",
@@ -6510,10 +6509,6 @@
     "Upload discount sheet": "Upload discount sheet",
     "Export Excel ({{count}} selected)": "Export Excel ({{count}} selected)",
     "Export Excel (current filter)": "Export Excel (current filter)",
-    "AstraFlow API keys": "AstraFlow API keys",
-    "Keys from the UCloud console API key page. The private key is never shown again after saving.": "Keys from the UCloud console API key page. The private key is never shown again after saving.",
-    "Public API key": "Public API key",
-    "Private API key": "Private API key",
     "Configured — leave blank to keep unchanged": "Configured — leave blank to keep unchanged",
     "Enter the private API key": "Enter the private API key",
     "Saving…": "Saving…",
@@ -6525,6 +6520,10 @@
     "Upload failed.": "Upload failed.",
     "Export failed.": "Export failed.",
     "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched": "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched",
-    "Price sheet sync": "Price sheet sync"
+    "Price sheet sync": "Price sheet sync",
+    "AstraFlow API key is not configured.": "尚未設定星圖 API 金鑰。",
+    "AstraFlow API key": "星圖 API 金鑰",
+    "The platform model API key used by the AstraFlow channel. The key is never shown again after saving.": "星圖渠道使用的平台模型 API Key；儲存後不再顯示。",
+    "Enter the API key": "輸入 API 金鑰"
   }
 }
