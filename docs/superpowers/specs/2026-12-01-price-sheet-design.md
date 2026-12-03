@@ -20,7 +20,7 @@
 ### 目标
 
 1. root/admin 可访问的报价单页面；采购源凭证直接取站点内启用的星图（AstraFlow）渠道，无需单独配置。
-2. 每两周自动拉取星图报价并生成本站价目快照（多节点只执行一次），支持手动同步。
+2. 拉取星图报价并生成本站价目快照由管理员手动触发（多节点只执行一次）；本期不自动同步。
 3. 报价单：按日期取快照、折扣单上传解析、折扣应用、筛选、行内临时折扣编辑、批量设置折扣、
    详情对比抽屉、勾选/按筛选导出 Excel。
 4. 采购源可扩展：星图是第一个采购源；阿里/京东/蚂蚁等以后按同一接口接入，不改表结构与页面骨架。
@@ -299,13 +299,14 @@ type VideoPriceRow struct {
 - 新增 system task 类型 `price_sheet_sync`（`model/system_task.go` 常量）。
 - 实现 `ScheduledSystemTaskHandler`，在 `controller/system_task_handlers.go` 注册：
   - `Type()` = `price_sheet_sync`
-  - `Enabled()` = 存在启用的星图（AstraFlow，type 59）渠道
-  - `Interval()` = 14 天（两周）
+  - `Enabled()` = false（本期关闭自动调度；handler 保持注册，手动入队的任务照常执行）
+  - `Interval()` = 14 天（仅保留定义，自动调度关闭）
   - `NewPayload()` = nil
   - `Run()`：拉星图 → 生成本站价目 → 单事务写两个 source 的当日快照；本地价目快照同时按
     「启用渠道 base URL → 采购源」写入每个模型的来源标签；失败写 task error
-- 调度语义：调度器在「无历史任务」时启动后立即创建一次（≈ 启动即拉取）；此后距上次运行满 14 天再跑，
-  不精确对齐 00:00（系统任务框架按间隔判定，接受轻微漂移）。
+- 调度语义：自动调度已关闭，系统任务调度器不会创建 `price_sheet_sync` 行；管理员通过页面「立即同步」或
+  `POST /api/price_sheet/sync` 手动入队，仍受同类型活跃任务去重。未来恢复自动调度时按 `Interval()` 判定
+  （无历史任务时启动后立即跑一次，此后距上次运行满间隔再跑）。
 - 手动触发：`POST /api/price_sheet/sync` → `service.EnqueueSystemTask("price_sheet_sync", nil)`；
   同类型已有活跃任务时直接返回该任务，不重复拉取。
 - 日期键固定 UTC+8（`time.FixedZone("CST", 8*3600)`）：容器时区不影响快照日期。
@@ -482,3 +483,10 @@ type VideoPriceRow struct {
 
 - `price_sheet_sync` 的调度间隔从 24h 改为 14 天（两周）。
 - 启动时仍会在无历史任务的情况下立即跑一次；之后按「上次运行 + 14 天」调度，手动同步不受影响。
+
+## 26. 变更记录：停用自动同步，改为手动触发（2026-12-03）
+
+- `price_sheet_sync` 关闭自动调度（`Enabled()=false`）；管理员按需点「立即同步」，
+  典型场景是每月上传折扣单后手动同步一次。
+- handler 仍保留注册，手动入队的任务照常执行；同类型活跃任务仍会去重。
+- 14 天的 `Interval()` 定义保留，方便以后恢复自动调度。

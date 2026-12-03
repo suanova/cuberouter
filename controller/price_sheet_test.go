@@ -395,7 +395,7 @@ func TestTriggerSyncEnqueuesAndDedupsWithAstraflowChannel(t *testing.T) {
 	assert.False(t, secondPayload.Data.Created)
 }
 
-func TestPriceSheetSyncHandlerEnabledFollowsAstraflowChannel(t *testing.T) {
+func TestPriceSheetSyncHandlerIsManualOnly(t *testing.T) {
 	db := newPriceSheetControllerTestDB(t)
 	handler := priceSheetSyncHandler{}
 
@@ -405,5 +405,5 @@ func TestPriceSheetSyncHandlerEnabledFollowsAstraflowChannel(t *testing.T) {
 	assert.Nil(t, handler.NewPayload())
 
 	createEnabledAstraflowChannel(t, db)
-	assert.True(t, handler.Enabled())
+	assert.False(t, handler.Enabled(), "auto sync must stay off; admins trigger it manually")
 }

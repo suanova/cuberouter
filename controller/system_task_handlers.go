@@ -26,14 +26,17 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(priceSheetSyncHandler{})
 }
 
-// priceSheetSyncHandler runs the AstraFlow + local price snapshot job every
-// two weeks.
+// priceSheetSyncHandler runs the AstraFlow + local price snapshot job when an
+// admin triggers it manually. Automatic scheduling is disabled for now: admins
+// sync on demand (for example after uploading a monthly discount sheet). The
+// handler stays registered so manually enqueued tasks still execute.
 type priceSheetSyncHandler struct{}
 
 func (priceSheetSyncHandler) Type() string { return model.SystemTaskTypePriceSheetSync }
 
-func (priceSheetSyncHandler) Enabled() bool { return len(pricesheet.EnabledSources()) > 0 }
+func (priceSheetSyncHandler) Enabled() bool { return false }
 
+// Interval is kept for when automatic scheduling is re-enabled.
 func (priceSheetSyncHandler) Interval() time.Duration { return 14 * 24 * time.Hour }
 
 func (priceSheetSyncHandler) NewPayload() any { return nil }
