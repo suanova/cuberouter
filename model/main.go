@@ -637,7 +637,10 @@ func migrateLOGDB() error {
 	if err := ensureOrganizationBillingLogIndexes(LOG_DB); err != nil {
 		return err
 	}
-	return ensureSelfUsageLogIndexes(LOG_DB)
+	if err := ensureSelfUsageLogIndexes(LOG_DB); err != nil {
+		return err
+	}
+	return ensureTokenUsageLogIndexes(LOG_DB)
 }
 
 // ensureOrganizationBillingIndexes 补齐 AutoMigrate 不会重建的多列索引。
@@ -648,6 +651,9 @@ func ensureOrganizationBillingIndexes() error {
 		return err
 	}
 	if err := ensureSelfUsageLogIndexes(DB); err != nil {
+		return err
+	}
+	if err := ensureTokenUsageLogIndexes(DB); err != nil {
 		return err
 	}
 	for _, index := range []string{"idx_tokens_org_scope_responsible"} {
@@ -683,6 +689,42 @@ func ensureSelfUsageLogIndexes(db *gorm.DB) error {
 		return nil
 	}
 	return ensureModelIndex(db, &Log{}, "idx_logs_actor_created_at")
+}
+
+const tokenUsageLogIndex = "idx_logs_token_created"
+
+// ensureTokenUsageLogIndexes 补齐 Key 列表费用列按 (token_id, created_at) 聚合的索引。
+// 该索引刻意不写进 Log 的 gorm tag：AutoMigrate 建索引会阻塞写入，而 logs 可能已有
+// 百万级行。这里按方言显式、幂等地创建；PostgreSQL 优先 CONCURRENTLY，避免锁写。
+func ensureTokenUsageLogIndexes(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable(&Log{}) {
+		return nil
+	}
+	if db.Migrator().HasIndex(&Log{}, tokenUsageLogIndex) {
+		return nil
+	}
+	var err error
+	switch db.Dialector.Name() {
+	case "clickhouse":
+		return nil
+	case "postgres":
+		// CONCURRENTLY 不能在事务里执行；只有这一种失败才退化为普通建索引
+		// （会锁写，但能完成）。取消/超时等其他失败直接返回，避免在启动路径上
+		// 悄悄触发一次阻塞写入的 DDL。
+		err = db.Exec("CREATE INDEX CONCURRENTLY IF NOT EXISTS " + tokenUsageLogIndex + " ON logs (token_id, created_at)").Error
+		if err != nil && strings.Contains(err.Error(), "cannot run inside a transaction block") {
+			err = db.Exec("CREATE INDEX IF NOT EXISTS " + tokenUsageLogIndex + " ON logs (token_id, created_at)").Error
+		}
+	case "mysql":
+		err = db.Exec("CREATE INDEX " + tokenUsageLogIndex + " ON logs (token_id, created_at)").Error
+	default: // sqlite
+		err = db.Exec("CREATE INDEX IF NOT EXISTS " + tokenUsageLogIndex + " ON logs (token_id, created_at)").Error
+	}
+	// 多节点同时启动时另一个节点可能已经建好同名索引，重复错误按成功处理。
+	if err != nil && db.Migrator().HasIndex(&Log{}, tokenUsageLogIndex) {
+		return nil
+	}
+	return err
 }
 
 func ensureModelIndex(db *gorm.DB, model any, index string) error {

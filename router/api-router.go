@@ -324,6 +324,7 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 			tokenRoute.GET("/self/all", middleware.SearchRateLimitWhenQuery(), controller.GetSelfTokens)
 			tokenRoute.GET("/search", middleware.SearchRateLimit(), controller.SearchTokens)
 			tokenRoute.GET("/auto-groups", controller.GetTokenAutoGroups)
+			tokenRoute.GET("/usage-summary", controller.GetSelfTokenUsageSummary)
 			tokenRoute.GET("/:id", controller.GetToken)
 			tokenRoute.POST("/:id/key", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKey)
 			tokenRoute.POST("/", controller.AddToken)
@@ -337,6 +338,7 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 		adminTokenRoute.Use(middleware.AdminAuth())
 		{
 			adminTokenRoute.GET("/", middleware.SearchRateLimitWhenQuery(), controller.AdminListTokens)
+			adminTokenRoute.GET("/usage-summary", controller.AdminTokenUsageSummary)
 			adminTokenRoute.POST("/:id/key", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.AdminGetTokenKey)
 			adminTokenRoute.PUT("/:id/status", controller.AdminUpdateTokenStatus)
 			adminTokenRoute.DELETE("/:id", controller.AdminDeleteToken)

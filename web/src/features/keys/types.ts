@@ -98,6 +98,20 @@ export interface GetApiKeysResponse {
   }
 }
 
+export interface TokenUsageSummary {
+  token_id: number
+  today_quota: number
+  last_30d_quota: number
+}
+
+export interface TokenUsageSummaryResponse {
+  success: boolean
+  message?: string
+  data?: {
+    items: TokenUsageSummary[]
+  }
+}
+
 export interface ApiKeyFormData {
   name: string
   remain_quota: number

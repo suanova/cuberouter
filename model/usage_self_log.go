@@ -109,17 +109,34 @@ func GetSelfUsageLogRowsByBucket(actorUserId int, startTs, endTs, bucketSeconds 
 // and organization usage queries, so the two cannot drift on which log rows
 // count as usage.
 func applySelfUsageLogRowConditions(query *gorm.DB, startTs, endTs int64) *gorm.DB {
+	return applyUsageLogRowConditions(query, startTs, endTs, true)
+}
+
+// applyTokenUsageSummaryLogRowConditions 是 Key 费用列（固定近 30 天窗口）使用的
+// 过滤条件。与用量页不同，它跳过 other 里的 legacy task 标记过滤：
+// 费用列只看最近 30 天，usage_source 已能区分 text/task/mj/fee（2026-12-02 线上
+// 实测该窗口内带标记的 legacy text 行数为 0），保留标记过滤会让每一行解 TOAST，
+// 大页聚合慢 2–3 倍。已知取舍：回滚到旧版本节点期间，它写出的 task/MJ 日志会
+// 被短暂计入文本花费；用量页仍保留完整过滤，覆盖任意历史区间与滚动升级。
+func applyTokenUsageSummaryLogRowConditions(query *gorm.DB, startTs, endTs int64) *gorm.DB {
+	return applyUsageLogRowConditions(query, startTs, endTs, false)
+}
+
+func applyUsageLogRowConditions(query *gorm.DB, startTs, endTs int64, excludeLegacyTaskMarkers bool) *gorm.DB {
 	query = query.
 		Where("created_at >= ? AND created_at <= ?", startTs, endTs).
 		Where("usage_source IN ?", []string{LogUsageSourceText, LogUsageSourceFee}).
 		Where("type IN ?", []int{LogTypeConsume, LogTypeRefund}).
+		Where("model_name <> ?", "swap_face")
+	if excludeLegacyTaskMarkers {
 		// 滚动升级安全网：旧节点写出的日志带 DB 默认 source=text。在回填追上之前，
 		// 用模型前缀和 task 标记把任务/MJ 行排除，避免文本行与任务表重复计数。
-		// LIKE 里的 `_` 是通配符，必须转义，否则 mjpeg-* 这类文本模型会被误伤；
-		// ClickHouse 不支持 ESCAPE 子句，改用 startsWith。
-		Where("model_name <> ?", "swap_face").
-		Where("COALESCE(other, '') NOT LIKE ?", `%"is_task":true%`).
-		Where("COALESCE(other, '') NOT LIKE ?", `%"task_id"%`)
+		query = query.
+			Where("COALESCE(other, '') NOT LIKE ?", `%"is_task":true%`).
+			Where("COALESCE(other, '') NOT LIKE ?", `%"task_id"%`)
+	}
+	// LIKE 里的 `_` 是通配符，必须转义，否则 mjpeg-* 这类文本模型会被误伤；
+	// ClickHouse 不支持 ESCAPE 子句，改用 startsWith。
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		query = query.Where("NOT startsWith(model_name, 'mj_')")
 	} else {

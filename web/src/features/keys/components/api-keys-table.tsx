@@ -20,7 +20,7 @@ import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import type { Table as TanstackTable } from '@tanstack/react-table'
 import { Database } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -45,14 +45,19 @@ import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { toIntlLocale } from '@/i18n/languages'
 import { cn } from '@/lib/utils'
 
-import { getAdminApiKeys, getSelfApiKeys } from '../api'
+import {
+  getAdminApiKeys,
+  getAdminTokenUsageSummary,
+  getSelfApiKeys,
+  getSelfTokenUsageSummary,
+} from '../api'
 import {
   API_KEY_STATUS,
   API_KEY_STATUS_OPTIONS,
   API_KEY_STATUSES,
   ERROR_MESSAGES,
 } from '../constants'
-import type { ApiKey } from '../types'
+import type { ApiKey, TokenUsageSummary } from '../types'
 import { ApiKeyTimestampCell } from './api-key-timestamp-cell'
 import { ApiKeyCell } from './api-keys-cells'
 import { useApiKeysColumns } from './api-keys-columns'
@@ -198,7 +203,6 @@ export function ApiKeysTable() {
   const { refreshTrigger, viewScope } = useApiKeys()
   const allUsers = viewScope === 'all'
   const [now, setNow] = useState(() => Date.now())
-  const columns = useApiKeysColumns(now, { allUsers })
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
@@ -297,6 +301,42 @@ export function ApiKeysTable() {
   })
 
   const apiKeys = data?.items || []
+  const tokenIds = apiKeys.map((apiKey) => apiKey.id)
+  const queryIds = [...tokenIds].sort((a, b) => a - b)
+
+  // Summaries are supplementary: failures leave the cost column at "-" instead
+  // of surfacing an error for the whole list.
+  const { data: usageSummary } = useQuery({
+    queryKey: [
+      'keys-usage-summary',
+      viewScope,
+      refreshTrigger,
+      queryIds.join(','),
+    ],
+    queryFn: async () => {
+      try {
+        const result = allUsers
+          ? await getAdminTokenUsageSummary(queryIds)
+          : await getSelfTokenUsageSummary(queryIds)
+        return { items: result.success ? result.data?.items || [] : [] }
+      } catch {
+        return { items: [] }
+      }
+    },
+    enabled: queryIds.length > 0,
+    staleTime: 60_000,
+    placeholderData: (previousData) => previousData,
+  })
+
+  const usageByTokenId = useMemo(() => {
+    const map: Record<number, TokenUsageSummary> = {}
+    for (const item of usageSummary?.items || []) {
+      map[item.token_id] = item
+    }
+    return map
+  }, [usageSummary])
+
+  const columns = useApiKeysColumns(now, { allUsers, usageByTokenId })
 
   const { table } = useDataTable({
     data: apiKeys,

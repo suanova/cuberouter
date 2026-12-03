@@ -31,6 +31,12 @@ func localUTCOffsetSeconds() int {
 	return offset
 }
 
+// LocalDayStartSeconds 返回 ts 所在本地自然日的 00:00 时间戳。
+func LocalDayStartSeconds(ts int64) int64 {
+	offset := int64(localUTCOffsetSeconds())
+	return (ts+offset)/86400*86400 - offset
+}
+
 // dayKeyExpr 返回计算"本地自然日序号"的 SQL 表达式片段:
 //
 //	FLOOR((created_at + <offset>) / 86400.0)

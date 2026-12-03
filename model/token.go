@@ -233,6 +233,27 @@ func AdminPersonalTokensQuery(operatorId int, operatorRole int) *gorm.DB {
 	return query.Where("user_id = ? OR user_id IN (?)", operatorId, visibleUserIds)
 }
 
+// ListSelfVisibleTokenIDs 返回 ids 中调用者可见的子集：自己的个人 Key，
+// 以及可见组织里的 public / 本人负责 / 本人创建的组织 Key。
+func ListSelfVisibleTokenIDs(userId int, ids []int) ([]int, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var found []int
+	err := SelfTokensQuery(userId).Where("id IN ?", ids).Pluck("id", &found).Error
+	return found, err
+}
+
+// ListAdminVisibleTokenIDs 返回 ids 中该管理角色可见的个人 Key 子集。
+func ListAdminVisibleTokenIDs(operatorId int, operatorRole int, ids []int) ([]int, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var found []int
+	err := AdminPersonalTokensQuery(operatorId, operatorRole).Where("id IN ?", ids).Pluck("id", &found).Error
+	return found, err
+}
+
 // TokenKeyColumn is the dialect-quoted `key` column, which is a reserved word
 // in MySQL. Callers that build a raw keyword search on the column need it.
 func TokenKeyColumn() string {
