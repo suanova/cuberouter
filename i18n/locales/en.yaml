@@ -368,4 +368,5 @@ pricesheet.discount_parse_failed: "Failed to parse the discount sheet: {{.Error}
 pricesheet.discount_save_failed: "Failed to save discount data: {{.Error}}"
 pricesheet.file_too_large: "The uploaded file exceeds the 5 MB limit"
 pricesheet.invalid_discount: "Invalid discount for {{.Model}}: must be between 0 and 1"
+pricesheet.invalid_source: "Invalid price sheet source"
 pricesheet.file_read_failed: "Failed to read the uploaded file"

@@ -20,30 +20,29 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import type { PriceSheetRow } from '../../types'
-import { resolveExportModels } from '../export-models'
+import { resolveExportRowKeys } from '../export-rows'
 
 const rows: PriceSheetRow[] = [
-  { model_name: 'a', source: '星图', status: 'ok' },
-  { model_name: 'b', source: '星图', status: 'ok' },
-  { model_name: 'c', source: '其他', status: 'ok' },
+  { row_key: 'astraflow|a', model_name: 'a', source: '星图', status: 'ok' },
+  { row_key: 'astraflow|b', model_name: 'b', source: '星图', status: 'ok' },
+  { row_key: 'local|c', model_name: 'c', source: '', status: 'ok' },
 ]
 
-describe('resolveExportModels', () => {
+describe('resolveExportRowKeys', () => {
   test('exports the filtered rows when nothing is selected', () => {
-    expect(resolveExportModels(rows, [rows[0], rows[2]], new Set())).toEqual([
-      'a',
-      'c',
+    expect(resolveExportRowKeys(rows, [rows[0], rows[2]], new Set())).toEqual([
+      'astraflow|a',
+      'local|c',
     ])
   })
 
   test('exports selected rows in quote order', () => {
-    expect(resolveExportModels(rows, [rows[0]], new Set(['c', 'b']))).toEqual([
-      'b',
-      'c',
-    ])
+    expect(
+      resolveExportRowKeys(rows, [rows[0]], new Set(['local|c', 'astraflow|b']))
+    ).toEqual(['astraflow|b', 'local|c'])
   })
 
   test('returns null when the filter matches nothing and nothing is selected', () => {
-    expect(resolveExportModels(rows, [], new Set())).toBeNull()
+    expect(resolveExportRowKeys(rows, [], new Set())).toBeNull()
   })
 })

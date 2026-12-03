@@ -66,8 +66,10 @@
 
 ### 4.3 采购源扩展
 
-定义 `PurchaseSource` 接口 + 注册表；星图第一个实现。快照表按 `source` 存，聚合按
-「本地模型匹配到的采购源」比对，未来接入阿里/京东/蚂蚁时只新增 source 实现，不改表结构与页面骨架。
+定义 `PurchaseSource` 接口 + 注册表；星图第一个实现。快照表按 `source` 存。
+本地模型的来源由其启用渠道的 base URL 归属决定（见 §7/§10），聚合只把「同来源」的本地模型与
+采购源价目按名称比对。未来接入阿里/京东/蚂蚁时新增 source 实现并声明自己拥有的渠道 base URL，
+不改表结构与页面骨架。
 
 ## 5. 总体架构
 
@@ -86,6 +88,7 @@ service/pricesheet/                  业务核心
 pkg/astraflow/                       AstraFlow model API 客户端（Bearer key + /v1/models）
 model/price_sheet.go                 两张表 + 查询/替换
 model/channel_cache.go               按类型读取启用渠道（星图凭证来源）
+model/ability.go                     启用能力 + 渠道 base URL（模型来源归属）
 web/src/routes/_authenticated/price-sheet/index.tsx
 web/src/features/price-sheet/        页面与逻辑
 ```
@@ -112,20 +115,21 @@ web/src/features/price-sheet/        页面与逻辑
 | 列 | 类型 | 说明 |
 |---|---|---|
 | id | 自增主键 | |
+| source | varchar(32) | 采购源 key（折扣是厂商给 CubeRouter 的，按来源隔离） |
 | date_col | varchar(4) | 折扣单日期列 `MMDD` |
 | model_name | varchar(191) | 折扣单里的模型名（原样） |
 | value | double | 折扣乘数（0.65 = 6.5 折） |
 | uploaded_at | bigint | 上传时间戳（`common.GetTimestamp()`） |
 | uploaded_by | int | 上传管理员用户 id（审计） |
 
-唯一索引 `(date_col, model_name)`。原始 xlsx 不入库：只保留解析后的折扣值。
+唯一索引 `(source, date_col, model_name)`。原始 xlsx 不入库：只保留解析后的折扣值。
 
 ### 6.3 写入语义
 
 - 快照：`(date, source)` 全量替换，事务内 delete + batch insert；重复执行幂等。
 - 同步任务一次写入 `astraflow` 与 `local` 两个 source，**同一事务**提交：任一失败则当天两者都不落库，
   避免「半边快照」导致报价单日期不一致。
-- 折扣：上传时按 `MMDD` 全量替换（同一日期多份以最近上传为准）。
+- 折扣：上传时按 `(source, MMDD)` 全量替换（同一来源同一日期多份以最近上传为准）。
 
 ## 7. 采购源扩展设计
 
@@ -135,6 +139,8 @@ type PurchaseSource interface {
     Key() string                 // 快照 source key，如 "astraflow"
     Label() string               // 展示标签，如 "星图"
     Enabled() bool               // 凭证已配置等
+    // 渠道的生效 base URL 是否属于本来源的厂商
+    MatchesChannelBaseURL(baseURL string) bool
     Fetch(ctx context.Context) ([]SourceModel, error)
 }
 
@@ -154,12 +160,18 @@ type Rate struct {
 }
 ```
 
-- 注册表按注册顺序保存 source；聚合时同一本地模型按注册顺序匹配（当前只有星图，无歧义）。
+- 注册表按注册顺序保存 source；本地模型被多个来源的渠道服务时，按注册顺序取第一个命中的来源。
+- **本地模型来源归属**：`LoadLocalModels` 读取启用的 abilities 及其实服务渠道，取渠道生效 base URL
+  （渠道配置为空时回落渠道类型的默认 URL），交给各 source 的 `MatchesChannelBaseURL` 判断；
+  命中的来源写入本地快照的 `LocalModel.SourceKey/SourceLabel`。没有任何已支持来源命中 → 来源为空。
+- 星图实现：base URL 主机为 `api.modelverse.cn` 即属于星图——包括 H3/Suno 这类插件渠道
+  （插件拿到的就是渠道 base_url）。
 - 星图适配器把 `GET /v1/models` 响应转成 `SourceModel`（保留 charge item / unit / condition，
   价格单位按上游返回的 CNY；该接口不返回 manufacturer）。
-- 未来阿里/京东/蚂蚁接入：新增实现 + `init()` 注册；来源标签、快照、详情抽屉、导出自动生效。
-- 本地独有模型不标采购源（本期只支持星图，不做未支持来源的后缀分类）；价格取本地，不参与比对。
-  未来可由采购源声明自己的「本地模型匹配规则」。
+- 未来阿里/京东/蚂蚁接入：新增实现 + `init()` 注册，并在 `MatchesChannelBaseURL` 声明自己拥有的
+  base URL；来源标签、快照、详情抽屉、导出自动生效。
+- 本地独有模型保留渠道归属得到的来源标签（如星图渠道但星图价目没有该模型），价格取本地，
+  不参与比对、不套折扣。
 
 ## 8. 星图客户端（pkg/astraflow）
 
@@ -183,6 +195,8 @@ type Rate struct {
 type LocalModel struct {
     ModelName      string          `json:"model_name"`
     Provider       string          `json:"provider,omitempty"`   // vendor 名（可空）
+    SourceKey      string          `json:"source_key,omitempty"`   // 采购源 key（渠道 base URL 归属）
+    SourceLabel    string          `json:"source_label,omitempty"` // 来源展示标签（如 星图）
     Input          float64         `json:"input"`                // 元/1M token
     Output         float64         `json:"output"`
     CacheRead      float64         `json:"cache_read"`
@@ -243,8 +257,8 @@ type VideoPriceRow struct {
 
 ## 10. 聚合规则（service/pricesheet/aggregate.go，移植 ps）
 
-- **模型匹配**：采购源模型名去掉最后一个 `/` 前缀并小写，与本地模型名小写后严格相等；
-  不做日期后缀/别名模糊匹配。
+- **模型匹配**：只有「来源相同」且模型名归一化（去掉最后一个 `/` 前缀并小写）后严格相等的采购源模型
+  与本地模型才匹配；不做日期后缀/别名模糊匹配。来源由本地模型的渠道 base URL 归属决定（§7）。
 - **匹配到采购源的本地模型**：来源 = 该采购源标签（星图）。
   比较采购源默认档（第一档）的 `input` / `output` 与本地 `Input` / `Output`：
   - 两侧都取到 input/output 时，先各自四舍五入到 4 位小数再严格相等 → 一致。
@@ -254,24 +268,31 @@ type VideoPriceRow struct {
   - 任一侧没有 input/output 收费项（视频/图片/语音等按次/按单位计费，或本地为
     `按表达式计费`/按次/价表形态）→ **跳过一致性判定**，不标警告，只在详情并列展示。
   - 采购源默认档没有 input/output 时，列表价显示默认档实际收费项（0 值省略，带单位 `/秒`、`/张`）。
-- **本地独有模型**：不标采购源（来源留空，前端显示 `-`；本期只支持星图），价格取本地，不参与比对。
+- **本地独有模型**（含「星图渠道服务但星图价目没有」的模型）：保留渠道归属得到的来源标签，
+  列表价取本地、不参与比对；没有采购源列表价，因此不套厂商折扣（折扣/折后价显示 `-`）。
   没有 input/output 的本地模型（按次 / 按秒 / 按张 / 任务表达式）用本地的收费项
-  （`按次 X/次`、`视频生成 X/秒`、`图片 X/张`、任务明细行）填充列表价与折后价，逐项 × 折扣；
+  （`按次 X/次`、`视频生成 X/秒`、`图片 X/张`、任务明细行）填充列表价。
   无法提取的任务表达式显示 `按表达式计费`。
 - **采购源独有模型**：来源 = 采购源标签，标记 `not_in_local`（未录入本站），价格取采购源默认档。
-- **折扣**：折扣单模型名与行模型名同一归一化规则匹配；无折扣 → 折扣/折后价显示 `-`；
-  按次/按单位模型逐收费项 × 折扣。
-- 输出 `Row` 字段与 ps 对齐：`model_name / source / status / price_in / price_out / discount /
-  discounted_in / discounted_out / price_items / deal_items / mismatch_msg / source_detail / local_detail`。
+  即使本站存在同名模型但归属其他来源，星图这一行仍照常展示（按 `row_key` 区分）。
+- **行标识**：`row_key = <source_key>|<model_name>`（无来源本地行为 `local|<model_name>`），
+  因此同名模型可同时存在「本站其他渠道」行与「星图未录入」行。
+- **折扣**：上传的折扣属于厂商（按 source 存储），只作用于「有采购源列表价」的行
+  （匹配行 + 采购源独有行）；按次/按单位模型逐收费项 × 折扣；本地价行不套折扣。
+  折扣单模型名与行模型名同一归一化规则匹配。
+- 输出 `Row` 在 ps 字段上增加 `row_key / source_key / discount_allowed`。
 
 ## 11. 折扣单（service/pricesheet/discount.go）
 
 - 格式与 ps 相同：`模型名字` 列 + 多个 `最低折扣MMDD` 列；空单元格 = 无折扣。
 - 解析：扫描前 8 行找表头；列值为数字；模型名去空白；统计数据行数。
-- 上传（multipart，≤5MB）：解析成功后按每个 `MMDD` 全量替换落库，返回
-  `date_columns / stored / model_count / matched / unmatched` 预览（与最新快照比对，归一化名匹配）。
-  原始 xlsx 不入库，解析结果即丢弃；只保存解析后的 `(date_col, model_name, value)` 行。
-- 日期列选择：取 ≤ 报价日 `MMDD` 的最近一列；全部晚于报价日时取最早列并提示；无任何折扣数据时给出 warning。
+- 上传（multipart，≤5MB）：可带 `source` 字段指定采购源；留空时取第一个启用来源（当前即星图）。
+  解析成功后按每个 `MMDD` 全量替换该来源的折扣，返回
+  `source / source_label / date_columns / stored / model_count / matched / unmatched` 预览
+  （与**该来源**最新价目快照比对，归一化名匹配）。
+  原始 xlsx 不入库，解析结果即丢弃；只保存解析后的 `(source, date_col, model_name, value)` 行。
+- 日期列选择：每个来源各自取 ≤ 报价日 `MMDD` 的最近一列；全部晚于报价日时取最早列并提示；
+  无任何折扣数据时给出 warning。
 
 ## 12. 同步任务（price_sheet_sync）
 
@@ -281,7 +302,8 @@ type VideoPriceRow struct {
   - `Enabled()` = 存在启用的星图（AstraFlow，type 59）渠道
   - `Interval()` = 24h
   - `NewPayload()` = nil
-  - `Run()`：拉星图 → 生成本站价目 → 单事务写两个 source 的当日快照；失败写 task error
+  - `Run()`：拉星图 → 生成本站价目 → 单事务写两个 source 的当日快照；本地价目快照同时按
+    「启用渠道 base URL → 采购源」写入每个模型的来源标签；失败写 task error
 - 调度语义：调度器在「无历史任务」时启动后立即创建一次（≈ 启动即拉取）；此后距上次运行满 24h 再跑，
   不精确对齐 00:00（系统任务框架按间隔判定，接受轻微漂移）。
 - 手动触发：`POST /api/price_sheet/sync` → `service.EnqueueSystemTask("price_sheet_sync", nil)`；
@@ -294,14 +316,15 @@ type VideoPriceRow struct {
 |---|---|---|---|
 | GET | `/api/price_sheet/meta` | AdminAuth | today、可用快照日期（按 source）、折扣列、采购源列表、最近同步任务状态、是否已配置采购源（存在启用的星图渠道） |
 | POST | `/api/price_sheet/quote` | AdminAuth | `{date}` → 报价单 rows |
-| POST | `/api/price_sheet/export` | AdminAuth | `{date, models[], discounts{}}` → xlsx 流 |
-| POST | `/api/price_sheet/discounts` | AdminAuth | multipart `file` → 解析预览（并落库） |
+| POST | `/api/price_sheet/export` | AdminAuth | `{date, row_keys[], discounts{row_key}}` → xlsx 流 |
+| POST | `/api/price_sheet/discounts` | AdminAuth | multipart `file` + 可选 `source` → 解析预览（并落库） |
 | POST | `/api/price_sheet/sync` | AdminAuth | 触发同步 → `{task_id}`；无启用渠道时返回 not_configured |
 
 - 请求体/上传大小限制；错误信息走 i18n（en/zh）。
 - 报价日期解析：每个 source 取 ≤ 所选日期的最近快照（无当日快照时沿用之前最近一日，与 ps 一致），
   响应中的 `snapshot_dates` 返回各 source 实际使用的日期，页面展示该日期；
   日期选择器默认最新可用快照日（有当日快照则为当日）。
+- 导出行按 `row_key` 选择；页面编辑的临时折扣同样以 `row_key` 为 key，后端只对有采购源列表价的行生效。
 - 采购源凭证见 §15：从启用渠道解析，不再有独立的设置接口。
 
 ## 14. 前端（web）
@@ -313,10 +336,12 @@ type VideoPriceRow struct {
   - `api.ts`、`types.ts`、`index.tsx`
   - `components/`：工具条（日期、同步、上传折扣、导出）、筛选行、报价表格、详情抽屉、批量折扣弹窗
   - `lib/`：折扣编辑/重算、筛选、格式化（移植 ps 的展示规则）
-- 表格：TanStack Table + 现有 `Table` 组件；本地筛选/搜索；勾选跨筛选保留（按模型名）。
-- 来源筛选只列实际出现的采购源（当前仅星图）；本地独有行没有采购源标签，来源列显示 `-`。
-- 折扣列可编辑（临时生效，不落库）；批量设置对当前筛选结果的临时折扣；行内「详情」打开右侧抽屉，
+- 表格：TanStack Table + 现有 `Table` 组件；本地筛选/搜索；勾选跨筛选保留（按 `row_key`）。
+- 不提供来源筛选（本期只有星图）；来源列显示模型渠道归属得到的来源标签，无来源或本地价行显示 `-`。
+- 折扣列只对「有采购源列表价」的行显示可编辑输入（`discount_allowed`）；本地价行显示 `-`。
+  批量设置只作用于当前筛选结果中可折扣的行。行内「详情」打开右侧抽屉，
   对比采购源全档位与本站价目（✓/✗/—）。
+- 上传折扣单后提示「<来源> 折扣单：匹配 X / 未匹配 Y」，来源来自上传响应。
 - 空状态：无启用星图渠道（提示先在渠道中启用）、无快照（提示等待同步或手动同步）、所选日期无折扣数据 warning。
 - 同步状态：meta 返回最近任务状态（pending/running/succeeded/failed + error），页面提示并可刷新。
 - i18n：新增 key 写入 `web/src/i18n/locales/en.json` 与 `zh.json`，按需跑 `bun run i18n:sync` 补 zh-TW。
@@ -346,7 +371,7 @@ type VideoPriceRow struct {
   - 无折扣模型成交价 `-`；备注列留空。
   - 列宽/行高/自动换行与 ps 一致。
   - 文件名 `price-sheet-<date>.xlsx`。
-- 导出范围：传了 `models` 按传入顺序导出勾选行；未传导出当前全量（页面筛选由前端在传参时决定）。
+- 导出范围：传了 `row_keys` 按传入顺序导出勾选行；未传导出当前全量（页面筛选由前端在传参时决定）。
 
 ## 17. 可观测性
 
@@ -358,13 +383,15 @@ type VideoPriceRow struct {
 
 ### 后端单测（testify require/assert，表驱动）
 
-- `aggregate`：名称归一化、匹配/不一致/未录入/本地独有后缀分类、折扣应用、按单位收费项、浮点相等。
+- `aggregate`：名称归一化、同来源匹配/不一致/未录入、同名跨来源双行与 `row_key`、折扣只作用于
+  有来源列表价的行、按单位收费项、浮点相等。
 - `local`：ratio 推导、tiered_expr lane 采样（含 `len` 档位条件落第一档）、按次、视频/图片价表、
-  占位 ratio 排除。
+  占位 ratio 排除；来源归属（渠道 base URL、类型默认回落、非星图渠道不归属）。
 - `discount`：表头定位、日期列、空单元格、非法数字报错；用 excelize 现场生成 fixture。
-- `astraflow_source`：启用渠道凭证选择（禁用/异类渠道忽略、最低 id、多 key 取首个）。
+- `astraflow_source`：启用渠道凭证选择（禁用/异类渠道忽略、最低 id、多 key 取首个）；
+  `MatchesChannelBaseURL` 主机匹配；启用 abilities + 渠道 base URL 的来源归属。
 - `controller`：路由权限（AdminAuth）回归测试；无启用渠道时手动同步拒绝、有渠道时入队去重；
-  同步 handler 的启用跟随渠道。
+  同步 handler 的启用跟随渠道；折扣上传来源缺省/预览、导出按 row_key 过滤。
 - `sync`：快照单事务替换、失败不落半边。
 
 ### 数据库验证（必须记录版本与命令）
@@ -377,7 +404,7 @@ type VideoPriceRow struct {
 ### 前端
 
 - `lib` 纯逻辑单测：折扣编辑重算、筛选、导出行选择、格式化。
-- 组件测试：工具条、折扣编辑/批量设置行为、空状态。
+- 组件测试：工具条、折扣编辑/批量设置行为（仅可折扣行）、空状态；无来源筛选。
 - `bun run typecheck`、受影响文件 lint、相关 vitest。
 
 ### 端到端
@@ -396,7 +423,7 @@ type VideoPriceRow struct {
 
 - 前端组件拆分粒度、表格分页/虚拟滚动阈值、抽屉布局细节。
 - i18n 文案措辞与 key 命名。
-- 未来采购源的本地模型匹配规则、多个采购源命中同一模型时的优先级策略（本期注册顺序即优先级）。
+- 未来采购源的渠道 base URL 声明方式、同一模型命中多个来源时的业务优先级（当前按注册顺序）。
 - 导出 Excel 的行高/列宽微调（以 ps 输出为准）。
 
 ## 21. 评审问题处理记录（2026-12-01）
@@ -430,3 +457,17 @@ type VideoPriceRow struct {
 - 无启用渠道时 `meta.configured=false`、手动同步返回 not_configured、定时任务不调度；页面提示先启用渠道。
 - 本地独有模型不再按后缀标注阿里/京东/蚂蚁/其他（来源列显示 `-`），来源筛选仅列实际支持的采购源（当前仅星图）。
 - 采购源扩展点不变：未来新增来源各自决定凭证来源，不改表结构与页面骨架。
+
+## 24. 变更记录：来源按渠道 base URL 归属，折扣按来源隔离（2026-12-03）
+
+- 「来源」不再按模型名是否出现在星图价目判断，而是按本地模型的实际服务渠道 base URL 归属：
+  启用 abilities 关联渠道 → 渠道生效 base URL（空则用类型默认）→ 各采购源 `MatchesChannelBaseURL`；
+  按注册顺序取第一个命中的来源。H3/Suno 等插件渠道使用渠道 base_url，同样归入星图。
+- 聚合改为「同来源 + 同名」才匹配：星图价目只与来源=星图的本地模型比对；其余渠道模型不比对，
+  来源显示 `-`；星图价目独有模型仍显示「未录入」，即使本站有同名但归属其他来源的模型。
+- 行标识改为 `row_key`（`source|model` / `local|model`），选择、临时折扣、导出均按 row_key，
+  同名跨来源行可共存。
+- 折扣表增加 source 维度（唯一键 `source + MMDD + model`）；上传可选 `source`，缺省取第一个启用来源；
+  预览按该来源的价目匹配。星图折扣只作用于「有星图列表价」的行（匹配行/未录入行），
+  本地价行不套折扣。
+- 前端移除来源筛选；折扣输入只在 `discount_allowed` 行显示，批量折扣只作用于可折扣行。

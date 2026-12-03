@@ -43,9 +43,9 @@ import type { PriceSheetPriceItem, PriceSheetRow } from '../types'
 type PriceSheetTableProps = {
   rows: PriceSheetRow[]
   selected: Set<string>
-  onToggle: (modelName: string) => void
-  onToggleAll: (modelNames: string[], checked: boolean) => void
-  onDiscountChange: (modelName: string, value: number | null) => void
+  onToggle: (rowKey: string) => void
+  onToggleAll: (rowKeys: string[], checked: boolean) => void
+  onDiscountChange: (rowKey: string, value: number | null) => void
   onOpenDetail: (row: PriceSheetRow) => void
 }
 
@@ -125,11 +125,11 @@ function StatusMarker(props: { row: PriceSheetRow }) {
 
 export function PriceSheetTable(props: PriceSheetTableProps) {
   const { t } = useTranslation()
-  const visibleNames = props.rows.map((row) => row.model_name)
+  const visibleKeys = props.rows.map((row) => row.row_key)
   const allSelected =
-    visibleNames.length > 0 &&
-    visibleNames.every((name) => props.selected.has(name))
-  const someSelected = visibleNames.some((name) => props.selected.has(name))
+    visibleKeys.length > 0 &&
+    visibleKeys.every((key) => props.selected.has(key))
+  const someSelected = visibleKeys.some((key) => props.selected.has(key))
 
   return (
     <div className='overflow-x-auto rounded-md border'>
@@ -141,7 +141,7 @@ export function PriceSheetTable(props: PriceSheetTableProps) {
                 checked={allSelected}
                 indeterminate={!allSelected && someSelected}
                 onCheckedChange={(checked) =>
-                  props.onToggleAll(visibleNames, checked === true)
+                  props.onToggleAll(visibleKeys, checked === true)
                 }
                 aria-label={t('Select all')}
               />
@@ -157,12 +157,12 @@ export function PriceSheetTable(props: PriceSheetTableProps) {
         </TableHeader>
         <TableBody>
           {props.rows.map((row) => (
-            <TableRow key={row.model_name}>
+            <TableRow key={row.row_key}>
               <TableCell className='px-3'>
                 <Checkbox
-                  checked={props.selected.has(row.model_name)}
-                  onCheckedChange={() => props.onToggle(row.model_name)}
-                  aria-label={`${t('Select row')} ${row.model_name}`}
+                  checked={props.selected.has(row.row_key)}
+                  onCheckedChange={() => props.onToggle(row.row_key)}
+                  aria-label={`${t('Select row')} ${row.model_name}${row.source ? ` (${row.source})` : ''}`}
                 />
               </TableCell>
               <TableCell>
@@ -174,27 +174,31 @@ export function PriceSheetTable(props: PriceSheetTableProps) {
                 {priceLines(row, 'list', t)}
               </TableCell>
               <TableCell>
-                <Input
-                  type='number'
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={row.discount ?? ''}
-                  onChange={(event) => {
-                    const raw = event.target.value
-                    if (raw === '') {
-                      props.onDiscountChange(row.model_name, null)
-                      return
-                    }
-                    const value = Number(raw)
-                    if (!Number.isFinite(value) || value < 0 || value > 1) {
-                      return
-                    }
-                    props.onDiscountChange(row.model_name, value)
-                  }}
-                  aria-label={`${t('Discount for')} ${row.model_name}`}
-                  className='h-8 w-20'
-                />
+                {row.discount_allowed ? (
+                  <Input
+                    type='number'
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={row.discount ?? ''}
+                    onChange={(event) => {
+                      const raw = event.target.value
+                      if (raw === '') {
+                        props.onDiscountChange(row.row_key, null)
+                        return
+                      }
+                      const value = Number(raw)
+                      if (!Number.isFinite(value) || value < 0 || value > 1) {
+                        return
+                      }
+                      props.onDiscountChange(row.row_key, value)
+                    }}
+                    aria-label={`${t('Discount for')} ${row.model_name}${row.source ? ` (${row.source})` : ''}`}
+                    className='h-8 w-20'
+                  />
+                ) : (
+                  <span className='text-muted-foreground'>-</span>
+                )}
               </TableCell>
               <TableCell className='text-sm whitespace-pre-line'>
                 {priceLines(row, 'deal', t)}

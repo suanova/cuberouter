@@ -122,26 +122,35 @@ func TestLatestPriceSheetSnapshotsFallsBackToEarlierDate(t *testing.T) {
 func TestReplacePriceSheetDiscountsReplacesColumn(t *testing.T) {
 	setupPriceSheetTestDB(t)
 
-	require.NoError(t, ReplacePriceSheetDiscounts("0714", map[string]float64{"a": 0.9, "b": 0.8}, 1))
-	require.NoError(t, ReplacePriceSheetDiscounts("0801", map[string]float64{"c": 0.5}, 3))
-	require.NoError(t, ReplacePriceSheetDiscounts("0714", map[string]float64{"a": 0.7}, 2))
+	require.NoError(t, ReplacePriceSheetDiscounts("astraflow", "0714", map[string]float64{"a": 0.9, "b": 0.8}, 1))
+	require.NoError(t, ReplacePriceSheetDiscounts("astraflow", "0801", map[string]float64{"c": 0.5}, 3))
+	require.NoError(t, ReplacePriceSheetDiscounts("astraflow", "0714", map[string]float64{"a": 0.7}, 2))
+	require.NoError(t, ReplacePriceSheetDiscounts("ali", "0714", map[string]float64{"a": 0.5}, 4))
 
-	discounts, err := PriceSheetDiscounts("0714")
+	discounts, err := PriceSheetDiscounts("astraflow", "0714")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"a": 0.7}, discounts)
 
+	aliDiscounts, err := PriceSheetDiscounts("ali", "0714")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]float64{"a": 0.5}, aliDiscounts)
+
 	var row PriceSheetDiscount
-	require.NoError(t, DB.Where("date_col = ? AND model_name = ?", "0714", "a").First(&row).Error)
+	require.NoError(t, DB.Where("source = ? AND date_col = ? AND model_name = ?", "astraflow", "0714", "a").First(&row).Error)
 	assert.InDelta(t, 0.7, row.Value, 1e-9)
 	assert.Equal(t, 2, row.UploadedBy)
 
-	other, err := PriceSheetDiscounts("0801")
+	other, err := PriceSheetDiscounts("astraflow", "0801")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"c": 0.5}, other)
 
-	cols, err := PriceSheetDiscountDateCols()
+	cols, err := PriceSheetDiscountDateCols("astraflow")
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"0714", "0801"}, cols)
+
+	aliCols, err := PriceSheetDiscountDateCols("ali")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"0714"}, aliCols)
 }
 
 func TestPriceSheetStoreConfiguredDatabases(t *testing.T) {
@@ -189,8 +198,8 @@ func TestPriceSheetStoreConfiguredDatabases(t *testing.T) {
 			require.Len(t, rows, 1)
 			assert.Equal(t, `{"p":1}`, rows[0].Payload)
 
-			require.NoError(t, ReplacePriceSheetDiscounts("0714", map[string]float64{"m1": 0.9}, 5))
-			discounts, err := PriceSheetDiscounts("0714")
+			require.NoError(t, ReplacePriceSheetDiscounts("astraflow", "0714", map[string]float64{"m1": 0.9}, 5))
+			discounts, err := PriceSheetDiscounts("astraflow", "0714")
 			require.NoError(t, err)
 			assert.Equal(t, map[string]float64{"m1": 0.9}, discounts)
 		})
@@ -200,19 +209,19 @@ func TestPriceSheetStoreConfiguredDatabases(t *testing.T) {
 func TestReplacePriceSheetDiscountColumnsSkipsEmptyColumns(t *testing.T) {
 	setupPriceSheetTestDB(t)
 
-	require.NoError(t, ReplacePriceSheetDiscounts("0714", map[string]float64{"a": 0.9}, 1))
-	require.NoError(t, ReplacePriceSheetDiscounts("0715", map[string]float64{"b": 0.8}, 1))
+	require.NoError(t, ReplacePriceSheetDiscounts("astraflow", "0714", map[string]float64{"a": 0.9}, 1))
+	require.NoError(t, ReplacePriceSheetDiscounts("astraflow", "0715", map[string]float64{"b": 0.8}, 1))
 
-	require.NoError(t, ReplacePriceSheetDiscountColumns(map[string]map[string]float64{
+	require.NoError(t, ReplacePriceSheetDiscountColumns("astraflow", map[string]map[string]float64{
 		"0714": {"a": 0.7},
 		"0715": {},
 	}, 2))
 
-	updated, err := PriceSheetDiscounts("0714")
+	updated, err := PriceSheetDiscounts("astraflow", "0714")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"a": 0.7}, updated)
 
-	kept, err := PriceSheetDiscounts("0715")
+	kept, err := PriceSheetDiscounts("astraflow", "0715")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"b": 0.8}, kept)
 }

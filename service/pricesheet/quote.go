@@ -76,7 +76,9 @@ func GenerateQuote(ctx context.Context, date string, sources []PurchaseSource) (
 
 	snapshots := make([]SourceSnapshot, 0, len(sources))
 	snapshotDates := map[string]string{LocalSourceKey: localDate}
-	for _, source := range sources {
+	discountsBySource := make(map[string]map[string]float64, len(sources))
+	var primaryMMDD, primaryWarning string
+	for i, source := range sources {
 		actualDate, rows, err := model.LatestPriceSheetSnapshots(source.Key(), date)
 		if err != nil {
 			return nil, err
@@ -94,31 +96,37 @@ func GenerateQuote(ctx context.Context, date string, sources []PurchaseSource) (
 			Models: models,
 		})
 		snapshotDates[source.Key()] = actualDate
-	}
 
-	columns, err := model.PriceSheetDiscountDateCols()
-	if err != nil {
-		return nil, err
-	}
-	discountMMDD, warning := PickDiscountColumn(columns, date)
-	var discounts map[string]float64
-	if discountMMDD != "" {
-		discounts, err = model.PriceSheetDiscounts(discountMMDD)
+		columns, err := model.PriceSheetDiscountDateCols(source.Key())
 		if err != nil {
 			return nil, err
 		}
+		discountMMDD, warning := PickDiscountColumn(columns, date)
+		if i == 0 {
+			primaryMMDD, primaryWarning = discountMMDD, warning
+		}
+		if discountMMDD == "" {
+			continue
+		}
+		values, err := model.PriceSheetDiscounts(source.Key(), discountMMDD)
+		if err != nil {
+			return nil, err
+		}
+		discountsBySource[source.Key()] = values
 	}
 
 	result := &QuoteResult{
 		Date:            date,
 		SnapshotDates:   snapshotDates,
-		DiscountMMDD:    discountMMDD,
-		DiscountWarning: warning,
-		Rows:            BuildQuote(snapshots, localModels, discounts),
+		DiscountMMDD:    primaryMMDD,
+		DiscountWarning: primaryWarning,
+		Rows:            BuildQuote(snapshots, localModels, discountsBySource),
 	}
-	if discounts != nil {
-		result.UnmatchedDiscount = unmatchedDiscountModels(result.Rows, discounts)
+	var unmatched []string
+	for _, snapshot := range snapshots {
+		unmatched = append(unmatched, unmatchedDiscountModels(snapshot.Models, discountsBySource[snapshot.Key])...)
 	}
+	result.UnmatchedDiscount = dedupeSortedStrings(unmatched)
 	return result, nil
 }
 
@@ -139,27 +147,18 @@ func PickDiscountColumn(columns []string, date string) (string, string) {
 	return sorted[0], fmt.Sprintf("所选日期 %s 早于折扣单所有日期列，已使用最近的一列 %s", dateMMDD, sorted[0])
 }
 
-// PreviewDiscount counts the discount-sheet models that match known models in
-// the latest snapshots (normalized names) and lists the rest.
-func PreviewDiscount(ctx context.Context, sheet *DiscountSheet, sources []PurchaseSource) (int, []string, error) {
+// PreviewDiscount counts the discount-sheet models that match the latest price
+// list of the given source (normalized names) and lists the rest.
+func PreviewDiscount(ctx context.Context, sheet *DiscountSheet, source PurchaseSource) (int, []string, error) {
 	today := BusinessDate(time.Now())
 	known := make(map[string]bool)
 
-	_, localRows, err := model.LatestPriceSheetSnapshots(LocalSourceKey, today)
+	_, rows, err := model.LatestPriceSheetSnapshots(source.Key(), today)
 	if err != nil {
 		return 0, nil, err
 	}
-	for _, row := range localRows {
+	for _, row := range rows {
 		known[NormalizeModelName(row.ModelName)] = true
-	}
-	for _, source := range sources {
-		_, rows, err := model.LatestPriceSheetSnapshots(source.Key(), today)
-		if err != nil {
-			return 0, nil, err
-		}
-		for _, row := range rows {
-			known[NormalizeModelName(row.ModelName)] = true
-		}
 	}
 
 	seen := make(map[string]bool)
@@ -185,10 +184,13 @@ func PreviewDiscount(ctx context.Context, sheet *DiscountSheet, sources []Purcha
 	return matched, unmatched, nil
 }
 
-func unmatchedDiscountModels(rows []Row, discounts map[string]float64) []string {
-	known := make(map[string]bool, len(rows))
-	for _, row := range rows {
-		known[NormalizeModelName(row.ModelName)] = true
+func unmatchedDiscountModels(models []SourceModel, discounts map[string]float64) []string {
+	if len(discounts) == 0 {
+		return nil
+	}
+	known := make(map[string]bool, len(models))
+	for _, sourceModel := range models {
+		known[NormalizeModelName(sourceModel.ModelName)] = true
 	}
 	var unmatched []string
 	for name := range discounts {
@@ -196,11 +198,21 @@ func unmatchedDiscountModels(rows []Row, discounts map[string]float64) []string 
 			unmatched = append(unmatched, name)
 		}
 	}
-	sort.Strings(unmatched)
-	if unmatched == nil {
-		unmatched = []string{}
-	}
 	return unmatched
+}
+
+func dedupeSortedStrings(values []string) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	sort.Strings(values)
+	out := values[:0]
+	for _, value := range values {
+		if len(out) == 0 || out[len(out)-1] != value {
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 func decodeSourceModels(rows []model.PriceSheetSnapshot) ([]SourceModel, error) {

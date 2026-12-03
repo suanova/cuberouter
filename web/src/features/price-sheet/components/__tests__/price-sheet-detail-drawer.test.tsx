@@ -26,6 +26,7 @@ import { PriceSheetDetailDrawer } from '../price-sheet-detail-drawer'
 describe('PriceSheetDetailDrawer', () => {
   test('renders a source without tiers instead of crashing', () => {
     const row: PriceSheetRow = {
+      row_key: 'astraflow|no-tiers',
       model_name: 'no-tiers',
       source: '星图',
       status: 'not_in_local',
@@ -36,9 +37,7 @@ describe('PriceSheetDetailDrawer', () => {
       },
     }
 
-    render(
-      <PriceSheetDetailDrawer row={row} open onOpenChange={vi.fn()} />
-    )
+    render(<PriceSheetDetailDrawer row={row} open onOpenChange={vi.fn()} />)
 
     expect(screen.getByText('no-tiers')).toBeInTheDocument()
     expect(screen.getByText('Purchase source')).toBeInTheDocument()

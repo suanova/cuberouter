@@ -20,21 +20,21 @@ For commercial licensing, please contact support@quantumnous.com
 import type { PriceSheetRow } from '../types'
 
 /**
- * Resolves the model names to export: the selected rows when any are
- * selected, otherwise the current filtered rows. Returns null when there is
- * nothing to export, so the caller can avoid the backend's "empty = all"
- * fallback and never export the full quote under a "current filter" label.
+ * Resolves the row keys to export: the selected rows when any are selected,
+ * otherwise the current filtered rows. Returns null when there is nothing to
+ * export, so the caller can avoid the backend's "empty = all" fallback and
+ * never export the full quote under a "current filter" label.
  */
-export function resolveExportModels(
+export function resolveExportRowKeys(
   rows: PriceSheetRow[],
   filteredRows: PriceSheetRow[],
   selected: Set<string>
 ): string[] | null {
   if (selected.size > 0) {
     return rows
-      .filter((row) => selected.has(row.model_name))
-      .map((row) => row.model_name)
+      .filter((row) => selected.has(row.row_key))
+      .map((row) => row.row_key)
   }
   if (filteredRows.length === 0) return null
-  return filteredRows.map((row) => row.model_name)
+  return filteredRows.map((row) => row.row_key)
 }

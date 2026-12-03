@@ -60,6 +60,7 @@ func setupPriceSheetServiceDB(t *testing.T) *gorm.DB {
 		&model.PriceSheetSnapshot{},
 		&model.PriceSheetDiscount{},
 		&model.Channel{},
+		&model.Ability{},
 	))
 	return db
 }
@@ -74,6 +75,9 @@ type fakeSource struct {
 func (f fakeSource) Key() string   { return f.key }
 func (f fakeSource) Label() string { return f.label }
 func (f fakeSource) Enabled() bool { return true }
+func (f fakeSource) MatchesChannelBaseURL(string) bool {
+	return false
+}
 func (f fakeSource) Fetch(context.Context) ([]SourceModel, error) {
 	return f.models, f.err
 }

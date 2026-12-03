@@ -23,10 +23,7 @@ For commercial licensing, please contact support@quantumnous.com
  * When every snapshot is in the future (or today is unknown to the list),
  * falls back to the latest available date. Returns null with no snapshots.
  */
-export function pickDefaultDate(
-  dates: string[],
-  today: string
-): string | null {
+export function pickDefaultDate(dates: string[], today: string): string | null {
   if (dates.length === 0) return null
   const sorted = [...dates].sort()
   for (let index = sorted.length - 1; index >= 0; index -= 1) {

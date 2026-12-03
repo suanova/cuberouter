@@ -93,9 +93,12 @@ export type PriceSheetLocalDetail = {
 export type PriceSheetStatus = 'ok' | 'price_mismatch' | 'not_in_local'
 
 export type PriceSheetRow = {
+  row_key: string
   model_name: string
   source: string
+  source_key?: string
   status: PriceSheetStatus
+  discount_allowed?: boolean
   price_in?: number
   price_out?: number
   discount?: number
@@ -118,6 +121,8 @@ export type PriceSheetQuote = {
 }
 
 export type DiscountUploadPreview = {
+  source: string
+  source_label: string
   date_columns: string[]
   stored: string[]
   model_count: number

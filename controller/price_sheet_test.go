@@ -149,12 +149,16 @@ func TestUploadDiscountsRejectsMalformedFileWithoutWriting(t *testing.T) {
 
 func TestUploadDiscountsStoresAndPreviews(t *testing.T) {
 	db := newPriceSheetControllerTestDB(t)
+	createEnabledAstraflowChannel(t, db)
 	gin.SetMode(gin.TestMode)
 
 	today := pricesheet.BusinessDate(time.Now())
 	require.NoError(t, model.ReplacePriceSheetSnapshots(today, map[string]map[string]string{
 		pricesheet.LocalSourceKey: {
 			"qwen3-coder": `{"model_name":"qwen3-coder","input":1,"output":2}`,
+		},
+		"astraflow": {
+			"qwen3-coder": `{"model_name":"qwen3-coder","tiers":[{"condition":"base","rates":[{"charge_item":"input","price":1,"unit":"token"}]}]}`,
 		},
 	}))
 
@@ -171,28 +175,32 @@ func TestUploadDiscountsStoresAndPreviews(t *testing.T) {
 	var payload struct {
 		Success bool `json:"success"`
 		Data    struct {
-			DateColumns []string `json:"date_columns"`
-			Stored      []string `json:"stored"`
-			ModelCount  int      `json:"model_count"`
-			Matched     int      `json:"matched"`
-			Unmatched   []string `json:"unmatched"`
+			Source       string   `json:"source"`
+			SourceLabel  string   `json:"source_label"`
+			DateColumns  []string `json:"date_columns"`
+			Stored       []string `json:"stored"`
+			ModelCount   int      `json:"model_count"`
+			Matched      int      `json:"matched"`
+			Unmatched    []string `json:"unmatched"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 	require.True(t, payload.Success, recorder.Body.String())
+	assert.Equal(t, "astraflow", payload.Data.Source)
+	assert.Equal(t, "星图", payload.Data.SourceLabel)
 	assert.Equal(t, []string{"0714"}, payload.Data.DateColumns)
 	assert.Equal(t, []string{"0714"}, payload.Data.Stored)
 	assert.Equal(t, 1, payload.Data.ModelCount)
 	assert.Equal(t, 1, payload.Data.Matched)
 	assert.Empty(t, payload.Data.Unmatched)
 
-	discounts, err := model.PriceSheetDiscounts("0714")
+	discounts, err := model.PriceSheetDiscounts("astraflow", "0714")
 	require.NoError(t, err)
 	require.Contains(t, discounts, "qwen3-coder")
 	assert.InDelta(t, 0.9, discounts["qwen3-coder"], 1e-9)
 
 	var stored model.PriceSheetDiscount
-	require.NoError(t, db.Where("date_col = ? AND model_name = ?", "0714", "qwen3-coder").First(&stored).Error)
+	require.NoError(t, db.Where("source = ? AND date_col = ? AND model_name = ?", "astraflow", "0714", "qwen3-coder").First(&stored).Error)
 	assert.Equal(t, 7, stored.UploadedBy)
 }
 
@@ -241,8 +249,9 @@ func TestQuoteRejectsMalformedDate(t *testing.T) {
 }
 
 func TestUploadDiscountsRejectsHeaderOnlySheetWithoutWiping(t *testing.T) {
-	newPriceSheetControllerTestDB(t)
-	require.NoError(t, model.ReplacePriceSheetDiscounts("0714", map[string]float64{"kept": 0.9}, 1))
+	db := newPriceSheetControllerTestDB(t)
+	createEnabledAstraflowChannel(t, db)
+	require.NoError(t, model.ReplacePriceSheetDiscounts("astraflow", "0714", map[string]float64{"kept": 0.9}, 1))
 
 	file := excelize.NewFile()
 	defer file.Close()
@@ -267,7 +276,7 @@ func TestUploadDiscountsRejectsHeaderOnlySheetWithoutWiping(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 	assert.False(t, payload.Success)
 
-	discounts, err := model.PriceSheetDiscounts("0714")
+	discounts, err := model.PriceSheetDiscounts("astraflow", "0714")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"kept": 0.9}, discounts)
 }
@@ -300,8 +309,9 @@ func TestExportQuoteRejectsInvalidDiscounts(t *testing.T) {
 }
 
 func TestUploadDiscountsSkipsEmptyDateColumns(t *testing.T) {
-	newPriceSheetControllerTestDB(t)
-	require.NoError(t, model.ReplacePriceSheetDiscounts("0715", map[string]float64{"kept": 0.8}, 1))
+	db := newPriceSheetControllerTestDB(t)
+	createEnabledAstraflowChannel(t, db)
+	require.NoError(t, model.ReplacePriceSheetDiscounts("astraflow", "0715", map[string]float64{"kept": 0.8}, 1))
 
 	file := excelize.NewFile()
 	defer file.Close()
@@ -335,11 +345,11 @@ func TestUploadDiscountsSkipsEmptyDateColumns(t *testing.T) {
 	assert.Equal(t, []string{"0714", "0715"}, payload.Data.DateColumns)
 	assert.Equal(t, []string{"0714"}, payload.Data.Stored)
 
-	stored, err := model.PriceSheetDiscounts("0714")
+	stored, err := model.PriceSheetDiscounts("astraflow", "0714")
 	require.NoError(t, err)
 	assert.InDelta(t, 0.9, stored["qwen3-coder"], 1e-9)
 
-	kept, err := model.PriceSheetDiscounts("0715")
+	kept, err := model.PriceSheetDiscounts("astraflow", "0715")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"kept": 0.8}, kept)
 }

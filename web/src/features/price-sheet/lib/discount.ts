@@ -22,12 +22,13 @@ import type { PriceSheetRow } from '../types'
 /**
  * Applies a temporary quote discount to a row, recomputing from the base
  * prices so edits stay idempotent. Passing null clears a stored discount.
+ * Rows without a source list price never receive a vendor discount.
  */
 export function applyRowDiscount(
   row: PriceSheetRow,
   discount: number | null
 ): PriceSheetRow {
-  if (discount === null) {
+  if (discount === null || !row.discount_allowed) {
     return {
       ...row,
       discount: undefined,

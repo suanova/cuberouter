@@ -81,7 +81,7 @@ interface ExportErrorEnvelope {
  */
 export async function exportPriceSheetQuote(payload: {
   date: string
-  models?: string[]
+  row_keys?: string[]
   discounts?: Record<string, number | null>
 }): Promise<ExportPriceSheetResult> {
   const response = await api.post('/api/price_sheet/export', payload, {

@@ -40,11 +40,10 @@ import { PriceSheetTable } from './components/price-sheet-table'
 import { PriceSheetToolbar } from './components/price-sheet-toolbar'
 import { pickDefaultDate } from './lib/dates'
 import { applyRowDiscount } from './lib/discount'
-import { resolveExportModels } from './lib/export-models'
+import { resolveExportRowKeys } from './lib/export-rows'
 import {
   countByStatus,
   filterRows,
-  purchaseSources,
   type PriceSheetFilters as PriceSheetFiltersValue,
 } from './lib/filters'
 import { syncTerminalStatus } from './lib/sync-status'
@@ -52,7 +51,6 @@ import type { DiscountUploadPreview, PriceSheetRow } from './types'
 
 const INITIAL_FILTERS: PriceSheetFiltersValue = {
   status: 'all',
-  source: '',
   search: '',
 }
 
@@ -155,8 +153,8 @@ export function PriceSheet() {
   const displayRows = useMemo(() => {
     const rows = quote?.rows ?? []
     return rows.map((row) =>
-      overrides.has(row.model_name)
-        ? applyRowDiscount(row, overrides.get(row.model_name) ?? null)
+      overrides.has(row.row_key)
+        ? applyRowDiscount(row, overrides.get(row.row_key) ?? null)
         : row
     )
   }, [quote?.rows, overrides])
@@ -166,43 +164,46 @@ export function PriceSheet() {
     [displayRows, filters]
   )
   const counts = useMemo(() => countByStatus(displayRows), [displayRows])
-  const sources = useMemo(() => purchaseSources(displayRows), [displayRows])
+  const discountableRows = useMemo(
+    () => filteredRows.filter((row) => row.discount_allowed),
+    [filteredRows]
+  )
 
   const exportLabel =
     selected.size > 0
       ? t('Export Excel ({{count}} selected)', { count: selected.size })
       : t('Export Excel (current filter)')
 
-  function toggleRow(modelName: string) {
+  function toggleRow(rowKey: string) {
     setSelected((current) => {
       const next = new Set(current)
-      if (next.has(modelName)) {
-        next.delete(modelName)
+      if (next.has(rowKey)) {
+        next.delete(rowKey)
       } else {
-        next.add(modelName)
+        next.add(rowKey)
       }
       return next
     })
   }
 
-  function toggleAll(modelNames: string[], checked: boolean) {
+  function toggleAll(rowKeys: string[], checked: boolean) {
     setSelected((current) => {
       const next = new Set(current)
-      for (const name of modelNames) {
+      for (const key of rowKeys) {
         if (checked) {
-          next.add(name)
+          next.add(key)
         } else {
-          next.delete(name)
+          next.delete(key)
         }
       }
       return next
     })
   }
 
-  function changeDiscount(modelName: string, value: number | null) {
+  function changeDiscount(rowKey: string, value: number | null) {
     setOverrides((current) => {
       const next = new Map(current)
-      next.set(modelName, value)
+      next.set(rowKey, value)
       return next
     })
   }
@@ -210,8 +211,8 @@ export function PriceSheet() {
   function applyBatchDiscount(value: number | null) {
     setOverrides((current) => {
       const next = new Map(current)
-      for (const row of filteredRows) {
-        next.set(row.model_name, value)
+      for (const row of discountableRows) {
+        next.set(row.row_key, value)
       }
       return next
     })
@@ -239,18 +240,22 @@ export function PriceSheet() {
 
   async function handleExport() {
     if (date === '') return
-    const models = resolveExportModels(displayRows, filteredRows, selected)
-    if (models === null) {
+    const rowKeys = resolveExportRowKeys(displayRows, filteredRows, selected)
+    if (rowKeys === null) {
       toast.info(t('No models to export.'))
       return
     }
     const discounts: Record<string, number | null> = {}
-    overrides.forEach((value, modelName) => {
-      discounts[modelName] = value
+    overrides.forEach((value, rowKey) => {
+      discounts[rowKey] = value
     })
 
     try {
-      const result = await exportPriceSheetQuote({ date, models, discounts })
+      const result = await exportPriceSheetQuote({
+        date,
+        row_keys: rowKeys,
+        discounts,
+      })
       const url = URL.createObjectURL(result.blob)
       const anchor = document.createElement('a')
       anchor.href = url
@@ -348,24 +353,24 @@ export function PriceSheet() {
           <PriceSheetFilters
             filters={filters}
             counts={counts}
-            sources={sources}
             onChange={setFilters}
           />
           <Button
             variant='outline'
             size='sm'
             onClick={() => setBatchOpen(true)}
-            disabled={filteredRows.length === 0}
+            disabled={discountableRows.length === 0}
           >
-            {t('Batch discount')} ({filteredRows.length})
+            {t('Batch discount')} ({discountableRows.length})
           </Button>
         </div>
 
         {uploadPreview ? (
           <p className='text-muted-foreground text-xs'>
             {t(
-              'Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched',
+              '{{source}} discount sheet: {{matched}} matched, {{unmatched}} unmatched',
               {
+                source: uploadPreview.source_label,
                 matched: uploadPreview.matched,
                 unmatched: uploadPreview.unmatched.length,
               }
@@ -432,7 +437,7 @@ export function PriceSheet() {
       <BatchDiscountDialog
         open={batchOpen}
         onOpenChange={setBatchOpen}
-        count={filteredRows.length}
+        count={discountableRows.length}
         onApply={applyBatchDiscount}
       />
     </div>

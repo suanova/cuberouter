@@ -26,16 +26,20 @@ import { PriceSheetTable } from '../price-sheet-table'
 
 const rows: PriceSheetRow[] = [
   {
+    row_key: 'astraflow|qwen3-coder',
     model_name: 'qwen3-coder',
     source: '星图',
     status: 'ok',
+    discount_allowed: true,
     price_in: 6,
     price_out: 24,
   },
   {
+    row_key: 'astraflow|deepseek-v4-pro',
     model_name: 'deepseek-v4-pro',
     source: '星图',
     status: 'price_mismatch',
+    discount_allowed: true,
     price_in: 1,
     price_out: 2,
     mismatch_msg: '价格与 CubeRouter 不一致',
@@ -70,13 +74,25 @@ describe('PriceSheetTable', () => {
 
   test('shows a dash for a local-only row without a purchase source', () => {
     renderTable({
-      rows: [{ ...rows[0], model_name: 'glm-5-a', source: '' }],
+      rows: [
+        {
+          row_key: 'local|glm-5-a',
+          model_name: 'glm-5-a',
+          source: '',
+          status: 'ok',
+          price_in: 1,
+          price_out: 2,
+        },
+      ],
     })
 
     const row = screen.getByText('glm-5-a').closest('tr')
     expect(row).not.toBeNull()
     if (!row) return
     expect(within(row).getAllByRole('cell')[3]).toHaveTextContent('-')
+    expect(
+      screen.queryByLabelText(/Discount for glm-5-a/)
+    ).not.toBeInTheDocument()
   })
 
   test('clicking a row checkbox reports the model name', async () => {
@@ -86,11 +102,11 @@ describe('PriceSheetTable', () => {
       screen.getByRole('checkbox', { name: /Select row qwen3-coder/ })
     )
 
-    expect(props.onToggle).toHaveBeenCalledWith('qwen3-coder')
+    expect(props.onToggle).toHaveBeenCalledWith('astraflow|qwen3-coder')
   })
 
   test('selection survives filtered re-renders', () => {
-    const selected = new Set(['deepseek-v4-pro'])
+    const selected = new Set(['astraflow|deepseek-v4-pro'])
     const { props, rerender } = renderTable({ selected })
 
     expect(
@@ -113,7 +129,10 @@ describe('PriceSheetTable', () => {
     const input = screen.getByLabelText(/Discount for qwen3-coder/)
 
     fireEvent.change(input, { target: { value: '0.8' } })
-    expect(props.onDiscountChange).toHaveBeenLastCalledWith('qwen3-coder', 0.8)
+    expect(props.onDiscountChange).toHaveBeenLastCalledWith(
+      'astraflow|qwen3-coder',
+      0.8
+    )
   })
 
   test('clearing an existing discount reports null', () => {
@@ -123,7 +142,10 @@ describe('PriceSheetTable', () => {
     const input = screen.getByLabelText(/Discount for qwen3-coder/)
 
     fireEvent.change(input, { target: { value: '' } })
-    expect(props.onDiscountChange).toHaveBeenLastCalledWith('qwen3-coder', null)
+    expect(props.onDiscountChange).toHaveBeenLastCalledWith(
+      'astraflow|qwen3-coder',
+      null
+    )
   })
 })
 

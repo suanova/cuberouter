@@ -87,6 +87,66 @@ func TestAstraflowSourceIgnoresDisabledAndForeignChannels(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestAstraflowSourceMatchesChannelBaseURL(t *testing.T) {
+	source := astraflowSource{}
+
+	assert.True(t, source.MatchesChannelBaseURL("https://api.modelverse.cn"))
+	assert.True(t, source.MatchesChannelBaseURL("https://api.modelverse.cn/"))
+	assert.True(t, source.MatchesChannelBaseURL("https://API.MODELVERSE.CN/some/path"))
+	assert.False(t, source.MatchesChannelBaseURL("https://api.other.example"))
+	assert.False(t, source.MatchesChannelBaseURL(""))
+}
+
+func TestAssignLocalSourcesFromEnabledModelChannels(t *testing.T) {
+	db := setupPriceSheetServiceDB(t)
+
+	starChannel := &model.Channel{
+		Type:   constant.ChannelTypeAstraFlow,
+		Status: common.ChannelStatusEnabled,
+		Key:    "sk-star",
+		Name:   "astraflow",
+	}
+	otherBaseURL := "https://api.other.example"
+	otherChannel := &model.Channel{
+		Type:    constant.ChannelTypeOpenAI,
+		Status:  common.ChannelStatusEnabled,
+		Key:     "sk-other",
+		BaseURL: &otherBaseURL,
+		Name:    "other",
+	}
+	require.NoError(t, db.Create(starChannel).Error)
+	require.NoError(t, db.Create(otherChannel).Error)
+	for _, ability := range []model.Ability{
+		{Group: "default", Model: "star-model", ChannelId: starChannel.Id, Enabled: true},
+		{Group: "default", Model: "other-model", ChannelId: otherChannel.Id, Enabled: true},
+		{Group: "default", Model: "disabled-model", ChannelId: otherChannel.Id, Enabled: false},
+	} {
+		require.NoError(t, db.Create(&ability).Error)
+	}
+
+	channels, err := model.GetEnabledModelChannels()
+	require.NoError(t, err)
+	require.Len(t, channels, 2)
+	got := make(map[string]bool, len(channels))
+	for _, channel := range channels {
+		got[channel.Model] = true
+	}
+	assert.Equal(t, map[string]bool{"star-model": true, "other-model": true}, got)
+
+	local := []LocalModel{
+		{ModelName: "star-model"},
+		{ModelName: "other-model"},
+		{ModelName: "disabled-model"},
+	}
+	assignLocalSources(local, channels)
+
+	assert.Equal(t, "astraflow", local[0].SourceKey)
+	assert.Equal(t, "星图", local[0].SourceLabel)
+	assert.Empty(t, local[1].SourceKey)
+	assert.Empty(t, local[1].SourceLabel)
+	assert.Empty(t, local[2].SourceKey)
+}
+
 func TestAstraflowSourceUsesFirstKeyOfLowestIDChannel(t *testing.T) {
 	db := setupPriceSheetServiceDB(t)
 

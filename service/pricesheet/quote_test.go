@@ -61,7 +61,13 @@ func TestGenerateQuoteFallsBackToEarlierSnapshot(t *testing.T) {
 		"qwen3-coder": mustPayload(t, sourceModel),
 	})
 	seedSnapshot(t, "2026-11-30", LocalSourceKey, map[string]string{
-		"qwen3-coder": mustPayload(t, LocalModel{ModelName: "qwen3-coder", Input: 1, Output: 2}),
+		"qwen3-coder": mustPayload(t, LocalModel{
+			ModelName:   "qwen3-coder",
+			SourceKey:   "fake",
+			SourceLabel: "Fake",
+			Input:       1,
+			Output:      2,
+		}),
 	})
 
 	result, err := GenerateQuote(context.Background(), "2026-12-01", []PurchaseSource{
@@ -92,13 +98,33 @@ func TestGenerateQuoteErrorsWhenSnapshotMissing(t *testing.T) {
 func TestGenerateQuoteSelectsNearestDiscountColumn(t *testing.T) {
 	setupPriceSheetServiceDB(t)
 
-	seedSnapshot(t, "2026-06-30", LocalSourceKey, map[string]string{
-		"m": mustPayload(t, LocalModel{ModelName: "m", Input: 1, Output: 2}),
+	sourceModel := SourceModel{
+		ModelName: "m",
+		Tiers: []SourceTier{{
+			Condition: "base",
+			Rates: []SourceRate{
+				{ChargeItem: "input", Price: 1, Unit: "token"},
+				{ChargeItem: "output", Price: 2, Unit: "token"},
+			},
+		}},
+	}
+	seedSnapshot(t, "2026-06-30", "fake", map[string]string{
+		"m": mustPayload(t, sourceModel),
 	})
-	require.NoError(t, model.ReplacePriceSheetDiscounts("0714", map[string]float64{"m": 0.9}, 1))
-	require.NoError(t, model.ReplacePriceSheetDiscounts("0814", map[string]float64{"m": 0.8}, 1))
+	seedSnapshot(t, "2026-06-30", LocalSourceKey, map[string]string{
+		"m": mustPayload(t, LocalModel{
+			ModelName:   "m",
+			SourceKey:   "fake",
+			SourceLabel: "Fake",
+			Input:       1,
+			Output:      2,
+		}),
+	})
+	require.NoError(t, model.ReplacePriceSheetDiscounts("fake", "0714", map[string]float64{"m": 0.9}, 1))
+	require.NoError(t, model.ReplacePriceSheetDiscounts("fake", "0814", map[string]float64{"m": 0.8}, 1))
 
-	result, err := GenerateQuote(context.Background(), "2026-08-01", nil)
+	source := fakeSource{key: "fake", label: "Fake"}
+	result, err := GenerateQuote(context.Background(), "2026-08-01", []PurchaseSource{source})
 	require.NoError(t, err)
 	assert.Equal(t, "0714", result.DiscountMMDD)
 	assert.Empty(t, result.DiscountWarning)
@@ -106,7 +132,7 @@ func TestGenerateQuoteSelectsNearestDiscountColumn(t *testing.T) {
 	require.NotNil(t, result.Rows[0].Discount)
 	assert.InDelta(t, 0.9, *result.Rows[0].Discount, 1e-9)
 
-	early, err := GenerateQuote(context.Background(), "2026-07-01", nil)
+	early, err := GenerateQuote(context.Background(), "2026-07-01", []PurchaseSource{source})
 	require.NoError(t, err)
 	assert.Equal(t, "0714", early.DiscountMMDD)
 	assert.NotEmpty(t, early.DiscountWarning)
@@ -115,15 +141,29 @@ func TestGenerateQuoteSelectsNearestDiscountColumn(t *testing.T) {
 func TestGenerateQuoteListsUnmatchedDiscounts(t *testing.T) {
 	setupPriceSheetServiceDB(t)
 
-	seedSnapshot(t, "2026-06-30", LocalSourceKey, map[string]string{
-		"m": mustPayload(t, LocalModel{ModelName: "m", Input: 1, Output: 2}),
+	sourceModel := SourceModel{ModelName: "m", Tiers: []SourceTier{{
+		Condition: "base",
+		Rates: []SourceRate{
+			{ChargeItem: "input", Price: 1, Unit: "token"},
+			{ChargeItem: "output", Price: 2, Unit: "token"},
+		},
+	}}}
+	seedSnapshot(t, "2026-06-30", "fake", map[string]string{
+		"m": mustPayload(t, sourceModel),
 	})
-	require.NoError(t, model.ReplacePriceSheetDiscounts("0714", map[string]float64{
+	seedSnapshot(t, "2026-06-30", LocalSourceKey, map[string]string{
+		"m": mustPayload(t, LocalModel{
+			ModelName: "m", SourceKey: "fake", SourceLabel: "Fake", Input: 1, Output: 2,
+		}),
+	})
+	require.NoError(t, model.ReplacePriceSheetDiscounts("fake", "0714", map[string]float64{
 		"m":     0.9,
 		"ghost": 0.8,
 	}, 1))
 
-	result, err := GenerateQuote(context.Background(), "2026-08-01", nil)
+	result, err := GenerateQuote(context.Background(), "2026-08-01", []PurchaseSource{
+		fakeSource{key: "fake", label: "Fake"},
+	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"ghost"}, result.UnmatchedDiscount)
 }
@@ -132,9 +172,6 @@ func TestPreviewDiscountCountsMatches(t *testing.T) {
 	setupPriceSheetServiceDB(t)
 
 	today := BusinessDate(time.Now())
-	seedSnapshot(t, today, LocalSourceKey, map[string]string{
-		"qwen3-coder": mustPayload(t, LocalModel{ModelName: "qwen3-coder", Input: 1, Output: 2}),
-	})
 	seedSnapshot(t, today, "fake", map[string]string{
 		"Qwen/Qwen3-Coder": mustPayload(t, SourceModel{ModelName: "Qwen/Qwen3-Coder"}),
 	})
@@ -145,9 +182,7 @@ func TestPreviewDiscountCountsMatches(t *testing.T) {
 			"0714": {"qwen3-coder": 0.9, "ghost": 0.8},
 		},
 	}
-	matched, unmatched, err := PreviewDiscount(context.Background(), sheet, []PurchaseSource{
-		fakeSource{key: "fake", label: "Fake"},
-	})
+	matched, unmatched, err := PreviewDiscount(context.Background(), sheet, fakeSource{key: "fake", label: "Fake"})
 	require.NoError(t, err)
 	assert.Equal(t, 1, matched)
 	assert.Equal(t, []string{"ghost"}, unmatched)

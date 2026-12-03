@@ -23,7 +23,6 @@ export type PriceSheetStatusFilter = 'all' | PriceSheetStatus
 
 export type PriceSheetFilters = {
   status: PriceSheetStatusFilter
-  source: string
   search: string
 }
 
@@ -42,17 +41,6 @@ export function countByStatus(
   return counts
 }
 
-// purchaseSources returns the purchase-source labels present in the quote.
-// Local-only rows carry no source while only AstraFlow is supported, so they
-// are skipped and the source filter lists supported sources only.
-export function purchaseSources(rows: PriceSheetRow[]): string[] {
-  const sources = new Set<string>()
-  for (const row of rows) {
-    if (row.source !== '') sources.add(row.source)
-  }
-  return [...sources]
-}
-
 export function filterRows(
   rows: PriceSheetRow[],
   filters: PriceSheetFilters
@@ -60,7 +48,6 @@ export function filterRows(
   const search = filters.search.trim().toLowerCase()
   return rows.filter((row) => {
     if (filters.status !== 'all' && row.status !== filters.status) return false
-    if (filters.source !== '' && row.source !== filters.source) return false
     if (search !== '' && !row.model_name.toLowerCase().includes(search)) {
       return false
     }

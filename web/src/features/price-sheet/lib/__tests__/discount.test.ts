@@ -23,9 +23,11 @@ import type { PriceSheetRow } from '../../types'
 import { applyRowDiscount } from '../discount'
 
 const tokenRow: PriceSheetRow = {
+  row_key: 'astraflow|qwen3-coder',
   model_name: 'qwen3-coder',
   source: '星图',
   status: 'ok',
+  discount_allowed: true,
   price_in: 6,
   price_out: 24,
 }
@@ -41,9 +43,11 @@ describe('applyRowDiscount', () => {
 
   test('applies a discount to every per-unit charge line', () => {
     const unitRow: PriceSheetRow = {
+      row_key: 'astraflow|video-model',
       model_name: 'video-model',
-      source: '其他',
+      source: '星图',
       status: 'ok',
+      discount_allowed: true,
       price_items: [{ label: '视频生成', price: 0.25, unit: '秒' }],
     }
 
@@ -62,5 +66,22 @@ describe('applyRowDiscount', () => {
     expect(cleared.discounted_in).toBeUndefined()
     expect(cleared.discounted_out).toBeUndefined()
     expect(cleared.deal_items).toBeUndefined()
+  })
+
+  test('ignores discounts on rows without a source list price', () => {
+    const localRow: PriceSheetRow = {
+      row_key: 'local|glm-5-a',
+      model_name: 'glm-5-a',
+      source: '',
+      status: 'ok',
+      price_in: 1,
+      price_out: 2,
+    }
+
+    const row = applyRowDiscount(localRow, 0.5)
+
+    expect(row.discount).toBeUndefined()
+    expect(row.discounted_in).toBeUndefined()
+    expect(row.discounted_out).toBeUndefined()
   })
 })

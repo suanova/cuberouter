@@ -6489,7 +6489,6 @@
     "Not in local": "Not in local",
     "No warnings": "No warnings",
     "Status filter": "Status filter",
-    "All sources": "All sources",
     "Purchase source": "Purchase source",
     "Local price": "Local price",
     "Cache read": "Cache read",
@@ -6516,7 +6515,7 @@
     "Sync failed.": "Sync failed.",
     "Upload failed.": "Upload failed.",
     "Export failed.": "Export failed.",
-    "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched": "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched",
+    "{{source}} discount sheet: {{matched}} matched, {{unmatched}} unmatched": "{{source}} discount sheet: {{matched}} matched, {{unmatched}} unmatched",
     "Price sheet sync": "Price sheet sync",
     "No enabled AstraFlow channel. Enable one under Channels first.": "No enabled AstraFlow channel. Enable one under Channels first.",
     "No models to export.": "No models to export."

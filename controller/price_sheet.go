@@ -88,10 +88,20 @@ func GetPriceSheetMeta(c *gin.Context) {
 	}
 	snapshotDates[pricesheet.LocalSourceKey] = localDates
 
-	discountColumns, err := model.PriceSheetDiscountDateCols()
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	columnSet := make(map[string]struct{})
+	for _, source := range sources {
+		columns, err := model.PriceSheetDiscountDateCols(source.Key())
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		for _, column := range columns {
+			columnSet[column] = struct{}{}
+		}
+	}
+	discountColumns := make([]string, 0, len(columnSet))
+	for column := range columnSet {
+		discountColumns = append(discountColumns, column)
 	}
 	sort.Strings(discountColumns)
 
@@ -144,19 +154,19 @@ func GeneratePriceSheetQuote(c *gin.Context) {
 func ExportPriceSheetQuote(c *gin.Context) {
 	var req struct {
 		Date      string              `json:"date"`
-		Models    []string            `json:"models"`
+		RowKeys   []string            `json:"row_keys"`
 		Discounts map[string]*float64 `json:"discounts"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Date == "" {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
 		return
 	}
-	for modelName, discount := range req.Discounts {
+	for rowKey, discount := range req.Discounts {
 		if discount == nil {
 			continue
 		}
 		if math.IsNaN(*discount) || math.IsInf(*discount, 0) || *discount < 0 || *discount > 1 {
-			common.ApiErrorI18n(c, i18n.MsgPriceSheetInvalidDiscount, map[string]any{"Model": modelName})
+			common.ApiErrorI18n(c, i18n.MsgPriceSheetInvalidDiscount, map[string]any{"Model": rowKey})
 			return
 		}
 	}
@@ -168,24 +178,25 @@ func ExportPriceSheetQuote(c *gin.Context) {
 	}
 
 	rows := result.Rows
-	if len(req.Models) > 0 {
-		byName := make(map[string]pricesheet.Row, len(rows))
+	if len(req.RowKeys) > 0 {
+		byKey := make(map[string]pricesheet.Row, len(rows))
 		for _, row := range rows {
-			if _, exists := byName[row.ModelName]; !exists {
-				byName[row.ModelName] = row
+			if _, exists := byKey[row.Key]; !exists {
+				byKey[row.Key] = row
 			}
 		}
-		filtered := make([]pricesheet.Row, 0, len(req.Models))
-		for _, name := range req.Models {
-			if row, ok := byName[name]; ok {
+		filtered := make([]pricesheet.Row, 0, len(req.RowKeys))
+		for _, key := range req.RowKeys {
+			if row, ok := byKey[key]; ok {
 				filtered = append(filtered, row)
 			}
 		}
 		rows = filtered
 	}
 	for i := range rows {
-		if discount, ok := req.Discounts[rows[i].ModelName]; ok {
-			// nil clears the stored discount for this export only.
+		if discount, ok := req.Discounts[rows[i].Key]; ok {
+			// nil clears the stored discount for this export only; rows
+			// without a source list price ignore the override.
 			rows[i].ApplyDiscount(discount)
 		}
 	}
@@ -236,6 +247,11 @@ func UploadPriceSheetDiscounts(c *gin.Context) {
 		return
 	}
 
+	source, ok := priceSheetUploadSource(c)
+	if !ok {
+		return
+	}
+
 	uploadedBy := c.GetInt("id")
 	columns := make(map[string]map[string]float64, len(sheet.DateColumns))
 	stored := make([]string, 0, len(sheet.DateColumns))
@@ -248,23 +264,46 @@ func UploadPriceSheetDiscounts(c *gin.Context) {
 		columns[mmdd] = values
 		stored = append(stored, mmdd)
 	}
-	if err := model.ReplacePriceSheetDiscountColumns(columns, uploadedBy); err != nil {
+	if err := model.ReplacePriceSheetDiscountColumns(source.Key(), columns, uploadedBy); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDiscountSaveFailed, map[string]any{"Error": err.Error()})
 		return
 	}
 
-	matched, unmatched, err := pricesheet.PreviewDiscount(c.Request.Context(), sheet, pricesheet.EnabledSources())
+	matched, unmatched, err := pricesheet.PreviewDiscount(c.Request.Context(), sheet, source)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	common.ApiSuccess(c, gin.H{
+		"source":       source.Key(),
+		"source_label": source.Label(),
 		"date_columns": sheet.DateColumns,
 		"stored":       stored,
 		"model_count":  sheet.ModelCount,
 		"matched":      matched,
 		"unmatched":    unmatched,
 	})
+}
+
+// priceSheetUploadSource resolves the discount sheet's purchase source: an
+// explicit "source" form field when present, otherwise the first enabled
+// source. Only registered sources are accepted.
+func priceSheetUploadSource(c *gin.Context) (pricesheet.PurchaseSource, bool) {
+	sourceKey := c.PostForm("source")
+	if sourceKey == "" {
+		enabled := pricesheet.EnabledSources()
+		if len(enabled) == 0 {
+			common.ApiErrorI18n(c, i18n.MsgPriceSheetNotConfigured)
+			return nil, false
+		}
+		return enabled[0], true
+	}
+	source, ok := pricesheet.SourceByKey(sourceKey)
+	if !ok {
+		common.ApiErrorI18n(c, i18n.MsgPriceSheetInvalidSource)
+		return nil, false
+	}
+	return source, true
 }
 
 func respondPriceSheetQuoteError(c *gin.Context, err error) {

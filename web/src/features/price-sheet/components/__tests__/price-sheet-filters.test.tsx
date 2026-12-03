@@ -28,9 +28,8 @@ describe('PriceSheetFilters', () => {
     const onChange = vi.fn()
     render(
       <PriceSheetFilters
-        filters={{ status: 'all', source: '', search: '' }}
+        filters={{ status: 'all', search: '' }}
         counts={{ all: 2, ok: 1, price_mismatch: 1, not_in_local: 0 }}
-        sources={['星图']}
         onChange={onChange}
       />
     )

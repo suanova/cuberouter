@@ -23,9 +23,11 @@ package pricesheet
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
@@ -44,13 +46,53 @@ type SyncResult struct {
 }
 
 // LoadLocalModels builds the site's CNY price snapshot from the pricing
-// cache, vendor metadata and the configured USD→CNY rate.
+// cache, vendor metadata, the configured USD→CNY rate, and the serving
+// channels that decide each model's purchase source.
 func LoadLocalModels() ([]LocalModel, error) {
 	vendorNames := make(map[int]string)
 	for _, vendor := range model.GetVendors() {
 		vendorNames[vendor.ID] = vendor.Name
 	}
-	return BuildLocalModels(model.GetPricing(), vendorNames, operation_setting.USDExchangeRate), nil
+	localModels := BuildLocalModels(model.GetPricing(), vendorNames, operation_setting.USDExchangeRate)
+	channels, err := model.GetEnabledModelChannels()
+	if err != nil {
+		return nil, err
+	}
+	assignLocalSources(localModels, channels)
+	return localModels, nil
+}
+
+// assignLocalSources labels each local model with the first registered
+// purchase source that owns any of its enabled serving channels. Ownership is
+// decided by the channel's effective base URL; registration order is the
+// priority when several sources match.
+func assignLocalSources(localModels []LocalModel, channels []model.EnabledModelChannel) {
+	baseURLsByModel := make(map[string][]string, len(channels))
+	for _, channel := range channels {
+		baseURL := strings.TrimSpace(channel.ChannelBaseURL)
+		if baseURL == "" {
+			baseURL = constant.GetChannelBaseURL(channel.ChannelType)
+		}
+		baseURLsByModel[channel.Model] = append(baseURLsByModel[channel.Model], baseURL)
+	}
+	for i := range localModels {
+		for _, source := range sourceRegistry {
+			if sourceMatchesAnyBaseURL(source, baseURLsByModel[localModels[i].ModelName]) {
+				localModels[i].SourceKey = source.Key()
+				localModels[i].SourceLabel = source.Label()
+				break
+			}
+		}
+	}
+}
+
+func sourceMatchesAnyBaseURL(source PurchaseSource, baseURLs []string) bool {
+	for _, baseURL := range baseURLs {
+		if source.MatchesChannelBaseURL(baseURL) {
+			return true
+		}
+	}
+	return false
 }
 
 // RunSync fetches every enabled purchase source, builds the local snapshot and

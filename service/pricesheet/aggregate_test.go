@@ -48,6 +48,14 @@ func starSources(models ...SourceModel) []SourceSnapshot {
 	return []SourceSnapshot{{Key: "astraflow", Label: "星图", Models: models}}
 }
 
+// starLocal marks a local model as served by a 星图-base channel, which is what
+// makes it comparable with the AstraFlow price list.
+func starLocal(model LocalModel) LocalModel {
+	model.SourceKey = "astraflow"
+	model.SourceLabel = "星图"
+	return model
+}
+
 func tokenSourceModel(input, output float64) SourceModel {
 	return SourceModel{
 		ModelName:    "Qwen/Qwen3-Coder",
@@ -64,13 +72,14 @@ func tokenSourceModel(input, output float64) SourceModel {
 
 func TestBuildQuoteMatchesEqualPrices(t *testing.T) {
 	sources := starSources(tokenSourceModel(6, 24))
-	local := []LocalModel{{ModelName: "qwen3-coder", Input: 6, Output: 24}}
-
-	rows := BuildQuote(sources, local, nil)
+	rows := BuildQuote(sources, []LocalModel{starLocal(LocalModel{ModelName: "qwen3-coder", Input: 6, Output: 24})}, nil)
 	require.Len(t, rows, 1)
 	row := rows[0]
 	assert.Equal(t, "qwen3-coder", row.ModelName)
 	assert.Equal(t, "星图", row.Source)
+	assert.Equal(t, "astraflow", row.SourceKey)
+	assert.Equal(t, "astraflow|qwen3-coder", row.Key)
+	assert.True(t, row.DiscountAllowed)
 	assert.Equal(t, StatusOK, row.Status)
 	require.NotNil(t, row.PriceIn)
 	require.NotNil(t, row.PriceOut)
@@ -84,7 +93,7 @@ func TestBuildQuoteMatchesEqualPrices(t *testing.T) {
 
 func TestBuildQuoteIgnoresRoundingNoise(t *testing.T) {
 	sources := starSources(tokenSourceModel(350, 350))
-	local := []LocalModel{{ModelName: "qwen3-coder", Input: 349.99996, Output: 350}}
+	local := []LocalModel{starLocal(LocalModel{ModelName: "qwen3-coder", Input: 349.99996, Output: 350})}
 
 	rows := BuildQuote(sources, local, nil)
 	require.Len(t, rows, 1)
@@ -93,7 +102,7 @@ func TestBuildQuoteIgnoresRoundingNoise(t *testing.T) {
 
 func TestBuildQuoteFlagsRealMismatch(t *testing.T) {
 	sources := starSources(tokenSourceModel(350, 350))
-	local := []LocalModel{{ModelName: "qwen3-coder", Input: 355, Output: 350}}
+	local := []LocalModel{starLocal(LocalModel{ModelName: "qwen3-coder", Input: 355, Output: 350})}
 
 	rows := BuildQuote(sources, local, nil)
 	require.Len(t, rows, 1)
@@ -110,7 +119,7 @@ func TestBuildQuoteSkipsWhenSourceHasNoTokenPrices(t *testing.T) {
 			Rates:     []SourceRate{{ChargeItem: "video_duration", Price: 0.25, Unit: "second"}},
 		}},
 	})
-	local := []LocalModel{{ModelName: "seedance-video"}}
+	local := []LocalModel{starLocal(LocalModel{ModelName: "seedance-video"})}
 
 	rows := BuildQuote(sources, local, nil)
 	require.Len(t, rows, 1)
@@ -126,10 +135,10 @@ func TestBuildQuoteSkipsWhenSourceHasNoTokenPrices(t *testing.T) {
 
 func TestBuildQuoteSkipsWhenLocalHasNoTokenPrices(t *testing.T) {
 	sources := starSources(tokenSourceModel(6, 24))
-	local := []LocalModel{{
+	local := []LocalModel{starLocal(LocalModel{
 		ModelName:  "qwen3-coder",
 		UnitPrices: []UnitPriceItem{{Label: "按次", Price: 5, Unit: "次"}},
-	}}
+	})}
 
 	rows := BuildQuote(sources, local, nil)
 	require.Len(t, rows, 1)
@@ -192,7 +201,7 @@ func TestBuildQuoteMarksSourceOnly(t *testing.T) {
 }
 
 func TestApplyDiscountRecomputesAndClears(t *testing.T) {
-	tokenRow := Row{PriceIn: f64p(6), PriceOut: f64p(24)}
+	tokenRow := Row{DiscountAllowed: true, PriceIn: f64p(6), PriceOut: f64p(24)}
 	discount := 0.9
 	tokenRow.ApplyDiscount(&discount)
 	require.NotNil(t, tokenRow.Discount)
@@ -206,7 +215,7 @@ func TestApplyDiscountRecomputesAndClears(t *testing.T) {
 	assert.Nil(t, tokenRow.DiscountedIn)
 	assert.Nil(t, tokenRow.DiscountedOut)
 
-	unitRow := Row{PriceItems: []PriceItem{
+	unitRow := Row{DiscountAllowed: true, PriceItems: []PriceItem{
 		{Label: "视频生成时长", Price: 0.25, Unit: "秒"},
 		{Label: "视频输出", Price: 8, Unit: "秒"},
 	}}
@@ -218,6 +227,17 @@ func TestApplyDiscountRecomputesAndClears(t *testing.T) {
 	unitRow.ApplyDiscount(nil)
 	assert.Nil(t, unitRow.Discount)
 	assert.Empty(t, unitRow.DealItems)
+}
+
+func TestApplyDiscountIgnoresRowsWithoutSourcePrices(t *testing.T) {
+	row := Row{PriceIn: f64p(6), PriceOut: f64p(24)}
+	discount := 0.9
+
+	row.ApplyDiscount(&discount)
+
+	assert.Nil(t, row.Discount)
+	assert.Nil(t, row.DiscountedIn)
+	assert.Nil(t, row.DiscountedOut)
 }
 
 func TestBuildQuoteSourceDetailHasNonNullTiers(t *testing.T) {
@@ -265,6 +285,92 @@ func TestChargeItemLabelMapsUpstreamItems(t *testing.T) {
 	}
 }
 
+func TestBuildQuoteMatchesOnlyWithinTheSameSource(t *testing.T) {
+	sources := starSources(SourceModel{
+		ModelName: "shared",
+		Tiers: []SourceTier{{
+			Condition: "base",
+			Rates: []SourceRate{
+				{ChargeItem: "input", Price: 1, Unit: "token"},
+				{ChargeItem: "output", Price: 2, Unit: "token"},
+			},
+		}},
+	})
+	local := []LocalModel{
+		{ModelName: "shared", Input: 9, Output: 9},
+		starLocal(LocalModel{ModelName: "star-model", Input: 1, Output: 2}),
+	}
+
+	rows := BuildQuote(sources, local, nil)
+	require.Len(t, rows, 3)
+	byKey := make(map[string]Row, len(rows))
+	for _, row := range rows {
+		byKey[row.Key] = row
+	}
+
+	localRow, ok := byKey["local|shared"]
+	require.True(t, ok)
+	assert.Empty(t, localRow.Source)
+	assert.Equal(t, StatusOK, localRow.Status)
+
+	sourceOnly, ok := byKey["astraflow|shared"]
+	require.True(t, ok)
+	assert.Equal(t, "星图", sourceOnly.Source)
+	assert.Equal(t, StatusNotInLocal, sourceOnly.Status)
+
+	matched, ok := byKey["astraflow|star-model"]
+	require.True(t, ok)
+	assert.Equal(t, StatusOK, matched.Status)
+}
+
+func TestBuildQuoteAppliesDiscountsOnlyToSourcePriceRows(t *testing.T) {
+	sources := starSources(
+		tokenSourceModel(10, 20),
+		SourceModel{ModelName: "star-only", Tiers: []SourceTier{{
+			Condition: "base",
+			Rates: []SourceRate{
+				{ChargeItem: "input", Price: 3, Unit: "token"},
+				{ChargeItem: "output", Price: 4, Unit: "token"},
+			},
+		}}},
+	)
+	local := []LocalModel{
+		starLocal(LocalModel{ModelName: "qwen3-coder", Input: 10, Output: 20}),
+		{ModelName: "local-only", Input: 5, Output: 6},
+		starLocal(LocalModel{ModelName: "star-but-not-listed", Input: 3, Output: 4}),
+	}
+	discounts := map[string]map[string]float64{"astraflow": {
+		"qwen3-coder":         0.5,
+		"star-only":           0.5,
+		"local-only":          0.5,
+		"star-but-not-listed": 0.5,
+	}}
+
+	rows := BuildQuote(sources, local, discounts)
+	require.Len(t, rows, 4)
+	byKey := make(map[string]Row, len(rows))
+	for _, row := range rows {
+		byKey[row.Key] = row
+	}
+
+	matched := byKey["astraflow|qwen3-coder"]
+	require.NotNil(t, matched.Discount)
+	assert.InDelta(t, 0.5, *matched.Discount, 1e-9)
+
+	sourceOnly := byKey["astraflow|star-only"]
+	require.NotNil(t, sourceOnly.Discount)
+	assert.InDelta(t, 0.5, *sourceOnly.Discount, 1e-9)
+
+	localOnly := byKey["local|local-only"]
+	assert.Nil(t, localOnly.Discount)
+	assert.False(t, localOnly.DiscountAllowed)
+
+	starUnlisted := byKey["astraflow|star-but-not-listed"]
+	assert.Equal(t, "星图", starUnlisted.Source)
+	assert.Nil(t, starUnlisted.Discount)
+	assert.False(t, starUnlisted.DiscountAllowed)
+}
+
 func TestBuildQuoteComparesInputTextTokensAlias(t *testing.T) {
 	sources := starSources(SourceModel{
 		ModelName: "m",
@@ -276,7 +382,7 @@ func TestBuildQuoteComparesInputTextTokensAlias(t *testing.T) {
 			},
 		}},
 	})
-	local := []LocalModel{{ModelName: "m", Input: 7, Output: 24}}
+	local := []LocalModel{starLocal(LocalModel{ModelName: "m", Input: 7, Output: 24})}
 
 	rows := BuildQuote(sources, local, nil)
 	require.Len(t, rows, 1)
@@ -285,7 +391,7 @@ func TestBuildQuoteComparesInputTextTokensAlias(t *testing.T) {
 
 func TestBuildQuoteIgnoresRelativeRoundingOnLargePrices(t *testing.T) {
 	sources := starSources(tokenSourceModel(200, 0))
-	local := []LocalModel{{ModelName: "qwen3-coder", Input: 200.00029, Output: 0}}
+	local := []LocalModel{starLocal(LocalModel{ModelName: "qwen3-coder", Input: 200.00029, Output: 0})}
 
 	rows := BuildQuote(sources, local, nil)
 	require.Len(t, rows, 1)
@@ -303,7 +409,7 @@ func TestBuildQuoteSkipsPerCharacterInputPrices(t *testing.T) {
 			},
 		}},
 	})
-	local := []LocalModel{{ModelName: "speech", Input: 349.99996, Output: 0}}
+	local := []LocalModel{starLocal(LocalModel{ModelName: "speech", Input: 349.99996, Output: 0})}
 
 	rows := BuildQuote(sources, local, nil)
 	require.Len(t, rows, 1)

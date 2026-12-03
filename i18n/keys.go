@@ -208,6 +208,7 @@ const (
 	MsgPriceSheetDiscountSaveFailed  = "pricesheet.discount_save_failed"
 	MsgPriceSheetFileTooLarge        = "pricesheet.file_too_large"
 	MsgPriceSheetFileReadFailed      = "pricesheet.file_read_failed"
+	MsgPriceSheetInvalidSource       = "pricesheet.invalid_source"
 	MsgPriceSheetInvalidDiscount     = "pricesheet.invalid_discount"
 )
 

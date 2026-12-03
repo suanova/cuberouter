@@ -42,12 +42,14 @@ type PriceSheetSnapshot struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// PriceSheetDiscount is one (discount date column, model) value from an
-// uploaded discount sheet. DateCol is the MMDD part of a 最低折扣MMDD header.
+// PriceSheetDiscount is one (source, discount date column, model) value from
+// an uploaded discount sheet. DateCol is the MMDD part of a 最低折扣MMDD header;
+// Source is the purchase-source key whose vendor granted the discount.
 type PriceSheetDiscount struct {
 	ID         uint    `json:"id" gorm:"primaryKey"`
-	DateCol    string  `json:"date_col" gorm:"size:4;uniqueIndex:idx_price_sheet_discount_date_model,priority:1"`
-	ModelName  string  `json:"model_name" gorm:"size:191;uniqueIndex:idx_price_sheet_discount_date_model,priority:2"`
+	Source     string  `json:"source" gorm:"size:32;uniqueIndex:idx_price_sheet_discount_source_date_model,priority:1"`
+	DateCol    string  `json:"date_col" gorm:"size:4;uniqueIndex:idx_price_sheet_discount_source_date_model,priority:2"`
+	ModelName  string  `json:"model_name" gorm:"size:191;uniqueIndex:idx_price_sheet_discount_source_date_model,priority:3"`
 	Value      float64 `json:"value"`
 	UploadedAt int64   `json:"uploaded_at"`
 	UploadedBy int     `json:"uploaded_by"`
@@ -132,10 +134,10 @@ func PriceSheetSnapshotDates(source string) ([]string, error) {
 	return dates, nil
 }
 
-// ReplacePriceSheetDiscountColumns replaces the given MMDD columns in one
-// transaction. Empty columns are skipped: a partially filled workbook must not
-// wipe discounts it does not carry.
-func ReplacePriceSheetDiscountColumns(columns map[string]map[string]float64, uploadedBy int) error {
+// ReplacePriceSheetDiscountColumns replaces the given MMDD columns of one
+// source in one transaction. Empty columns are skipped: a partially filled
+// workbook must not wipe discounts it does not carry.
+func ReplacePriceSheetDiscountColumns(source string, columns map[string]map[string]float64, uploadedBy int) error {
 	dateCols := make([]string, 0, len(columns))
 	for dateCol, values := range columns {
 		if len(values) > 0 {
@@ -150,8 +152,8 @@ func ReplacePriceSheetDiscountColumns(columns map[string]map[string]float64, upl
 	return DB.Transaction(func(tx *gorm.DB) error {
 		for _, dateCol := range dateCols {
 			values := columns[dateCol]
-			if err := tx.Where("date_col = ?", dateCol).Delete(&PriceSheetDiscount{}).Error; err != nil {
-				return fmt.Errorf("price sheet: clear discounts %s: %w", dateCol, err)
+			if err := tx.Where("source = ? AND date_col = ?", source, dateCol).Delete(&PriceSheetDiscount{}).Error; err != nil {
+				return fmt.Errorf("price sheet: clear discounts %s/%s: %w", source, dateCol, err)
 			}
 			names := make([]string, 0, len(values))
 			for name := range values {
@@ -162,6 +164,7 @@ func ReplacePriceSheetDiscountColumns(columns map[string]map[string]float64, upl
 			rows := make([]PriceSheetDiscount, 0, len(names))
 			for _, name := range names {
 				rows = append(rows, PriceSheetDiscount{
+					Source:     source,
 					DateCol:    dateCol,
 					ModelName:  name,
 					Value:      values[name],
@@ -170,24 +173,26 @@ func ReplacePriceSheetDiscountColumns(columns map[string]map[string]float64, upl
 				})
 			}
 			if err := tx.CreateInBatches(rows, 200).Error; err != nil {
-				return fmt.Errorf("price sheet: insert discounts %s: %w", dateCol, err)
+				return fmt.Errorf("price sheet: insert discounts %s/%s: %w", source, dateCol, err)
 			}
 		}
 		return nil
 	})
 }
 
-// ReplacePriceSheetDiscounts replaces one MMDD date column (the most recent
-// upload wins). An empty value map leaves the stored column untouched.
-func ReplacePriceSheetDiscounts(dateCol string, values map[string]float64, uploadedBy int) error {
-	return ReplacePriceSheetDiscountColumns(map[string]map[string]float64{dateCol: values}, uploadedBy)
+// ReplacePriceSheetDiscounts replaces one MMDD date column of a source (the
+// most recent upload wins). An empty value map leaves the stored column
+// untouched.
+func ReplacePriceSheetDiscounts(source, dateCol string, values map[string]float64, uploadedBy int) error {
+	return ReplacePriceSheetDiscountColumns(source, map[string]map[string]float64{dateCol: values}, uploadedBy)
 }
 
-// PriceSheetDiscounts returns the model → discount map of one MMDD column.
-func PriceSheetDiscounts(dateCol string) (map[string]float64, error) {
+// PriceSheetDiscounts returns the model → discount map of one source's MMDD
+// column.
+func PriceSheetDiscounts(source, dateCol string) (map[string]float64, error) {
 	var rows []PriceSheetDiscount
-	if err := DB.Where("date_col = ?", dateCol).Find(&rows).Error; err != nil {
-		return nil, fmt.Errorf("price sheet: read discounts %s: %w", dateCol, err)
+	if err := DB.Where("source = ? AND date_col = ?", source, dateCol).Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("price sheet: read discounts %s/%s: %w", source, dateCol, err)
 	}
 	out := make(map[string]float64, len(rows))
 	for _, row := range rows {
@@ -196,11 +201,14 @@ func PriceSheetDiscounts(dateCol string) (map[string]float64, error) {
 	return out, nil
 }
 
-// PriceSheetDiscountDateCols lists the MMDD date columns currently stored.
-func PriceSheetDiscountDateCols() ([]string, error) {
+// PriceSheetDiscountDateCols lists the MMDD date columns of one source.
+func PriceSheetDiscountDateCols(source string) ([]string, error) {
 	var cols []string
-	if err := DB.Model(&PriceSheetDiscount{}).Distinct().Pluck("date_col", &cols).Error; err != nil {
-		return nil, fmt.Errorf("price sheet: list discount dates: %w", err)
+	if err := DB.Model(&PriceSheetDiscount{}).
+		Where("source = ?", source).
+		Distinct().
+		Pluck("date_col", &cols).Error; err != nil {
+		return nil, fmt.Errorf("price sheet: list discount dates %s: %w", source, err)
 	}
 	return cols, nil
 }

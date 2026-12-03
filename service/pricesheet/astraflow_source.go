@@ -23,6 +23,7 @@ package pricesheet
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -44,6 +45,18 @@ func (astraflowSource) Label() string { return "星图" }
 func (astraflowSource) Enabled() bool {
 	_, _, ok := enabledAstraflowChannel()
 	return ok
+}
+
+// MatchesChannelBaseURL reports whether a channel's effective base URL points
+// at the AstraFlow model API. This is what makes all channels served by
+// api.modelverse.cn — including plugin channels such as astraflow-h3 — count
+// as the 星图 purchase source.
+func (astraflowSource) MatchesChannelBaseURL(baseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Hostname(), "api.modelverse.cn")
 }
 
 func (astraflowSource) Fetch(ctx context.Context) ([]SourceModel, error) {

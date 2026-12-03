@@ -30,7 +30,6 @@ import type {
 type PriceSheetFiltersProps = {
   filters: PriceSheetFiltersValue
   counts: Record<PriceSheetStatusFilter, number>
-  sources: string[]
   onChange: (filters: PriceSheetFiltersValue) => void
 }
 
@@ -70,22 +69,6 @@ export function PriceSheetFilters(props: PriceSheetFiltersProps) {
           </Button>
         ))}
       </div>
-
-      <select
-        value={props.filters.source}
-        aria-label={t('Source')}
-        onChange={(event) =>
-          props.onChange({ ...props.filters, source: event.target.value })
-        }
-        className='border-input bg-background h-8 rounded-md border px-2 text-sm'
-      >
-        <option value=''>{t('All sources')}</option>
-        {props.sources.map((source) => (
-          <option key={source} value={source}>
-            {source}
-          </option>
-        ))}
-      </select>
 
       <Input
         value={props.filters.search}

@@ -64,10 +64,14 @@ type VideoPriceRow struct {
 }
 
 // LocalModel is the site's own price for one model. Token prices are CNY per
-// 1M tokens; per-unit prices live in UnitPrices.
+// 1M tokens; per-unit prices live in UnitPrices. SourceKey/SourceLabel are the
+// purchase source that owns the channels serving this model (empty when no
+// supported source does).
 type LocalModel struct {
 	ModelName      string          `json:"model_name"`
 	Provider       string          `json:"provider,omitempty"`
+	SourceKey      string          `json:"source_key,omitempty"`
+	SourceLabel    string          `json:"source_label,omitempty"`
 	Input          float64         `json:"input"`
 	Output         float64         `json:"output"`
 	CacheRead      float64         `json:"cache_read"`
@@ -86,6 +90,10 @@ type PurchaseSource interface {
 	Key() string
 	Label() string
 	Enabled() bool
+	// MatchesChannelBaseURL reports whether a channel whose effective upstream
+	// base URL is baseURL belongs to this source's vendor. It decides the
+	// purchase source of the local models served by that channel.
+	MatchesChannelBaseURL(baseURL string) bool
 	Fetch(ctx context.Context) ([]SourceModel, error)
 }
 
@@ -104,6 +112,16 @@ func RegisterSource(source PurchaseSource) {
 		}
 	}
 	sourceRegistry = append(sourceRegistry, source)
+}
+
+// SourceByKey returns the registered purchase source with the given key.
+func SourceByKey(key string) (PurchaseSource, bool) {
+	for _, source := range sourceRegistry {
+		if source.Key() == key {
+			return source, true
+		}
+	}
+	return nil, false
 }
 
 // EnabledSources returns the registered sources whose credentials are set.
@@ -147,19 +165,26 @@ type SourceDetail struct {
 	Tiers        []SourceTier `json:"tiers"`
 }
 
-// Row is one quote-sheet row.
+// Row is one quote-sheet row. Key identifies the row across sources so the
+// same model name can appear once per source (e.g. a local model served by
+// another vendor plus the AstraFlow catalog entry of the same name).
+// DiscountAllowed is true only when the row's list price comes from a
+// purchase source; vendor discounts never apply to local-price rows.
 type Row struct {
-	ModelName     string        `json:"model_name"`
-	Source        string        `json:"source"`
-	Status        Status        `json:"status"`
-	PriceIn       *float64      `json:"price_in,omitempty"`
-	PriceOut      *float64      `json:"price_out,omitempty"`
-	Discount      *float64      `json:"discount,omitempty"`
-	DiscountedIn  *float64      `json:"discounted_in,omitempty"`
-	DiscountedOut *float64      `json:"discounted_out,omitempty"`
-	PriceItems    []PriceItem   `json:"price_items,omitempty"`
-	DealItems     []PriceItem   `json:"deal_items,omitempty"`
-	MismatchMsg   string        `json:"mismatch_msg,omitempty"`
-	SourceDetail  *SourceDetail `json:"source_detail,omitempty"`
-	LocalDetail   *LocalModel   `json:"local_detail,omitempty"`
+	Key             string        `json:"row_key"`
+	ModelName       string        `json:"model_name"`
+	Source          string        `json:"source"`
+	SourceKey       string        `json:"source_key,omitempty"`
+	Status          Status        `json:"status"`
+	DiscountAllowed bool          `json:"discount_allowed,omitempty"`
+	PriceIn         *float64      `json:"price_in,omitempty"`
+	PriceOut        *float64      `json:"price_out,omitempty"`
+	Discount        *float64      `json:"discount,omitempty"`
+	DiscountedIn    *float64      `json:"discounted_in,omitempty"`
+	DiscountedOut   *float64      `json:"discounted_out,omitempty"`
+	PriceItems      []PriceItem   `json:"price_items,omitempty"`
+	DealItems       []PriceItem   `json:"deal_items,omitempty"`
+	MismatchMsg     string        `json:"mismatch_msg,omitempty"`
+	SourceDetail    *SourceDetail `json:"source_detail,omitempty"`
+	LocalDetail     *LocalModel   `json:"local_detail,omitempty"`
 }

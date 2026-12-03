@@ -20,12 +20,27 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import type { PriceSheetRow } from '../../types'
-import { countByStatus, filterRows, purchaseSources } from '../filters'
+import { countByStatus, filterRows } from '../filters'
 
 const rows: PriceSheetRow[] = [
-  { model_name: 'Qwen3-Coder', source: '星图', status: 'ok' },
-  { model_name: 'deepseek-v4-pro', source: '星图', status: 'price_mismatch' },
-  { model_name: 'kimi-k3-j', source: '', status: 'ok' },
+  {
+    row_key: 'astraflow|qwen3-coder',
+    model_name: 'Qwen3-Coder',
+    source: '星图',
+    status: 'ok',
+  },
+  {
+    row_key: 'astraflow|deepseek-v4-pro',
+    model_name: 'deepseek-v4-pro',
+    source: '星图',
+    status: 'price_mismatch',
+  },
+  {
+    row_key: 'local|kimi-k3-j',
+    model_name: 'kimi-k3-j',
+    source: '',
+    status: 'ok',
+  },
 ]
 
 describe('countByStatus', () => {
@@ -39,40 +54,16 @@ describe('countByStatus', () => {
   })
 })
 
-describe('purchaseSources', () => {
-  test('lists supported purchase sources and skips local-only rows', () => {
-    expect(purchaseSources(rows)).toEqual(['星图'])
-  })
-})
-
 describe('filterRows', () => {
   test('filters by status', () => {
-    const filtered = filterRows(rows, {
-      status: 'price_mismatch',
-      source: '',
-      search: '',
-    })
+    const filtered = filterRows(rows, { status: 'price_mismatch', search: '' })
     expect(filtered.map((row) => row.model_name)).toEqual(['deepseek-v4-pro'])
   })
 
-  test('filters by source', () => {
-    const filtered = filterRows(rows, {
-      status: 'all',
-      source: '星图',
-      search: '',
-    })
-    expect(filtered.map((row) => row.model_name)).toEqual([
-      'Qwen3-Coder',
-      'deepseek-v4-pro',
-    ])
-  })
-
-  test('matches the search case-insensitively and combines with other filters', () => {
-    expect(
-      filterRows(rows, { status: 'all', source: '', search: 'QWEN' })
-    ).toHaveLength(1)
-    expect(
-      filterRows(rows, { status: 'ok', source: '星图', search: '' })
-    ).toHaveLength(1)
+  test('matches the search case-insensitively and combines with status', () => {
+    expect(filterRows(rows, { status: 'all', search: 'QWEN' })).toHaveLength(1)
+    expect(filterRows(rows, { status: 'ok', search: 'deepseek' })).toHaveLength(
+      0
+    )
   })
 })

@@ -40,64 +40,97 @@ func NormalizeModelName(name string) string {
 }
 
 // BuildQuote aggregates purchase-source price lists and the local price list.
-// discounts keys are discount-sheet model names; matching uses the same
-// normalization as model names.
-func BuildQuote(sources []SourceSnapshot, local []LocalModel, discounts map[string]float64) []Row {
-	type sourceEntry struct {
-		snapshot SourceSnapshot
-		model    SourceModel
-	}
-	index := make(map[string]sourceEntry, len(local))
+// A local model matches a source model only when the normalized names agree
+// AND the local model's purchase source (derived from its serving channels) is
+// that source. discounts maps source key → normalized model name → multiplier;
+// only rows whose list price comes from a source receive their source's
+// discount.
+func BuildQuote(sources []SourceSnapshot, local []LocalModel, discounts map[string]map[string]float64) []Row {
+	snapshots := make(map[string]SourceSnapshot, len(sources))
+	index := make(map[string]map[string]SourceModel, len(sources))
+	matched := make(map[string]map[string]bool, len(sources))
 	for _, snapshot := range sources {
+		snapshots[snapshot.Key] = snapshot
+		models := make(map[string]SourceModel, len(snapshot.Models))
 		for _, sourceModel := range snapshot.Models {
 			key := NormalizeModelName(sourceModel.ModelName)
-			if _, exists := index[key]; !exists {
-				index[key] = sourceEntry{snapshot: snapshot, model: sourceModel}
+			if _, exists := models[key]; !exists {
+				models[key] = sourceModel
 			}
 		}
+		index[snapshot.Key] = models
+		matched[snapshot.Key] = make(map[string]bool, len(models))
 	}
 
-	discountsByKey := make(map[string]*float64, len(discounts))
-	for name, value := range discounts {
-		v := value
-		discountsByKey[NormalizeModelName(name)] = &v
+	discountsBySource := make(map[string]map[string]float64, len(discounts))
+	for sourceKey, values := range discounts {
+		normalized := make(map[string]float64, len(values))
+		for name, value := range values {
+			normalized[NormalizeModelName(name)] = value
+		}
+		discountsBySource[sourceKey] = normalized
 	}
 
-	seen := make(map[string]bool, len(index))
-	rows := make([]Row, 0, len(local)+len(index))
+	rows := make([]Row, 0, len(local)+len(sources))
 	for _, localModel := range local {
 		key := NormalizeModelName(localModel.ModelName)
-		discount := discountsByKey[key]
-		if entry, ok := index[key]; ok {
-			seen[key] = true
-			rows = append(rows, buildMatchedRow(entry.snapshot.Label, entry.model, localModel, discount))
-			continue
+		if localModel.SourceKey != "" {
+			if sourceModels, ok := index[localModel.SourceKey]; ok {
+				if sourceModel, ok := sourceModels[key]; ok {
+					matched[localModel.SourceKey][key] = true
+					snapshot := snapshots[localModel.SourceKey]
+					rows = append(rows, buildMatchedRow(snapshot, sourceModel, localModel,
+						discountFor(discountsBySource, localModel.SourceKey, key)))
+					continue
+				}
+			}
 		}
-		rows = append(rows, buildLocalOnlyRow(localModel, discount))
+		rows = append(rows, buildLocalOnlyRow(localModel))
 	}
 
-	// Purchase-source models absent locally, preserving source order.
+	// Purchase-source models not matched by a local model of the same source.
+	// A same-named local model owned by another source keeps its own row, so a
+	// model name can appear once per source.
 	for _, snapshot := range sources {
 		for _, sourceModel := range snapshot.Models {
 			key := NormalizeModelName(sourceModel.ModelName)
-			entry, ok := index[key]
-			if !ok || entry.snapshot.Key != snapshot.Key || entry.model.ModelName != sourceModel.ModelName {
+			if matched[snapshot.Key][key] {
 				continue
 			}
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			rows = append(rows, buildSourceOnlyRow(snapshot.Label, sourceModel, discountsByKey[key]))
+			matched[snapshot.Key][key] = true
+			rows = append(rows, buildSourceOnlyRow(snapshot, sourceModel,
+				discountFor(discountsBySource, snapshot.Key, key)))
 		}
 	}
 	return rows
 }
 
-// buildMatchedRow: the local model exists in the purchase source → source
-// label, compare the source default-tier input/output against the local
-// token prices.
-func buildMatchedRow(label string, sourceModel SourceModel, localModel LocalModel, discount *float64) Row {
+// rowKey identifies a quote row across sources: the same model name served by
+// another vendor and the local-only row are distinct rows. Rows without a
+// source use the "local" namespace.
+func rowKey(sourceKey, modelName string) string {
+	if sourceKey == "" {
+		return "local|" + modelName
+	}
+	return sourceKey + "|" + modelName
+}
+
+func discountFor(discounts map[string]map[string]float64, sourceKey, normalizedName string) *float64 {
+	values, ok := discounts[sourceKey]
+	if !ok {
+		return nil
+	}
+	value, ok := values[normalizedName]
+	if !ok {
+		return nil
+	}
+	return &value
+}
+
+// buildMatchedRow: the local model exists in its purchase source → source
+// label, compare the source default-tier input/output against the local token
+// prices.
+func buildMatchedRow(snapshot SourceSnapshot, sourceModel SourceModel, localModel LocalModel, discount *float64) Row {
 	in, out := defaultTierPrices(sourceModel.Tiers)
 
 	status := StatusOK
@@ -107,19 +140,22 @@ func buildMatchedRow(label string, sourceModel SourceModel, localModel LocalMode
 		if !pricesEqual(*in, localModel.Input) || !pricesEqual(*out, localModel.Output) {
 			status = StatusPriceMismatch
 			msg = fmt.Sprintf("价格与 CubeRouter 不一致：%s %s vs CubeRouter %s",
-				label, pricePair(in, out), pricePair(&localModel.Input, &localModel.Output))
+				snapshot.Label, pricePair(in, out), pricePair(&localModel.Input, &localModel.Output))
 		}
 	}
 
 	row := Row{
-		ModelName:    localModel.ModelName,
-		Source:       label,
-		Status:       status,
-		PriceIn:      in,
-		PriceOut:     out,
-		MismatchMsg:  msg,
-		SourceDetail: buildSourceDetail(sourceModel),
-		LocalDetail:  &localModel,
+		Key:             rowKey(snapshot.Key, localModel.ModelName),
+		ModelName:       localModel.ModelName,
+		Source:          snapshot.Label,
+		SourceKey:       snapshot.Key,
+		Status:          status,
+		DiscountAllowed: true,
+		PriceIn:         in,
+		PriceOut:        out,
+		MismatchMsg:     msg,
+		SourceDetail:    buildSourceDetail(sourceModel),
+		LocalDetail:     &localModel,
 	}
 	if in == nil || out == nil {
 		row.PriceItems = defaultTierItems(sourceModel.Tiers)
@@ -128,12 +164,15 @@ func buildMatchedRow(label string, sourceModel SourceModel, localModel LocalMode
 	return row
 }
 
-// buildLocalOnlyRow: model only on the site, so it has no purchase-source
-// label (only supported purchase sources are ever shown). Prices come from the
-// local price list and are never compared.
-func buildLocalOnlyRow(localModel LocalModel, discount *float64) Row {
+// buildLocalOnlyRow: model only on the site (or not owned by any supported
+// purchase source). It keeps its channel-derived source label, prices from the
+// local list, is never compared, and never receives a vendor discount.
+func buildLocalOnlyRow(localModel LocalModel) Row {
 	row := Row{
+		Key:         rowKey(localModel.SourceKey, localModel.ModelName),
 		ModelName:   localModel.ModelName,
+		Source:      localModel.SourceLabel,
+		SourceKey:   localModel.SourceKey,
 		Status:      StatusOK,
 		LocalDetail: &localModel,
 	}
@@ -143,21 +182,23 @@ func buildLocalOnlyRow(localModel LocalModel, discount *float64) Row {
 	} else {
 		row.PriceItems = unitPriceItems(localModel.UnitPrices)
 	}
-	row.ApplyDiscount(discount)
 	return row
 }
 
 // buildSourceOnlyRow: source model missing locally → source label, marked
 // not_in_local, price from the source default tier.
-func buildSourceOnlyRow(label string, sourceModel SourceModel, discount *float64) Row {
+func buildSourceOnlyRow(snapshot SourceSnapshot, sourceModel SourceModel, discount *float64) Row {
 	in, out := defaultTierPrices(sourceModel.Tiers)
 	row := Row{
-		ModelName:    sourceModel.ModelName,
-		Source:       label,
-		Status:       StatusNotInLocal,
-		PriceIn:      in,
-		PriceOut:     out,
-		SourceDetail: buildSourceDetail(sourceModel),
+		Key:             rowKey(snapshot.Key, sourceModel.ModelName),
+		ModelName:       sourceModel.ModelName,
+		Source:          snapshot.Label,
+		SourceKey:       snapshot.Key,
+		Status:          StatusNotInLocal,
+		DiscountAllowed: true,
+		PriceIn:         in,
+		PriceOut:        out,
+		SourceDetail:    buildSourceDetail(sourceModel),
 	}
 	if in == nil || out == nil {
 		row.PriceItems = defaultTierItems(sourceModel.Tiers)
@@ -167,14 +208,15 @@ func buildSourceOnlyRow(label string, sourceModel SourceModel, discount *float64
 }
 
 // ApplyDiscount replaces the discount state and recomputes discounted prices.
-// nil clears a previously applied discount. Token rows discount input/output;
-// per-unit rows discount each charge line.
+// nil clears a previously applied discount. Rows without a source list price
+// are never discounted: the uploaded discount is the vendor's, not a
+// customer-facing one.
 func (row *Row) ApplyDiscount(discount *float64) {
 	row.Discount = nil
 	row.DiscountedIn = nil
 	row.DiscountedOut = nil
 	row.DealItems = nil
-	if discount == nil {
+	if discount == nil || !row.DiscountAllowed {
 		return
 	}
 	row.Discount = discount

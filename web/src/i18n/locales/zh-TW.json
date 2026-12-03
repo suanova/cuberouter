@@ -6489,7 +6489,6 @@
     "Not in local": "未錄入",
     "No warnings": "無警告",
     "Status filter": "狀態篩選",
-    "All sources": "全部來源",
     "Purchase source": "採購源價格",
     "Local price": "本站價格",
     "Cache read": "快取讀取",
@@ -6516,7 +6515,7 @@
     "Sync failed.": "同步失敗。",
     "Upload failed.": "上傳失敗。",
     "Export failed.": "匯出失敗。",
-    "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched": "Discount sheet preview: {{matched}} matched, {{unmatched}} unmatched",
+    "{{source}} discount sheet: {{matched}} matched, {{unmatched}} unmatched": "{{source}} 折扣單：匹配 {{matched}} 個，未匹配 {{unmatched}} 個",
     "Price sheet sync": "報價單同步",
     "No enabled AstraFlow channel. Enable one under Channels first.": "沒有啟用的星圖（AstraFlow）渠道，請先在「渠道」中啟用。",
     "No models to export.": "沒有可匯出的模型。"
