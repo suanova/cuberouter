@@ -232,6 +232,9 @@ func defaultTierPrices(tiers []SourceTier) (in, out *float64) {
 	}
 	for _, rate := range tiers[0].Rates {
 		price := rate.Price
+		if !isTokenUnit(rate.Unit) {
+			continue
+		}
 		switch rate.ChargeItem {
 		case "input", "input_text_tokens":
 			in = &price
@@ -277,11 +280,27 @@ func buildSourceDetail(sourceModel SourceModel) *SourceDetail {
 	return detail
 }
 
-// pricesEqual compares display prices: both sides are rounded to 4 decimals
-// first, absorbing coefficient rounding (349.99996 vs 350) while still
-// flagging real differences.
+// isTokenUnit reports whether a purchase-source rate is priced per token.
+// Per-character/per-second/per-image rates never feed the token comparison,
+// even when their charge item is named "input". Missing units count as token
+// pricing for older payloads that did not carry one.
+func isTokenUnit(unit string) bool {
+	trimmed := strings.TrimSpace(unit)
+	if trimmed == "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(trimmed), "token") || strings.Contains(trimmed, "百万")
+}
+
+// pricesEqual compares display prices: equal after rounding to 4 decimals, or
+// within a small relative tolerance so rounded coefficients on large prices
+// (200 vs 200.00029) do not flag a mismatch while real differences still do.
 func pricesEqual(a, b float64) bool {
-	return math.Round(a*1e4) == math.Round(b*1e4)
+	if math.Round(a*1e4) == math.Round(b*1e4) {
+		return true
+	}
+	scale := math.Max(math.Abs(a), math.Abs(b))
+	return scale > 0 && math.Abs(a-b)/scale <= 1e-5
 }
 
 func pricePair(in, out *float64) string {

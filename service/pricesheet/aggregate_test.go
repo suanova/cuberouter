@@ -290,3 +290,36 @@ func TestBuildQuoteComparesInputTextTokensAlias(t *testing.T) {
 	require.Len(t, rows, 1)
 	assert.Equal(t, StatusPriceMismatch, rows[0].Status)
 }
+
+func TestBuildQuoteIgnoresRelativeRoundingOnLargePrices(t *testing.T) {
+	sources := starSources(tokenSourceModel(200, 0))
+	local := []LocalModel{{ModelName: "qwen3-coder", Input: 200.00029, Output: 0}}
+
+	rows := BuildQuote(sources, local, nil)
+	require.Len(t, rows, 1)
+	assert.Equal(t, StatusOK, rows[0].Status)
+}
+
+func TestBuildQuoteSkipsPerCharacterInputPrices(t *testing.T) {
+	sources := starSources(SourceModel{
+		ModelName: "speech",
+		Tiers: []SourceTier{{
+			Condition: "base",
+			Rates: []SourceRate{
+				{ChargeItem: "input", Price: 0.00035, Unit: "Character"},
+				{ChargeItem: "output_text_tokens", Price: 0, Unit: "Million Tokens"},
+			},
+		}},
+	})
+	local := []LocalModel{{ModelName: "speech", Input: 349.99996, Output: 0}}
+
+	rows := BuildQuote(sources, local, nil)
+	require.Len(t, rows, 1)
+	row := rows[0]
+	assert.Equal(t, StatusOK, row.Status)
+	assert.Nil(t, row.PriceIn)
+	require.Len(t, row.PriceItems, 1)
+	assert.Equal(t, "输入", row.PriceItems[0].Label)
+	assert.Equal(t, 0.00035, row.PriceItems[0].Price)
+	assert.Equal(t, "字符", row.PriceItems[0].Unit)
+}
