@@ -22,15 +22,18 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
+  Combobox,
+  ComboboxCollection,
+  ComboboxContent,
+  ComboboxEmpty,
+  ComboboxInput,
+  ComboboxItem,
+  ComboboxList,
+  ComboboxTrigger,
+  ComboboxValue,
+} from '@/components/ui/combobox'
+import { Input } from '@/components/ui/input'
 
 import {
   discountToPercent,
@@ -74,10 +77,6 @@ export function ModelDiscountEditor(props: ModelDiscountEditorProps) {
   const options = useMemo(
     () => [...new Set([...Object.keys(props.value), ...props.modelOptions])],
     [props.value, props.modelOptions]
-  )
-  const selectItems = useMemo(
-    () => options.map((model) => ({ value: model, label: model })),
-    [options]
   )
 
   const dropPercentDraft = (model: string) => {
@@ -176,18 +175,6 @@ export function ModelDiscountEditor(props: ModelDiscountEditorProps) {
     setNewRow({ ...newRow, percentText: text })
   }
 
-  const renderOptions = () => (
-    <SelectContent alignItemWithTrigger={false}>
-      <SelectGroup>
-        {options.map((option) => (
-          <SelectItem key={option} value={option}>
-            {option}
-          </SelectItem>
-        ))}
-      </SelectGroup>
-    </SelectContent>
-  )
-
   /**
    * One row per pinned model. The model is a label rather than a picker, and
    * there is no remove button: what may be discounted is the access list's
@@ -242,6 +229,54 @@ export function ModelDiscountEditor(props: ModelDiscountEditorProps) {
     </div>
   )
 
+  /**
+   * The model picker of a free row. The trigger keeps the old select look and
+   * shows the current model; the search box lives inside the popup, so every
+   * open starts with an empty query and typing filters the model list without
+   * having to clear the selected model's name first.
+   */
+  const renderModelPicker = (
+    value: string | null,
+    onChange: (next: string | null) => void,
+    invalid?: boolean
+  ) => (
+    <Combobox
+      items={options}
+      value={value}
+      onValueChange={onChange}
+      disabled={props.disabled}
+      autoHighlight
+    >
+      <ComboboxTrigger
+        className='border-input focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:bg-input/30 dark:hover:bg-input/50 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 flex h-8 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg border bg-transparent py-2 pr-2 pl-2.5 text-sm whitespace-nowrap transition-colors outline-none select-none focus-visible:ring-3 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:ring-3'
+        aria-label={t('Model Discounts')}
+        aria-invalid={invalid || undefined}
+      >
+        <span className='min-w-0 flex-1 truncate text-left'>
+          <ComboboxValue placeholder={t('Select a model')} />
+        </span>
+      </ComboboxTrigger>
+      <ComboboxContent>
+        <ComboboxInput
+          showTrigger={false}
+          className='w-full'
+          placeholder={t('Search models...')}
+          aria-label={t('Search models')}
+        />
+        <ComboboxList>
+          <ComboboxCollection>
+            {(model: string) => (
+              <ComboboxItem key={model} value={model}>
+                <span className='truncate'>{model}</span>
+              </ComboboxItem>
+            )}
+          </ComboboxCollection>
+        </ComboboxList>
+        <ComboboxEmpty>{t('No models matched your search.')}</ComboboxEmpty>
+      </ComboboxContent>
+    </Combobox>
+  )
+
   const renderFreeRows = () => (
     <>
       <div className='space-y-3'>
@@ -251,20 +286,9 @@ export function ModelDiscountEditor(props: ModelDiscountEditorProps) {
           return (
             <div key={model} className='space-y-1'>
               <div className='flex items-center gap-2'>
-                <Select
-                  items={selectItems}
-                  value={model}
-                  disabled={props.disabled}
-                  onValueChange={(next) => handleModelChange(model, next)}
-                >
-                  <SelectTrigger
-                    className='min-w-0 flex-1'
-                    aria-label={t('Model Discounts')}
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  {renderOptions()}
-                </Select>
+                {renderModelPicker(model, (next) =>
+                  handleModelChange(model, next)
+                )}
                 <Input
                   type='number'
                   min={1}
@@ -302,21 +326,11 @@ export function ModelDiscountEditor(props: ModelDiscountEditorProps) {
         {newRow ? (
           <div className='space-y-1'>
             <div className='flex items-center gap-2'>
-              <Select
-                items={selectItems}
-                value={newRow.model}
-                disabled={props.disabled}
-                onValueChange={handleNewRowModel}
-              >
-                <SelectTrigger
-                  className='min-w-0 flex-1'
-                  aria-label={t('Model Discounts')}
-                  aria-invalid={newRow.model === null || undefined}
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                {renderOptions()}
-              </Select>
+              {renderModelPicker(
+                newRow.model,
+                handleNewRowModel,
+                newRow.model === null
+              )}
               <Input
                 type='number'
                 min={1}

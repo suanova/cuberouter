@@ -324,6 +324,7 @@
     "Search by key name...": "按 Key 名稱搜尋...",
     "Search the platform user directory.": "搜尋平台使用者目錄。",
     "Search username, display name, or email": "搜尋使用者名稱、顯示名稱或信箱",
+    "Select a model": "選擇模型",
     "Select a member": "選擇成員",
     "Select an organization": "選擇組織",
     "Select allowed models; leave empty for no limit": "選擇允許呼叫的模型；留空表示不限制",

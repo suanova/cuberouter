@@ -203,4 +203,107 @@ describe('ModelDiscountEditor', () => {
       screen.getByRole('button', { name: 'Add model discount' })
     ).toBeDisabled()
   })
+
+  test('filters the model options by the typed search', async () => {
+    const user = userEvent.setup()
+    render(<EditorHarness initial={{ m: 0.8 }} modelOptions={['m', 'm2']} />)
+
+    await user.click(screen.getByRole('combobox'))
+    await user.type(screen.getByPlaceholderText('Search models...'), 'm2')
+
+    expect(
+      await screen.findByRole('option', { name: 'm2' })
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'm' })).not.toBeInTheDocument()
+  })
+
+  test('shows an empty state when no model matches the search', async () => {
+    const user = userEvent.setup()
+    render(<EditorHarness initial={{ m: 0.8 }} />)
+
+    await user.click(screen.getByRole('combobox'))
+    await user.type(screen.getByPlaceholderText('Search models...'), 'zzz')
+
+    expect(
+      await screen.findByText('No models matched your search.')
+    ).toBeInTheDocument()
+  })
+
+  test('picks a filtered model and keeps the discount', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<EditorHarness initial={{ m: 0.8 }} onChange={onChange} />)
+
+    await user.click(screen.getByRole('combobox'))
+    await user.type(screen.getByPlaceholderText('Search models...'), 'm2')
+    await user.click(await screen.findByRole('option', { name: 'm2' }))
+
+    expect(onChange).toHaveBeenLastCalledWith({ m2: 0.8 })
+  })
+
+  test('writes a new row picked from the filtered options', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<EditorHarness initial={{ m: 0.8 }} onChange={onChange} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add model discount' }))
+    fireEvent.input(screen.getByDisplayValue('100'), {
+      target: { value: '50' },
+    })
+
+    await user.click(addedRowSelect())
+    await user.type(screen.getByPlaceholderText('Search models...'), 'm2')
+    await user.click(await screen.findByRole('option', { name: 'm2' }))
+
+    expect(onChange).toHaveBeenLastCalledWith({ m: 0.8, m2: 0.5 })
+  })
+
+  test('keeps the row unchanged when the picker closes without a selection', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<EditorHarness initial={{ m: 0.8 }} onChange={onChange} />)
+
+    await user.click(screen.getByRole('combobox'))
+    await user.type(screen.getByPlaceholderText('Search models...'), 'm2')
+    await user.keyboard('{Escape}')
+
+    expect(screen.getByRole('combobox')).toHaveFocus()
+    expect(onChange).not.toHaveBeenCalled()
+    expect(screen.getByRole('combobox')).toHaveTextContent('m')
+  })
+
+  test('moves focus into the search box when the picker opens', async () => {
+    const user = userEvent.setup()
+    render(<EditorHarness initial={{ m: 0.8 }} />)
+
+    await user.click(screen.getByRole('combobox'))
+
+    expect(screen.getByPlaceholderText('Search models...')).toHaveFocus()
+  })
+
+  test('selects a filtered model with the keyboard', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<EditorHarness initial={{ m: 0.8 }} onChange={onChange} />)
+
+    await user.click(screen.getByRole('combobox'))
+    await user.type(screen.getByPlaceholderText('Search models...'), 'm2')
+    await user.keyboard('{Enter}')
+
+    expect(onChange).toHaveBeenLastCalledWith({ m2: 0.8 })
+  })
+
+  test('keeps a stored model that is missing from the enabled list', async () => {
+    const user = userEvent.setup()
+    render(
+      <EditorHarness initial={{ legacy: 0.5 }} modelOptions={['m', 'm2']} />
+    )
+
+    await user.click(screen.getByRole('combobox'))
+
+    expect(
+      await screen.findByRole('option', { name: 'legacy' })
+    ).toBeInTheDocument()
+    expect(await screen.findByRole('option', { name: 'm2' })).toBeInTheDocument()
+  })
 })
