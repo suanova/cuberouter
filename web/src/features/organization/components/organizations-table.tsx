@@ -79,6 +79,12 @@ export function OrganizationsTable() {
     onColumnFiltersChange,
     onPaginationChange,
     ensurePageInRange,
+    // Pagination is written to the URL by this page's own handlers, and the
+    // context-switching refetch replaces the data array on every open. Letting
+    // the table auto-reset its page index on that change fires
+    // `onPaginationChange` after the click has already navigated away, and its
+    // route-scoped navigate pushes the list URL back — the click looks dead.
+    autoResetPageIndex: false,
     globalFilterFn: (row, _columnId, filterValue) => {
       const search = String(filterValue).toLowerCase()
       return [row.original.name, row.original.description]
