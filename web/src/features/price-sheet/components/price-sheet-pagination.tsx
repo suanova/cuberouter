@@ -44,7 +44,7 @@ export function PriceSheetPagination(props: PriceSheetPaginationProps) {
           disabled={props.page <= 1}
           onClick={() => props.onPageChange(props.page - 1)}
         >
-          {t('Previous')}
+          {t('Previous page')}
         </Button>
         <span className='text-muted-foreground text-xs tabular-nums'>
           {t('Page {{page}} of {{totalPages}}', {
@@ -58,7 +58,7 @@ export function PriceSheetPagination(props: PriceSheetPaginationProps) {
           disabled={props.page >= totalPages}
           onClick={() => props.onPageChange(props.page + 1)}
         >
-          {t('Next')}
+          {t('Next page')}
         </Button>
       </div>
     </div>

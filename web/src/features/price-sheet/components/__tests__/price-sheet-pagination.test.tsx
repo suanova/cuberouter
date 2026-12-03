@@ -35,10 +35,10 @@ describe('PriceSheetPagination', () => {
       />
     )
 
-    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled()
     expect(screen.getByText(/Page 1 of 3/)).toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Next page' }))
     expect(onPageChange).toHaveBeenCalledWith(2)
   })
 
@@ -53,10 +53,10 @@ describe('PriceSheetPagination', () => {
       />
     )
 
-    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled()
     expect(screen.getByText(/Page 3 of 3/)).toBeInTheDocument()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Previous' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Previous page' }))
     expect(onPageChange).toHaveBeenCalledWith(2)
   })
 })
