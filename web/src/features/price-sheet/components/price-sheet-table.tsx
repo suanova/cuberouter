@@ -169,7 +169,7 @@ export function PriceSheetTable(props: PriceSheetTableProps) {
                 <StatusMarker row={row} />
               </TableCell>
               <TableCell className='font-medium'>{row.model_name}</TableCell>
-              <TableCell>{row.source}</TableCell>
+              <TableCell>{row.source || '-'}</TableCell>
               <TableCell className='text-sm whitespace-pre-line'>
                 {priceLines(row, 'list', t)}
               </TableCell>

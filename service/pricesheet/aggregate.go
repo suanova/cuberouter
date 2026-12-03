@@ -39,21 +39,6 @@ func NormalizeModelName(name string) string {
 	return strings.ToLower(name)
 }
 
-// ClassifyLocalSource labels a model that only exists locally by its
-// purchase-channel suffix (-a 阿里 / -j 京东 / -m 蚂蚁 / else 其他).
-func ClassifyLocalSource(modelName string) string {
-	switch {
-	case strings.HasSuffix(modelName, "-a"):
-		return "阿里"
-	case strings.HasSuffix(modelName, "-j"):
-		return "京东"
-	case strings.HasSuffix(modelName, "-m"):
-		return "蚂蚁"
-	default:
-		return "其他"
-	}
-}
-
 // BuildQuote aggregates purchase-source price lists and the local price list.
 // discounts keys are discount-sheet model names; matching uses the same
 // normalization as model names.
@@ -143,12 +128,12 @@ func buildMatchedRow(label string, sourceModel SourceModel, localModel LocalMode
 	return row
 }
 
-// buildLocalOnlyRow: model only on the site → channel source by suffix, price
-// from the local price list, never compared.
+// buildLocalOnlyRow: model only on the site, so it has no purchase-source
+// label (only supported purchase sources are ever shown). Prices come from the
+// local price list and are never compared.
 func buildLocalOnlyRow(localModel LocalModel, discount *float64) Row {
 	row := Row{
 		ModelName:   localModel.ModelName,
-		Source:      ClassifyLocalSource(localModel.ModelName),
 		Status:      StatusOK,
 		LocalDetail: &localModel,
 	}

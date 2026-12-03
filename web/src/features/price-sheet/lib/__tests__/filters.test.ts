@@ -20,22 +20,28 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import type { PriceSheetRow } from '../../types'
-import { countByStatus, filterRows } from '../filters'
+import { countByStatus, filterRows, purchaseSources } from '../filters'
 
 const rows: PriceSheetRow[] = [
   { model_name: 'Qwen3-Coder', source: '星图', status: 'ok' },
   { model_name: 'deepseek-v4-pro', source: '星图', status: 'price_mismatch' },
-  { model_name: 'kimi-k3-j', source: '京东', status: 'not_in_local' },
+  { model_name: 'kimi-k3-j', source: '', status: 'ok' },
 ]
 
 describe('countByStatus', () => {
   test('counts every status plus the total', () => {
     expect(countByStatus(rows)).toEqual({
       all: 3,
-      ok: 1,
+      ok: 2,
       price_mismatch: 1,
-      not_in_local: 1,
+      not_in_local: 0,
     })
+  })
+})
+
+describe('purchaseSources', () => {
+  test('lists supported purchase sources and skips local-only rows', () => {
+    expect(purchaseSources(rows)).toEqual(['星图'])
   })
 })
 
@@ -50,8 +56,15 @@ describe('filterRows', () => {
   })
 
   test('filters by source', () => {
-    const filtered = filterRows(rows, { status: 'all', source: '京东', search: '' })
-    expect(filtered.map((row) => row.model_name)).toEqual(['kimi-k3-j'])
+    const filtered = filterRows(rows, {
+      status: 'all',
+      source: '星图',
+      search: '',
+    })
+    expect(filtered.map((row) => row.model_name)).toEqual([
+      'Qwen3-Coder',
+      'deepseek-v4-pro',
+    ])
   })
 
   test('matches the search case-insensitively and combines with other filters', () => {
@@ -59,7 +72,7 @@ describe('filterRows', () => {
       filterRows(rows, { status: 'all', source: '', search: 'QWEN' })
     ).toHaveLength(1)
     expect(
-      filterRows(rows, { status: 'ok', source: '京东', search: '' })
-    ).toHaveLength(0)
+      filterRows(rows, { status: 'ok', source: '星图', search: '' })
+    ).toHaveLength(1)
   })
 })

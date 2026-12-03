@@ -138,24 +138,16 @@ func TestBuildQuoteSkipsWhenLocalHasNoTokenPrices(t *testing.T) {
 	assert.Equal(t, 6.0, *rows[0].PriceIn)
 }
 
-func TestBuildQuoteClassifiesLocalOnlySources(t *testing.T) {
+func TestBuildQuoteLeavesLocalOnlyRowsWithoutPurchaseSource(t *testing.T) {
 	local := []LocalModel{
 		{ModelName: "glm-5-a", Input: 1, Output: 2},
-		{ModelName: "kimi-k3-j", Input: 1, Output: 2},
-		{ModelName: "mm-m", Input: 1, Output: 2},
 		{ModelName: "gpt-5.6-luna", Input: 1, Output: 2},
-	}
-	want := map[string]string{
-		"glm-5-a":      "阿里",
-		"kimi-k3-j":    "京东",
-		"mm-m":         "蚂蚁",
-		"gpt-5.6-luna": "其他",
 	}
 
 	rows := BuildQuote(nil, local, nil)
-	require.Len(t, rows, 4)
+	require.Len(t, rows, 2)
 	for _, row := range rows {
-		assert.Equal(t, want[row.ModelName], row.Source, row.ModelName)
+		assert.Empty(t, row.Source, row.ModelName)
 		assert.Equal(t, StatusOK, row.Status)
 	}
 }

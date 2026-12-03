@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, test, vi } from 'vitest'
 
@@ -42,10 +42,12 @@ const rows: PriceSheetRow[] = [
   },
 ]
 
-function renderTable(overrides: {
-  rows?: PriceSheetRow[]
-  selected?: Set<string>
-} = {}) {
+function renderTable(
+  overrides: {
+    rows?: PriceSheetRow[]
+    selected?: Set<string>
+  } = {}
+) {
   const props = {
     rows: overrides.rows ?? rows,
     selected: overrides.selected ?? new Set<string>(),
@@ -64,6 +66,17 @@ describe('PriceSheetTable', () => {
 
     expect(screen.getByText('qwen3-coder')).toBeInTheDocument()
     expect(screen.getByText(/Input 6 \/ Output 24/)).toBeInTheDocument()
+  })
+
+  test('shows a dash for a local-only row without a purchase source', () => {
+    renderTable({
+      rows: [{ ...rows[0], model_name: 'glm-5-a', source: '' }],
+    })
+
+    const row = screen.getByText('glm-5-a').closest('tr')
+    expect(row).not.toBeNull()
+    if (!row) return
+    expect(within(row).getAllByRole('cell')[3]).toHaveTextContent('-')
   })
 
   test('clicking a row checkbox reports the model name', async () => {

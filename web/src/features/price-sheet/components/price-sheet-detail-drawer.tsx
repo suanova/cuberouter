@@ -69,7 +69,7 @@ export function PriceSheetDetailDrawer(props: PriceSheetDetailDrawerProps) {
       <SheetContent className='w-full overflow-y-auto sm:max-w-xl'>
         <SheetHeader>
           <SheetTitle>{row?.model_name ?? t('Price details')}</SheetTitle>
-          {row ? (
+          {row?.source ? (
             <SheetDescription>{`${t('Source')}: ${row.source}`}</SheetDescription>
           ) : null}
         </SheetHeader>
@@ -87,10 +87,7 @@ export function PriceSheetDetailDrawer(props: PriceSheetDetailDrawerProps) {
               {row.source_detail ? (
                 <div className='space-y-3'>
                   {sourceTiers.map((tier) => (
-                    <div
-                      key={JSON.stringify(tier)}
-                      className='space-y-1'
-                    >
+                    <div key={JSON.stringify(tier)} className='space-y-1'>
                       {sourceTiers.length > 1 && tier.condition ? (
                         <p className='text-muted-foreground text-xs'>
                           {tier.condition}

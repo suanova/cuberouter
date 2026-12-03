@@ -44,6 +44,7 @@ import { resolveExportModels } from './lib/export-models'
 import {
   countByStatus,
   filterRows,
+  purchaseSources,
   type PriceSheetFilters as PriceSheetFiltersValue,
 } from './lib/filters'
 import { syncTerminalStatus } from './lib/sync-status'
@@ -165,10 +166,7 @@ export function PriceSheet() {
     [displayRows, filters]
   )
   const counts = useMemo(() => countByStatus(displayRows), [displayRows])
-  const sources = useMemo(
-    () => [...new Set(displayRows.map((row) => row.source))],
-    [displayRows]
-  )
+  const sources = useMemo(() => purchaseSources(displayRows), [displayRows])
 
   const exportLabel =
     selected.size > 0
