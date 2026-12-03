@@ -59,7 +59,9 @@ func TestListSelfVisibleTokenIDsIncludesPersonalAndUsableOrganizationKeys(t *tes
 	visible, err := ListSelfVisibleTokenIDs(user.Id, ids)
 	require.NoError(t, err)
 	sort.Ints(visible)
-	require.Equal(t, []int{personal.Id, publicOrg.Id, responsibleOrg.Id, createdOrg.Id}, visible)
+	// createdOrg 由该用户创建，但使用者是别人：转交即转移控制，创建者身份
+	// 不再让它可见（PRD §11）。foreignOrg / foreignPersonal 同理不可见。
+	require.Equal(t, []int{personal.Id, publicOrg.Id, responsibleOrg.Id}, visible)
 }
 
 func TestListAdminVisibleTokenIDsFollowsRoleHierarchy(t *testing.T) {

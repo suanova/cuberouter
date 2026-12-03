@@ -234,7 +234,8 @@ func AdminPersonalTokensQuery(operatorId int, operatorRole int) *gorm.DB {
 }
 
 // ListSelfVisibleTokenIDs 返回 ids 中调用者可见的子集：自己的个人 Key，
-// 以及可见组织里的 public / 本人负责 / 本人创建的组织 Key。
+// 以及可见组织里的 public / 本人担任使用者的组织 Key。创建者身份不授予
+// 可见性（转交即转移控制）。
 func ListSelfVisibleTokenIDs(userId int, ids []int) ([]int, error) {
 	if len(ids) == 0 {
 		return nil, nil
