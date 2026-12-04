@@ -69,6 +69,29 @@ func TestParseDiscountSheetReadsTwoColumns(t *testing.T) {
 	assert.InDelta(t, 1, sheet.Discounts["deepseek-v4-pro"], 1e-9)
 }
 
+func TestParseDiscountSheetAcceptsVendorHeadersAndValueStyles(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"ID", "12-01-26"},
+		{"ai-mediakit-video-enhancement-std", "100%"},
+		{"bge-reranker-v2-m3", "35%"},
+		{"BAAI/bge-large-zh-v1.5", "暂时免费"},
+		{"free-model", "免费"},
+		{"plain-percent", 85},
+		{"plain-decimal", 0.9},
+	})
+
+	sheet, err := ParseDiscountSheet("UC1201.xlsx", data)
+	require.NoError(t, err)
+	assert.Equal(t, "1201", sheet.DateCol)
+	assert.Equal(t, 6, sheet.ModelCount)
+	assert.InDelta(t, 1, sheet.Discounts["ai-mediakit-video-enhancement-std"], 1e-9)
+	assert.InDelta(t, 0.35, sheet.Discounts["bge-reranker-v2-m3"], 1e-9)
+	assert.InDelta(t, 0, sheet.Discounts["BAAI/bge-large-zh-v1.5"], 1e-9)
+	assert.InDelta(t, 0, sheet.Discounts["free-model"], 1e-9)
+	assert.InDelta(t, 0.85, sheet.Discounts["plain-percent"], 1e-9)
+	assert.InDelta(t, 0.9, sheet.Discounts["plain-decimal"], 1e-9)
+}
+
 func TestParseDiscountSheetAcceptsLowercaseFileName(t *testing.T) {
 	data := buildDiscountXLSX(t, [][]any{
 		{"id", "折扣"},
@@ -165,6 +188,19 @@ func TestParseDiscountSheetRejectsOutOfRangeDiscount(t *testing.T) {
 		require.Error(t, err, value)
 		assert.Contains(t, err.Error(), "0-1", value)
 	}
+}
+
+func TestParseDiscountSheetMergesIdenticalAliases(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"id", "折扣"},
+		{"gemini-3-flash-preview", "75%"},
+		{"publishers/google/models/gemini-3-flash-preview", "75%"},
+	})
+
+	sheet, err := ParseDiscountSheet("UC1201.xlsx", data)
+	require.NoError(t, err)
+	assert.Equal(t, 1, sheet.ModelCount)
+	assert.InDelta(t, 0.75, sheet.Discounts["gemini-3-flash-preview"], 1e-9)
 }
 
 func TestParseDiscountSheetRejectsConflictingNormalizedNames(t *testing.T) {

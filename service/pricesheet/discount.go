@@ -23,6 +23,8 @@ package pricesheet
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -46,6 +48,18 @@ const (
 	discountIDHeader       = "id"
 	discountValueHeader    = "折扣"
 )
+
+// discountDateHeaderPattern accepts vendor date headers such as 12-01-26 or
+// 2026/12/01. The discount date still comes from the file name.
+var discountDateHeaderPattern = regexp.MustCompile(`^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}$`)
+
+func isDiscountValueHeader(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if strings.HasPrefix(trimmed, discountValueHeader) {
+		return true
+	}
+	return discountDateHeaderPattern.MatchString(trimmed)
+}
 
 // ParseDiscountSheet reads a discount sheet from raw xlsx bytes. The file name
 // must be UC<MMDD>.xlsx; row 1 must be the id / 折扣 header; data starts at row
@@ -78,8 +92,8 @@ func ParseDiscountSheet(fileName string, data []byte) (*DiscountSheet, error) {
 	}
 	if len(rows[0]) < 2 ||
 		!strings.EqualFold(strings.TrimSpace(rows[0][0]), discountIDHeader) ||
-		strings.TrimSpace(rows[0][1]) != discountValueHeader {
-		return nil, fmt.Errorf("price sheet: row 1 must be the header: A1=%q, B1=%q", discountIDHeader, discountValueHeader)
+		!isDiscountValueHeader(rows[0][1]) {
+		return nil, fmt.Errorf("price sheet: row 1 must be the header: A1=%q, B1=%q (a vendor date header is also accepted)", discountIDHeader, discountValueHeader)
 	}
 
 	sheet := &DiscountSheet{
@@ -106,20 +120,20 @@ func ParseDiscountSheet(fileName string, data []byte) (*DiscountSheet, error) {
 		if rawValue == "" {
 			return nil, fmt.Errorf("price sheet: row %d (%s): discount (column B) is required", rowNumber, id)
 		}
-		value, err := strconv.ParseFloat(rawValue, 64)
+		discount, err := parseDiscountValue(rawValue)
 		if err != nil {
-			return nil, fmt.Errorf("price sheet: row %d (%s): discount %q is not a number", rowNumber, id, rawValue)
-		}
-		if value < 0 || value > 100 {
-			return nil, fmt.Errorf("price sheet: row %d (%s): discount %q must be 0-1 (decimal) or 1-100 (percentage)", rowNumber, id, rawValue)
-		}
-		discount := value
-		if value > 1 {
-			discount = value / 100
+			return nil, fmt.Errorf("price sheet: row %d (%s): %w", rowNumber, id, err)
 		}
 		key := NormalizeModelName(id)
-		if existing, ok := normalized[key]; ok && existing != id {
-			return nil, fmt.Errorf("price sheet: rows %q and %q normalize to the same model name", existing, id)
+		if existing, ok := normalized[key]; ok {
+			existingDiscount := sheet.Discounts[existing]
+			if math.Abs(existingDiscount-discount) > 1e-9 {
+				return nil, fmt.Errorf("price sheet: rows %q and %q normalize to the same model name with different discounts", existing, id)
+			}
+			// Identical aliases (e.g. gemini-3-flash-preview and
+			// publishers/google/models/gemini-3-flash-preview) are the same
+			// model; keep the first spelling.
+			continue
 		}
 		normalized[key] = id
 		sheet.Discounts[id] = discount
@@ -129,6 +143,41 @@ func ParseDiscountSheet(fileName string, data []byte) (*DiscountSheet, error) {
 		return nil, fmt.Errorf("price sheet: discount sheet has no model rows")
 	}
 	return sheet, nil
+}
+
+// parseDiscountValue accepts 0-1 decimals, percentages written as 85% / 85,
+// and the vendor's free markers (暂时免费 / 免费 → 0).
+func parseDiscountValue(raw string) (float64, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return 0, fmt.Errorf("discount (column B) is required")
+	}
+	if value == "暂时免费" || value == "免费" {
+		return 0, nil
+	}
+	percent := false
+	switch {
+	case strings.HasSuffix(value, "%"):
+		percent = true
+		value = strings.TrimSpace(strings.TrimSuffix(value, "%"))
+	case strings.HasSuffix(value, "％"):
+		percent = true
+		value = strings.TrimSpace(strings.TrimSuffix(value, "％"))
+	}
+	number, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, fmt.Errorf("discount %q is not a number", raw)
+	}
+	if math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
+		return 0, fmt.Errorf("discount %q must be 0-1 (decimal) or 0-100 (percentage)", raw)
+	}
+	if percent || number > 1 {
+		if number > 100 {
+			return 0, fmt.Errorf("discount %q must be 0-1 (decimal) or 0-100 (percentage)", raw)
+		}
+		return number / 100, nil
+	}
+	return number, nil
 }
 
 // parseDiscountFileName extracts the MMDD part from UC<MMDD>.xlsx.

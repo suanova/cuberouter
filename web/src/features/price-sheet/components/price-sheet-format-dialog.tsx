@@ -39,16 +39,18 @@ type PriceSheetFormatDialogProps = {
 
 const FORMAT_LINES = [
   'File name: UC<MMDD>.xlsx, for example UC1201.xlsx (UC is fixed, MMDD is the four-digit month/day).',
-  'The first worksheet is read. Row 1 must be the header: A1 = id, B1 = 折扣.',
-  'Column A: model id exactly as in the AstraFlow price list (matching ignores letter case and the last "/" prefix). Required; duplicate ids after normalization are rejected.',
-  'Column B: discount. Use a decimal from 0 to 1 (0.85 = 85%) or a percentage from 1 to 100 (85 = 85%). Required; negative values or values above 100 are rejected.',
+  'The first worksheet is read. Row 1 must be the header: A1 = id, B1 = 折扣 (a vendor date header such as 12-01-26 is also accepted; the date comes from the file name).',
+  'Column A: model id exactly as in the AstraFlow price list (matching ignores letter case and the last "/" prefix). Required; identical aliases after normalization are merged, conflicting discounts are rejected.',
+  'Column B: discount. Use a percentage such as 85%, a decimal from 0 to 1 (0.85 = 85%), a percentage number from 1 to 100 (85 = 85%), or 暂时免费/免费 (treated as 0). Required; negative values or values above 100 are rejected.',
   'Columns C and beyond and blank rows are ignored.',
   'Only .xlsx files up to 5 MB are supported. Unknown model ids are reported as unmatched, not format errors.',
 ]
 
 const EXAMPLE = `id\t折扣
 Qwen/Qwen3-Coder\t0.85
-gpt-5\t85`
+gpt-5\t85
+bge-reranker-v2-m3\t35%
+BAAI/bge-large-zh-v1.5\t暂时免费`
 
 export function PriceSheetFormatDialog(props: PriceSheetFormatDialogProps) {
   const { t } = useTranslation()
