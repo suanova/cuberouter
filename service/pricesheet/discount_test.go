@@ -55,7 +55,7 @@ func TestParseDiscountSheetReadsTwoColumns(t *testing.T) {
 		{"Qwen/Qwen3-Coder", 0.85, "ignored"},
 		{"", "", ""},
 		{"gpt-5", 85, "ignored too"},
-		{"claude-opus-5", 1.5},
+		{"claude-opus-5", "1.5%"},
 		{"deepseek-v4-pro", 100},
 	})
 
@@ -78,18 +78,33 @@ func TestParseDiscountSheetAcceptsVendorHeadersAndValueStyles(t *testing.T) {
 		{"free-model", "免费"},
 		{"plain-percent", 85},
 		{"plain-decimal", 0.9},
+		{"fractional-percent", "1.5%"},
 	})
 
 	sheet, err := ParseDiscountSheet("UC1201.xlsx", data)
 	require.NoError(t, err)
 	assert.Equal(t, "1201", sheet.DateCol)
-	assert.Equal(t, 6, sheet.ModelCount)
+	assert.Equal(t, 7, sheet.ModelCount)
 	assert.InDelta(t, 1, sheet.Discounts["ai-mediakit-video-enhancement-std"], 1e-9)
 	assert.InDelta(t, 0.35, sheet.Discounts["bge-reranker-v2-m3"], 1e-9)
 	assert.InDelta(t, 0, sheet.Discounts["BAAI/bge-large-zh-v1.5"], 1e-9)
 	assert.InDelta(t, 0, sheet.Discounts["free-model"], 1e-9)
 	assert.InDelta(t, 0.85, sheet.Discounts["plain-percent"], 1e-9)
 	assert.InDelta(t, 0.9, sheet.Discounts["plain-decimal"], 1e-9)
+	assert.InDelta(t, 0.015, sheet.Discounts["fractional-percent"], 1e-9)
+}
+
+func TestParseDiscountSheetRejectsAmbiguousBareFractions(t *testing.T) {
+	for _, value := range []any{1.5, 2.5} {
+		data := buildDiscountXLSX(t, [][]any{
+			{"id", "折扣"},
+			{"qwen3-coder", value},
+		})
+
+		_, err := ParseDiscountSheet("UC0714.xlsx", data)
+		require.Error(t, err, value)
+		assert.Contains(t, err.Error(), "ambiguous", value)
+	}
 }
 
 func TestParseDiscountSheetAcceptsLowercaseFileName(t *testing.T) {

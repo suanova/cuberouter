@@ -176,6 +176,11 @@ func parseDiscountValue(raw string) (float64, error) {
 		if number > 100 {
 			return 0, fmt.Errorf("discount %q must be 0-1 (decimal) or 0-100 (percentage)", raw)
 		}
+		if !percent && number != math.Trunc(number) {
+			// A bare 1.5 is ambiguous: 1.5% or (invalid) 150%? Require the
+			// percent sign for fractional percentages.
+			return 0, fmt.Errorf("discount %q is ambiguous: write %g%% or %g (bare values above 1 must be whole percentages)", raw, number, number/100)
+		}
 		return number / 100, nil
 	}
 	return number, nil
