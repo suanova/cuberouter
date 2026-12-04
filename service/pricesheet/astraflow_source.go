@@ -26,9 +26,11 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/astraflow"
+	"github.com/QuantumNous/new-api/setting/security_setting"
 )
 
 const astraflowSourceKey = "astraflow"
@@ -67,6 +69,11 @@ func (astraflowSource) Fetch(ctx context.Context) ([]SourceModel, error) {
 	baseURL := channel.GetBaseURL()
 	if baseURL == "" {
 		baseURL = astraflow.DefaultBaseURL
+	}
+	// The relay refuses to send the channel key to a public plaintext base URL;
+	// the sync path must apply the same guard before sending the Bearer key.
+	if err := common.ValidateHTTPSChannelBaseURL(baseURL, security_setting.GetSecuritySetting().RequireHTTPSChannelBaseURL); err != nil {
+		return nil, fmt.Errorf("price sheet: astraflow base url: %w", err)
 	}
 
 	client := astraflow.NewClientWithBaseURL(baseURL, apiKey)

@@ -114,6 +114,12 @@ func RunSync(ctx context.Context, deps SyncDeps) (SyncResult, error) {
 		if err != nil {
 			return SyncResult{}, fmt.Errorf("price sheet: fetch %s: %w", source.Label(), err)
 		}
+		if len(models) == 0 {
+			// An empty catalog would delete today's purchase snapshot and
+			// report success, leaving quotes on an older day (or failing when
+			// none exists). Fail before writing anything.
+			return SyncResult{}, fmt.Errorf("price sheet: source %s returned no models", source.Label())
+		}
 		sourcePayloads := make(map[string]string, len(models))
 		for _, sourceModel := range models {
 			payload, err := common.Marshal(sourceModel)

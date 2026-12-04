@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/security_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -114,12 +115,22 @@ func TestAssignLocalSourcesFromEnabledModelChannels(t *testing.T) {
 		BaseURL: &otherBaseURL,
 		Name:    "other",
 	}
+	disabledBaseURL := "https://api.modelverse.cn"
+	disabledChannel := &model.Channel{
+		Type:    constant.ChannelTypeAstraFlow,
+		Status:  common.ChannelStatusManuallyDisabled,
+		Key:     "sk-disabled-star",
+		BaseURL: &disabledBaseURL,
+		Name:    "disabled-star",
+	}
 	require.NoError(t, db.Create(starChannel).Error)
 	require.NoError(t, db.Create(otherChannel).Error)
+	require.NoError(t, db.Create(disabledChannel).Error)
 	for _, ability := range []model.Ability{
 		{Group: "default", Model: "star-model", ChannelId: starChannel.Id, Enabled: true},
 		{Group: "default", Model: "other-model", ChannelId: otherChannel.Id, Enabled: true},
 		{Group: "default", Model: "disabled-model", ChannelId: otherChannel.Id, Enabled: false},
+		{Group: "default", Model: "disabled-channel-model", ChannelId: disabledChannel.Id, Enabled: true},
 	} {
 		require.NoError(t, db.Create(&ability).Error)
 	}
@@ -137,6 +148,7 @@ func TestAssignLocalSourcesFromEnabledModelChannels(t *testing.T) {
 		{ModelName: "star-model"},
 		{ModelName: "other-model"},
 		{ModelName: "disabled-model"},
+		{ModelName: "disabled-channel-model"},
 	}
 	assignLocalSources(local, channels)
 
@@ -145,6 +157,28 @@ func TestAssignLocalSourcesFromEnabledModelChannels(t *testing.T) {
 	assert.Empty(t, local[1].SourceKey)
 	assert.Empty(t, local[1].SourceLabel)
 	assert.Empty(t, local[2].SourceKey)
+	assert.Empty(t, local[3].SourceKey)
+}
+
+func TestAstraflowSourceRejectsPlaintextPublicBaseURL(t *testing.T) {
+	db := setupPriceSheetServiceDB(t)
+	baseURL := "http://example.com"
+	require.NoError(t, db.Create(&model.Channel{
+		Type:    constant.ChannelTypeAstraFlow,
+		Status:  common.ChannelStatusEnabled,
+		Key:     "sk-plaintext",
+		BaseURL: &baseURL,
+		Name:    "plaintext-star",
+	}).Error)
+
+	setting := security_setting.GetSecuritySetting()
+	original := setting.RequireHTTPSChannelBaseURL
+	setting.RequireHTTPSChannelBaseURL = true
+	t.Cleanup(func() { setting.RequireHTTPSChannelBaseURL = original })
+
+	_, err := astraflowSource{}.Fetch(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "HTTPS")
 }
 
 func TestAstraflowSourceUsesFirstKeyOfLowestIDChannel(t *testing.T) {

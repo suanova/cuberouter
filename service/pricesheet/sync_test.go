@@ -148,3 +148,24 @@ func TestRunSyncFailsWithoutEnabledSources(t *testing.T) {
 	require.NoError(t, readErr)
 	assert.Empty(t, localRows)
 }
+
+func TestRunSyncRejectsEmptySourceCatalog(t *testing.T) {
+	setupPriceSheetServiceDB(t)
+
+	_, err := RunSync(context.Background(), SyncDeps{
+		Sources: []PurchaseSource{fakeSource{key: "fake", label: "Fake"}},
+		LoadLocal: func() ([]LocalModel, error) {
+			return []LocalModel{{ModelName: "local-model", Input: 1, Output: 2}}, nil
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no models")
+
+	today := BusinessDate(time.Now())
+	for _, source := range []string{"fake", LocalSourceKey} {
+		date, rows, readErr := model.LatestPriceSheetSnapshots(source, today)
+		require.NoError(t, readErr)
+		assert.Empty(t, date, source)
+		assert.Empty(t, rows, source)
+	}
+}

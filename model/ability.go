@@ -57,7 +57,7 @@ func GetEnabledModelChannels() ([]EnabledModelChannel, error) {
 	err := DB.Table("abilities").
 		Select("DISTINCT abilities.model AS model, channels.type AS channel_type, COALESCE(channels.base_url, '') AS channel_base_url").
 		Joins("join channels on abilities.channel_id = channels.id").
-		Where("abilities.enabled = ?", true).
+		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
 		Scan(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("list enabled model channels: %w", err)
