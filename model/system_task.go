@@ -21,6 +21,7 @@ const (
 	SystemTaskTypeModelUpdate    = "model_update"
 	SystemTaskTypeMidjourneyPoll = "midjourney_poll"
 	SystemTaskTypeAsyncTaskPoll  = "async_task_poll"
+	SystemTaskTypePriceSheetSync = "price_sheet_sync"
 )
 
 var ErrSystemTaskLockLost = errors.New("system task lock lost")
