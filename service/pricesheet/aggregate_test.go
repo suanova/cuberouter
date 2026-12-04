@@ -253,14 +253,24 @@ func TestBuildQuoteSourceDetailHasNonNullTiers(t *testing.T) {
 func TestUnitTextMapsUpstreamUnits(t *testing.T) {
 	cases := map[string]string{
 		"Million Tokens": "",
+		"百万 Token":       "",
+		"百万token":        "",
 		"Second":         "秒",
+		"秒":              "秒",
 		"Minute":         "分钟",
+		"分钟":             "分钟",
 		"Hour":           "小时",
+		"小时":             "小时",
 		"Time":           "次",
+		"次":              "次",
 		"Image":          "张",
+		"张":              "张",
 		"Character":      "字符",
+		"字符":             "字符",
 		"Page":           "页",
+		"页":              "页",
 		"Million Pixels": "百万像素",
+		"百万像素":           "百万像素",
 		"":               "",
 	}
 	for unit, want := range cases {
@@ -369,6 +379,20 @@ func TestBuildQuoteAppliesDiscountsOnlyToSourcePriceRows(t *testing.T) {
 	assert.Equal(t, "星图", starUnlisted.Source)
 	assert.Nil(t, starUnlisted.Discount)
 	assert.False(t, starUnlisted.DiscountAllowed)
+}
+
+func TestBuildQuoteComparesFreeTokenPrices(t *testing.T) {
+	sources := starSources(tokenSourceModel(1, 2))
+	local := []LocalModel{starLocal(LocalModel{
+		ModelName:   "qwen3-coder",
+		TokenPriced: true,
+		Input:       0,
+		Output:      0,
+	})}
+
+	rows := BuildQuote(sources, local, nil)
+	require.Len(t, rows, 1)
+	assert.Equal(t, StatusPriceMismatch, rows[0].Status)
 }
 
 func TestBuildQuoteComparesInputTextTokensAlias(t *testing.T) {

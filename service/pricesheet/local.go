@@ -166,6 +166,9 @@ func fillTokenExprPrices(local *LocalModel, expr string, usdToCny float64) bool 
 	if !ok {
 		local.UnresolvedExpr = true
 	}
+	// Even a zero-valued token expression is token-priced; this lets the
+	// quote compare free token prices instead of treating them as "no price".
+	local.TokenPriced = ok
 	return ok
 }
 
@@ -174,6 +177,7 @@ func fillRatioPrices(local *LocalModel, pricing model.Pricing, usdToCny float64)
 	if !ok {
 		return
 	}
+	local.TokenPriced = true
 	local.Input = input
 	if output, ok := ratioPrice(input, pricing.CompletionRatio); ok {
 		local.Output = output
@@ -296,6 +300,20 @@ func taskUnitPrices(expr string, schema map[string]usageSchemaField, usdToCny fl
 				return nil, false
 			}
 			unitUSD := rawUnit - rawBaseline
+			// Reject a quadratic (or otherwise nonlinear) term: a second
+			// sample at 2 must cost exactly twice the first unit. The old
+			// all-ones interaction check cannot catch u("x") * u("x").
+			withTwo := cloneUsageFacts(facts)
+			withTwo[key] = 2.0
+			rawTwo, _, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{},
+				billingexpr.RequestInput{Usage: withTwo})
+			if err != nil {
+				return nil, false
+			}
+			twoTolerance := 1e-9 * math.Max(1, math.Abs(rawTwo))
+			if math.Abs(rawTwo-(rawBaseline+2*unitUSD)) > twoTolerance {
+				return nil, false
+			}
 			unitSum += unitUSD
 			if unitUSD == 0 {
 				continue

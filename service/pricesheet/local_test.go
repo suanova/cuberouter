@@ -194,6 +194,33 @@ func TestBuildLocalModelsTaskInteractionMarksUnresolved(t *testing.T) {
 	assert.Empty(t, models[0].UnitPrices)
 }
 
+func TestBuildLocalModelsQuadraticTaskExprMarksUnresolved(t *testing.T) {
+	models := BuildLocalModels([]model.Pricing{{
+		ModelName:   "widget",
+		BillingExpr: `tier("base", u("seconds") * u("seconds") * 0.4)`,
+		BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{
+			"seconds": {Type: "number", Unit: "second"},
+		},
+	}}, nil, 7.3)
+
+	require.Len(t, models, 1)
+	assert.True(t, models[0].UnresolvedExpr)
+	assert.Empty(t, models[0].UnitPrices)
+}
+
+func TestBuildLocalModelsMarksFreeRatioAsTokenPriced(t *testing.T) {
+	models := BuildLocalModels([]model.Pricing{{
+		ModelName:       "gpt-4o",
+		ModelRatio:      0,
+		CompletionRatio: 1,
+	}}, nil, 7.3)
+
+	require.Len(t, models, 1)
+	assert.True(t, models[0].TokenPriced)
+	assert.Zero(t, models[0].Input)
+	assert.Zero(t, models[0].Output)
+}
+
 func TestBuildLocalModelsEmptyPriceTablesFallThrough(t *testing.T) {
 	ratio_setting.InitRatioSettings()
 

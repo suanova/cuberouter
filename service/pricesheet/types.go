@@ -72,6 +72,7 @@ type LocalModel struct {
 	Provider       string          `json:"provider,omitempty"`
 	SourceKey      string          `json:"source_key,omitempty"`
 	SourceLabel    string          `json:"source_label,omitempty"`
+	TokenPriced    bool            `json:"token_priced,omitempty"`
 	Input          float64         `json:"input"`
 	Output         float64         `json:"output"`
 	CacheRead      float64         `json:"cache_read"`

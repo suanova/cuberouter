@@ -135,7 +135,7 @@ func buildMatchedRow(snapshot SourceSnapshot, sourceModel SourceModel, localMode
 
 	status := StatusOK
 	msg := ""
-	localHasTokenPrices := localModel.Input != 0 || localModel.Output != 0
+	localHasTokenPrices := localModel.TokenPriced || localModel.Input != 0 || localModel.Output != 0
 	if in != nil && out != nil && localHasTokenPrices {
 		if !pricesEqual(*in, localModel.Input) || !pricesEqual(*out, localModel.Output) {
 			status = StatusPriceMismatch
@@ -383,21 +383,23 @@ func UnitText(unit string) string {
 	switch strings.ToLower(unit) {
 	case "million tokens", "token", "tokens":
 		return ""
-	case "second", "seconds":
+	case "百万 token", "百万 tokens", "百万token", "百万tokens":
+		return ""
+	case "second", "seconds", "秒":
 		return "秒"
-	case "minute", "minutes":
+	case "minute", "minutes", "分钟":
 		return "分钟"
-	case "hour", "hours":
+	case "hour", "hours", "小时":
 		return "小时"
-	case "time", "count", "times":
+	case "time", "count", "times", "次":
 		return "次"
-	case "image", "images":
+	case "image", "images", "张":
 		return "张"
-	case "character", "characters":
+	case "character", "characters", "字符":
 		return "字符"
-	case "page", "pages":
+	case "page", "pages", "页":
 		return "页"
-	case "million pixels", "megapixel", "megapixels":
+	case "million pixels", "megapixel", "megapixels", "百万像素":
 		return "百万像素"
 	default:
 		return ""
