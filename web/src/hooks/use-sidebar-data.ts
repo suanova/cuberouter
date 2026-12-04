@@ -22,6 +22,7 @@ import {
   Building2,
   ChartColumn,
   CreditCard,
+  FileSpreadsheet,
   FileText,
   FlaskConical,
   Key,
@@ -208,6 +209,11 @@ export function useSidebarData(): SidebarData {
             title: t('Subscriptions'),
             url: '/subscriptions',
             icon: CreditCard,
+          },
+          {
+            title: t('Price Sheet'),
+            url: '/price-sheet',
+            icon: FileSpreadsheet,
           },
           {
             title: t('System Info'),
