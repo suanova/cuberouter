@@ -241,7 +241,7 @@ func UploadPriceSheetDiscounts(c *gin.Context) {
 		return
 	}
 
-	sheet, err := pricesheet.ParseDiscountSheet(data)
+	sheet, err := pricesheet.ParseDiscountSheet(file.Filename, data)
 	if err != nil {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDiscountParseFailed, map[string]any{"Error": err.Error()})
 		return
@@ -253,17 +253,7 @@ func UploadPriceSheetDiscounts(c *gin.Context) {
 	}
 
 	uploadedBy := c.GetInt("id")
-	columns := make(map[string]map[string]float64, len(sheet.DateColumns))
-	stored := make([]string, 0, len(sheet.DateColumns))
-	for _, mmdd := range sheet.DateColumns {
-		values := sheet.Discounts[mmdd]
-		if len(values) == 0 {
-			// A partially filled workbook must not wipe a column it does not carry.
-			continue
-		}
-		columns[mmdd] = values
-		stored = append(stored, mmdd)
-	}
+	columns := map[string]map[string]float64{sheet.DateCol: sheet.Discounts}
 	if err := model.ReplacePriceSheetDiscountColumns(source.Key(), columns, uploadedBy); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDiscountSaveFailed, map[string]any{"Error": err.Error()})
 		return
@@ -277,8 +267,7 @@ func UploadPriceSheetDiscounts(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"source":       source.Key(),
 		"source_label": source.Label(),
-		"date_columns": sheet.DateColumns,
-		"stored":       stored,
+		"date_col":     sheet.DateCol,
 		"model_count":  sheet.ModelCount,
 		"matched":      matched,
 		"unmatched":    unmatched,

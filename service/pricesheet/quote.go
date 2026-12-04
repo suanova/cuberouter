@@ -164,17 +164,15 @@ func PreviewDiscount(ctx context.Context, sheet *DiscountSheet, source PurchaseS
 	seen := make(map[string]bool)
 	matched := 0
 	var unmatched []string
-	for _, mmdd := range sheet.DateColumns {
-		for name := range sheet.Discounts[mmdd] {
-			if seen[name] {
-				continue
-			}
-			seen[name] = true
-			if known[NormalizeModelName(name)] {
-				matched++
-			} else {
-				unmatched = append(unmatched, name)
-			}
+	for name := range sheet.Discounts {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if known[NormalizeModelName(name)] {
+			matched++
+		} else {
+			unmatched = append(unmatched, name)
 		}
 	}
 	sort.Strings(unmatched)

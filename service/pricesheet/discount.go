@@ -23,30 +23,39 @@ package pricesheet
 import (
 	"bytes"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/xuri/excelize/v2"
 )
 
-// DiscountSheet is a parsed discount workbook: a `模型名字` column plus one
-// `最低折扣MMDD` column per pricing date.
+// DiscountSheet is a parsed discount workbook. The file name carries the
+// discount date (UC<MMDD>.xlsx); the first worksheet carries two columns:
+// A = model id, B = discount.
 type DiscountSheet struct {
-	// DateColumns lists the pricing-date columns in sheet order, as the
-	// "MMDD" part of the header (e.g. "0714" for 最低折扣0714).
-	DateColumns []string
-	// Discounts maps date MMDD → model name → discount multiplier.
-	Discounts map[string]map[string]float64
-	// ModelCount is the number of data rows with a non-empty model name.
+	// DateCol is the MMDD part of the file name (e.g. "1201").
+	DateCol string
+	// Discounts maps model name → discount multiplier.
+	Discounts map[string]float64
+	// ModelCount is the number of data rows read.
 	ModelCount int
 }
 
-const discountModelNameHeader = "模型名字"
+const (
+	discountFileNamePrefix = "UC"
+	discountIDHeader       = "id"
+	discountValueHeader    = "折扣"
+)
 
-// ParseDiscountSheet reads a discount sheet from raw xlsx bytes. The header
-// row is searched in the first 8 rows; empty cells mean "no discount".
-func ParseDiscountSheet(data []byte) (*DiscountSheet, error) {
+// ParseDiscountSheet reads a discount sheet from raw xlsx bytes. The file name
+// must be UC<MMDD>.xlsx; row 1 must be the id / 折扣 header; data starts at row
+// 2. Columns C+ and blank rows are ignored.
+func ParseDiscountSheet(fileName string, data []byte) (*DiscountSheet, error) {
+	dateCol, err := parseDiscountFileName(fileName)
+	if err != nil {
+		return nil, err
+	}
+
 	file, err := excelize.OpenReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("price sheet: open discount workbook: %w", err)
@@ -64,111 +73,86 @@ func ParseDiscountSheet(data []byte) (*DiscountSheet, error) {
 	if len(rows) == 0 {
 		return nil, fmt.Errorf("price sheet: discount sheet %s is empty", sheets[0])
 	}
-
-	headerIndex, nameColumn, dateColumns := findDiscountHeader(rows)
-	if headerIndex < 0 {
-		return nil, fmt.Errorf("price sheet: no %q column found in the first 8 rows", discountModelNameHeader)
+	if len(rows) < 2 {
+		return nil, fmt.Errorf("price sheet: discount sheet must contain a header row and at least one data row")
 	}
-	if len(dateColumns) == 0 {
-		// A sheet without any 最低折扣MMDD column carries no usable discount
-		// data; accepting it would report success while storing nothing.
-		return nil, fmt.Errorf("price sheet: no 最低折扣MMDD column found in the first 8 rows")
+	if len(rows[0]) < 2 ||
+		!strings.EqualFold(strings.TrimSpace(rows[0][0]), discountIDHeader) ||
+		strings.TrimSpace(rows[0][1]) != discountValueHeader {
+		return nil, fmt.Errorf("price sheet: row 1 must be the header: A1=%q, B1=%q", discountIDHeader, discountValueHeader)
 	}
 
-	sheet := &DiscountSheet{Discounts: make(map[string]map[string]float64, len(dateColumns))}
-	for _, column := range dateColumns {
-		sheet.DateColumns = append(sheet.DateColumns, column.mmdd)
-		sheet.Discounts[column.mmdd] = map[string]float64{}
+	sheet := &DiscountSheet{
+		DateCol:   dateCol,
+		Discounts: make(map[string]float64),
 	}
-
-	for _, row := range rows[headerIndex+1:] {
-		if len(row) <= nameColumn {
+	normalized := make(map[string]string)
+	for index, row := range rows[1:] {
+		rowNumber := index + 2
+		id := ""
+		if len(row) > 0 {
+			id = strings.TrimSpace(row[0])
+		}
+		rawValue := ""
+		if len(row) > 1 {
+			rawValue = strings.TrimSpace(row[1])
+		}
+		if id == "" && rawValue == "" {
 			continue
 		}
-		model := strings.TrimSpace(row[nameColumn])
-		if model == "" {
-			continue
+		if id == "" {
+			return nil, fmt.Errorf("price sheet: row %d: id (column A) is required", rowNumber)
 		}
+		if rawValue == "" {
+			return nil, fmt.Errorf("price sheet: row %d (%s): discount (column B) is required", rowNumber, id)
+		}
+		value, err := strconv.ParseFloat(rawValue, 64)
+		if err != nil {
+			return nil, fmt.Errorf("price sheet: row %d (%s): discount %q is not a number", rowNumber, id, rawValue)
+		}
+		if value < 0 || value > 100 {
+			return nil, fmt.Errorf("price sheet: row %d (%s): discount %q must be 0-1 (decimal) or 1-100 (percentage)", rowNumber, id, rawValue)
+		}
+		discount := value
+		if value > 1 {
+			discount = value / 100
+		}
+		key := NormalizeModelName(id)
+		if existing, ok := normalized[key]; ok && existing != id {
+			return nil, fmt.Errorf("price sheet: rows %q and %q normalize to the same model name", existing, id)
+		}
+		normalized[key] = id
+		sheet.Discounts[id] = discount
 		sheet.ModelCount++
-		for _, column := range dateColumns {
-			if len(row) <= column.index {
-				continue
-			}
-			value := strings.TrimSpace(row[column.index])
-			if value == "" {
-				continue
-			}
-			discount, err := strconv.ParseFloat(value, 64)
-			if err != nil {
-				return nil, fmt.Errorf("price sheet: row %q column %q: %q is not a number", model, column.mmdd, value)
-			}
-			if discount < 0 || discount > 1 {
-				return nil, fmt.Errorf("price sheet: row %q column %q: discount %q out of range [0, 1]", model, column.mmdd, value)
-			}
-			sheet.Discounts[column.mmdd][model] = discount
-		}
 	}
 	if sheet.ModelCount == 0 {
-		// A header-only template would replace every date column with an
-		// empty set, silently wiping previously stored discounts.
 		return nil, fmt.Errorf("price sheet: discount sheet has no model rows")
-	}
-	// Names that normalize to the same key would make the applied discount
-	// depend on map iteration order; reject the sheet instead.
-	for _, column := range dateColumns {
-		names := make([]string, 0, len(sheet.Discounts[column.mmdd]))
-		for model := range sheet.Discounts[column.mmdd] {
-			names = append(names, model)
-		}
-		sort.Strings(names)
-		seen := make(map[string]string, len(names))
-		for _, model := range names {
-			normalized := NormalizeModelName(model)
-			if existing, ok := seen[normalized]; ok && existing != model {
-				return nil, fmt.Errorf("price sheet: models %q and %q normalize to the same name in column %q",
-					existing, model, column.mmdd)
-			}
-			seen[normalized] = model
-		}
 	}
 	return sheet, nil
 }
 
-type discountDateColumn struct {
-	index int
-	mmdd  string
-}
-
-// findDiscountHeader scans the first 8 rows for the header row (模型名字 +
-// 最低折扣MMDD columns) and returns its index, the model-name column and the
-// date columns in sheet order.
-func findDiscountHeader(rows [][]string) (headerIndex, nameColumn int, dateColumns []discountDateColumn) {
-	nameColumn = -1
-	limit := len(rows)
-	if limit > 8 {
-		limit = 8
+// parseDiscountFileName extracts the MMDD part from UC<MMDD>.xlsx.
+func parseDiscountFileName(fileName string) (string, error) {
+	base := strings.TrimSpace(fileName)
+	if index := strings.LastIndexAny(base, `/\`); index >= 0 {
+		base = base[index+1:]
 	}
-	for i := 0; i < limit; i++ {
-		// Only the row that carries 模型名字 defines the header; date-like
-		// cells in earlier rows are notes, not columns of this sheet.
-		rowDateColumns := make([]discountDateColumn, 0, 2)
-		for columnIndex, cell := range rows[i] {
-			cell = strings.TrimSpace(cell)
-			switch {
-			case cell == discountModelNameHeader && nameColumn < 0:
-				nameColumn = columnIndex
-			case strings.HasPrefix(cell, "最低折扣"):
-				mmdd := strings.TrimPrefix(cell, "最低折扣")
-				if len(mmdd) == 4 && isDigits(mmdd) {
-					rowDateColumns = append(rowDateColumns, discountDateColumn{index: columnIndex, mmdd: mmdd})
-				}
-			}
-		}
-		if nameColumn >= 0 {
-			return i, nameColumn, rowDateColumns
-		}
+	if !strings.HasSuffix(strings.ToLower(base), ".xlsx") {
+		return "", fmt.Errorf("price sheet: file name must be UC<MMDD>.xlsx, e.g. UC1201.xlsx")
 	}
-	return -1, -1, nil
+	base = base[:len(base)-len(".xlsx")]
+	if len(base) != len(discountFileNamePrefix)+4 ||
+		!strings.EqualFold(base[:len(discountFileNamePrefix)], discountFileNamePrefix) ||
+		!isDigits(base[len(discountFileNamePrefix):]) {
+		return "", fmt.Errorf("price sheet: file name must be UC<MMDD>.xlsx, e.g. UC1201.xlsx")
+	}
+	mmdd := base[len(discountFileNamePrefix):]
+	month, _ := strconv.Atoi(mmdd[:2])
+	day, _ := strconv.Atoi(mmdd[2:])
+	if month < 1 || month > 12 || day < 1 || day > 31 {
+		return "", fmt.Errorf("price sheet: file name date %q is not a valid MMDD", mmdd)
+	}
+	return mmdd, nil
 }
 
 func isDigits(s string) bool {

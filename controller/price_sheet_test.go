@@ -113,8 +113,8 @@ func priceSheetDiscountWorkbook(t *testing.T) []byte {
 	file := excelize.NewFile()
 	defer file.Close()
 	sheet := file.GetSheetName(0)
-	require.NoError(t, file.SetCellValue(sheet, "A1", "模型名字"))
-	require.NoError(t, file.SetCellValue(sheet, "B1", "最低折扣0714"))
+	require.NoError(t, file.SetCellValue(sheet, "A1", "id"))
+	require.NoError(t, file.SetCellValue(sheet, "B1", "折扣"))
 	require.NoError(t, file.SetCellValue(sheet, "A2", "qwen3-coder"))
 	require.NoError(t, file.SetCellValue(sheet, "B2", 0.9))
 	buffer, err := file.WriteToBuffer()
@@ -162,7 +162,7 @@ func TestUploadDiscountsStoresAndPreviews(t *testing.T) {
 		},
 	}))
 
-	body, contentType := multipartRequestBody(t, "discounts.xlsx", priceSheetDiscountWorkbook(t))
+	body, contentType := multipartRequestBody(t, "UC0714.xlsx", priceSheetDiscountWorkbook(t))
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/discounts", body)
@@ -177,8 +177,7 @@ func TestUploadDiscountsStoresAndPreviews(t *testing.T) {
 		Data    struct {
 			Source      string   `json:"source"`
 			SourceLabel string   `json:"source_label"`
-			DateColumns []string `json:"date_columns"`
-			Stored      []string `json:"stored"`
+			DateCol     string   `json:"date_col"`
 			ModelCount  int      `json:"model_count"`
 			Matched     int      `json:"matched"`
 			Unmatched   []string `json:"unmatched"`
@@ -188,8 +187,7 @@ func TestUploadDiscountsStoresAndPreviews(t *testing.T) {
 	require.True(t, payload.Success, recorder.Body.String())
 	assert.Equal(t, "astraflow", payload.Data.Source)
 	assert.Equal(t, "星图", payload.Data.SourceLabel)
-	assert.Equal(t, []string{"0714"}, payload.Data.DateColumns)
-	assert.Equal(t, []string{"0714"}, payload.Data.Stored)
+	assert.Equal(t, "0714", payload.Data.DateCol)
 	assert.Equal(t, 1, payload.Data.ModelCount)
 	assert.Equal(t, 1, payload.Data.Matched)
 	assert.Empty(t, payload.Data.Unmatched)
@@ -256,12 +254,12 @@ func TestUploadDiscountsRejectsHeaderOnlySheetWithoutWiping(t *testing.T) {
 	file := excelize.NewFile()
 	defer file.Close()
 	sheet := file.GetSheetName(0)
-	require.NoError(t, file.SetCellValue(sheet, "A1", "模型名字"))
-	require.NoError(t, file.SetCellValue(sheet, "B1", "最低折扣0714"))
+	require.NoError(t, file.SetCellValue(sheet, "A1", "id"))
+	require.NoError(t, file.SetCellValue(sheet, "B1", "折扣"))
 	buffer, err := file.WriteToBuffer()
 	require.NoError(t, err)
 
-	body, contentType := multipartRequestBody(t, "empty.xlsx", buffer.Bytes())
+	body, contentType := multipartRequestBody(t, "UC0714.xlsx", buffer.Bytes())
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/discounts", body)
@@ -308,23 +306,13 @@ func TestExportQuoteRejectsInvalidDiscounts(t *testing.T) {
 	}
 }
 
-func TestUploadDiscountsSkipsEmptyDateColumns(t *testing.T) {
+func TestUploadDiscountsReplacesOnlyTheFileNameDate(t *testing.T) {
 	db := newPriceSheetControllerTestDB(t)
 	createEnabledAstraflowChannel(t, db)
+	require.NoError(t, model.ReplacePriceSheetDiscounts("astraflow", "0714", map[string]float64{"old": 0.5}, 1))
 	require.NoError(t, model.ReplacePriceSheetDiscounts("astraflow", "0715", map[string]float64{"kept": 0.8}, 1))
 
-	file := excelize.NewFile()
-	defer file.Close()
-	sheet := file.GetSheetName(0)
-	require.NoError(t, file.SetCellValue(sheet, "A1", "模型名字"))
-	require.NoError(t, file.SetCellValue(sheet, "B1", "最低折扣0714"))
-	require.NoError(t, file.SetCellValue(sheet, "C1", "最低折扣0715"))
-	require.NoError(t, file.SetCellValue(sheet, "A2", "qwen3-coder"))
-	require.NoError(t, file.SetCellValue(sheet, "B2", 0.9))
-	buffer, err := file.WriteToBuffer()
-	require.NoError(t, err)
-
-	body, contentType := multipartRequestBody(t, "partial.xlsx", buffer.Bytes())
+	body, contentType := multipartRequestBody(t, "UC0714.xlsx", priceSheetDiscountWorkbook(t))
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/discounts", body)
@@ -336,18 +324,16 @@ func TestUploadDiscountsSkipsEmptyDateColumns(t *testing.T) {
 	var payload struct {
 		Success bool `json:"success"`
 		Data    struct {
-			DateColumns []string `json:"date_columns"`
-			Stored      []string `json:"stored"`
+			DateCol string `json:"date_col"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 	require.True(t, payload.Success, recorder.Body.String())
-	assert.Equal(t, []string{"0714", "0715"}, payload.Data.DateColumns)
-	assert.Equal(t, []string{"0714"}, payload.Data.Stored)
+	assert.Equal(t, "0714", payload.Data.DateCol)
 
 	stored, err := model.PriceSheetDiscounts("astraflow", "0714")
 	require.NoError(t, err)
-	assert.InDelta(t, 0.9, stored["qwen3-coder"], 1e-9)
+	assert.Equal(t, map[string]float64{"qwen3-coder": 0.9}, stored)
 
 	kept, err := model.PriceSheetDiscounts("astraflow", "0715")
 	require.NoError(t, err)

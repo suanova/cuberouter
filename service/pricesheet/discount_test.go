@@ -49,116 +49,132 @@ func buildDiscountXLSX(t *testing.T, rows [][]any) []byte {
 	return buffer.Bytes()
 }
 
-func TestParseDiscountSheetReadsColumns(t *testing.T) {
+func TestParseDiscountSheetReadsTwoColumns(t *testing.T) {
 	data := buildDiscountXLSX(t, [][]any{
-		{"说明", "", ""},
-		{"模型名字", "最低折扣0714", "最低折扣0814"},
-		{"qwen3-coder", 0.9, ""},
-		{"deepseek-v4-pro", "", 0.8},
+		{"id", "折扣", "备注"},
+		{"Qwen/Qwen3-Coder", 0.85, "ignored"},
+		{"", "", ""},
+		{"gpt-5", 85, "ignored too"},
+		{"claude-opus-5", 1.5},
+		{"deepseek-v4-pro", 100},
 	})
 
-	sheet, err := ParseDiscountSheet(data)
+	sheet, err := ParseDiscountSheet("UC1201.xlsx", data)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"0714", "0814"}, sheet.DateColumns)
-	assert.InDelta(t, 0.9, sheet.Discounts["0714"]["qwen3-coder"], 1e-9)
-	_, hasQwen0814 := sheet.Discounts["0814"]["qwen3-coder"]
-	assert.False(t, hasQwen0814)
-	assert.InDelta(t, 0.8, sheet.Discounts["0814"]["deepseek-v4-pro"], 1e-9)
-	assert.Equal(t, 2, sheet.ModelCount)
+	assert.Equal(t, "1201", sheet.DateCol)
+	assert.Equal(t, 4, sheet.ModelCount)
+	assert.InDelta(t, 0.85, sheet.Discounts["Qwen/Qwen3-Coder"], 1e-9)
+	assert.InDelta(t, 0.85, sheet.Discounts["gpt-5"], 1e-9)
+	assert.InDelta(t, 0.015, sheet.Discounts["claude-opus-5"], 1e-9)
+	assert.InDelta(t, 1, sheet.Discounts["deepseek-v4-pro"], 1e-9)
+}
+
+func TestParseDiscountSheetAcceptsLowercaseFileName(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"id", "折扣"},
+		{"m", 0.9},
+	})
+
+	sheet, err := ParseDiscountSheet("uc1201.XLSX", data)
+	require.NoError(t, err)
+	assert.Equal(t, "1201", sheet.DateCol)
+}
+
+func TestParseDiscountSheetRejectsInvalidFileNames(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"id", "折扣"},
+		{"m", 0.9},
+	})
+
+	for _, name := range []string{"discounts.xlsx", "UC120.xlsx", "UC12011.xlsx", "ALI1201.xlsx", "UC1201.xls"} {
+		_, err := ParseDiscountSheet(name, data)
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "UC<MMDD>.xlsx", name)
+	}
+
+	_, err := ParseDiscountSheet("UC1301.xlsx", data)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a valid MMDD")
+}
+
+func TestParseDiscountSheetRequiresHeader(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"模型名字", "最低折扣0714"},
+		{"qwen3-coder", 0.9},
+	})
+
+	_, err := ParseDiscountSheet("UC0714.xlsx", data)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "row 1 must be the header")
+}
+
+func TestParseDiscountSheetRequiresIDAndDiscount(t *testing.T) {
+	cases := []struct {
+		name string
+		row  []any
+		want string
+	}{
+		{name: "missing id", row: []any{"", 0.8}, want: "id (column A) is required"},
+		{name: "missing discount", row: []any{"qwen3-coder", ""}, want: "discount (column B) is required"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := buildDiscountXLSX(t, [][]any{
+				{"id", "折扣"},
+				tc.row,
+			})
+
+			_, err := ParseDiscountSheet("UC0714.xlsx", data)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
 }
 
 func TestParseDiscountSheetRejectsNonNumeric(t *testing.T) {
 	data := buildDiscountXLSX(t, [][]any{
-		{"模型名字", "最低折扣0714"},
+		{"id", "折扣"},
 		{"qwen3-coder", "abc"},
 	})
 
-	_, err := ParseDiscountSheet(data)
+	_, err := ParseDiscountSheet("UC0714.xlsx", data)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "qwen3-coder")
-	assert.Contains(t, err.Error(), "0714")
 	assert.Contains(t, err.Error(), "abc")
-}
-
-func TestParseDiscountSheetRequiresModelNameColumn(t *testing.T) {
-	data := buildDiscountXLSX(t, [][]any{
-		{"模型名", "最低折扣0714"},
-		{"qwen3-coder", 0.9},
-	})
-
-	_, err := ParseDiscountSheet(data)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "模型名字")
-}
-
-func TestParseDiscountSheetCountsNonEmptyModels(t *testing.T) {
-	data := buildDiscountXLSX(t, [][]any{
-		{"模型名字", "最低折扣0714"},
-		{"qwen3-coder", 0.9},
-		{"", 0.5},
-		{"deepseek-v4-pro", 0.8},
-	})
-
-	sheet, err := ParseDiscountSheet(data)
-	require.NoError(t, err)
-	assert.Equal(t, 2, sheet.ModelCount)
-}
-
-func TestParseDiscountSheetRejectsMissingDateColumns(t *testing.T) {
-	data := buildDiscountXLSX(t, [][]any{
-		{"模型名字"},
-		{"qwen3-coder"},
-	})
-
-	_, err := ParseDiscountSheet(data)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "最低折扣")
+	assert.Contains(t, err.Error(), "not a number")
 }
 
 func TestParseDiscountSheetRejectsHeaderOnlySheet(t *testing.T) {
 	data := buildDiscountXLSX(t, [][]any{
-		{"模型名字", "最低折扣0714"},
+		{"id", "折扣"},
 	})
 
-	_, err := ParseDiscountSheet(data)
+	_, err := ParseDiscountSheet("UC0714.xlsx", data)
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "at least one data row")
 }
 
 func TestParseDiscountSheetRejectsOutOfRangeDiscount(t *testing.T) {
-	for _, value := range []any{-0.1, 1.2} {
+	for _, value := range []any{-0.1, 101} {
 		data := buildDiscountXLSX(t, [][]any{
-			{"模型名字", "最低折扣0714"},
+			{"id", "折扣"},
 			{"qwen3-coder", value},
 		})
 
-		_, err := ParseDiscountSheet(data)
+		_, err := ParseDiscountSheet("UC0714.xlsx", data)
 		require.Error(t, err, value)
-		assert.Contains(t, err.Error(), "out of range", value)
+		assert.Contains(t, err.Error(), "0-1", value)
 	}
 }
 
 func TestParseDiscountSheetRejectsConflictingNormalizedNames(t *testing.T) {
 	data := buildDiscountXLSX(t, [][]any{
-		{"模型名字", "最低折扣0714"},
+		{"id", "折扣"},
 		{"Qwen/X", 0.8},
 		{"X", 0.9},
 	})
 
-	_, err := ParseDiscountSheet(data)
+	_, err := ParseDiscountSheet("UC0714.xlsx", data)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "normalize")
-}
-
-func TestParseDiscountSheetUsesOnlyHeaderRowDateColumns(t *testing.T) {
-	data := buildDiscountXLSX(t, [][]any{
-		{"说明", "最低折扣0714"},
-		{"模型名字", "最低折扣0814"},
-		{"qwen3-coder", 0.8},
-	})
-
-	sheet, err := ParseDiscountSheet(data)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"0814"}, sheet.DateColumns)
-	assert.NotContains(t, sheet.Discounts, "0714")
-	assert.InDelta(t, 0.8, sheet.Discounts["0814"]["qwen3-coder"], 1e-9)
 }

@@ -123,8 +123,7 @@ export type PriceSheetQuote = {
 export type DiscountUploadPreview = {
   source: string
   source_label: string
-  date_columns: string[]
-  stored: string[]
+  date_col: string
   model_count: number
   matched: number
   unmatched: string[]

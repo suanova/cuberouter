@@ -284,15 +284,23 @@ type VideoPriceRow struct {
 
 ## 11. 折扣单（service/pricesheet/discount.go）
 
-- 格式与 ps 相同：`模型名字` 列 + 多个 `最低折扣MMDD` 列；空单元格 = 无折扣。
-- 解析：扫描前 8 行找表头；列值为数字；模型名去空白；统计数据行数。
+- 统一格式（2026-12-04 起）：
+  - 文件名必须是 `UC<MMDD>.xlsx`，例如 `UC1201.xlsx`（UC 固定，MMDD 为四位月日；大小写不敏感）。
+  - 只读第一个工作表；第 1 行必须是表头：A1 = `id`、B1 = `折扣`；数据从第 2 行开始。
+  - A 列：模型 id（与采购源价目一致，匹配时走 `NormalizeModelName`）；必填；归一化后重复 id 拒绝。
+  - B 列：折扣；0–1 小数（0.85 = 85%）或大于 1 且不超过 100 的百分比（85 = 85%，存储时 /100）；
+    必填；负数或大于 100 拒绝。
+  - C 列及之后、空行忽略；未知 id 不算格式错误，进入 unmatched 预览。
+  - 仅支持 `.xlsx`，文件 ≤5MB。
+- 解析失败返回具体错误（文件名/表头/行号/列/值）；前端弹出「折扣单格式」对话框，展示错误 + 完整格式说明，
+  支持一键复制格式说明，方便用户转给 AI agent 统一格式。工具条也提供「格式说明」入口。
 - 上传（multipart，≤5MB）：可带 `source` 字段指定采购源；留空时取第一个启用来源（当前即星图）。
-  解析成功后按每个 `MMDD` 全量替换该来源的折扣，返回
-  `source / source_label / date_columns / stored / model_count / matched / unmatched` 预览
+  解析成功后按文件名的 MMDD 全量替换该来源该日期的折扣，返回
+  `source / source_label / date_col / model_count / matched / unmatched` 预览
   （与**该来源**最新价目快照比对，归一化名匹配）。
-  原始 xlsx 不入库，解析结果即丢弃；只保存解析后的 `(source, date_col, model_name, value)` 行。
-- 日期列选择：每个来源各自取 ≤ 报价日 `MMDD` 的最近一列；全部晚于报价日时取最早列并提示；
-  无任何折扣数据时给出 warning。
+  原始 xlsx 不入库；只保存解析后的 `(source, date_col, model_name, value)` 行。
+- 日期列选择：每个来源取 ≤ 报价日 `MMDD` 的最近一列（即最近上传的、日期不晚于报价日的折扣单）；
+  全部晚于报价日时取最早一列并提示；无任何折扣数据时给出 warning。
 
 ## 12. 同步任务（price_sheet_sync）
 
@@ -345,7 +353,8 @@ type VideoPriceRow struct {
 - 折扣列只对「有采购源列表价」的行显示可编辑输入（`discount_allowed`）；本地价行显示 `-`。
   批量设置只作用于当前筛选结果中可折扣的行。行内「详情」打开右侧抽屉，
   对比采购源全档位与本站价目（✓/✗/—）。
-- 上传折扣单后提示「<来源> 折扣单：匹配 X / 未匹配 Y」，来源来自上传响应。
+- 上传折扣单后提示「<来源> 折扣单（MMDD）：匹配 X / 未匹配 Y」，来源与日期来自上传响应；工具条提供
+  「格式说明」，解析失败弹出格式说明 + 具体错误。
 - 空状态：无启用星图渠道（提示先在渠道中启用）、无快照（提示等待同步或手动同步）、所选日期无折扣数据 warning。
 - 同步状态：meta 返回最近任务状态（pending/running/succeeded/failed + error），页面提示并可刷新。
 - i18n：新增 key 写入 `web/src/i18n/locales/en.json` 与 `zh.json`，按需跑 `bun run i18n:sync` 补 zh-TW。
@@ -391,7 +400,9 @@ type VideoPriceRow struct {
   有来源列表价的行、按单位收费项、浮点相等。
 - `local`：ratio 推导、tiered_expr lane 采样（含 `len` 档位条件落第一档）、按次、视频/图片价表、
   占位 ratio 排除；来源归属（渠道 base URL、类型默认回落、非星图渠道不归属）。
-- `discount`：表头定位、日期列、空单元格、非法数字报错；用 excelize 现场生成 fixture。
+- `discount`：`UC<MMDD>.xlsx` 文件名、A1/B1 表头、小数/百分比折扣、必填项、越界、重复 id、
+  忽略 C 列与空行；用 excelize 现场生成 fixture。
+- 前端折扣单格式弹窗：错误展示、完整格式说明、复制格式说明。
 - `astraflow_source`：启用渠道凭证选择（禁用/异类渠道忽略、最低 id、多 key 取首个）；
   `MatchesChannelBaseURL` 主机匹配；启用 abilities + 渠道 base URL 的来源归属。
 - `controller`：路由权限（AdminAuth）回归测试；无启用渠道时手动同步拒绝、有渠道时入队去重；
@@ -490,3 +501,11 @@ type VideoPriceRow struct {
   典型场景是每月上传折扣单后手动同步一次。
 - handler 仍保留注册，手动入队的任务照常执行；同类型活跃任务仍会去重。
 - 14 天的 `Interval()` 定义保留，方便以后恢复自动调度。
+
+## 27. 变更记录：统一折扣单格式（2026-12-04）
+
+- 折扣单统一为 `UC<MMDD>.xlsx`：文件名带日期；第一个工作表只有两列，第 1 行表头 `id` / `折扣`，
+  数据从第 2 行开始；C 列之后与空行忽略。
+- B 列接受 0–1 小数（0.85 = 85%）或大于 1 且不超过 100 的百分比（85 = 85%，存储时 /100）；必填。
+- 解析失败返回具体错误，前端弹出「折扣单格式」说明，并支持一键复制给 AI agent；工具条也提供入口。
+- 上传按文件名的 MMDD 全量替换该来源该日期的折扣；旧的多日期列格式不再支持。

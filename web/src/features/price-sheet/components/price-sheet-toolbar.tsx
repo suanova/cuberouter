@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Download, RefreshCw, Upload } from 'lucide-react'
+import { CircleHelp, Download, RefreshCw, Upload } from 'lucide-react'
 import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -28,6 +28,7 @@ type PriceSheetToolbarProps = {
   dates: string[]
   onDateChange: (date: string) => void
   onUpload: (file: File) => void
+  onOpenFormat: () => void
   onExport: () => void
   exportLabel: string
   onSync: () => void
@@ -76,6 +77,11 @@ export function PriceSheetToolbar(props: PriceSheetToolbarProps) {
         >
           <Upload aria-hidden='true' />
           {t('Upload discount sheet')}
+        </Button>
+
+        <Button variant='ghost' size='sm' onClick={props.onOpenFormat}>
+          <CircleHelp aria-hidden='true' />
+          {t('Format help')}
         </Button>
 
         <Button

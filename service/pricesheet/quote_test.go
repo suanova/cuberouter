@@ -177,9 +177,9 @@ func TestPreviewDiscountCountsMatches(t *testing.T) {
 	})
 
 	sheet := &DiscountSheet{
-		DateColumns: []string{"0714"},
-		Discounts: map[string]map[string]float64{
-			"0714": {"qwen3-coder": 0.9, "ghost": 0.8},
+		DateCol: "0714",
+		Discounts: map[string]float64{
+			"qwen3-coder": 0.9, "ghost": 0.8,
 		},
 	}
 	matched, unmatched, err := PreviewDiscount(context.Background(), sheet, fakeSource{key: "fake", label: "Fake"})

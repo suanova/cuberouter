@@ -36,6 +36,7 @@ import {
 import { BatchDiscountDialog } from './components/batch-discount-dialog'
 import { PriceSheetDetailDrawer } from './components/price-sheet-detail-drawer'
 import { PriceSheetFilters } from './components/price-sheet-filters'
+import { PriceSheetFormatDialog } from './components/price-sheet-format-dialog'
 import { PriceSheetPagination } from './components/price-sheet-pagination'
 import { PriceSheetTable } from './components/price-sheet-table'
 import { PriceSheetToolbar } from './components/price-sheet-toolbar'
@@ -75,6 +76,8 @@ export function PriceSheet() {
   const [detailRow, setDetailRow] = useState<PriceSheetRow | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
+  const [formatOpen, setFormatOpen] = useState(false)
+  const [formatError, setFormatError] = useState<string | null>(null)
   const [uploadPreview, setUploadPreview] =
     useState<DiscountUploadPreview | null>(null)
   const [syncPolling, setSyncPolling] = useState(false)
@@ -271,10 +274,14 @@ export function PriceSheet() {
         throw new Error(response.message || t('Upload failed.'))
       }
       setUploadPreview(response.data)
+      setFormatError(null)
       await refetchMeta()
       await refetchQuote()
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t('Upload failed.'))
+      setFormatError(
+        error instanceof Error ? error.message : t('Upload failed.')
+      )
+      setFormatOpen(true)
     }
   }
 
@@ -409,9 +416,10 @@ export function PriceSheet() {
         {uploadPreview ? (
           <p className='text-muted-foreground text-xs'>
             {t(
-              '{{source}} discount sheet: {{matched}} matched, {{unmatched}} unmatched',
+              '{{source}} discount sheet ({{date}}): {{matched}} matched, {{unmatched}} unmatched',
               {
                 source: uploadPreview.source_label,
+                date: uploadPreview.date_col,
                 matched: uploadPreview.matched,
                 unmatched: uploadPreview.unmatched.length,
               }
@@ -471,6 +479,10 @@ export function PriceSheet() {
         dates={availableDates}
         onDateChange={setDate}
         onUpload={(file) => void handleUpload(file)}
+        onOpenFormat={() => {
+          setFormatError(null)
+          setFormatOpen(true)
+        }}
         onExport={() => void handleExport()}
         exportLabel={exportLabel}
         onSync={() => void handleSync()}
@@ -483,6 +495,11 @@ export function PriceSheet() {
         row={detailRow}
         open={detailOpen}
         onOpenChange={setDetailOpen}
+      />
+      <PriceSheetFormatDialog
+        open={formatOpen}
+        onOpenChange={setFormatOpen}
+        error={formatError}
       />
       <BatchDiscountDialog
         open={batchOpen}

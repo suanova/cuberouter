@@ -18,6 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, test, vi } from 'vitest'
 
 import { PriceSheetToolbar } from '../price-sheet-toolbar'
@@ -33,6 +34,7 @@ function renderToolbar(
     dates: ['2026-12-01'],
     onDateChange: vi.fn(),
     onUpload: vi.fn(),
+    onOpenFormat: vi.fn(),
     onExport: vi.fn(),
     exportLabel: overrides.exportLabel ?? 'Export Excel (current filter)',
     onSync: vi.fn(),
@@ -55,5 +57,13 @@ describe('PriceSheetToolbar', () => {
     renderToolbar({ syncing: true })
 
     expect(screen.getByRole('button', { name: /Syncing/ })).toBeDisabled()
+  })
+
+  test('opens the discount sheet format help', async () => {
+    const props = renderToolbar()
+
+    await userEvent.click(screen.getByRole('button', { name: /Format help/ }))
+
+    expect(props.onOpenFormat).toHaveBeenCalled()
   })
 })
