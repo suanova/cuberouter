@@ -120,6 +120,23 @@ func TestParseDiscountSheetRejectsInvalidFileNames(t *testing.T) {
 	assert.Contains(t, err.Error(), "not a valid MMDD")
 }
 
+func TestParseDiscountSheetRejectsImpossibleDates(t *testing.T) {
+	data := buildDiscountXLSX(t, [][]any{
+		{"id", "折扣"},
+		{"m", 0.9},
+	})
+
+	for _, name := range []string{"UC0231.xlsx", "UC0431.xlsx"} {
+		_, err := ParseDiscountSheet(name, data)
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "not a valid MMDD", name)
+	}
+
+	sheet, err := ParseDiscountSheet("UC0229.xlsx", data)
+	require.NoError(t, err)
+	assert.Equal(t, "0229", sheet.DateCol)
+}
+
 func TestParseDiscountSheetRequiresHeader(t *testing.T) {
 	data := buildDiscountXLSX(t, [][]any{
 		{"模型名字", "最低折扣0714"},

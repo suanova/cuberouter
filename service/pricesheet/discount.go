@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xuri/excelize/v2"
 )
@@ -199,6 +200,12 @@ func parseDiscountFileName(fileName string) (string, error) {
 	month, _ := strconv.Atoi(mmdd[:2])
 	day, _ := strconv.Atoi(mmdd[2:])
 	if month < 1 || month > 12 || day < 1 || day > 31 {
+		return "", fmt.Errorf("price sheet: file name date %q is not a valid MMDD", mmdd)
+	}
+	// Use a leap reference year so 0229 is valid; impossible dates such as
+	// 0231 or 0431 normalize to another day and are rejected.
+	reference := time.Date(2024, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if reference.Month() != time.Month(month) || reference.Day() != day {
 		return "", fmt.Errorf("price sheet: file name date %q is not a valid MMDD", mmdd)
 	}
 	return mmdd, nil
