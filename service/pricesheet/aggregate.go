@@ -308,15 +308,18 @@ func buildSourceDetail(sourceModel SourceModel) *SourceDetail {
 }
 
 // isTokenUnit reports whether a purchase-source rate is priced per token.
-// Per-character/per-second/per-image rates never feed the token comparison,
-// even when their charge item is named "input". Missing units count as token
-// pricing for older payloads that did not carry one.
+// Per-character/per-second/per-image/per-pixel rates never feed the token
+// comparison, even when their charge item is named "input". Missing units
+// count as token pricing for older payloads that did not carry one.
 func isTokenUnit(unit string) bool {
 	trimmed := strings.TrimSpace(unit)
 	if trimmed == "" {
 		return true
 	}
-	return strings.Contains(strings.ToLower(trimmed), "token") || strings.Contains(trimmed, "百万")
+	// Token units are spelled "token"/"tokens" in both languages
+	// ("Million Tokens", "百万 Token"); 百万 alone also matches 百万像素 and
+	// other non-token units.
+	return strings.Contains(strings.ToLower(trimmed), "token")
 }
 
 // pricesEqual compares display prices: equal after rounding to 4 decimals, or

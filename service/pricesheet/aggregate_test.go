@@ -445,3 +445,29 @@ func TestBuildQuoteSkipsPerCharacterInputPrices(t *testing.T) {
 	assert.Equal(t, 0.00035, row.PriceItems[0].Price)
 	assert.Equal(t, "字符", row.PriceItems[0].Unit)
 }
+
+func TestBuildQuoteSkipsPerPixelInputPrices(t *testing.T) {
+	// 百万像素 is a per-pixel unit; it must not be read as a token price even
+	// though it contains 百万.
+	sources := starSources(SourceModel{
+		ModelName: "seedream",
+		Tiers: []SourceTier{{
+			Condition: "base",
+			Rates: []SourceRate{
+				{ChargeItem: "input", Price: 0.5, Unit: "百万像素"},
+				{ChargeItem: "output", Price: 2, Unit: "Million Pixels"},
+			},
+		}},
+	})
+	local := []LocalModel{starLocal(LocalModel{ModelName: "seedream", Input: 7, Output: 14})}
+
+	rows := BuildQuote(sources, local, nil)
+	require.Len(t, rows, 1)
+	row := rows[0]
+	assert.Equal(t, StatusOK, row.Status)
+	assert.Nil(t, row.PriceIn)
+	assert.Nil(t, row.PriceOut)
+	require.Len(t, row.PriceItems, 2)
+	assert.Equal(t, PriceItem{Label: "输入", Price: 0.5, Unit: "百万像素"}, row.PriceItems[0])
+	assert.Equal(t, PriceItem{Label: "输出", Price: 2, Unit: "百万像素"}, row.PriceItems[1])
+}
