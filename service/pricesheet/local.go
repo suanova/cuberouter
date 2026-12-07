@@ -261,6 +261,12 @@ func taskUnitPrices(expr string, schema map[string]usageSchemaField, usdToCny fl
 	if len(enumKeys) == 0 && len(numberKeys) == 0 {
 		return nil, false
 	}
+	// Sampling only proves linearity at the sampled points; a piecewise rate
+	// that changes beyond them would still slip through. Require the
+	// expression to be structurally affine in the numeric facts first.
+	if !isAffineTaskExpr(expr, schema) {
+		return nil, false
+	}
 	sort.Strings(enumKeys)
 	sort.Strings(numberKeys)
 
@@ -300,9 +306,8 @@ func taskUnitPrices(expr string, schema map[string]usageSchemaField, usdToCny fl
 				return nil, false
 			}
 			unitUSD := rawUnit - rawBaseline
-			// Reject a quadratic (or otherwise nonlinear) term: a second
-			// sample at 2 must cost exactly twice the first unit. The old
-			// all-ones interaction check cannot catch u("x") * u("x").
+			// Numeric backstop behind isAffineTaskExpr: a second sample at 2
+			// must cost exactly twice the first unit.
 			withTwo := cloneUsageFacts(facts)
 			withTwo[key] = 2.0
 			rawTwo, _, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{},

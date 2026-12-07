@@ -208,6 +208,22 @@ func TestBuildLocalModelsQuadraticTaskExprMarksUnresolved(t *testing.T) {
 	assert.Empty(t, models[0].UnitPrices)
 }
 
+func TestBuildLocalModelsPiecewiseTaskExprMarksUnresolved(t *testing.T) {
+	// The rate changes after 2 seconds, so probing at 0/1/2 sees a constant
+	// unit price that does not hold for the whole domain.
+	models := BuildLocalModels([]model.Pricing{{
+		ModelName:   "widget",
+		BillingExpr: `tier("base", u("seconds") > 2 ? u("seconds") * 0.8 : u("seconds") * 0.4)`,
+		BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{
+			"seconds": {Type: "number", Unit: "second"},
+		},
+	}}, nil, 7.3)
+
+	require.Len(t, models, 1)
+	assert.True(t, models[0].UnresolvedExpr)
+	assert.Empty(t, models[0].UnitPrices)
+}
+
 func TestBuildLocalModelsMarksFreeRatioAsTokenPriced(t *testing.T) {
 	models := BuildLocalModels([]model.Pricing{{
 		ModelName:       "gpt-4o",
