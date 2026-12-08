@@ -163,6 +163,10 @@ func TestDoubaoExtractUsageDefaultsResolutionTo720p(t *testing.T) {
 	require.NoError(t, err)
 	facts := decodeAny(t, value)
 	assert.Equal(t, "720p", facts["resolution"])
+	// 缺省时长必须与 buildSubmitRequest 一致（5 秒）：15 秒估算会让预扣按 3 倍
+	// token 占额，把本可支付的请求挡在提交前。
+	// 720p 5s = 5 × 1280 × 720 × 24 / 1024 = 108000
+	assert.Equal(t, float64(108000), facts["tokens"])
 
 	value, err = plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
 		"model": "doubao-seedance-2-5-260628",
@@ -173,6 +177,53 @@ func TestDoubaoExtractUsageDefaultsResolutionTo720p(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "1080p", decodeAny(t, value)["resolution"])
+}
+
+// 原生入口同样拒绝小数时长：上行会被 parseInt 截断成整数秒，按秒计费却
+// 按 round 进位（12.5 → 13 秒），两边口径必然错位。
+func TestDoubaoNativeCreateTaskRejectsFractionalDuration(t *testing.T) {
+	plugin := loadDoubaoPlugin(t)
+	const model = "doubao-seedance-2-5-260628"
+	_, err := plugin.Engine.CallMember(t.Context(), "native", "createTask", map[string]any{
+		"body": map[string]any{"kind": "json", "value": map[string]any{
+			"model":    model,
+			"duration": float64(12.5),
+			"content":  []any{map[string]any{"type": "text", "text": "p"}},
+		}},
+		"model": model,
+	})
+	require.ErrorContains(t, err, "integer")
+}
+
+// /v1/videos 解码入口拒绝会造就"上行一套、计费一套"的时长形态：小数秒/
+// 时长（上行 parseInt 截断、计费 UnmarshalJSON 拒收后落缺省 5 秒）与
+// seconds/duration 相互冲突（插件上行优先 seconds，按秒计费优先 duration）。
+func TestDoubaoOpenAIVideoDecodeRejectsAmbiguousDuration(t *testing.T) {
+	plugin := loadDoubaoPlugin(t)
+	decode := func(body map[string]any) (any, error) {
+		return plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"body":  map[string]any{"kind": "json", "value": body},
+			"model": "doubao-seedance-2-5-260628",
+		})
+	}
+
+	_, err := decode(map[string]any{"model": "doubao-seedance-2-5-260628", "prompt": "p", "duration": 12.5})
+	require.ErrorContains(t, err, "integer")
+
+	_, err = decode(map[string]any{"model": "doubao-seedance-2-5-260628", "prompt": "p", "seconds": 10, "duration": 5})
+	require.ErrorContains(t, err, "must match")
+
+	value, err := decode(map[string]any{"model": "doubao-seedance-2-5-260628", "prompt": "p", "seconds": 10, "duration": 10})
+	require.NoError(t, err)
+	requestBody, ok := decodeAny(t, value)["requestBody"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(10), requestBody["seconds"])
+
+	value, err = decode(map[string]any{"model": "doubao-seedance-2-5-260628", "prompt": "p", "duration": 10})
+	require.NoError(t, err)
+	requestBody, ok = decodeAny(t, value)["requestBody"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(10), requestBody["duration"])
 }
 
 // 查询在任务没有缓存上游响应体（提交后首轮轮询之前，data 只有上游的 id）

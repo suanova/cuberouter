@@ -1106,11 +1106,30 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 			t.Duration = durationInt
 		} else {
 			var durationStr string
-			if err := common.Unmarshal(aux.Duration, &durationStr); err == nil && durationStr != "" {
-				if v, err := strconv.Atoi(durationStr); err == nil {
+			if err := common.Unmarshal(aux.Duration, &durationStr); err == nil {
+				if durationStr == "" {
+					// 空串视为未提供（与 omitempty 语义一致）。
+				} else if v, err := strconv.Atoi(durationStr); err == nil {
 					t.Duration = v
+				} else {
+					return fmt.Errorf("duration must be a string or an integer: %s", durationStr)
 				}
+			} else {
+				// 与 seconds 同理：小数 duration（12.5）静默丢弃会让上行按插件
+				// 截断后的整数出片、计费却落回缺省 5 秒。显式拒绝。
+				return fmt.Errorf("duration must be a string or an integer: %s", string(aux.Duration))
 			}
+		}
+	}
+
+	// seconds 与 duration 同时给出且数值不一致时两套口径会各取一边：插件
+	// buildSubmitRequest 优先 seconds，视频按秒计费优先 duration。这类请求
+	// 没有唯一正确的时长，直接拒绝（相等时两种取法结果一致，放行）。非正数
+	// 视为未提供/自动时长（duration:-1 表示自动），不参与冲突判定——计费侧
+	// 对 ≤0 的 Duration 本来就会回落到 Seconds。
+	if t.Duration > 0 && t.Seconds != "" {
+		if seconds, err := strconv.Atoi(strings.TrimSpace(t.Seconds)); err == nil && seconds > 0 && seconds != t.Duration {
+			return fmt.Errorf("seconds and duration must match when both are provided")
 		}
 	}
 

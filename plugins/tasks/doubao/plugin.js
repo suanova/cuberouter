@@ -7,7 +7,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
     zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
   },
-  version: "1.0.3",
+  version: "1.0.4",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: [
@@ -228,7 +228,12 @@ export const native = {
     };
     if (content.length) requestBody.content = content;
     const seconds = Number(body.duration);
-    if (Number.isFinite(seconds) && seconds > 0) requestBody.seconds = seconds;
+    // 小数时长会造就"上行 parseInt 截断、计费 round 进位"的错位（12.5 秒
+    // 上行 12、按秒计费却按 13 秒结算），原生入口同样只接受整数。
+    if (Number.isFinite(seconds) && seconds > 0) {
+      if (!Number.isInteger(seconds)) throw new Error("duration must be an integer");
+      requestBody.seconds = seconds;
+    }
     const intent = { kind: "submit", model: model, action: hasReference ? "image_to_video" : "text_to_video", requestBody: requestBody };
     const originTaskIds = draftTaskIds(content);
     if (originTaskIds.length) intent.originTaskIds = originTaskIds;
@@ -320,7 +325,10 @@ export function extractUsage(ctx) {
   let seconds = Number(req.seconds || req.duration || metadata.duration || 0);
   if (!Number.isFinite(seconds) || seconds <= 0) {
     const frames = Number(metadata.frames);
-    seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : 15;
+    // 缺省必须与 buildSubmitRequest 一致（未给时长时显式下发 5 秒）：预扣
+    // 按 15 秒估 token 会把一个只需 5 秒额度的请求挡在预扣阶段，而提交后
+    // 结算补不回被拒的请求。
+    seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : 5;
   }
   if (seconds <= 0) seconds = 5;
   seconds = Math.min(seconds, 3600);
@@ -493,6 +501,15 @@ protocols.openai_video = {
       const seconds = req.seconds === undefined ? req.duration : req.seconds;
       if (seconds !== undefined && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
         throw new Error("seconds must be between 1 and 3600");
+      // 时长必须是整数：小数秒上行会被 parseInt 截断，而 TaskSubmitReq 的
+      // seconds/duration 解码只接受整数，计费读不到就落回缺省 5 秒；按次
+      // 计费的成功任务不补差，这笔错账会保留。seconds 与 duration 同时给出
+      // 且不一致时，上行取 seconds、视频按秒计费优先读 duration，两边各按
+      // 一套时长结算，同样必须在入口拒绝。
+      if ((req.seconds !== undefined && !Number.isInteger(Number(req.seconds))) || (req.duration !== undefined && !Number.isInteger(Number(req.duration))))
+        throw new Error("seconds and duration must be integers");
+      if (req.seconds !== undefined && req.duration !== undefined && Number(req.seconds) !== Number(req.duration))
+        throw new Error("seconds and duration must match when both are provided");
       return {
         kind: "submit",
         model: ctx.model,
@@ -526,6 +543,12 @@ protocols.openai_video = {
     const seconds = req.seconds === undefined ? req.duration : req.seconds;
     if (seconds !== undefined && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
       throw new Error("seconds must be between 1 and 3600");
+    // 与 JSON 分支同规则：小数或相互冲突的时长会造就"上行一套、计费一套"。
+    for (const name of ["seconds", "duration"]) {
+      if (req[name] !== undefined && !Number.isInteger(Number(req[name]))) throw new Error("seconds and duration must be integers");
+    }
+    if (req.seconds !== undefined && req.duration !== undefined && Number(req.seconds) !== Number(req.duration))
+      throw new Error("seconds and duration must match when both are provided");
     return {
       kind: "submit",
       model: ctx.model,

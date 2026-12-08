@@ -226,4 +226,37 @@ func TestGetTaskRequestCoercedAcceptsNumericSeconds(t *testing.T) {
 	context = newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"seconds":12.5}`)
 	_, err = GetTaskRequestCoerced(context)
 	require.Error(t, err)
+
+	// duration 同理：小数会被静默丢弃（Duration=0 → 计费缺省 5 秒），必须拒绝；
+	// 整数字符串与整数都应接受。
+	context = newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"duration":12.5}`)
+	_, err = GetTaskRequestCoerced(context)
+	require.Error(t, err)
+
+	context = newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"duration":10}`)
+	req, err = GetTaskRequestCoerced(context)
+	require.NoError(t, err)
+	assert.Equal(t, 10, req.Duration)
+
+	context = newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"duration":"9"}`)
+	req, err = GetTaskRequestCoerced(context)
+	require.NoError(t, err)
+	assert.Equal(t, 9, req.Duration)
+
+	// seconds 与 duration 冲突时上行（插件取 seconds）与计费（取 duration）
+	// 会各按一套时长结算，必须拒绝；相等则放行。
+	context = newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"seconds":10,"duration":5}`)
+	_, err = GetTaskRequestCoerced(context)
+	require.Error(t, err)
+
+	context = newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"seconds":"10","duration":10}`)
+	req, err = GetTaskRequestCoerced(context)
+	require.NoError(t, err)
+	assert.Equal(t, "10", req.Seconds)
+	assert.Equal(t, 10, req.Duration)
+
+	// duration:-1 是自动时长语义（kling 等），与 seconds 并存不算冲突。
+	context = newContext(`{"model":"kling-v3","prompt":"p","seconds":"5","duration":-1}`)
+	_, err = GetTaskRequestCoerced(context)
+	require.NoError(t, err)
 }
