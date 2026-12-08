@@ -220,4 +220,10 @@ func TestGetTaskRequestCoercedAcceptsNumericSeconds(t *testing.T) {
 	req, err = GetTaskRequestCoerced(context)
 	require.NoError(t, err)
 	assert.Equal(t, "7", req.Seconds)
+
+	// 既非字符串也非整数（12.5）不能静默成功返回空 Seconds：计费会按缺省 5 秒
+	// 预扣，而上行按 12 秒出片。显式拒绝，与改动前数字 seconds 被拒行为一致。
+	context = newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"seconds":12.5}`)
+	_, err = GetTaskRequestCoerced(context)
+	require.Error(t, err)
 }

@@ -1090,6 +1090,12 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 			var secondsInt int
 			if err := common.Unmarshal(aux.Seconds, &secondsInt); err == nil {
 				t.Seconds = strconv.Itoa(secondsInt)
+			} else {
+				// 既不是字符串也不是整数（如 seconds: 12.5）。不能静默成功返回
+				// 空 Seconds：计费会按缺省 5 秒预扣，而上行按插件解析出的时长
+				// 出片，按次计费的成功任务还会把这笔错账保留下来。显式拒绝
+				// （与改动前数字一律被拒的行为一致），让客户端改用整数秒。
+				return fmt.Errorf("seconds must be a string or an integer: %s", string(aux.Seconds))
 			}
 		}
 	}

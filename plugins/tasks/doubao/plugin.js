@@ -7,7 +7,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
     zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
   },
-  version: "1.0.2",
+  version: "1.0.3",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: [
@@ -262,7 +262,10 @@ export function buildSubmitRequest(ctx) {
   const imageContent = [];
   const images = Array.isArray(req.images) ? req.images : [];
   for (const url of images) imageContent.push({ type: "image_url", image_url: { url: url } });
-  const clientContent = Array.isArray(req.content) ? req.content : null;
+  // 只有非空数组才按客户端原文透传。content: []（OpenAI /v1/videos 可能带空
+  // 数组同时给出 prompt/images）是"没有原生内容"的语义，要落回下面的合成
+  // 分支，否则空数组会短路掉 prompt 与 images 的拼装。
+  const clientContent = Array.isArray(req.content) && req.content.length > 0 ? req.content : null;
   if (clientContent) {
     // 原生 Ark 入口（/doubao/api/...）：content 是客户端按火山语义给出的
     // 内容数组，text 项的位置、role 标注与 asset:// 素材引用都必须原样上行，
@@ -280,7 +283,11 @@ export function buildSubmitRequest(ctx) {
   // 时长时显式下发 5 秒。Ark 对 seedance-2.5 的缺省时长是 10 秒，不显式下发
   // 会让产出时长与按秒预扣（缺省 5 秒）不一致。frames 与 duration 不可同时
   // 下发；客户端显式给了 duration（含 -1 自动时长）时保持原样。
-  const seconds = Number.parseInt(req.seconds || "", 10);
+  // 顶层 seconds/duration 是 OpenAI /v1/videos 的时长字段：openai_video 解码器
+  // 不会把它们搬进 metadata，extractUsage 也按 req.seconds || req.duration 读取。
+  // 这里必须同样读取，否则客户端给的时长会被下面的缺省 5 秒覆盖，而上行仍按
+  // 请求时长出片、计费也按请求时长扣费。
+  const seconds = Number.parseInt(req.seconds || req.duration || "", 10);
   const requestedDuration = Number(body.duration);
   const frames = Number(body.frames);
   const hasRequestedDuration = Number.isFinite(requestedDuration) && requestedDuration !== 0;

@@ -121,6 +121,35 @@ func TestDoubaoBuildSubmitRequestPreservesClientContent(t *testing.T) {
 		"metadata": map[string]any{"frames": float64(120)},
 	})
 	assert.NotContains(t, body, "duration")
+
+	// OpenAI /v1/videos 的时长在顶层 duration（不进 metadata），上行与计费都按它
+	// 走：不得被缺省 5 秒覆盖。
+	body = submit(map[string]any{
+		"model":    model,
+		"prompt":   "猫咪在草地上奔跑",
+		"duration": float64(10),
+	})
+	assert.Equal(t, float64(10), body["duration"])
+
+	// metadata.duration 由 metadata 原样并入 body，缺省逻辑不应覆盖它。
+	body = submit(map[string]any{
+		"model":    model,
+		"prompt":   "猫咪在草地上奔跑",
+		"metadata": map[string]any{"duration": float64(8)},
+	})
+	assert.Equal(t, float64(8), body["duration"])
+
+	// content: [] 是"没有原生内容"的语义：必须落回合成分支，保留 prompt 与 images。
+	body = submit(map[string]any{
+		"model":   model,
+		"prompt":  "猫咪在草地上奔跑",
+		"images":  []any{"https://cdn.example/first.png"},
+		"content": []any{},
+	})
+	assert.Equal(t, []any{
+		map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://cdn.example/first.png"}},
+		map[string]any{"type": "text", "text": "猫咪在草地上奔跑"},
+	}, body["content"])
 }
 
 // 无法解析分辨率时按 720p 计费：必须与 Ark 缺省档一致（按次计费不做差额结算，
