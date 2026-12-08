@@ -7,7 +7,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
     zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
   },
-  version: "1.0.1",
+  version: "1.0.2",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: [
@@ -19,6 +19,7 @@ export const meta = {
     "doubao-seedance-2-0-fast-260128",
     "doubao-seedance-2-0-mini-260615",
     "doubao-seedance-2-5-260628",
+    "doubao-seedance-2-5-flash-261115",
   ],
   fetchMode: "per_task",
   usageSchema: {
@@ -213,6 +214,9 @@ export const native = {
       else hasReference = true;
     }
     if (!texts.length && !hasReference) throw new Error("content is required");
+    // content 是客户端按火山 Ark 语义给出的内容数组（可含 role 标注与
+    // asset:// 素材引用）：必须原样交给上游，顺序、拆分与字段都不改写。
+    // 顶层 prompt 仅作为计费/日志的提示词回填。
     const requestBody = {
       model: model,
       prompt: texts
@@ -222,6 +226,7 @@ export const native = {
         .join("\n"),
       metadata: body,
     };
+    if (content.length) requestBody.content = content;
     const seconds = Number(body.duration);
     if (Number.isFinite(seconds) && seconds > 0) requestBody.seconds = seconds;
     const intent = { kind: "submit", model: model, action: hasReference ? "image_to_video" : "text_to_video", requestBody: requestBody };
@@ -234,10 +239,15 @@ export const native = {
     return Object.assign({}, data, { id: task.task_id });
   },
   taskStatus: function (ctx, task) {
-    if (task.data && typeof task.data === "object" && !Array.isArray(task.data)) return Object.assign({}, task.data, { id: task.task_id });
-    const statusMap = { NOT_START: "queued", SUBMITTED: "queued", QUEUED: "queued", IN_PROGRESS: "running", SUCCESS: "succeeded", FAILURE: "failed" };
-    const output = { id: task.task_id, status: statusMap[task.status] || "queued" };
-    if (task.fail_reason) output.error = { message: task.fail_reason };
+    const data = task.data && typeof task.data === "object" && !Array.isArray(task.data) ? task.data : {};
+    const output = Object.assign({}, data, { id: task.task_id });
+    // 提交后首轮轮询之前，缓存的 data 只有上游提交响应（{"id": ...}）：
+    // 按火山格式补齐状态字段，避免客户端拿到只有 id 的响应。
+    if (!trimmed(output.status)) {
+      const statusMap = { NOT_START: "queued", SUBMITTED: "queued", QUEUED: "queued", IN_PROGRESS: "running", SUCCESS: "succeeded", FAILURE: "failed" };
+      output.status = statusMap[task.status] || "queued";
+      if (task.fail_reason) output.error = { message: task.fail_reason };
+    }
     return output;
   },
   error: function (ctx, error) {
@@ -252,13 +262,31 @@ export function buildSubmitRequest(ctx) {
   const imageContent = [];
   const images = Array.isArray(req.images) ? req.images : [];
   for (const url of images) imageContent.push({ type: "image_url", image_url: { url: url } });
-  const metadataContent = Array.isArray(body.content) ? body.content : [];
-  body.content = imageContent.concat(metadataContent).filter((item) => item && item.type !== "text");
-  const hasReference = body.content.length > 0;
-  if (trimmed(req.prompt) || !hasReference) body.content.push({ type: "text", text: req.prompt || "" });
+  const clientContent = Array.isArray(req.content) ? req.content : null;
+  if (clientContent) {
+    // 原生 Ark 入口（/doubao/api/...）：content 是客户端按火山语义给出的
+    // 内容数组，text 项的位置、role 标注与 asset:// 素材引用都必须原样上行，
+    // 只把 draft_task 的公开任务 ID 改写成上游 ID。
+    body.content = clientContent.slice();
+  } else {
+    const metadataContent = Array.isArray(body.content) ? body.content : [];
+    body.content = imageContent.concat(metadataContent).filter((item) => item && item.type !== "text");
+    const hasReference = body.content.length > 0;
+    if (trimmed(req.prompt) || !hasReference) body.content.push({ type: "text", text: req.prompt || "" });
+  }
   if (Array.isArray(body.content)) body.content = rewriteDraftTaskContent(body.content, ctx.originTasks);
+  const hasReference = body.content.some((item) => item && item.type !== "text");
+  // 与 Go doubao 适配器（deriveSeedanceRequestSettings）保持一致：客户端未给
+  // 时长时显式下发 5 秒。Ark 对 seedance-2.5 的缺省时长是 10 秒，不显式下发
+  // 会让产出时长与按秒预扣（缺省 5 秒）不一致。frames 与 duration 不可同时
+  // 下发；客户端显式给了 duration（含 -1 自动时长）时保持原样。
   const seconds = Number.parseInt(req.seconds || "", 10);
+  const requestedDuration = Number(body.duration);
+  const frames = Number(body.frames);
+  const hasRequestedDuration = Number.isFinite(requestedDuration) && requestedDuration !== 0;
+  const hasFrames = Number.isFinite(frames) && frames > 0;
   if (seconds > 0) body.duration = seconds;
+  else if (!hasRequestedDuration && !hasFrames) body.duration = 5;
   body.model = ctx.upstreamModel || body.model;
   return {
     url: ctx.baseUrl + "/api/v3/contents/generations/tasks",
@@ -292,7 +320,10 @@ export function extractUsage(ctx) {
   const rawResolution = metadata.resolution || req.size;
   const raw = trimmed(rawResolution).toLowerCase();
   const recognized = ["480p", "720p", "1080p", "4k"].includes(raw) || raw.replace("*", "x").split("x").length === 2;
-  const resolution = recognized ? normalizeResolution(rawResolution) : "1080p";
+  // 与 Go doubao 适配器一致：无法解析时按 720p 计费，这必须与上游缺省档
+  // 相同。VideoPrice 按次计费成功任务不做差额结算，缺省档一旦偏差就是
+  // 系统性多收/少收。实测 Ark 在未指定分辨率时按 720p 出片。
+  const resolution = recognized ? normalizeResolution(rawResolution) : "720p";
   return {
     tokens: estimateTokens(seconds, resolution),
     resolution: resolution,

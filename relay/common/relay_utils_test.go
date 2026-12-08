@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -191,4 +192,32 @@ func TestValidateBasicTaskRequestArkContentGating(t *testing.T) {
 		require.NotNil(t, taskErr)
 		assert.Equal(t, "invalid_request", taskErr.Code)
 	})
+}
+
+// 插件原生入口（/doubao/... 等）把请求体以原始 JSON 形态写进 task_request，
+// 其中的 seconds 由插件归一为数字（与 OpenAI /v1/videos 一致）。结构体断言
+// 失败后走 JSON 往返，TaskSubmitReq.Seconds 是 string，数字秒数会让整个
+// 请求被 "invalid task request type" 拒绝（Seedance 带 duration 的提交是首次
+// 触达该路径的真实场景）。这里锁定数字与字符串两种秒数都能解析成语义一致的请求。
+func TestGetTaskRequestCoercedAcceptsNumericSeconds(t *testing.T) {
+	newContext := func(body string) *gin.Context {
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		request := httptest.NewRequest(http.MethodPost, "/doubao/api/v3/contents/generations/tasks", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		context.Request = request
+		var stored any
+		require.NoError(t, common.UnmarshalJsonStr(body, &stored))
+		context.Set("task_request", stored)
+		return context
+	}
+
+	context := newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"seconds":5}`)
+	req, err := GetTaskRequestCoerced(context)
+	require.NoError(t, err)
+	assert.Equal(t, "5", req.Seconds)
+
+	context = newContext(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"text","text":"p"}],"seconds":"7"}`)
+	req, err = GetTaskRequestCoerced(context)
+	require.NoError(t, err)
+	assert.Equal(t, "7", req.Seconds)
 }

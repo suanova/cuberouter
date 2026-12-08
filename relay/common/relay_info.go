@@ -1067,6 +1067,7 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 	aux := &struct {
 		Metadata json.RawMessage `json:"metadata,omitempty"`
 		Duration json.RawMessage `json:"duration,omitempty"`
+		Seconds  json.RawMessage `json:"seconds,omitempty"`
 		*Alias
 	}{
 		Alias: (*Alias)(t),
@@ -1074,6 +1075,23 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 
 	if err := common.Unmarshal(data, &aux); err != nil {
 		return err
+	}
+
+	// 插件原生入口（pinned 路由 / 主机协议）写进 task_request 的原始 JSON 会把
+	// seconds 归一成数字（与 OpenAI /v1/videos 一致），而 legacy 路由写入的
+	// 结构体与本字段类型是 string。两种形态都要能按任务体解读，否则带 seconds
+	// 的插件请求会在计费阶段被 "invalid task request type" 拒绝。
+	// 数字秒数保留为字符串形式，与既有 Seconds 的语义一致（调用方 Atoi 解析）。
+	if len(aux.Seconds) > 0 {
+		var secondsStr string
+		if err := common.Unmarshal(aux.Seconds, &secondsStr); err == nil {
+			t.Seconds = secondsStr
+		} else {
+			var secondsInt int
+			if err := common.Unmarshal(aux.Seconds, &secondsInt); err == nil {
+				t.Seconds = strconv.Itoa(secondsInt)
+			}
+		}
 	}
 
 	if len(aux.Duration) > 0 {
