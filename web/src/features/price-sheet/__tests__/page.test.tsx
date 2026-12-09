@@ -134,6 +134,7 @@ describe('PriceSheet page', () => {
     expect(screen.getByText('m20')).toBeInTheDocument()
     expect(screen.queryByText('m0')).not.toBeInTheDocument()
 
+    scrollToMock.mockClear()
     await userEvent.click(screen.getByRole('button', { name: /No warnings/ }))
 
     expect(await screen.findByText('m0')).toBeInTheDocument()
@@ -220,7 +221,7 @@ describe('PriceSheet page', () => {
     triggerMock.mockResolvedValue({
       success: true,
       message: '',
-      data: { task_id: 'task-1', created: true, updated_at: 1000 },
+      data: { id: 11, task_id: 'task-1', created: true, updated_at: 1000 },
     })
     renderPage()
 
@@ -244,6 +245,7 @@ test('a finished sync refreshes the quote and clears the polling state', async (
       success: true,
       message: '',
       data: metaWithSync({
+        id: 11,
         task_id: 'task-1',
         status: 'succeeded',
         updated_at: 1000,
@@ -252,7 +254,7 @@ test('a finished sync refreshes the quote and clears the polling state', async (
   triggerMock.mockResolvedValue({
     success: true,
     message: '',
-    data: { task_id: 'task-1', created: true, updated_at: 1000 },
+    data: { id: 11, task_id: 'task-1', created: true, updated_at: 1000 },
   })
   renderPage()
 
@@ -275,6 +277,7 @@ test('a failed sync stops polling without refreshing the quote', async () => {
       success: true,
       message: '',
       data: metaWithSync({
+        id: 11,
         task_id: 'task-1',
         status: 'failed',
         updated_at: 1000,
@@ -284,7 +287,7 @@ test('a failed sync stops polling without refreshing the quote', async () => {
   triggerMock.mockResolvedValue({
     success: true,
     message: '',
-    data: { task_id: 'task-1', created: true, updated_at: 1000 },
+    data: { id: 11, task_id: 'task-1', created: true, updated_at: 1000 },
   })
   renderPage()
 
@@ -307,6 +310,7 @@ test('a newer sync task ends polling even when the tracked one was never observe
       success: true,
       message: '',
       data: metaWithSync({
+        id: 12,
         task_id: 'task-2',
         status: 'succeeded',
         updated_at: 1005,
@@ -315,7 +319,7 @@ test('a newer sync task ends polling even when the tracked one was never observe
   triggerMock.mockResolvedValue({
     success: true,
     message: '',
-    data: { task_id: 'task-1', created: true, updated_at: 1000 },
+    data: { id: 11, task_id: 'task-1', created: true, updated_at: 1000 },
   })
   renderPage()
 
@@ -326,4 +330,45 @@ test('a newer sync task ends polling even when the tracked one was never observe
   ).toBeInTheDocument()
   // The replaced path refreshes the quote once so the newer snapshot shows.
   await waitFor(() => expect(quoteMock).toHaveBeenCalledTimes(2))
+})
+
+test('a cached previous task in the same second does not stop polling', async () => {
+  metaMock
+    .mockResolvedValueOnce({
+      success: true,
+      message: '',
+      data: metaWithSync({
+        id: 9,
+        task_id: 'task-old',
+        status: 'succeeded',
+        updated_at: 1000,
+      }),
+    })
+    .mockResolvedValue({
+      success: true,
+      message: '',
+      data: metaWithSync({
+        id: 9,
+        task_id: 'task-old',
+        status: 'succeeded',
+        updated_at: 1000,
+      }),
+    })
+  triggerMock.mockResolvedValue({
+    success: true,
+    message: '',
+    data: { id: 11, task_id: 'task-1', created: true, updated_at: 1000 },
+  })
+  renderPage()
+
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Sync now' })
+  )
+
+  // Meta still reports the older row (smaller id); the page must keep polling
+  // instead of treating it as a replacement.
+  await waitFor(() => expect(metaMock).toHaveBeenCalledTimes(2))
+  expect(
+    screen.getByRole('button', { name: 'Syncing…' })
+  ).toBeDisabled()
 })

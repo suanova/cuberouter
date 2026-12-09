@@ -82,10 +82,9 @@ export function PriceSheet() {
     useState<DiscountUploadPreview | null>(null)
   const [syncPolling, setSyncPolling] = useState(false)
   const [syncTaskId, setSyncTaskId] = useState('')
-  // syncStartedAt is the unix second this page triggered its sync; meta
-  // produced before it can still carry the previous task and must not be
-  // mistaken for a replacement.
-  const [syncStartedAt, setSyncStartedAt] = useState(0)
+  // syncTaskRowID is the row id of the task this page triggered; meta that
+  // still carries an older row must not be mistaken for a replacement.
+  const [syncTaskRowID, setSyncTaskRowID] = useState(0)
 
   const metaQuery = useQuery({
     queryKey: ['price-sheet', 'meta'],
@@ -153,7 +152,7 @@ export function PriceSheet() {
   const terminalSyncStatus = syncTerminalStatus(
     meta?.last_sync,
     syncTaskId,
-    syncStartedAt
+    syncTaskRowID
   )
   const lastSyncError = meta?.last_sync?.error
   useEffect(() => {
@@ -337,7 +336,7 @@ export function PriceSheet() {
       }
       const taskId = response.data?.task_id ?? ''
       setSyncTaskId(taskId)
-      setSyncStartedAt(response.data?.updated_at ?? 0)
+      setSyncTaskRowID(response.data?.id ?? 0)
       setSyncPolling(taskId !== '')
       void refetchMeta()
       toast.info(

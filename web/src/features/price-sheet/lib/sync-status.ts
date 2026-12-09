@@ -25,17 +25,18 @@ export type SyncTrackingResult = 'succeeded' | 'failed' | 'replaced' | null
  * Returns the tracking outcome of the sync task this page just triggered.
  *
  * Only a matching task_id can report that task's own status. A different
- * latest task counts as "replaced" only when it was updated after this page
- * triggered its sync: metadata produced before the trigger can still carry
- * the previous task and must not stop the poll. This also covers a newer task
- * that finished before the page ever observed the tracked one — the poll ends
- * instead of running forever, and the other task's result is never reported
- * as ours.
+ * latest task counts as "replaced" only when its auto-increment row id is
+ * greater than the triggered task's: rows with smaller ids were created
+ * before the trigger (metadata that still carries the previous task must not
+ * stop the poll), and ids order tasks strictly even when two of them share
+ * the same second-level updated_at. This also ends the poll when a newer task
+ * finished before the page ever observed the tracked one, without ever
+ * reporting the other task's result as ours.
  */
 export function syncTerminalStatus(
   lastSync: PriceSheetLastSync | null | undefined,
   taskId: string,
-  triggeredAt: number
+  triggerTaskRowID: number
 ): SyncTrackingResult {
   if (taskId === '' || !lastSync) return null
   if (lastSync.task_id === taskId) {
@@ -43,6 +44,6 @@ export function syncTerminalStatus(
     if (lastSync.status === 'failed') return 'failed'
     return null
   }
-  if (lastSync.updated_at >= triggeredAt) return 'replaced'
+  if (lastSync.id > triggerTaskRowID) return 'replaced'
   return null
 }

@@ -25,6 +25,8 @@ export type PriceSheetSource = {
 }
 
 export type PriceSheetLastSync = {
+  // Auto-increment row id; orders tasks strictly when updated_at seconds tie.
+  id: number
   task_id: string
   status: 'pending' | 'running' | 'succeeded' | 'failed'
   updated_at: number
@@ -134,9 +136,8 @@ export type DiscountUploadPreview = {
 }
 
 export type PriceSheetSyncTrigger = {
+  id: number
   task_id: string
   created: boolean
-  // Server-side update time of the returned task; the page uses it instead of
-  // its own clock to tell stale metadata (previous task) from a newer task.
   updated_at: number
 }

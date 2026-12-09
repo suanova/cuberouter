@@ -17,9 +17,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, test, vi } from 'vitest'
+import i18next from 'i18next'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import type { PriceSheetRow } from '../../types'
 import { PriceSheetTable } from '../price-sheet-table'
@@ -211,4 +212,38 @@ test('status tooltips open on keyboard focus for both markers', async () => {
   expect(
     await screen.findByText('Not in local', {}, { timeout: 3000 })
   ).toBeInTheDocument()
+})
+
+test('updates the displayed label and unit on a language switch', async () => {
+  renderTable({
+    rows: [
+      {
+        row_key: 'local|wan-video',
+        model_name: 'wan-video',
+        source: '',
+        status: 'ok',
+        price_items: [{ label: '视频生成时长', price: 0.25, unit: '秒' }],
+      },
+    ],
+  })
+  expect(
+    screen.getByText(/Video generation duration：0\.25\/sec/)
+  ).toBeInTheDocument()
+
+  i18next.addResourceBundle('zh', 'translation', {
+    'Video generation duration': '影片生成時長（測試）',
+    sec: '秒（測試）',
+  })
+  await act(async () => {
+    await i18next.changeLanguage('zh')
+  })
+
+  expect(
+    await screen.findByText(/影片生成時長（測試）：0\.25\/秒（測試）/)
+  ).toBeInTheDocument()
+})
+
+afterEach(async () => {
+  i18next.removeResourceBundle('zh', 'translation')
+  await i18next.changeLanguage('en')
 })

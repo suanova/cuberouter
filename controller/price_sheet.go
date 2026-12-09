@@ -69,6 +69,9 @@ type priceSheetSourceMeta struct {
 }
 
 type priceSheetLastSync struct {
+	// ID is the auto-increment row id; it orders tasks strictly even when two
+	// of them share the same second-level updated_at.
+	ID        int64                  `json:"id"`
 	TaskID    string                 `json:"task_id"`
 	Status    model.SystemTaskStatus `json:"status"`
 	UpdatedAt int64                  `json:"updated_at"`
@@ -134,6 +137,7 @@ func GetPriceSheetMeta(c *gin.Context) {
 	}
 	if task, ok := latestTasks[model.SystemTaskTypePriceSheetSync]; ok && task != nil {
 		lastSync = &priceSheetLastSync{
+			ID:        task.ID,
 			TaskID:    task.TaskID,
 			Status:    task.Status,
 			UpdatedAt: task.UpdatedAt,
@@ -350,6 +354,7 @@ func TriggerPriceSheetSync(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{
+		"id":         task.ID,
 		"task_id":    task.TaskID,
 		"created":    created,
 		"updated_at": task.UpdatedAt,

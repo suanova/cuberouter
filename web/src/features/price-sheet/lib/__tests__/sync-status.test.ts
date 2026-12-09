@@ -24,6 +24,7 @@ import { syncTerminalStatus } from '../sync-status'
 
 function lastSync(overrides: Partial<PriceSheetLastSync>): PriceSheetLastSync {
   return {
+    id: 10,
     task_id: 'task-1',
     status: 'succeeded',
     updated_at: 1,
@@ -31,13 +32,13 @@ function lastSync(overrides: Partial<PriceSheetLastSync>): PriceSheetLastSync {
   }
 }
 
-const TRIGGERED_AT = 1000
+const TRIGGERED_ROW_ID = 10
 
 describe('syncTerminalStatus', () => {
   test('reports success only for the triggered task', () => {
     const current = lastSync({ task_id: 'task-new', status: 'succeeded' })
 
-    expect(syncTerminalStatus(current, 'task-new', TRIGGERED_AT)).toBe(
+    expect(syncTerminalStatus(current, 'task-new', TRIGGERED_ROW_ID)).toBe(
       'succeeded'
     )
   })
@@ -45,46 +46,50 @@ describe('syncTerminalStatus', () => {
   test('reports failure for the triggered task', () => {
     const current = lastSync({ task_id: 'task-new', status: 'failed' })
 
-    expect(syncTerminalStatus(current, 'task-new', TRIGGERED_AT)).toBe('failed')
+    expect(syncTerminalStatus(current, 'task-new', TRIGGERED_ROW_ID)).toBe('failed')
   })
 
   test('keeps polling while the triggered task is still active', () => {
     const running = lastSync({ task_id: 'task-new', status: 'running' })
 
-    expect(syncTerminalStatus(running, 'task-new', TRIGGERED_AT)).toBeNull()
+    expect(syncTerminalStatus(running, 'task-new', TRIGGERED_ROW_ID)).toBeNull()
   })
 
   test('treats metadata from before the trigger as stale', () => {
     const stale = lastSync({
+      id: TRIGGERED_ROW_ID - 1,
       task_id: 'task-old',
       status: 'succeeded',
-      updated_at: TRIGGERED_AT - 1,
+      updated_at: TRIGGERED_ROW_ID,
     })
 
-    expect(syncTerminalStatus(stale, 'task-new', TRIGGERED_AT)).toBeNull()
+    expect(syncTerminalStatus(stale, 'task-new', TRIGGERED_ROW_ID)).toBeNull()
   })
 
-  test('reports a newer task updated after the trigger as replaced', () => {
+  test('reports a newer row as replaced even in the same second', () => {
     const other = lastSync({
+      id: TRIGGERED_ROW_ID + 1,
       task_id: 'task-other',
       status: 'running',
-      updated_at: TRIGGERED_AT,
+      // Same updated_at second as the trigger: the row id still separates them.
+      updated_at: TRIGGERED_ROW_ID,
     })
 
-    expect(syncTerminalStatus(other, 'task-new', TRIGGERED_AT)).toBe('replaced')
+    expect(syncTerminalStatus(other, 'task-new', TRIGGERED_ROW_ID)).toBe('replaced')
   })
 
   test('reports replacement even when the tracked task was never observed', () => {
     const other = lastSync({
+      id: TRIGGERED_ROW_ID + 5,
       task_id: 'task-later',
       status: 'succeeded',
-      updated_at: TRIGGERED_AT + 5,
+      updated_at: TRIGGERED_ROW_ID + 5,
     })
 
-    expect(syncTerminalStatus(other, 'task-new', TRIGGERED_AT)).toBe('replaced')
+    expect(syncTerminalStatus(other, 'task-new', TRIGGERED_ROW_ID)).toBe('replaced')
   })
 
   test('does nothing without a triggered task id', () => {
-    expect(syncTerminalStatus(lastSync({}), '', TRIGGERED_AT)).toBeNull()
+    expect(syncTerminalStatus(lastSync({}), '', TRIGGERED_ROW_ID)).toBeNull()
   })
 })
