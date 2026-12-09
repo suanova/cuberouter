@@ -1067,6 +1067,7 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 	aux := &struct {
 		Metadata json.RawMessage `json:"metadata,omitempty"`
 		Duration json.RawMessage `json:"duration,omitempty"`
+		Seconds  json.RawMessage `json:"seconds,omitempty"`
 		*Alias
 	}{
 		Alias: (*Alias)(t),
@@ -1076,17 +1077,59 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	// 插件原生入口（pinned 路由 / 主机协议）写进 task_request 的原始 JSON 会把
+	// seconds 归一成数字（与 OpenAI /v1/videos 一致），而 legacy 路由写入的
+	// 结构体与本字段类型是 string。两种形态都要能按任务体解读，否则带 seconds
+	// 的插件请求会在计费阶段被 "invalid task request type" 拒绝。
+	// 数字秒数保留为字符串形式，与既有 Seconds 的语义一致（调用方 Atoi 解析）。
+	if len(aux.Seconds) > 0 {
+		var secondsStr string
+		if err := common.Unmarshal(aux.Seconds, &secondsStr); err == nil {
+			t.Seconds = secondsStr
+		} else {
+			var secondsInt int
+			if err := common.Unmarshal(aux.Seconds, &secondsInt); err == nil {
+				t.Seconds = strconv.Itoa(secondsInt)
+			} else {
+				// 既不是字符串也不是整数（如 seconds: 12.5）。不能静默成功返回
+				// 空 Seconds：计费会按缺省 5 秒预扣，而上行按插件解析出的时长
+				// 出片，按次计费的成功任务还会把这笔错账保留下来。显式拒绝
+				// （与改动前数字一律被拒的行为一致），让客户端改用整数秒。
+				return fmt.Errorf("seconds must be a string or an integer: %s", string(aux.Seconds))
+			}
+		}
+	}
+
 	if len(aux.Duration) > 0 {
 		var durationInt int
 		if err := common.Unmarshal(aux.Duration, &durationInt); err == nil {
 			t.Duration = durationInt
 		} else {
 			var durationStr string
-			if err := common.Unmarshal(aux.Duration, &durationStr); err == nil && durationStr != "" {
-				if v, err := strconv.Atoi(durationStr); err == nil {
+			if err := common.Unmarshal(aux.Duration, &durationStr); err == nil {
+				if durationStr == "" {
+					// 空串视为未提供（与 omitempty 语义一致）。
+				} else if v, err := strconv.Atoi(durationStr); err == nil {
 					t.Duration = v
+				} else {
+					return fmt.Errorf("duration must be a string or an integer: %s", durationStr)
 				}
+			} else {
+				// 与 seconds 同理：小数 duration（12.5）静默丢弃会让上行按插件
+				// 截断后的整数出片、计费却落回缺省 5 秒。显式拒绝。
+				return fmt.Errorf("duration must be a string or an integer: %s", string(aux.Duration))
 			}
+		}
+	}
+
+	// seconds 与 duration 同时给出且数值不一致时两套口径会各取一边：插件
+	// buildSubmitRequest 优先 seconds，视频按秒计费优先 duration。这类请求
+	// 没有唯一正确的时长，直接拒绝（相等时两种取法结果一致，放行）。非正数
+	// 视为未提供/自动时长（duration:-1 表示自动），不参与冲突判定——计费侧
+	// 对 ≤0 的 Duration 本来就会回落到 Seconds。
+	if t.Duration > 0 && t.Seconds != "" {
+		if seconds, err := strconv.Atoi(strings.TrimSpace(t.Seconds)); err == nil && seconds > 0 && seconds != t.Duration {
+			return fmt.Errorf("seconds and duration must match when both are provided")
 		}
 	}
 
