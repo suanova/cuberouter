@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/pricesheet"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
@@ -22,6 +23,39 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
+	service.RegisterSystemTaskHandler(priceSheetSyncHandler{})
+}
+
+// priceSheetSyncHandler runs the AstraFlow + local price snapshot job when an
+// admin triggers it manually. Automatic scheduling is disabled for now: admins
+// sync on demand (for example after uploading a monthly discount sheet). The
+// handler stays registered so manually enqueued tasks still execute.
+type priceSheetSyncHandler struct{}
+
+func (priceSheetSyncHandler) Type() string { return model.SystemTaskTypePriceSheetSync }
+
+func (priceSheetSyncHandler) Enabled() bool { return false }
+
+// Interval is kept for when automatic scheduling is re-enabled.
+func (priceSheetSyncHandler) Interval() time.Duration { return 14 * 24 * time.Hour }
+
+func (priceSheetSyncHandler) NewPayload() any { return nil }
+
+func (priceSheetSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := pricesheet.RunSync(ctx, pricesheet.SyncDeps{
+		Sources:   pricesheet.EnabledSources(),
+		LoadLocal: pricesheet.LoadLocalModels,
+		// Fence the snapshot write against this task's lease: if the runner
+		// canceled us (lease lost, possibly replaced by a newer sync), the
+		// transaction must not overwrite the newer snapshot.
+		TaskID:   task.TaskID,
+		RunnerID: runnerID,
+	})
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, result, nil)
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and

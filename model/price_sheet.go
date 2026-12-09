@@ -59,6 +59,15 @@ type PriceSheetDiscount struct {
 // the given date in one transaction. An empty source payload deletes that
 // source's rows for the date.
 func ReplacePriceSheetSnapshots(date string, payloads map[string]map[string]string) error {
+	return ReplacePriceSheetSnapshotsLeased(date, payloads, "", "")
+}
+
+// ReplacePriceSheetSnapshotsLeased is ReplacePriceSheetSnapshots with a
+// system task lease fence: when taskID is set, the transaction first verifies
+// the task still holds its lease (lockedBy, not expired). A worker that lost
+// its lease — and may already have been replaced by a newer sync — cannot
+// overwrite the snapshot.
+func ReplacePriceSheetSnapshotsLeased(date string, payloads map[string]map[string]string, taskID, lockedBy string) error {
 	sources := make([]string, 0, len(payloads))
 	for source := range payloads {
 		sources = append(sources, source)
@@ -66,6 +75,15 @@ func ReplacePriceSheetSnapshots(date string, payloads map[string]map[string]stri
 	sort.Strings(sources)
 
 	return DB.Transaction(func(tx *gorm.DB) error {
+		if taskID != "" {
+			held, err := systemTaskLeaseHeld(tx, taskID, lockedBy)
+			if err != nil {
+				return fmt.Errorf("price sheet: check task lease: %w", err)
+			}
+			if !held {
+				return ErrSystemTaskLockLost
+			}
+		}
 		for _, source := range sources {
 			if err := tx.Where("date = ? AND source = ?", date, source).Delete(&PriceSheetSnapshot{}).Error; err != nil {
 				return fmt.Errorf("price sheet: clear snapshots %s/%s: %w", date, source, err)

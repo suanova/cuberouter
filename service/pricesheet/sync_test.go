@@ -61,6 +61,8 @@ func setupPriceSheetServiceDB(t *testing.T) *gorm.DB {
 		&model.PriceSheetDiscount{},
 		&model.Channel{},
 		&model.Ability{},
+		&model.SystemTask{},
+		&model.SystemTaskLock{},
 	))
 	return db
 }
@@ -164,6 +166,118 @@ func TestRunSyncRejectsEmptySourceCatalog(t *testing.T) {
 	today := BusinessDate(time.Now())
 	for _, source := range []string{"fake", LocalSourceKey} {
 		date, rows, readErr := model.LatestPriceSheetSnapshots(source, today)
+		require.NoError(t, readErr)
+		assert.Empty(t, date, source)
+		assert.Empty(t, rows, source)
+	}
+}
+
+// claimSyncTask marks a fresh sync task running under runner and grants it a
+// live lease, mirroring what the system task runner does before Run.
+func claimSyncTask(t *testing.T, runner string) *model.SystemTask {
+	t.Helper()
+	task, err := model.CreateSystemTask(model.SystemTaskTypePriceSheetSync, nil, nil)
+	require.NoError(t, err)
+	now := common.GetTimestamp()
+	require.NoError(t, model.DB.Model(task).Updates(map[string]any{
+		"status":     model.SystemTaskStatusRunning,
+		"locked_by":  runner,
+		"updated_at": now,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.SystemTaskLock{
+		Type:        model.SystemTaskTypePriceSheetSync,
+		TaskID:      task.TaskID,
+		LockedBy:    runner,
+		LockedUntil: now + 60,
+		UpdatedAt:   now,
+	}).Error)
+	return task
+}
+
+func TestRunSyncWritesWhenTaskHoldsItsLease(t *testing.T) {
+	setupPriceSheetServiceDB(t)
+
+	task := claimSyncTask(t, "runner-a")
+	result, err := RunSync(context.Background(), SyncDeps{
+		Sources: []PurchaseSource{fakeSource{
+			key:    "fake",
+			label:  "Fake",
+			models: []SourceModel{{ModelName: "star-model"}},
+		}},
+		LoadLocal: func() ([]LocalModel, error) {
+			return []LocalModel{{ModelName: "local-model", Input: 1, Output: 2}}, nil
+		},
+		TaskID:   task.TaskID,
+		RunnerID: "runner-a",
+	})
+	require.NoError(t, err)
+
+	date, rows, err := model.LatestPriceSheetSnapshots("fake", result.Date)
+	require.NoError(t, err)
+	assert.Equal(t, result.Date, date)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "star-model", rows[0].ModelName)
+}
+
+func TestRunSyncRejectsWriteAfterLeaseLoss(t *testing.T) {
+	setupPriceSheetServiceDB(t)
+
+	task := claimSyncTask(t, "runner-a")
+	// A slower runner finishes first and publishes its snapshot.
+	today := BusinessDate(time.Now())
+	require.NoError(t, model.ReplacePriceSheetSnapshots(today, map[string]map[string]string{
+		"fake": {"newer-model": `{"p":1}`},
+	}))
+	// Then runner A's lease is taken over (stale lock reclaimed by a new run).
+	require.NoError(t, model.DB.Model(&model.SystemTaskLock{}).
+		Where("task_id = ?", task.TaskID).
+		Updates(map[string]any{"locked_by": "runner-b"}).Error)
+
+	_, err := RunSync(context.Background(), SyncDeps{
+		Sources: []PurchaseSource{fakeSource{
+			key:    "fake",
+			label:  "Fake",
+			models: []SourceModel{{ModelName: "stale-model"}},
+		}},
+		LoadLocal: func() ([]LocalModel, error) {
+			return []LocalModel{{ModelName: "local-model", Input: 1, Output: 2}}, nil
+		},
+		TaskID:   task.TaskID,
+		RunnerID: "runner-a",
+	})
+	require.ErrorIs(t, err, model.ErrSystemTaskLockLost)
+
+	_, rows, readErr := model.LatestPriceSheetSnapshots("fake", today)
+	require.NoError(t, readErr)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "newer-model", rows[0].ModelName)
+
+	localDate, localRows, readErr := model.LatestPriceSheetSnapshots(LocalSourceKey, today)
+	require.NoError(t, readErr)
+	assert.Empty(t, localDate)
+	assert.Empty(t, localRows)
+}
+
+func TestRunSyncStopsBeforeWriteWhenContextCanceled(t *testing.T) {
+	setupPriceSheetServiceDB(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := RunSync(ctx, SyncDeps{
+		Sources: []PurchaseSource{fakeSource{
+			key:    "fake",
+			label:  "Fake",
+			models: []SourceModel{{ModelName: "star-model"}},
+		}},
+		LoadLocal: func() ([]LocalModel, error) {
+			return []LocalModel{{ModelName: "local-model", Input: 1, Output: 2}}, nil
+		},
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	for _, source := range []string{"fake", LocalSourceKey} {
+		date, rows, readErr := model.LatestPriceSheetSnapshots(source, BusinessDate(time.Now()))
 		require.NoError(t, readErr)
 		assert.Empty(t, date, source)
 		assert.Empty(t, rows, source)

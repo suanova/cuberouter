@@ -37,6 +37,12 @@ import (
 type SyncDeps struct {
 	Sources   []PurchaseSource
 	LoadLocal func() ([]LocalModel, error)
+	// TaskID and RunnerID fence the snapshot write against the caller's system
+	// task lease. When set, the write transaction aborts if the lease was lost
+	// (for example after a slow Fetch), so a stale worker cannot overwrite a
+	// newer snapshot. Empty values disable the fence.
+	TaskID   string
+	RunnerID string
 }
 
 // SyncResult summarizes one snapshot run.
@@ -136,6 +142,11 @@ func RunSync(ctx context.Context, deps SyncDeps) (SyncResult, error) {
 	if deps.LoadLocal == nil {
 		return SyncResult{}, fmt.Errorf("price sheet: local price loader is not configured")
 	}
+	// The runner cancels ctx when the task lease is lost; stop before the
+	// write instead of only fencing at the transaction.
+	if err := ctx.Err(); err != nil {
+		return SyncResult{}, fmt.Errorf("price sheet: sync canceled before local load: %w", err)
+	}
 	localModels, err := deps.LoadLocal()
 	if err != nil {
 		return SyncResult{}, fmt.Errorf("price sheet: load local prices: %w", err)
@@ -151,7 +162,7 @@ func RunSync(ctx context.Context, deps SyncDeps) (SyncResult, error) {
 	payloads[LocalSourceKey] = localPayloads
 	counts[LocalSourceKey] = len(localModels)
 
-	if err := model.ReplacePriceSheetSnapshots(date, payloads); err != nil {
+	if err := model.ReplacePriceSheetSnapshotsLeased(date, payloads, deps.TaskID, deps.RunnerID); err != nil {
 		return SyncResult{}, err
 	}
 	return SyncResult{Date: date, SourceCounts: counts}, nil
