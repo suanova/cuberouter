@@ -25,6 +25,8 @@ export type PriceSheetSource = {
 }
 
 export type PriceSheetLastSync = {
+  // Auto-increment row id; orders tasks strictly when updated_at seconds tie.
+  id: number
   task_id: string
   status: 'pending' | 'running' | 'succeeded' | 'failed'
   updated_at: number
@@ -54,7 +56,8 @@ export type PriceSheetSourceRate = {
 
 export type PriceSheetSourceTier = {
   condition: string
-  rates: PriceSheetSourceRate[]
+  // Upstream tiers without rates serialize as null.
+  rates?: PriceSheetSourceRate[]
 }
 
 export type PriceSheetSourceDetail = {
@@ -78,6 +81,9 @@ export type PriceSheetVideoPrice = {
 export type PriceSheetLocalDetail = {
   model_name: string
   provider?: string
+  // token_priced marks models billed per token; per-request/video/image
+  // models leave input/output at 0 without meaning "free tokens".
+  token_priced?: boolean
   input: number
   output: number
   cache_read: number
@@ -130,6 +136,8 @@ export type DiscountUploadPreview = {
 }
 
 export type PriceSheetSyncTrigger = {
+  id: number
   task_id: string
   created: boolean
+  updated_at: number
 }

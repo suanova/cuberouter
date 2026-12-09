@@ -53,4 +53,3 @@ function toPlainDecimal(value: number): string {
   }
   return `${sign}${digits.slice(0, integerDigits)}.${digits.slice(integerDigits)}`
 }
-

@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -202,18 +203,58 @@ func openOrganizationNameMigrationConfiguredDB(t *testing.T, dialect string) *go
 		return mysqlScratchDatabase(t, requireEnvOrSkip(t, "TEST_MYSQL_DSN"))
 	default:
 		dsn := requireEnvOrSkip(t, "TEST_POSTGRES_DSN")
-		db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
+		base, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
 		require.NoError(t, err)
-		sqlDB, err := db.DB()
+		sqlBase, err := base.DB()
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = sqlDB.Close() })
 
 		scratch := "org_name_" + randomSuffix()
-		require.NoError(t, db.Exec("CREATE SCHEMA ?", clause.Table{Name: scratch}).Error)
-		t.Cleanup(func() { _ = db.Exec("DROP SCHEMA ? CASCADE", clause.Table{Name: scratch}).Error })
-		require.NoError(t, db.Exec("SET search_path TO ?", clause.Table{Name: scratch}).Error)
-		return db
+		require.NoError(t, base.Exec("CREATE SCHEMA ?", clause.Table{Name: scratch}).Error)
+
+		// Bake the scratch schema into the DSN: SET search_path only applies to
+		// the single pooled connection that ran it, so a test that opens a
+		// second connection (for example to hold a row lock) would otherwise
+		// land on a connection without the scratch schema.
+		scoped, err := gorm.Open(postgres.New(postgres.Config{
+			DSN:                  withPostgresSearchPath(dsn, scratch),
+			PreferSimpleProtocol: true,
+		}), &gorm.Config{})
+		require.NoError(t, err)
+		sqlScoped, err := scoped.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = sqlScoped.Close()
+			_ = base.Exec("DROP SCHEMA ? CASCADE", clause.Table{Name: scratch}).Error
+			_ = sqlBase.Close()
+		})
+		return scoped
 	}
+}
+
+// withPostgresSearchPath returns a DSN whose every pooled connection starts
+// with the given search_path. URL-form DSNs are parsed so the parameter is
+// replaced (pgx keeps the first of two values); keyword-form DSNs get their
+// existing search_path token replaced instead of duplicated.
+func withPostgresSearchPath(dsn, schema string) string {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		parsed, err := url.Parse(dsn)
+		if err == nil {
+			query := parsed.Query()
+			query.Set("search_path", schema)
+			parsed.RawQuery = query.Encode()
+			return parsed.String()
+		}
+		return dsn + " search_path=" + schema
+	}
+	fields := strings.Fields(dsn)
+	kept := fields[:0]
+	for _, field := range fields {
+		if strings.HasPrefix(field, "search_path=") {
+			continue
+		}
+		kept = append(kept, field)
+	}
+	return strings.Join(append(kept, "search_path="+schema), " ")
 }
 
 func requireEnvOrSkip(t *testing.T, name string) string {

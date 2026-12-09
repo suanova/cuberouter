@@ -41,6 +41,35 @@ import (
 // maxDiscountSheetBytes caps the uploaded discount workbook size.
 const maxDiscountSheetBytes = 5 << 20
 
+// maxPriceSheetJSONBytes caps the JSON bodies of the quote and export
+// handlers; the payloads are tiny (a date, row keys, discounts), so this only
+// bounds abuse.
+const maxPriceSheetJSONBytes = 1 << 20
+
+// bindPriceSheetJSON reads the complete body through a byte limiter and then
+// decodes it. Reading to EOF (instead of letting the JSON decoder stop after
+// the first value) makes the limit cover trailing bytes too, including
+// chunked requests padded with whitespace. It returns false after writing the
+// appropriate error response.
+func bindPriceSheetJSON(c *gin.Context, payload any) bool {
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxPriceSheetJSONBytes)
+	data, err := io.ReadAll(body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			common.ApiErrorI18n(c, i18n.MsgPriceSheetRequestTooLarge)
+			return false
+		}
+		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
+		return false
+	}
+	if err := common.Unmarshal(data, payload); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
+		return false
+	}
+	return true
+}
+
 type priceSheetSourceMeta struct {
 	Key     string `json:"key"`
 	Label   string `json:"label"`
@@ -48,6 +77,9 @@ type priceSheetSourceMeta struct {
 }
 
 type priceSheetLastSync struct {
+	// ID is the auto-increment row id; it orders tasks strictly even when two
+	// of them share the same second-level updated_at.
+	ID        int64                  `json:"id"`
 	TaskID    string                 `json:"task_id"`
 	Status    model.SystemTaskStatus `json:"status"`
 	UpdatedAt int64                  `json:"updated_at"`
@@ -113,6 +145,7 @@ func GetPriceSheetMeta(c *gin.Context) {
 	}
 	if task, ok := latestTasks[model.SystemTaskTypePriceSheetSync]; ok && task != nil {
 		lastSync = &priceSheetLastSync{
+			ID:        task.ID,
 			TaskID:    task.TaskID,
 			Status:    task.Status,
 			UpdatedAt: task.UpdatedAt,
@@ -136,7 +169,10 @@ func GeneratePriceSheetQuote(c *gin.Context) {
 	var req struct {
 		Date string `json:"date"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Date == "" {
+	if !bindPriceSheetJSON(c, &req) {
+		return
+	}
+	if req.Date == "" {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
 		return
 	}
@@ -157,7 +193,10 @@ func ExportPriceSheetQuote(c *gin.Context) {
 		RowKeys   []string            `json:"row_keys"`
 		Discounts map[string]*float64 `json:"discounts"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Date == "" {
+	if !bindPriceSheetJSON(c, &req) {
+		return
+	}
+	if req.Date == "" {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
 		return
 	}
@@ -323,7 +362,9 @@ func TriggerPriceSheetSync(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"task_id": task.TaskID,
-		"created": created,
+		"id":         task.ID,
+		"task_id":    task.TaskID,
+		"created":    created,
+		"updated_at": task.UpdatedAt,
 	})
 }

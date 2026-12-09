@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
@@ -263,4 +264,113 @@ func TestReplacePriceSheetDiscountColumnsSkipsEmptyColumns(t *testing.T) {
 	kept, err := PriceSheetDiscounts("astraflow", "0715")
 	require.NoError(t, err)
 	assert.Equal(t, map[string]float64{"b": 0.8}, kept)
+}
+
+// TestPriceSheetLeaseFenceWaitsForRowLock covers the case CodeRabbit raised:
+// the lease check must use the time sampled after the task row lock is
+// acquired, so a lease that expires while waiting for another transaction
+// cannot commit. The holder transaction keeps the task row locked past the
+// lease expiry; the fenced writer has to wait, then must see the expiry.
+func TestPriceSheetLeaseFenceWaitsForRowLock(t *testing.T) {
+	dialects := []string{}
+	if strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN")) != "" {
+		dialects = append(dialects, "mysql")
+	}
+	if strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN")) != "" {
+		dialects = append(dialects, "postgres")
+	}
+	if len(dialects) == 0 {
+		t.Skip("TEST_MYSQL_DSN / TEST_POSTGRES_DSN are not configured")
+	}
+
+	for _, dialect := range dialects {
+		t.Run(dialect, func(t *testing.T) {
+			originalDB, originalLogDB := DB, LOG_DB
+			originalMainType, originalLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			db := openConfiguredModelTestDB(t, dialect)
+			DB = db
+			LOG_DB = db
+			dbType := common.DatabaseTypeMySQL
+			if dialect == "postgres" {
+				dbType = common.DatabaseTypePostgreSQL
+			}
+			common.SetDatabaseTypes(dbType, dbType)
+			initCol()
+			t.Cleanup(func() {
+				DB, LOG_DB = originalDB, originalLogDB
+				common.SetDatabaseTypes(originalMainType, originalLogType)
+				initCol()
+			})
+
+			require.NoError(t, DB.AutoMigrate(&PriceSheetSnapshot{}, &PriceSheetDiscount{}, &SystemTask{}, &SystemTaskLock{}))
+
+			task, err := CreateSystemTask(SystemTaskTypePriceSheetSync, nil, nil)
+			require.NoError(t, err)
+			now := common.GetTimestamp()
+			require.NoError(t, DB.Model(task).Updates(map[string]any{
+				"status":     SystemTaskStatusRunning,
+				"locked_by":  "runner-a",
+				"updated_at": now,
+			}).Error)
+			require.NoError(t, DB.Create(&SystemTaskLock{
+				Type:        SystemTaskTypePriceSheetSync,
+				TaskID:      task.TaskID,
+				LockedBy:    "runner-a",
+				LockedUntil: now + 1,
+				UpdatedAt:   now,
+			}).Error)
+
+			// Hold the task row in a competing transaction until after the
+			// lease expires, so the fenced writer waits inside the lock and
+			// samples the clock afterwards.
+			holderReady := make(chan struct{})
+			releaseHolder := make(chan struct{})
+			holderErr := make(chan error, 1)
+			go func() {
+				holderErr <- DB.Transaction(func(tx *gorm.DB) error {
+					var rows []SystemTask
+					if err := lockForUpdate(tx).
+						Where("task_id = ?", task.TaskID).
+						Find(&rows).Error; err != nil {
+						return err
+					}
+					close(holderReady)
+					<-releaseHolder
+					return nil
+				})
+			}()
+			select {
+			case <-holderReady:
+			case err := <-holderErr:
+				require.NoError(t, err, "holder failed before acquiring the row lock")
+				t.Fatal("holder exited before acquiring the row lock")
+			case <-time.After(10 * time.Second):
+				t.Fatal("holder did not acquire the row lock in time")
+			}
+
+			writeDone := make(chan error, 1)
+			go func() {
+				writeDone <- ReplacePriceSheetSnapshotsLeased("2026-12-03", map[string]map[string]string{
+					"astraflow": {"m3": `{"p":3}`},
+				}, task.TaskID, "runner-a")
+			}()
+
+			// Let the lease expire well before the writer may proceed, so the
+			// assertion holds even if the sampled clock ticks differently.
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if common.GetTimestamp() > now+2 {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			close(releaseHolder)
+			require.NoError(t, <-holderErr)
+
+			require.ErrorIs(t, <-writeDone, ErrSystemTaskLockLost)
+			var rejected int64
+			require.NoError(t, DB.Model(&PriceSheetSnapshot{}).Where("date = ?", "2026-12-03").Count(&rejected).Error)
+			assert.Zero(t, rejected)
+		})
+	}
 }

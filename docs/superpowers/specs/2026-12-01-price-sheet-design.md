@@ -566,3 +566,24 @@ type VideoPriceRow struct {
 - 同批 web 修复：`resolveExportRowKeys` 选中项与报价单无交集时返回 null（空数组会触发后端
   「空=全部行」语义、错误导出整份报价单）；补齐 pickDefaultDate 全未来日期 fallback 与
   api.ts 导出 blob/错误信封/上传字段的边界测试。
+
+## 32. 变更记录：第二轮评审修复（2026-12-09）
+
+- quote/export 接口的 JSON body 加 1 MB 字节上限（`http.MaxBytesReader`，分块请求同样受限），
+  超限返回专门的「请求体过大」错误。
+- `systemTaskLeaseHeld` 的时钟采样移到任务行锁之后：等待其他事务期间租约过期不再能通过检查。
+- 前端价格标签/单位翻译：后端（service/pricesheet）输出的中文标签与单位经 `priceLabelText` /
+  `priceUnitText` 映射到 i18n key，保留「 - 档位」后缀与未知标识；表单单 tier 条件（如 720P）
+  不再隐藏，默认档位（base/default/默认）仍不展示。
+- 详情抽屉：`tier.rates` 为 null 时按空数组渲染；本地非 token 计价模型（`token_priced=false` 且
+  input/output 为 0，如按次/视频模型）不再显示 Input 0 / Output 0 的假 mismatch；零价 token 模型
+  仍正常比较。
+- 状态标记（价格不一致/未录入）的 tooltip 触发器加 `tabIndex`，键盘可聚焦。
+- 同步轮询：meta 增加 `last_sync.id`、触发接口返回 `id`/`updated_at`；被跟踪任务按 task_id
+  匹配，出现不同任务且其自增行 id 大于本次触发的任务时按 `replaced` 结束轮询并提示（id 严格
+  有序，同秒创建的任务也能区分；小于等于本次 id 的 meta 视为触发前的陈旧数据，不结束轮询），
+  绝不把新任务的结果当成本次任务的结果。
+- 折扣单格式弹窗加 `max-h-[85vh]` 内部滚动；zh-TW 补齐 4 个未翻译值，并把「暂时免費」改回
+  解析器实际接受的简体字面量 `暂时免费`/`免费`。
+- 补页面级回归测试（筛选后分页复位、换日期清空选择、选中导出的 row_keys、上传失败弹格式说明、
+  同步轮询按钮状态）与抽屉/表格/标签映射测试。

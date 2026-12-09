@@ -31,6 +31,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/pricesheet"
 	"github.com/gin-gonic/gin"
@@ -392,4 +393,37 @@ func TestPriceSheetSyncHandlerIsManualOnly(t *testing.T) {
 
 	createEnabledAstraflowChannel(t, db)
 	assert.False(t, handler.Enabled(), "auto sync must stay off; admins trigger it manually")
+}
+
+func TestQuoteRejectsOversizedTrailingBody(t *testing.T) {
+	newPriceSheetControllerTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	// A tiny valid object followed by more than the body limit in whitespace:
+	// the whole body must be read through the limiter, not just the first JSON
+	// value. ContentLength -1 makes the request chunked.
+	payload := `{"date":"2026-12-01"}` + strings.Repeat(" ", maxPriceSheetJSONBytes+1)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/price_sheet/quote", strings.NewReader(payload))
+	context.Request.Header.Set("Content-Type", "application/json")
+	context.Request.ContentLength = -1
+
+	translatedKey := ""
+	originalTranslate := common.TranslateMessage
+	common.TranslateMessage = func(_ *gin.Context, key string, _ ...map[string]any) string {
+		translatedKey = key
+		return key
+	}
+	t.Cleanup(func() { common.TranslateMessage = originalTranslate })
+
+	GeneratePriceSheetQuote(context)
+
+	var response struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.False(t, response.Success)
+	assert.Equal(t, i18n.MsgPriceSheetRequestTooLarge, translatedKey)
 }
