@@ -40,6 +40,31 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	return abilities, err
 }
 
+// EnabledModelChannel is one distinct (model, serving channel) link. The price
+// sheet uses it to derive a model's purchase source from the channel's
+// upstream base URL.
+type EnabledModelChannel struct {
+	Model          string
+	ChannelType    int
+	ChannelBaseURL string
+}
+
+// GetEnabledModelChannels lists the distinct enabled ability links together
+// with the serving channel's type and configured base URL. An empty base URL
+// falls back to the channel type's default at the caller.
+func GetEnabledModelChannels() ([]EnabledModelChannel, error) {
+	var rows []EnabledModelChannel
+	err := DB.Table("abilities").
+		Select("DISTINCT abilities.model AS model, channels.type AS channel_type, COALESCE(channels.base_url, '') AS channel_base_url").
+		Joins("join channels on abilities.channel_id = channels.id").
+		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list enabled model channels: %w", err)
+	}
+	return rows, nil
+}
+
 func GetGroupEnabledModels(group string) []string {
 	var models []string
 	// Find distinct models

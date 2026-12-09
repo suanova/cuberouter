@@ -114,6 +114,31 @@ func SyncChannelCache(frequency int) {
 	}
 }
 
+// GetEnabledChannelsByType returns the enabled channels of one type ordered by
+// id. It serves from the in-memory channel cache when that cache is enabled so
+// callers on the system-task scheduler path do not query the database on every
+// tick; otherwise it reads the database directly.
+func GetEnabledChannelsByType(channelType int) ([]*Channel, error) {
+	if !common.MemoryCacheEnabled {
+		var channels []*Channel
+		err := DB.Where("type = ? AND status = ?", channelType, common.ChannelStatusEnabled).
+			Order("id asc").
+			Find(&channels).Error
+		return channels, err
+	}
+
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	channels := make([]*Channel, 0)
+	for _, channel := range channelsIDM {
+		if channel.Type == channelType && channel.Status == common.ChannelStatusEnabled {
+			channels = append(channels, channel)
+		}
+	}
+	sort.Slice(channels, func(i, j int) bool { return channels[i].Id < channels[j].Id })
+	return channels, nil
+}
+
 func GetRandomSatisfiedChannel(
 	group string,
 	model string,
