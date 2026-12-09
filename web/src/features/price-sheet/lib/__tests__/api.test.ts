@@ -108,5 +108,5 @@ test('sync trigger posts to the sync endpoint', async () => {
 
   await triggerPriceSheetSync()
 
-  expect(vi.mocked(api.post).mock.calls[0][0]).toBe('/api/price_sheet/sync')
+  expect(api.post).toHaveBeenCalledWith('/api/price_sheet/sync')
 })

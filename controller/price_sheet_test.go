@@ -31,6 +31,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/pricesheet"
 	"github.com/gin-gonic/gin"
@@ -408,6 +409,14 @@ func TestQuoteRejectsOversizedTrailingBody(t *testing.T) {
 	context.Request.Header.Set("Content-Type", "application/json")
 	context.Request.ContentLength = -1
 
+	translatedKey := ""
+	originalTranslate := common.TranslateMessage
+	common.TranslateMessage = func(_ *gin.Context, key string, _ ...map[string]any) string {
+		translatedKey = key
+		return key
+	}
+	t.Cleanup(func() { common.TranslateMessage = originalTranslate })
+
 	GeneratePriceSheetQuote(context)
 
 	var response struct {
@@ -416,5 +425,5 @@ func TestQuoteRejectsOversizedTrailingBody(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	assert.False(t, response.Success)
-	assert.NotEmpty(t, response.Message)
+	assert.Equal(t, i18n.MsgPriceSheetRequestTooLarge, translatedKey)
 }
