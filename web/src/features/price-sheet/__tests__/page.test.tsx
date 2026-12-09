@@ -372,3 +372,54 @@ test('a cached previous task in the same second does not stop polling', async ()
     screen.getByRole('button', { name: 'Syncing…' })
   ).toBeDisabled()
 })
+
+test('loads the quote after the first sync publishes its snapshot dates', async () => {
+  const emptyMeta = (): PriceSheetMeta => ({
+    ...metaFor([]),
+    today: '2026-12-09',
+  })
+  metaMock
+    .mockResolvedValueOnce({ success: true, message: '', data: emptyMeta() })
+    .mockResolvedValueOnce({
+      success: true,
+      message: '',
+      data: {
+        ...metaWithSync({
+          id: 11,
+          task_id: 'task-1',
+          status: 'succeeded',
+          updated_at: 1000,
+        }),
+        snapshot_dates: { astraflow: [], local: [] },
+        today: '2026-12-09',
+      },
+    })
+    .mockResolvedValue({
+      success: true,
+      message: '',
+      data: metaWithSync({
+        id: 11,
+        task_id: 'task-1',
+        status: 'succeeded',
+        updated_at: 1000,
+      }),
+    })
+  triggerMock.mockResolvedValue({
+    success: true,
+    message: '',
+    data: { id: 11, task_id: 'task-1', created: true, updated_at: 1000 },
+  })
+  renderPage()
+
+  expect(
+    await screen.findByText('No price snapshot yet. Run a sync first.')
+  ).toBeInTheDocument()
+
+  await userEvent.click(screen.getByRole('button', { name: 'Sync now' }))
+
+  await waitFor(() => expect(metaMock).toHaveBeenCalledTimes(3), {
+    timeout: 5000,
+  })
+  await waitFor(() => expect(quoteMock).toHaveBeenCalled(), { timeout: 5000 })
+  expect(await screen.findByText('m0')).toBeInTheDocument()
+})

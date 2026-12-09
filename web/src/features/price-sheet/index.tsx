@@ -158,20 +158,33 @@ export function PriceSheet() {
   useEffect(() => {
     if (!syncPolling || terminalSyncStatus === null) return
     setSyncPolling(false)
-    if (terminalSyncStatus === 'succeeded') {
-      toast.success(t('Sync finished.'))
-      void refetchQuote()
-      return
-    }
-    if (terminalSyncStatus === 'replaced') {
-      toast.info(
-        t('A newer sync task replaced this one. Refresh to see its result.')
-      )
-      void refetchQuote()
+    if (
+      terminalSyncStatus === 'succeeded' ||
+      terminalSyncStatus === 'replaced'
+    ) {
+      if (terminalSyncStatus === 'succeeded') {
+        toast.success(t('Sync finished.'))
+      } else {
+        toast.info(
+          t('A newer sync task replaced this one. Refresh to see its result.')
+        )
+      }
+      // Refresh metadata first: the first sync may have been observed before
+      // the snapshot committed, leaving empty snapshot dates and no date to
+      // load a quote for. The date effect then fetches the quote once the new
+      // snapshot dates arrive.
+      void refetchMeta().then(() => refetchQuote())
       return
     }
     toast.error(lastSyncError || t('Sync failed.'))
-  }, [syncPolling, terminalSyncStatus, lastSyncError, refetchQuote, t])
+  }, [
+    syncPolling,
+    terminalSyncStatus,
+    lastSyncError,
+    refetchMeta,
+    refetchQuote,
+    t,
+  ])
 
   const displayRows = useMemo(() => {
     const rows = quote?.rows ?? []

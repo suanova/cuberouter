@@ -21,7 +21,12 @@ import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
-import { exportPriceSheetQuote, uploadPriceSheetDiscounts } from '../../api'
+import {
+  exportPriceSheetQuote,
+  generatePriceSheetQuote,
+  triggerPriceSheetSync,
+  uploadPriceSheetDiscounts,
+} from '../../api'
 
 vi.mock('@/lib/api', () => ({
   api: { post: vi.fn() },
@@ -77,4 +82,31 @@ describe('price sheet api', () => {
     expect(form).toBeInstanceOf(FormData)
     expect((form as FormData).get('file')).toBe(file)
   })
+})
+
+test('quote posts the requested date', async () => {
+  vi.mocked(api.post).mockResolvedValue({
+    data: { success: true, message: '', data: { date: '2026-12-01' } },
+  })
+
+  const result = await generatePriceSheetQuote('2026-12-01')
+
+  const [url, payload] = vi.mocked(api.post).mock.calls[0]
+  expect(url).toBe('/api/price_sheet/quote')
+  expect(payload).toEqual({ date: '2026-12-01' })
+  expect(result.data?.date).toBe('2026-12-01')
+})
+
+test('sync trigger posts to the sync endpoint', async () => {
+  vi.mocked(api.post).mockResolvedValue({
+    data: {
+      success: true,
+      message: '',
+      data: { id: 11, task_id: 'task-1', created: true, updated_at: 1000 },
+    },
+  })
+
+  await triggerPriceSheetSync()
+
+  expect(vi.mocked(api.post).mock.calls[0][0]).toBe('/api/price_sheet/sync')
 })

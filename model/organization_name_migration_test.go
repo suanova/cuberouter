@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -231,16 +232,29 @@ func openOrganizationNameMigrationConfiguredDB(t *testing.T, dialect string) *go
 }
 
 // withPostgresSearchPath returns a DSN whose every pooled connection starts
-// with the given search_path, for both URL and keyword DSN forms.
+// with the given search_path. URL-form DSNs are parsed so the parameter is
+// replaced (pgx keeps the first of two values); keyword-form DSNs get their
+// existing search_path token replaced instead of duplicated.
 func withPostgresSearchPath(dsn, schema string) string {
-	if strings.Contains(dsn, "://") {
-		separator := "?"
-		if strings.Contains(dsn, "?") {
-			separator = "&"
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		parsed, err := url.Parse(dsn)
+		if err == nil {
+			query := parsed.Query()
+			query.Set("search_path", schema)
+			parsed.RawQuery = query.Encode()
+			return parsed.String()
 		}
-		return dsn + separator + "search_path=" + schema
+		return dsn + " search_path=" + schema
 	}
-	return dsn + " search_path=" + schema
+	fields := strings.Fields(dsn)
+	kept := fields[:0]
+	for _, field := range fields {
+		if strings.HasPrefix(field, "search_path=") {
+			continue
+		}
+		kept = append(kept, field)
+	}
+	return strings.Join(append(kept, "search_path="+schema), " ")
 }
 
 func requireEnvOrSkip(t *testing.T, name string) string {

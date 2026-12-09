@@ -37,8 +37,18 @@ type PriceSheetDetailDrawerProps = {
   onOpenChange: (open: boolean) => void
 }
 
+// pricesEqual mirrors the backend comparison (service/pricesheet
+// pricesEqual): equal after rounding to 4 decimals, or within a small
+// relative tolerance so rounded coefficients on large prices (200 vs
+// 200.00029) do not render as a mismatch the server calls "ok".
+function pricesEqual(left: number, right: number): boolean {
+  if (Math.round(left * 1e4) === Math.round(right * 1e4)) return true
+  const scale = Math.max(Math.abs(left), Math.abs(right))
+  return scale > 0 && Math.abs(left - right) / scale <= 1e-5
+}
+
 function compareMark(left: number, right: number): string {
-  return Math.round(left * 1e4) === Math.round(right * 1e4) ? '✓' : '✗'
+  return pricesEqual(left, right) ? '✓' : '✗'
 }
 
 // visibleTierCondition returns the tier condition unless it is empty or a

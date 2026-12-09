@@ -166,3 +166,53 @@ describe('PriceSheetDetailDrawer', () => {
     expect(screen.getAllByText('✗')).toHaveLength(2)
   })
 })
+
+test('accepts the backend relative tolerance on large prices', () => {
+  const row: PriceSheetRow = {
+    row_key: 'astraflow|large-price',
+    model_name: 'large-price',
+    source: '星图',
+    status: 'ok',
+    price_in: 200,
+    local_detail: {
+      model_name: 'large-price',
+      token_priced: true,
+      input: 200.00029,
+      output: 0,
+      cache_read: 0,
+      cache_write: 0,
+      image_input: 0,
+      audio_input: 0,
+      audio_output: 0,
+    },
+  }
+
+  renderRow(row)
+
+  expect(screen.getByText('✓')).toBeInTheDocument()
+})
+
+test('still flags a real token-price mismatch', () => {
+  const row: PriceSheetRow = {
+    row_key: 'astraflow|real-mismatch',
+    model_name: 'real-mismatch',
+    source: '星图',
+    status: 'price_mismatch',
+    price_in: 200,
+    local_detail: {
+      model_name: 'real-mismatch',
+      token_priced: true,
+      input: 201,
+      output: 0,
+      cache_read: 0,
+      cache_write: 0,
+      image_input: 0,
+      audio_input: 0,
+      audio_output: 0,
+    },
+  }
+
+  renderRow(row)
+
+  expect(screen.getByText('✗')).toBeInTheDocument()
+})

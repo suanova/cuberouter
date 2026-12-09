@@ -339,7 +339,14 @@ func TestPriceSheetLeaseFenceWaitsForRowLock(t *testing.T) {
 					return nil
 				})
 			}()
-			<-holderReady
+			select {
+			case <-holderReady:
+			case err := <-holderErr:
+				require.NoError(t, err, "holder failed before acquiring the row lock")
+				t.Fatal("holder exited before acquiring the row lock")
+			case <-time.After(10 * time.Second):
+				t.Fatal("holder did not acquire the row lock in time")
+			}
 
 			writeDone := make(chan error, 1)
 			go func() {

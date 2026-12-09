@@ -46,16 +46,24 @@ const maxDiscountSheetBytes = 5 << 20
 // bounds abuse.
 const maxPriceSheetJSONBytes = 1 << 20
 
-// bindPriceSheetJSON wraps the request body in a byte limiter and decodes it.
-// It returns false after writing the appropriate error response.
+// bindPriceSheetJSON reads the complete body through a byte limiter and then
+// decodes it. Reading to EOF (instead of letting the JSON decoder stop after
+// the first value) makes the limit cover trailing bytes too, including
+// chunked requests padded with whitespace. It returns false after writing the
+// appropriate error response.
 func bindPriceSheetJSON(c *gin.Context, payload any) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxPriceSheetJSONBytes)
-	if err := c.ShouldBindJSON(payload); err != nil {
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxPriceSheetJSONBytes)
+	data, err := io.ReadAll(body)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			common.ApiErrorI18n(c, i18n.MsgPriceSheetRequestTooLarge)
 			return false
 		}
+		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
+		return false
+	}
+	if err := common.Unmarshal(data, payload); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
 		return false
 	}
