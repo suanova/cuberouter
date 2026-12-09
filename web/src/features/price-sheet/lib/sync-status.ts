@@ -19,16 +19,21 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { PriceSheetLastSync } from '../types'
 
+export type SyncTrackingResult = 'succeeded' | 'failed' | 'replaced' | null
+
 /**
- * Returns the terminal status of the sync task this page just triggered.
+ * Returns the tracking outcome of the sync task this page just triggered.
  * A previously finished task never counts: only a matching task_id can end
- * polling, otherwise an old "succeeded" would stop the poll immediately.
+ * polling. When a different task becomes the latest, another administrator
+ * started a newer sync after ours finished; polling stops, but that task's
+ * result must never be reported as ours ("replaced").
  */
 export function syncTerminalStatus(
   lastSync: PriceSheetLastSync | null | undefined,
   taskId: string
-): 'succeeded' | 'failed' | null {
-  if (taskId === '' || !lastSync || lastSync.task_id !== taskId) return null
+): SyncTrackingResult {
+  if (taskId === '' || !lastSync) return null
+  if (lastSync.task_id !== taskId) return 'replaced'
   if (lastSync.status === 'succeeded') return 'succeeded'
   if (lastSync.status === 'failed') return 'failed'
   return null

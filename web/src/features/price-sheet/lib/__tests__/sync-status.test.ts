@@ -32,10 +32,16 @@ function lastSync(overrides: Partial<PriceSheetLastSync>): PriceSheetLastSync {
 }
 
 describe('syncTerminalStatus', () => {
-  test('ignores a previously finished task when polling a new one', () => {
+  test('reports a replaced task when a different task is latest', () => {
     const stale = lastSync({ task_id: 'task-old', status: 'succeeded' })
 
-    expect(syncTerminalStatus(stale, 'task-new')).toBeNull()
+    expect(syncTerminalStatus(stale, 'task-new')).toBe('replaced')
+  })
+
+  test('still reports replacement while the other task is running', () => {
+    const other = lastSync({ task_id: 'task-other', status: 'running' })
+
+    expect(syncTerminalStatus(other, 'task-new')).toBe('replaced')
   })
 
   test('reports success only for the triggered task', () => {

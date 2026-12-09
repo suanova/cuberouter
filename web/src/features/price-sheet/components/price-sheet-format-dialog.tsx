@@ -76,7 +76,7 @@ export function PriceSheetFormatDialog(props: PriceSheetFormatDialogProps) {
 
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogContent className='sm:max-w-xl'>
+      <DialogContent className='max-h-[85vh] overflow-y-auto sm:max-w-xl'>
         <DialogHeader>
           <DialogTitle>{t('Discount sheet format')}</DialogTitle>
           {props.error ? (

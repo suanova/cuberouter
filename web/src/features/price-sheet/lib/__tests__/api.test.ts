@@ -48,7 +48,10 @@ describe('price sheet api', () => {
     const [url, payload, config] = vi.mocked(api.post).mock.calls[0]
     expect(url).toBe('/api/price_sheet/export')
     expect(payload).toEqual({ date: '2026-12-01' })
-    expect(config).toMatchObject({ responseType: 'blob', skipErrorHandler: true })
+    expect(config).toMatchObject({
+      responseType: 'blob',
+      skipErrorHandler: true,
+    })
   })
 
   test('export rejects with the backend message for a JSON error envelope', async () => {

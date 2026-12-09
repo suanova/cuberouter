@@ -159,3 +159,30 @@ test('ignores discount values outside the 0..1 range', () => {
   fireEvent.change(input, { target: { value: '1.5' } })
   expect(props.onDiscountChange).not.toHaveBeenCalled()
 })
+
+test('translates backend labels and units', () => {
+  renderTable({
+    rows: [
+      {
+        row_key: 'local|wan-video',
+        model_name: 'wan-video',
+        source: '',
+        status: 'ok',
+        price_items: [{ label: '视频生成时长', price: 0.25, unit: '秒' }],
+      },
+    ],
+  })
+
+  expect(
+    screen.getByText(/Video generation duration：0\.25\/sec/)
+  ).toBeInTheDocument()
+})
+
+test('status markers stay keyboard-focusable', () => {
+  renderTable()
+
+  const marker = screen.getByLabelText('Price mismatch')
+  expect(marker).toHaveAttribute('tabindex', '0')
+  marker.focus()
+  expect(marker).toHaveFocus()
+})

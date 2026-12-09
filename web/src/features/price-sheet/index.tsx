@@ -82,6 +82,10 @@ export function PriceSheet() {
     useState<DiscountUploadPreview | null>(null)
   const [syncPolling, setSyncPolling] = useState(false)
   const [syncTaskId, setSyncTaskId] = useState('')
+  // syncTaskSeen becomes true once meta reports the tracked task. Until then
+  // meta may still carry the previous task, which must not be mistaken for a
+  // replacement.
+  const [syncTaskSeen, setSyncTaskSeen] = useState(false)
 
   const metaQuery = useQuery({
     queryKey: ['price-sheet', 'meta'],
@@ -149,15 +153,34 @@ export function PriceSheet() {
   const terminalSyncStatus = syncTerminalStatus(meta?.last_sync, syncTaskId)
   const lastSyncError = meta?.last_sync?.error
   useEffect(() => {
+    if (!syncPolling) return
+    if (meta?.last_sync?.task_id === syncTaskId) setSyncTaskSeen(true)
+  }, [syncPolling, meta?.last_sync, syncTaskId])
+  useEffect(() => {
     if (!syncPolling || terminalSyncStatus === null) return
+    if (terminalSyncStatus === 'replaced' && !syncTaskSeen) return
     setSyncPolling(false)
     if (terminalSyncStatus === 'succeeded') {
       toast.success(t('Sync finished.'))
       void refetchQuote()
       return
     }
+    if (terminalSyncStatus === 'replaced') {
+      toast.info(
+        t('A newer sync task replaced this one. Refresh to see its result.')
+      )
+      void refetchQuote()
+      return
+    }
     toast.error(lastSyncError || t('Sync failed.'))
-  }, [syncPolling, terminalSyncStatus, lastSyncError, refetchQuote, t])
+  }, [
+    syncPolling,
+    terminalSyncStatus,
+    syncTaskSeen,
+    lastSyncError,
+    refetchQuote,
+    t,
+  ])
 
   const displayRows = useMemo(() => {
     const rows = quote?.rows ?? []
@@ -322,6 +345,7 @@ export function PriceSheet() {
       }
       const taskId = response.data?.task_id ?? ''
       setSyncTaskId(taskId)
+      setSyncTaskSeen(false)
       setSyncPolling(taskId !== '')
       void refetchMeta()
       toast.info(

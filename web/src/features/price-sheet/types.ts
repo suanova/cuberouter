@@ -54,7 +54,8 @@ export type PriceSheetSourceRate = {
 
 export type PriceSheetSourceTier = {
   condition: string
-  rates: PriceSheetSourceRate[]
+  // Upstream tiers without rates serialize as null.
+  rates?: PriceSheetSourceRate[]
 }
 
 export type PriceSheetSourceDetail = {
@@ -78,6 +79,9 @@ export type PriceSheetVideoPrice = {
 export type PriceSheetLocalDetail = {
   model_name: string
   provider?: string
+  // token_priced marks models billed per token; per-request/video/image
+  // models leave input/output at 0 without meaning "free tokens".
+  token_priced?: boolean
   input: number
   output: number
   cache_read: number

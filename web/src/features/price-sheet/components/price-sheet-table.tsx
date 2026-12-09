@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TFunction } from 'i18next'
 import { Circle, TriangleAlert } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -38,6 +39,7 @@ import {
 } from '@/components/ui/tooltip'
 
 import { formatPrice } from '../lib/format'
+import { priceLabelText, priceUnitText } from '../lib/labels'
 import type { PriceSheetPriceItem, PriceSheetRow } from '../types'
 
 type PriceSheetTableProps = {
@@ -49,29 +51,33 @@ type PriceSheetTableProps = {
   onOpenDetail: (row: PriceSheetRow) => void
 }
 
-function priceItemText(item: PriceSheetPriceItem): string {
-  const unit = item.unit ? `/${item.unit}` : ''
-  return `${item.label}：${formatPrice(item.price)}${unit}`
+function priceItemText(item: PriceSheetPriceItem, t: TFunction): string {
+  const unit = item.unit ? `/${priceUnitText(t, item.unit)}` : ''
+  return `${priceLabelText(t, item.label)}：${formatPrice(item.price)}${unit}`
 }
 
 function priceLines(
   row: PriceSheetRow,
   kind: 'list' | 'deal',
-  t: (key: string) => string
+  t: TFunction
 ): string {
   if (kind === 'deal') {
     if (row.discount === undefined) return '-'
     if (row.discounted_in !== undefined && row.discounted_out !== undefined) {
       return `${t('Input')} ${formatPrice(row.discounted_in)} / ${t('Output')} ${formatPrice(row.discounted_out)}`
     }
-    const dealLines = (row.deal_items ?? []).map(priceItemText)
+    const dealLines = (row.deal_items ?? []).map((item) =>
+      priceItemText(item, t)
+    )
     return dealLines.length > 0 ? dealLines.join('\n') : '-'
   }
 
   if (row.price_in !== undefined && row.price_out !== undefined) {
     return `${t('Input')} ${formatPrice(row.price_in)} / ${t('Output')} ${formatPrice(row.price_out)}`
   }
-  const listLines = (row.price_items ?? []).map(priceItemText)
+  const listLines = (row.price_items ?? []).map((item) =>
+    priceItemText(item, t)
+  )
   if (listLines.length > 0) return listLines.join('\n')
   if (row.local_detail?.unresolved_expr) {
     return t('Priced by billing expression')
@@ -91,6 +97,7 @@ function StatusMarker(props: { row: PriceSheetRow }) {
               data-status='price_mismatch'
               className='inline-flex text-amber-600 dark:text-amber-400'
               aria-label={t('Price mismatch')}
+              tabIndex={0}
             />
           }
         >
@@ -111,6 +118,7 @@ function StatusMarker(props: { row: PriceSheetRow }) {
               data-status='not_in_local'
               className='text-destructive inline-flex'
               aria-label={t('Not in local')}
+              tabIndex={0}
             />
           }
         >

@@ -28,6 +28,7 @@ import {
 } from '@/components/ui/sheet'
 
 import { formatPrice } from '../lib/format'
+import { priceLabelText, priceUnitText } from '../lib/labels'
 import type { PriceSheetRow } from '../types'
 
 type PriceSheetDetailDrawerProps = {
@@ -38,6 +39,16 @@ type PriceSheetDetailDrawerProps = {
 
 function compareMark(left: number, right: number): string {
   return Math.round(left * 1e4) === Math.round(right * 1e4) ? '✓' : '✗'
+}
+
+// visibleTierCondition returns the tier condition unless it is empty or a
+// generic default label; a single 720P tier still needs its condition shown.
+function visibleTierCondition(condition: string | undefined): string | null {
+  const trimmed = (condition ?? '').trim()
+  if (trimmed === '') return null
+  const lower = trimmed.toLowerCase()
+  if (lower === 'base' || lower === 'default' || trimmed === '默认') return null
+  return trimmed
 }
 
 function LocalPriceLine(props: {
@@ -63,6 +74,12 @@ export function PriceSheetDetailDrawer(props: PriceSheetDetailDrawerProps) {
   const sourceTiers = row?.source_detail?.tiers ?? []
   const sourcePriceIn = row?.price_in
   const sourcePriceOut = row?.price_out
+  // Per-request/video/image models have no token price; zero input/output
+  // means "not token-priced", not "free tokens" (mirrors the backend, which
+  // only compares token prices).
+  const localHasTokenPrices =
+    local !== undefined &&
+    (local.token_priced === true || local.input !== 0 || local.output !== 0)
 
   return (
     <Sheet open={props.open} onOpenChange={props.onOpenChange}>
@@ -86,27 +103,30 @@ export function PriceSheetDetailDrawer(props: PriceSheetDetailDrawerProps) {
               <h3 className='text-sm font-semibold'>{t('Purchase source')}</h3>
               {row.source_detail ? (
                 <div className='space-y-3'>
-                  {sourceTiers.map((tier) => (
-                    <div key={JSON.stringify(tier)} className='space-y-1'>
-                      {sourceTiers.length > 1 && tier.condition ? (
-                        <p className='text-muted-foreground text-xs'>
-                          {tier.condition}
-                        </p>
-                      ) : null}
-                      {tier.rates.map((rate) => (
-                        <div
-                          key={JSON.stringify(rate)}
-                          className='flex items-center justify-between gap-4 text-sm'
-                        >
-                          <span>{rate.charge_item}</span>
-                          <span className='tabular-nums'>
-                            {formatPrice(rate.price)}
-                            {rate.unit ? `/${rate.unit}` : ''}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ))}
+                  {sourceTiers.map((tier) => {
+                    const condition = visibleTierCondition(tier.condition)
+                    return (
+                      <div key={JSON.stringify(tier)} className='space-y-1'>
+                        {condition ? (
+                          <p className='text-muted-foreground text-xs'>
+                            {condition}
+                          </p>
+                        ) : null}
+                        {(tier.rates ?? []).map((rate) => (
+                          <div
+                            key={JSON.stringify(rate)}
+                            className='flex items-center justify-between gap-4 text-sm'
+                          >
+                            <span>{rate.charge_item}</span>
+                            <span className='tabular-nums'>
+                              {formatPrice(rate.price)}
+                              {rate.unit ? `/${rate.unit}` : ''}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  })}
                 </div>
               ) : (
                 <p className='text-muted-foreground text-sm'>-</p>
@@ -117,24 +137,28 @@ export function PriceSheetDetailDrawer(props: PriceSheetDetailDrawerProps) {
               <h3 className='text-sm font-semibold'>{t('Local price')}</h3>
               {local ? (
                 <div className='space-y-1'>
-                  <LocalPriceLine
-                    label={t('Input')}
-                    value={local.input}
-                    mark={
-                      sourcePriceIn !== undefined
-                        ? compareMark(sourcePriceIn, local.input)
-                        : undefined
-                    }
-                  />
-                  <LocalPriceLine
-                    label={t('Output')}
-                    value={local.output}
-                    mark={
-                      sourcePriceOut !== undefined
-                        ? compareMark(sourcePriceOut, local.output)
-                        : undefined
-                    }
-                  />
+                  {localHasTokenPrices ? (
+                    <>
+                      <LocalPriceLine
+                        label={t('Input')}
+                        value={local.input}
+                        mark={
+                          sourcePriceIn !== undefined
+                            ? compareMark(sourcePriceIn, local.input)
+                            : undefined
+                        }
+                      />
+                      <LocalPriceLine
+                        label={t('Output')}
+                        value={local.output}
+                        mark={
+                          sourcePriceOut !== undefined
+                            ? compareMark(sourcePriceOut, local.output)
+                            : undefined
+                        }
+                      />
+                    </>
+                  ) : null}
                   {local.cache_read > 0 ? (
                     <LocalPriceLine
                       label={t('Cache read')}
@@ -170,9 +194,9 @@ export function PriceSheetDetailDrawer(props: PriceSheetDetailDrawerProps) {
                       key={JSON.stringify(item)}
                       className='flex items-center justify-between gap-4 text-sm'
                     >
-                      <span>{item.label}</span>
+                      <span>{priceLabelText(t, item.label)}</span>
                       <span className='tabular-nums'>
-                        {formatPrice(item.price)}/{item.unit}
+                        {formatPrice(item.price)}/{priceUnitText(t, item.unit)}
                       </span>
                     </div>
                   ))}
