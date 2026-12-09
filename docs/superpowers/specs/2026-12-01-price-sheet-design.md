@@ -549,3 +549,20 @@ type VideoPriceRow struct {
 - pr-agent 其余意见核实为误报或不适用：`Blob.text()` 不消费 Blob、`deal_items` 在 Go 端
   只由折扣计算产生（本地行从不携带）、`MaxBytesReader` 已封顶整个请求体、`source` 参数
   后端已支持、等第二个采购源接入时前端再透传。
+
+## 31. 变更记录：快照写入按任务租约围栏（2026-12-09）
+
+- 评审指出：系统任务 runner 在租约丢失时会取消 handler 的 ctx，但 RunSync 只在 Fetch 阶段
+  检查；租约丢失后 Fetch 才结束的慢 worker 仍会写入快照，覆盖掉新 worker 刚发布的价格。
+- `ReplacePriceSheetSnapshotsLeased` 在写事务内校验任务租约：任务仍处于 running、locked_by
+  是本 runner、锁未过期（任务行在 MySQL/PostgreSQL 上 FOR UPDATE 锁定），任一不满足直接返回
+  `ErrSystemTaskLockLost`，事务回滚、不触碰任何行；无 TaskID 时保持原行为。
+- `priceSheetSyncHandler` 把 task.TaskID / runnerID 传入 `SyncDeps`；`RunSync` 在本地价目
+  加载前也检查一次 ctx，租约已丢时提早退出。
+- 三库矩阵（SQLite / MySQL 5.7.44 / PostgreSQL 9.6.24）的 `TestPriceSheetStoreConfiguredDatabases`
+  增加两条断言：持有租约可以提交、租约被接管后写入被拒绝且不留行；service 层新增
+  `TestRunSyncWritesWhenTaskHoldsItsLease` / `TestRunSyncRejectsWriteAfterLeaseLoss` /
+  `TestRunSyncStopsBeforeWriteWhenContextCanceled`。
+- 同批 web 修复：`resolveExportRowKeys` 选中项与报价单无交集时返回 null（空数组会触发后端
+  「空=全部行」语义、错误导出整份报价单）；补齐 pickDefaultDate 全未来日期 fallback 与
+  api.ts 导出 blob/错误信封/上传字段的边界测试。
