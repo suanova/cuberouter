@@ -136,4 +136,7 @@ export type DiscountUploadPreview = {
 export type PriceSheetSyncTrigger = {
   task_id: string
   created: boolean
+  // Server-side update time of the returned task; the page uses it instead of
+  // its own clock to tell stale metadata (previous task) from a newer task.
+  updated_at: number
 }

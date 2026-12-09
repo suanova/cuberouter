@@ -18,7 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -58,6 +58,12 @@ function quoteRows(count: number): PriceSheetRow[] {
   }))
 }
 
+function metaWithSync(
+  lastSync: NonNullable<PriceSheetMeta['last_sync']>
+): PriceSheetMeta {
+  return { ...metaFor(['2026-12-09']), last_sync: lastSync }
+}
+
 function metaFor(dates: string[]): PriceSheetMeta {
   return {
     today: dates.at(-1) ?? '',
@@ -81,12 +87,15 @@ function renderPage(): void {
   )
 }
 
+const scrollToMock = vi.fn()
+
 beforeEach(() => {
   // jsdom does not implement Element#scrollTo; the page scrolls its root on
   // filter/page changes.
+  scrollToMock.mockReset()
   Object.defineProperty(Element.prototype, 'scrollTo', {
     configurable: true,
-    value: vi.fn(),
+    value: scrollToMock,
   })
 
   metaMock.mockReset()
@@ -130,6 +139,7 @@ describe('PriceSheet page', () => {
     expect(await screen.findByText('m0')).toBeInTheDocument()
     expect(screen.queryByText('m20')).not.toBeInTheDocument()
     expect(screen.getByText('Page 1 of 2')).toBeInTheDocument()
+    expect(scrollToMock).toHaveBeenCalledWith({ top: 0 })
   })
 
   test('changing the quote date clears the selection', async () => {
@@ -210,7 +220,7 @@ describe('PriceSheet page', () => {
     triggerMock.mockResolvedValue({
       success: true,
       message: '',
-      data: { task_id: 'task-1', created: true },
+      data: { task_id: 'task-1', created: true, updated_at: 1000 },
     })
     renderPage()
 
@@ -221,4 +231,99 @@ describe('PriceSheet page', () => {
     const syncing = await screen.findByRole('button', { name: 'Syncing…' })
     expect(syncing).toBeDisabled()
   })
+})
+
+test('a finished sync refreshes the quote and clears the polling state', async () => {
+  metaMock
+    .mockResolvedValueOnce({
+      success: true,
+      message: '',
+      data: metaFor(['2026-12-09']),
+    })
+    .mockResolvedValue({
+      success: true,
+      message: '',
+      data: metaWithSync({
+        task_id: 'task-1',
+        status: 'succeeded',
+        updated_at: 1000,
+      }),
+    })
+  triggerMock.mockResolvedValue({
+    success: true,
+    message: '',
+    data: { task_id: 'task-1', created: true, updated_at: 1000 },
+  })
+  renderPage()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Sync now' }))
+
+  expect(
+    await screen.findByRole('button', { name: 'Sync now' })
+  ).toBeInTheDocument()
+  await waitFor(() => expect(quoteMock).toHaveBeenCalledTimes(2))
+})
+
+test('a failed sync stops polling without refreshing the quote', async () => {
+  metaMock
+    .mockResolvedValueOnce({
+      success: true,
+      message: '',
+      data: metaFor(['2026-12-09']),
+    })
+    .mockResolvedValue({
+      success: true,
+      message: '',
+      data: metaWithSync({
+        task_id: 'task-1',
+        status: 'failed',
+        updated_at: 1000,
+        error: 'upstream down',
+      }),
+    })
+  triggerMock.mockResolvedValue({
+    success: true,
+    message: '',
+    data: { task_id: 'task-1', created: true, updated_at: 1000 },
+  })
+  renderPage()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Sync now' }))
+
+  expect(
+    await screen.findByRole('button', { name: 'Sync now' })
+  ).toBeInTheDocument()
+  expect(quoteMock).toHaveBeenCalledTimes(1)
+})
+
+test('a newer sync task ends polling even when the tracked one was never observed', async () => {
+  metaMock
+    .mockResolvedValueOnce({
+      success: true,
+      message: '',
+      data: metaFor(['2026-12-09']),
+    })
+    .mockResolvedValue({
+      success: true,
+      message: '',
+      data: metaWithSync({
+        task_id: 'task-2',
+        status: 'succeeded',
+        updated_at: 1005,
+      }),
+    })
+  triggerMock.mockResolvedValue({
+    success: true,
+    message: '',
+    data: { task_id: 'task-1', created: true, updated_at: 1000 },
+  })
+  renderPage()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Sync now' }))
+
+  expect(
+    await screen.findByRole('button', { name: 'Sync now' })
+  ).toBeInTheDocument()
+  // The replaced path refreshes the quote once so the newer snapshot shows.
+  await waitFor(() => expect(quoteMock).toHaveBeenCalledTimes(2))
 })

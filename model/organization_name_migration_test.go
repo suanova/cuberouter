@@ -202,18 +202,45 @@ func openOrganizationNameMigrationConfiguredDB(t *testing.T, dialect string) *go
 		return mysqlScratchDatabase(t, requireEnvOrSkip(t, "TEST_MYSQL_DSN"))
 	default:
 		dsn := requireEnvOrSkip(t, "TEST_POSTGRES_DSN")
-		db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
+		base, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
 		require.NoError(t, err)
-		sqlDB, err := db.DB()
+		sqlBase, err := base.DB()
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = sqlDB.Close() })
 
 		scratch := "org_name_" + randomSuffix()
-		require.NoError(t, db.Exec("CREATE SCHEMA ?", clause.Table{Name: scratch}).Error)
-		t.Cleanup(func() { _ = db.Exec("DROP SCHEMA ? CASCADE", clause.Table{Name: scratch}).Error })
-		require.NoError(t, db.Exec("SET search_path TO ?", clause.Table{Name: scratch}).Error)
-		return db
+		require.NoError(t, base.Exec("CREATE SCHEMA ?", clause.Table{Name: scratch}).Error)
+
+		// Bake the scratch schema into the DSN: SET search_path only applies to
+		// the single pooled connection that ran it, so a test that opens a
+		// second connection (for example to hold a row lock) would otherwise
+		// land on a connection without the scratch schema.
+		scoped, err := gorm.Open(postgres.New(postgres.Config{
+			DSN:                  withPostgresSearchPath(dsn, scratch),
+			PreferSimpleProtocol: true,
+		}), &gorm.Config{})
+		require.NoError(t, err)
+		sqlScoped, err := scoped.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = sqlScoped.Close()
+			_ = base.Exec("DROP SCHEMA ? CASCADE", clause.Table{Name: scratch}).Error
+			_ = sqlBase.Close()
+		})
+		return scoped
 	}
+}
+
+// withPostgresSearchPath returns a DSN whose every pooled connection starts
+// with the given search_path, for both URL and keyword DSN forms.
+func withPostgresSearchPath(dsn, schema string) string {
+	if strings.Contains(dsn, "://") {
+		separator := "?"
+		if strings.Contains(dsn, "?") {
+			separator = "&"
+		}
+		return dsn + separator + "search_path=" + schema
+	}
+	return dsn + " search_path=" + schema
 }
 
 func requireEnvOrSkip(t *testing.T, name string) string {

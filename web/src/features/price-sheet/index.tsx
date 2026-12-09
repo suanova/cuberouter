@@ -82,10 +82,10 @@ export function PriceSheet() {
     useState<DiscountUploadPreview | null>(null)
   const [syncPolling, setSyncPolling] = useState(false)
   const [syncTaskId, setSyncTaskId] = useState('')
-  // syncTaskSeen becomes true once meta reports the tracked task. Until then
-  // meta may still carry the previous task, which must not be mistaken for a
-  // replacement.
-  const [syncTaskSeen, setSyncTaskSeen] = useState(false)
+  // syncStartedAt is the unix second this page triggered its sync; meta
+  // produced before it can still carry the previous task and must not be
+  // mistaken for a replacement.
+  const [syncStartedAt, setSyncStartedAt] = useState(0)
 
   const metaQuery = useQuery({
     queryKey: ['price-sheet', 'meta'],
@@ -150,15 +150,14 @@ export function PriceSheet() {
   }, [syncPolling, refetchMeta])
 
   const refetchQuote = quoteQuery.refetch
-  const terminalSyncStatus = syncTerminalStatus(meta?.last_sync, syncTaskId)
+  const terminalSyncStatus = syncTerminalStatus(
+    meta?.last_sync,
+    syncTaskId,
+    syncStartedAt
+  )
   const lastSyncError = meta?.last_sync?.error
   useEffect(() => {
-    if (!syncPolling) return
-    if (meta?.last_sync?.task_id === syncTaskId) setSyncTaskSeen(true)
-  }, [syncPolling, meta?.last_sync, syncTaskId])
-  useEffect(() => {
     if (!syncPolling || terminalSyncStatus === null) return
-    if (terminalSyncStatus === 'replaced' && !syncTaskSeen) return
     setSyncPolling(false)
     if (terminalSyncStatus === 'succeeded') {
       toast.success(t('Sync finished.'))
@@ -173,14 +172,7 @@ export function PriceSheet() {
       return
     }
     toast.error(lastSyncError || t('Sync failed.'))
-  }, [
-    syncPolling,
-    terminalSyncStatus,
-    syncTaskSeen,
-    lastSyncError,
-    refetchQuote,
-    t,
-  ])
+  }, [syncPolling, terminalSyncStatus, lastSyncError, refetchQuote, t])
 
   const displayRows = useMemo(() => {
     const rows = quote?.rows ?? []
@@ -345,7 +337,7 @@ export function PriceSheet() {
       }
       const taskId = response.data?.task_id ?? ''
       setSyncTaskId(taskId)
-      setSyncTaskSeen(false)
+      setSyncStartedAt(response.data?.updated_at ?? 0)
       setSyncPolling(taskId !== '')
       void refetchMeta()
       toast.info(

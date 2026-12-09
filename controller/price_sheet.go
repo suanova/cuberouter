@@ -350,7 +350,8 @@ func TriggerPriceSheetSync(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"task_id": task.TaskID,
-		"created": created,
+		"task_id":    task.TaskID,
+		"created":    created,
+		"updated_at": task.UpdatedAt,
 	})
 }

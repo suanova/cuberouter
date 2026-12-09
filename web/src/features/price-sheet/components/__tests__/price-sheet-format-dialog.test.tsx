@@ -63,3 +63,11 @@ describe('PriceSheetFormatDialog', () => {
     expect(text).toContain('Qwen/Qwen3-Coder\t0.85')
   })
 })
+
+test('keeps the content scrollable within the viewport', () => {
+  render(<PriceSheetFormatDialog open onOpenChange={vi.fn()} error={null} />)
+
+  const dialog = screen.getByRole('dialog')
+  expect(dialog).toHaveClass('max-h-[85vh]')
+  expect(dialog).toHaveClass('overflow-y-auto')
+})

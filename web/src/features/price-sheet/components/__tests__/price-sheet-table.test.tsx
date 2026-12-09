@@ -186,3 +186,29 @@ test('status markers stay keyboard-focusable', () => {
   marker.focus()
   expect(marker).toHaveFocus()
 })
+
+test('status tooltips open on keyboard focus for both markers', async () => {
+  renderTable({
+    rows: [
+      rows[1],
+      {
+        row_key: 'astraflow|star-only',
+        model_name: 'star-only',
+        source: '星图',
+        status: 'not_in_local',
+      },
+    ],
+  })
+
+  const mismatch = screen.getByLabelText('Price mismatch')
+  mismatch.focus()
+  expect(
+    await screen.findByText('价格与 CubeRouter 不一致', {}, { timeout: 3000 })
+  ).toBeInTheDocument()
+
+  const missing = screen.getByLabelText('Not in local')
+  missing.focus()
+  expect(
+    await screen.findByText('Not in local', {}, { timeout: 3000 })
+  ).toBeInTheDocument()
+})

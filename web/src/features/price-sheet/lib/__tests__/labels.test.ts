@@ -17,14 +17,33 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { TFunction } from 'i18next'
-import { describe, expect, test } from 'vitest'
+import i18next, { type TFunction } from 'i18next'
+import { afterEach, describe, expect, test } from 'vitest'
 
 import { priceLabelText, priceUnitText } from '../labels'
 
 // The test i18n config has no translations, so t() returns the key; mapping
 // to a key is exactly what these helpers need to do.
 const t = ((key: string) => key) as TFunction
+
+afterEach(async () => {
+  i18next.removeResourceBundle('zh', 'translation')
+  await i18next.changeLanguage('en')
+})
+
+test('uses the active language resources', async () => {
+  i18next.addResourceBundle('zh', 'translation', {
+    'Video generation duration': '影片生成時長（測試）',
+    sec: '秒（測試）',
+  })
+  await i18next.changeLanguage('zh')
+  const translated = i18next.t.bind(i18next) as TFunction
+
+  expect(priceLabelText(translated, '视频生成时长')).toBe(
+    '影片生成時長（測試）'
+  )
+  expect(priceUnitText(translated, '秒')).toBe('秒（測試）')
+})
 
 describe('priceLabelText', () => {
   test('maps known backend labels to i18n keys', () => {
