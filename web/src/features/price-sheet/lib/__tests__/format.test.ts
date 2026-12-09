@@ -33,4 +33,9 @@ describe('formatPrice', () => {
   test('keeps tiny prices precise instead of rounding to four decimals', () => {
     expect(formatPrice(0.00006)).toBe('0.00006')
   })
+
+  test('never renders tiny prices in exponent notation', () => {
+    expect(formatPrice(1e-7)).toBe('0.0000001')
+    expect(formatPrice(1.5e-10)).toBe('0.00000000015')
+  })
 })
