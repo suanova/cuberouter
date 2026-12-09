@@ -41,6 +41,27 @@ import (
 // maxDiscountSheetBytes caps the uploaded discount workbook size.
 const maxDiscountSheetBytes = 5 << 20
 
+// maxPriceSheetJSONBytes caps the JSON bodies of the quote and export
+// handlers; the payloads are tiny (a date, row keys, discounts), so this only
+// bounds abuse.
+const maxPriceSheetJSONBytes = 1 << 20
+
+// bindPriceSheetJSON wraps the request body in a byte limiter and decodes it.
+// It returns false after writing the appropriate error response.
+func bindPriceSheetJSON(c *gin.Context, payload any) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxPriceSheetJSONBytes)
+	if err := c.ShouldBindJSON(payload); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			common.ApiErrorI18n(c, i18n.MsgPriceSheetRequestTooLarge)
+			return false
+		}
+		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
+		return false
+	}
+	return true
+}
+
 type priceSheetSourceMeta struct {
 	Key     string `json:"key"`
 	Label   string `json:"label"`
@@ -136,7 +157,10 @@ func GeneratePriceSheetQuote(c *gin.Context) {
 	var req struct {
 		Date string `json:"date"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Date == "" {
+	if !bindPriceSheetJSON(c, &req) {
+		return
+	}
+	if req.Date == "" {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
 		return
 	}
@@ -157,7 +181,10 @@ func ExportPriceSheetQuote(c *gin.Context) {
 		RowKeys   []string            `json:"row_keys"`
 		Discounts map[string]*float64 `json:"discounts"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Date == "" {
+	if !bindPriceSheetJSON(c, &req) {
+		return
+	}
+	if req.Date == "" {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDateRequired)
 		return
 	}

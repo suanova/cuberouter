@@ -368,7 +368,6 @@ func RenewSystemTaskLock(taskID string, lockedBy string, lockUntil int64) error 
 // over a newer run. The task row is locked (FOR UPDATE on MySQL/PostgreSQL)
 // so a concurrent claim cannot change ownership mid-check.
 func systemTaskLeaseHeld(tx *gorm.DB, taskID, lockedBy string) (bool, error) {
-	now := common.GetTimestamp()
 	var taskRows []SystemTask
 	err := lockForUpdate(tx).
 		Where("task_id = ? AND status = ?", taskID, SystemTaskStatusRunning).
@@ -379,6 +378,9 @@ func systemTaskLeaseHeld(tx *gorm.DB, taskID, lockedBy string) (bool, error) {
 	if len(taskRows) == 0 || taskRows[0].LockedBy != lockedBy {
 		return false, nil
 	}
+	// Sample the clock after the row lock is acquired: the wait for another
+	// transaction must not let a lease that expired meanwhile pass the check.
+	now := common.GetTimestamp()
 	var locks int64
 	err = tx.Model(&SystemTaskLock{}).
 		Where("task_id = ? AND locked_by = ? AND locked_until >= ?", taskID, lockedBy, now).
