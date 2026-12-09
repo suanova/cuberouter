@@ -45,6 +45,11 @@ func (priceSheetSyncHandler) Run(ctx context.Context, task *model.SystemTask, ru
 	result, err := pricesheet.RunSync(ctx, pricesheet.SyncDeps{
 		Sources:   pricesheet.EnabledSources(),
 		LoadLocal: pricesheet.LoadLocalModels,
+		// Fence the snapshot write against this task's lease: if the runner
+		// canceled us (lease lost, possibly replaced by a newer sync), the
+		// transaction must not overwrite the newer snapshot.
+		TaskID:   task.TaskID,
+		RunnerID: runnerID,
 	})
 	if err != nil {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)

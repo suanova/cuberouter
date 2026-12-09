@@ -45,4 +45,10 @@ describe('resolveExportRowKeys', () => {
   test('returns null when the filter matches nothing and nothing is selected', () => {
     expect(resolveExportRowKeys(rows, [], new Set())).toBeNull()
   })
+
+  test('returns null when no selected key matches the quote', () => {
+    expect(
+      resolveExportRowKeys(rows, [rows[0]], new Set(['astraflow|old']))
+    ).toBeNull()
+  })
 })

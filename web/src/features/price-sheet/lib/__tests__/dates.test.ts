@@ -37,4 +37,10 @@ describe('pickDefaultDate', () => {
   test('returns null when no snapshot dates exist', () => {
     expect(pickDefaultDate([], '2026-12-01')).toBeNull()
   })
+
+  test('falls back to the latest date when every snapshot is in the future', () => {
+    expect(pickDefaultDate(['2026-12-02', '2026-12-03'], '2026-12-01')).toBe(
+      '2026-12-03'
+    )
+  })
 })

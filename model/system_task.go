@@ -362,6 +362,33 @@ func RenewSystemTaskLock(taskID string, lockedBy string, lockUntil int64) error 
 	return nil
 }
 
+// systemTaskLeaseHeld reports whether the task is still running under the
+// given runner and its lock has not expired. Writers that persist results use
+// it inside their transaction so a worker whose lease was lost cannot commit
+// over a newer run. The task row is locked (FOR UPDATE on MySQL/PostgreSQL)
+// so a concurrent claim cannot change ownership mid-check.
+func systemTaskLeaseHeld(tx *gorm.DB, taskID, lockedBy string) (bool, error) {
+	now := common.GetTimestamp()
+	var taskRows []SystemTask
+	err := lockForUpdate(tx).
+		Where("task_id = ? AND status = ?", taskID, SystemTaskStatusRunning).
+		Find(&taskRows).Error
+	if err != nil {
+		return false, err
+	}
+	if len(taskRows) == 0 || taskRows[0].LockedBy != lockedBy {
+		return false, nil
+	}
+	var locks int64
+	err = tx.Model(&SystemTaskLock{}).
+		Where("task_id = ? AND locked_by = ? AND locked_until >= ?", taskID, lockedBy, now).
+		Count(&locks).Error
+	if err != nil {
+		return false, err
+	}
+	return locks > 0, nil
+}
+
 func MarkSystemTaskLeaseExpired(taskID string) error {
 	result := DB.Model(&SystemTask{}).
 		Where("task_id = ? AND status = ?", taskID, SystemTaskStatusRunning).

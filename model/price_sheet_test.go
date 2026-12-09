@@ -186,8 +186,8 @@ func TestPriceSheetStoreConfiguredDatabases(t *testing.T) {
 			})
 
 			// Migration must be idempotent across repeated startups.
-			require.NoError(t, DB.AutoMigrate(&PriceSheetSnapshot{}, &PriceSheetDiscount{}))
-			require.NoError(t, DB.AutoMigrate(&PriceSheetSnapshot{}, &PriceSheetDiscount{}))
+			require.NoError(t, DB.AutoMigrate(&PriceSheetSnapshot{}, &PriceSheetDiscount{}, &SystemTask{}, &SystemTaskLock{}))
+			require.NoError(t, DB.AutoMigrate(&PriceSheetSnapshot{}, &PriceSheetDiscount{}, &SystemTask{}, &SystemTaskLock{}))
 
 			require.NoError(t, ReplacePriceSheetSnapshots("2026-12-01", map[string]map[string]string{
 				"astraflow": {"m1": `{"p":1}`},
@@ -207,6 +207,40 @@ func TestPriceSheetStoreConfiguredDatabases(t *testing.T) {
 			aliDiscounts, err := PriceSheetDiscounts("ali", "0714")
 			require.NoError(t, err)
 			assert.Equal(t, map[string]float64{"m1": 0.5}, aliDiscounts)
+
+			// Lease-fenced write: commit only while the task still holds its
+			// lease; a lost lease must abort without touching the snapshot.
+			task, err := CreateSystemTask(SystemTaskTypePriceSheetSync, nil, nil)
+			require.NoError(t, err)
+			now := common.GetTimestamp()
+			require.NoError(t, DB.Model(task).Updates(map[string]any{
+				"status":     SystemTaskStatusRunning,
+				"locked_by":  "runner-a",
+				"updated_at": now,
+			}).Error)
+			require.NoError(t, DB.Create(&SystemTaskLock{
+				Type:        SystemTaskTypePriceSheetSync,
+				TaskID:      task.TaskID,
+				LockedBy:    "runner-a",
+				LockedUntil: now + 60,
+				UpdatedAt:   now,
+			}).Error)
+
+			require.NoError(t, ReplacePriceSheetSnapshotsLeased("2026-12-02", map[string]map[string]string{
+				"astraflow": {"m2": `{"p":2}`},
+			}, task.TaskID, "runner-a"))
+			_, leasedRows, err := LatestPriceSheetSnapshots("astraflow", "2026-12-02")
+			require.NoError(t, err)
+			require.Len(t, leasedRows, 1)
+			assert.Equal(t, "m2", leasedRows[0].ModelName)
+
+			err = ReplacePriceSheetSnapshotsLeased("2026-12-03", map[string]map[string]string{
+				"astraflow": {"m3": `{"p":3}`},
+			}, task.TaskID, "runner-b")
+			require.ErrorIs(t, err, ErrSystemTaskLockLost)
+			var rejected int64
+			require.NoError(t, DB.Model(&PriceSheetSnapshot{}).Where("date = ?", "2026-12-03").Count(&rejected).Error)
+			assert.Zero(t, rejected)
 		})
 	}
 }

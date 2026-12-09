@@ -31,9 +31,12 @@ export function resolveExportRowKeys(
   selected: Set<string>
 ): string[] | null {
   if (selected.size > 0) {
-    return rows
+    const matched = rows
       .filter((row) => selected.has(row.row_key))
       .map((row) => row.row_key)
+    // An empty array would reach the backend's "empty = all rows" fallback
+    // and export the full quote; null tells the caller there is nothing.
+    return matched.length > 0 ? matched : null
   }
   if (filteredRows.length === 0) return null
   return filteredRows.map((row) => row.row_key)
