@@ -253,17 +253,20 @@ func UploadPriceSheetDiscounts(c *gin.Context) {
 	}
 
 	uploadedBy := c.GetInt("id")
+	// Preview before persisting: a preview failure must not leave uploaded
+	// discounts behind while the client sees an error.
+	matched, unmatched, err := pricesheet.PreviewDiscount(c.Request.Context(), sheet, source)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
 	columns := map[string]map[string]float64{sheet.DateCol: sheet.Discounts}
 	if err := model.ReplacePriceSheetDiscountColumns(source.Key(), columns, uploadedBy); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgPriceSheetDiscountSaveFailed, map[string]any{"Error": err.Error()})
 		return
 	}
 
-	matched, unmatched, err := pricesheet.PreviewDiscount(c.Request.Context(), sheet, source)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	common.ApiSuccess(c, gin.H{
 		"source":       source.Key(),
 		"source_label": source.Label(),
