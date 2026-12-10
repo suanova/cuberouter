@@ -52,6 +52,10 @@ type AccountContextError struct {
 	Status  int
 	Code    types.ErrorCode
 	Message string
+	// Invalidated 标记「保存的组织上下文确认失效」（组织不存在/停用/解散、成员不在
+	// 或已退出），区别于瞬时数据库错误。只有确认失效才允许把个人回退持久化，
+	// 瞬时错误只影响本次请求。
+	Invalidated bool
 }
 
 func (err *AccountContextError) Error() string {
@@ -110,7 +114,13 @@ func ResolveCurrentAccountContext(userId int) (*AccountContext, error) {
 		if personalErr != nil {
 			return nil, personalErr
 		}
-		_ = saveUserAccountContext(userId, personal.Type, personal.Id)
+		// 只有确认失效（组织不存在/停用/解散、成员不在或已退出）才回写个人；
+		// 瞬时数据库错误只让本次请求回退，保存的组织选择必须原样保留，否则
+		// 数据库恢复后用户会一直以个人上下文发请求。
+		var contextErr *AccountContextError
+		if errors.As(err, &contextErr) && contextErr.Invalidated {
+			_ = saveUserAccountContext(userId, personal.Type, personal.Id)
+		}
 		return personal, nil
 	}
 	return context, nil
@@ -235,9 +245,13 @@ func accountContextErrorFromErr(err error) *AccountContextError {
 	message := err.Error()
 	switch {
 	case strings.Contains(message, "organization disabled"):
-		return newAccountContextError(http.StatusForbidden, types.ErrorCodeOrganizationDisabled, message)
+		return &AccountContextError{Status: http.StatusForbidden, Code: types.ErrorCodeOrganizationDisabled, Message: message, Invalidated: true}
 	case strings.Contains(message, "organization dissolved"):
-		return newAccountContextError(http.StatusGone, types.ErrorCodeOrganizationDissolved, message)
+		return &AccountContextError{Status: http.StatusGone, Code: types.ErrorCodeOrganizationDissolved, Message: message, Invalidated: true}
+	case errors.Is(err, gorm.ErrRecordNotFound), message == "permission denied":
+		// 组织行不存在（record not found）或成员不在/已退出（permission denied）
+		// 都是确认失效；其余错误是瞬时数据库错误，不能据此覆盖用户保存的选择。
+		return &AccountContextError{Status: http.StatusForbidden, Code: types.ErrorCodeOrganizationAccessDenied, Message: message, Invalidated: true}
 	default:
 		return newAccountContextError(http.StatusForbidden, types.ErrorCodeOrganizationAccessDenied, message)
 	}
@@ -254,5 +268,6 @@ func accountContextErrorFromPolicyDecision(decision OrganizationPolicyDecision) 
 	if message == "" {
 		message = "organization access denied"
 	}
-	return newAccountContextError(status, decision.Code, message)
+	// 策略决策基于已成功加载的组织/成员状态，属于确认结论。
+	return &AccountContextError{Status: status, Code: decision.Code, Message: message, Invalidated: true}
 }

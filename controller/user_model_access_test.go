@@ -270,13 +270,18 @@ func restoreUsableGroupSettings(t *testing.T) {
 }
 
 // TestGetUserModelsAdminTargetKeepsTargetPersonalGroup 管理员按 :id 查他人时不受查看者
-// 上下文影响，仍按被查用户的个人分组出模型。
+// 上下文影响，仍按被查用户的个人分组出模型。给操作者挂一个与目标不同的组织上下文
+// （org-g）：若实现错误地对 :id 视图也解析查看者上下文，这里会返回 org-g 的模型而失败。
 func TestGetUserModelsAdminTargetKeepsTargetPersonalGroup(t *testing.T) {
 	db := setupUserModelAccessTestDB(t)
 	seedGroupAbilities(t, db, "default", "zz-personal-only")
 	seedGroupAbilities(t, db, "org-g", "zz-org-only")
 	operator := createMemberModelAccessTestUser(t, db, "ctx-group-operator", common.RoleAdminUser)
 	target := createMemberModelAccessTestUser(t, db, "ctx-group-target", common.RoleCommonUser)
+	operatorOrg := model.Organization{Name: "ctx-group-operator-org", Slug: "ctx-group-operator-org", Group: "org-g", Status: model.OrganizationStatusActive, CreatedBy: operator.Id}
+	require.NoError(t, db.Create(&operatorOrg).Error)
+	require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: operatorOrg.Id, UserId: operator.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+	require.NoError(t, db.Create(&model.UserAccountContext{UserId: operator.Id, ContextType: model.AccountContextTypeOrganization, ContextId: operatorOrg.Id}).Error)
 
 	models := decodeUserModelsResponse(t, performGetUserModelsRequest(t, strconv.Itoa(target.Id), operator.Id))
 

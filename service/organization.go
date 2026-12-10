@@ -693,7 +693,12 @@ func getOrganizationMemberWithTx(tx *gorm.DB, userId int, organizationId int) (*
 	}
 	var member model.OrganizationMember
 	if err := tx.Where("organization_id = ? AND user_id = ? AND status = ?", organizationId, userId, model.OrganizationMemberStatusActive).First(&member).Error; err != nil {
-		return nil, nil, errors.New("permission denied")
+		// 成员不存在/已退出是「确认无权限」；其余数据库错误原样上抛，
+		// 由调用方按瞬时错误处理（不能伪装成 permission denied 触发上下文回退持久化）。
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, errors.New("permission denied")
+		}
+		return nil, nil, err
 	}
 	return &organization, &member, nil
 }
