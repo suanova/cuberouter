@@ -368,6 +368,13 @@ func TestTaskRequestsAutoDuration(t *testing.T) {
 			want: true,
 		},
 		{
+			// doubao 插件顶层 duration 优先于 metadata.duration：顶层 -1 时
+			// 上游收到的是自动时长，打标不能因 metadata 显式值而漏掉。
+			name: "explicit metadata with auto top-level",
+			req:  TaskSubmitReq{Duration: -1, Metadata: map[string]interface{}{"duration": float64(8)}},
+			want: true,
+		},
+		{
 			name: "absent duration",
 			req:  TaskSubmitReq{},
 			want: false,

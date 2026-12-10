@@ -1700,7 +1700,7 @@ export function extractUsage(ctx) {
 		t.Helper()
 		adaptor := New(plugin)
 		info := &relaycommon.RelayInfo{
-			ChannelMeta:   &relaycommon.ChannelMeta{ChannelBaseUrl: "https://provider.example"},
+			ChannelMeta:   &relaycommon.ChannelMeta{ChannelBaseUrl: "https://provider.example", ChannelType: constant.ChannelTypeDoubaoVideo},
 			TaskRelayInfo: &relaycommon.TaskRelayInfo{},
 		}
 		adaptor.Init(info)
@@ -1721,6 +1721,16 @@ export function extractUsage(ctx) {
 		facts, err := adaptor.ExtractUsageFactsValidated(context, info)
 		require.NoError(t, err)
 		assert.EqualValues(t, 5, facts["seconds"])
+	})
+
+	// 非 Ark 渠道（如 alibaba 渠道 17）未确认支持自动时长：-1 保持原拒绝
+	// 路径，避免插件把它静默改写为缺省时长后按错误时长计费。
+	t.Run("auto duration rejected on non-ark channel", func(t *testing.T) {
+		adaptor, context, info := newRequest(t, map[string]any{"prompt": "p", "duration": float64(-1)})
+		info.ChannelType = constant.ChannelTypeAli
+		taskErr := adaptor.ValidateRequestAndSetAction(context, info)
+		require.NotNil(t, taskErr)
+		assert.Equal(t, "plugin_usage_invalid", taskErr.Code)
 	})
 
 	t.Run("other negative durations stay rejected", func(t *testing.T) {

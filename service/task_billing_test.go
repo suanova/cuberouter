@@ -1500,6 +1500,33 @@ func TestSettle_PerCallAutoDurationRejectsInvalidSeconds(t *testing.T) {
 	}
 }
 
+// 组织计费任务不走自动时长差额结算：组织账本会话在提交时已按预扣额结算，
+// 完成阶段按不同金额结算会撞 organization idempotency conflict（与 tiered
+// 表达式结算同一既有约束）。这里保持预扣，不产生错误日志。
+func TestSettle_PerCallAutoDurationSkipsOrganizationBilling(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, preConsumed = 39, 5000
+	seedUser(t, userID, 10000)
+
+	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
+	task.BillingAccountType = model.AccountContextTypeOrganization
+	task.BillingAccountId = userID
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+
+	settled := settleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"seconds": float64(10)},
+	})
+
+	assert.False(t, settled)
+	assert.Equal(t, preConsumed, task.Quota)
+	assert.Equal(t, int64(0), countLogs(t))
+}
+
 func TestSettle_PerCallBilling_SkipsAdaptorAdjust(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()

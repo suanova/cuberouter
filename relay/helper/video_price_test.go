@@ -316,7 +316,7 @@ func TestComputeVideoPriceRatiosForTaskSubmit(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ComputeVideoPriceRatiosForTaskSubmit(tt.req, tt.model, tt.now)
+			got := ComputeVideoPriceRatiosForTaskSubmit(tt.req, tt.model, tt.now, true)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -343,7 +343,7 @@ func TestVideoPriceRatiosFromTaskContext(t *testing.T) {
 	t.Run("request_from_context", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Set("task_request", relaycommon.TaskSubmitReq{Duration: 10, Size: "1920x1080"})
-		got := VideoPriceRatiosFromTaskContext(c, model)
+		got := VideoPriceRatiosFromTaskContext(c, model, true)
 		assert.Equal(t, map[string]float64{"seconds": 10}, got)
 	})
 
@@ -353,21 +353,21 @@ func TestVideoPriceRatiosFromTaskContext(t *testing.T) {
 			Duration: 2,
 			Metadata: map[string]interface{}{"duration": float64(9), "resolution": "540p"},
 		})
-		got := VideoPriceRatiosFromTaskContext(c, model)
+		got := VideoPriceRatiosFromTaskContext(c, model, true)
 		assert.Equal(t, map[string]float64{"seconds": 9, "size": 0.4}, got)
 	})
 
 	t.Run("no_table_nil", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Set("task_request", relaycommon.TaskSubmitReq{Duration: 5})
-		got := VideoPriceRatiosFromTaskContext(c, "ut-video-price-context-unconfigured")
+		got := VideoPriceRatiosFromTaskContext(c, "ut-video-price-context-unconfigured", true)
 		assert.Nil(t, got)
 	})
 
 	t.Run("missing_task_request_defaults_without_panic", func(t *testing.T) {
 		// 构造上不可达(适配器 Validate* 总是写入请求);断言护栏按缺省参数推导而非 panic。
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		got := VideoPriceRatiosFromTaskContext(c, model)
+		got := VideoPriceRatiosFromTaskContext(c, model, true)
 		assert.Equal(t, map[string]float64{"seconds": 5, "size": 0.8}, got)
 	})
 }
@@ -450,8 +450,59 @@ func TestComputeVideoPriceRatiosForTaskSubmitReadsArkTextResolutionSuffix(t *tes
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ComputeVideoPriceRatiosForTaskSubmit(tt.req, "viduq3-pro", peak)
+			got := ComputeVideoPriceRatiosForTaskSubmit(tt.req, "viduq3-pro", peak, true)
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// 后缀解析只对确认执行该语法的上游启用（doubao/Ark）：wan/kling 等方言不
+// 解析 text 后缀、按各自显式缺省档出片，按后缀取档位会把正确的 720p 收费
+// 变成 1080p（按次计费成功任务不补差）。
+func TestComputeVideoPriceRatiosForTaskSubmitSuffixOnlyForArkPaths(t *testing.T) {
+	seedVideoPrice(t)
+	peak := beijing("2006-01-02 15:04:05", "2026-09-01 12:00:00")
+
+	req := relaycommon.TaskSubmitReq{
+		Duration: 5,
+		Content:  []relaycommon.TaskContentItem{{Type: "text", Text: lo.ToPtr("猫咪奔跑 --rs 1080p")}},
+	}
+
+	// Ark 路径：后缀生效，1080p 是锚点档，无 size 系数。
+	ark := ComputeVideoPriceRatiosForTaskSubmit(req, "viduq3-pro", peak, true)
+	assert.Equal(t, map[string]float64{"seconds": 5}, ark)
+
+	// 非 Ark 路径（如 astraflow 的 wan 方言）：忽略后缀，按缺省 720p 档计。
+	nonArk := ComputeVideoPriceRatiosForTaskSubmit(req, "viduq3-pro", peak, false)
+	assert.Equal(t, map[string]float64{"seconds": 5, "size": 5.0 / 6.0}, nonArk)
+}
+
+// metadata.content 存在时整体覆盖顶层 content（convertToRequestPayload 的
+// UnmarshalMetadata 语义）：后缀解析必须跟随生效 content，否则顶层旧文本里
+// 的档位会覆盖实际下发的 metadata 内容。
+func TestComputeVideoPriceRatiosForTaskSubmitSuffixFollowsEffectiveContent(t *testing.T) {
+	seedVideoPrice(t)
+	peak := beijing("2006-01-02 15:04:05", "2026-09-01 12:00:00")
+
+	// 顶层要求 1080p，metadata.content 实际下发 720p：按 720p 计。
+	req := relaycommon.TaskSubmitReq{
+		Duration: 5,
+		Content:  []relaycommon.TaskContentItem{{Type: "text", Text: lo.ToPtr("p --resolution 1080p")}},
+		Metadata: map[string]interface{}{
+			"content": []interface{}{map[string]interface{}{"type": "text", "text": "p --resolution 720p"}},
+		},
+	}
+	got := ComputeVideoPriceRatiosForTaskSubmit(req, "viduq3-pro", peak, true)
+	assert.Equal(t, map[string]float64{"seconds": 5, "size": 5.0 / 6.0}, got)
+
+	// 顶层 720p，metadata.content 实际下发 1080p：按 1080p 计。
+	req = relaycommon.TaskSubmitReq{
+		Duration: 5,
+		Content:  []relaycommon.TaskContentItem{{Type: "text", Text: lo.ToPtr("p --resolution 720p")}},
+		Metadata: map[string]interface{}{
+			"content": []interface{}{map[string]interface{}{"type": "text", "text": "p --resolution 1080p"}},
+		},
+	}
+	got = ComputeVideoPriceRatiosForTaskSubmit(req, "viduq3-pro", peak, true)
+	assert.Equal(t, map[string]float64{"seconds": 5}, got)
 }

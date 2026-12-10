@@ -215,7 +215,7 @@ func (a *TaskAdaptor) Init(info *relaycommon.RelayInfo) {
 // 与 JS 插件任务适配器语义一致);未配表返回 nil,保持倍率模型的 token 差额
 // 结算路径不变。
 func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
-	return helper.VideoPriceRatiosFromTaskContext(c, info.OriginModelName)
+	return helper.VideoPriceRatiosFromTaskContext(c, info.OriginModelName, false)
 }
 
 // ValidateRequestAndSetAction parses body, validates fields and sets default action.

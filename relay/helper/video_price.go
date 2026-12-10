@@ -134,12 +134,14 @@ func VideoResolutionTier(raw string) string {
 	}
 }
 
-// VideoPriceRatiosFromTaskContext 供 Go 任务适配器(doubao/astraflow)在
-// EstimateBilling 中调用:模型命中视频按秒表时,从请求上下文
-// (Validate 阶段 storeTaskRequest 写入)推导计费系数;未命中返回 nil。
+// VideoPriceRatiosFromTaskContext 供 Go 任务适配器在 EstimateBilling 中调用:
+// 模型命中视频按秒表时,从请求上下文(Validate 阶段 storeTaskRequest 写入)
+// 推导计费系数;未命中返回 nil。allowTextSuffix 只在确认上游会执行 Ark text
+// 参数后缀时传 true(目前只有 doubao):wan/kling 等方言不解析后缀文本,
+// 按后缀取档位会与上游实际出片档位漂移。
 // 请求缺失(构造上不可达)时按缺省参数推导并 SysError 审计——不能回落 nil,
 // 那会退化成"1 秒锚点价"漏计,而按次计费(PerCallBilling)成功任务不做差额结算。
-func VideoPriceRatiosFromTaskContext(c *gin.Context, modelName string) map[string]float64 {
+func VideoPriceRatiosFromTaskContext(c *gin.Context, modelName string, allowTextSuffix bool) map[string]float64 {
 	if _, ok := ratio_setting.GetVideoPrice(modelName); !ok {
 		return nil
 	}
@@ -148,7 +150,7 @@ func VideoPriceRatiosFromTaskContext(c *gin.Context, modelName string) map[strin
 		common.SysError(fmt.Sprintf("video price estimate: task request missing: %v", err))
 		req = relaycommon.TaskSubmitReq{}
 	}
-	return ComputeVideoPriceRatiosForTaskSubmit(req, modelName, time.Now())
+	return ComputeVideoPriceRatiosForTaskSubmit(req, modelName, time.Now(), allowTextSuffix)
 }
 
 // ComputeVideoPriceRatiosForTaskSubmit 是 ComputeVideoPriceRatios 的 Ark 风格
@@ -156,7 +158,8 @@ func VideoPriceRatiosFromTaskContext(c *gin.Context, modelName string) map[strin
 // duration/resolution(与 doubao/astraflow convertToRequestPayload 的优先级
 // 一致:metadata 覆盖 > 顶层 duration/resolution > size 归一 > text 参数后缀),
 // 之后委托 ComputeVideoPriceRatios 推导计费系数。模型未配置视频按秒表时返回 nil。
-func ComputeVideoPriceRatiosForTaskSubmit(req relaycommon.TaskSubmitReq, model string, now time.Time) map[string]float64 {
+// allowTextSuffix 见 VideoPriceRatiosFromTaskContext。
+func ComputeVideoPriceRatiosForTaskSubmit(req relaycommon.TaskSubmitReq, model string, now time.Time, allowTextSuffix bool) map[string]float64 {
 	if _, ok := ratio_setting.GetVideoPrice(model); !ok {
 		return nil
 	}
@@ -170,7 +173,7 @@ func ComputeVideoPriceRatiosForTaskSubmit(req relaycommon.TaskSubmitReq, model s
 	if resolution == "" {
 		resolution = VideoResolutionTier(req.Size)
 	}
-	if resolution == "" {
+	if resolution == "" && allowTextSuffix {
 		resolution = arkTextResolutionSuffix(upstreamTextItems(req))
 	}
 	if resolution != "" {
@@ -207,14 +210,13 @@ func arkTextResolutionSuffix(texts []string) string {
 }
 
 // upstreamTextItems 返回实际发往上游的 text 项(与 doubao/astraflow
-// convertToRequestPayload 的成形口径一致):客户端 content 非空时逐项透传,
-// 其中没有非空 text 项时顶层 prompt 会补位为 text 项;content 与
-// metadata.content 都没有 text 时,顶层 prompt 独占唯一的 text 项。
+// convertToRequestPayload 的成形口径一致):metadata.content 存在时整体覆盖
+// 顶层 content(UnmarshalMetadata 会替换整个 content 字段);其中没有非空
+// text 项时顶层 prompt 会补位为 text 项;两者都没有 text 时,顶层 prompt
+// 独占唯一的 text 项。
 func upstreamTextItems(req relaycommon.TaskSubmitReq) []string {
 	var items []relaycommon.TaskContentItem
-	if len(req.Content) > 0 {
-		items = req.Content
-	} else if raw, ok := req.Metadata["content"]; ok {
+	if raw, ok := req.Metadata["content"]; ok {
 		if list, ok := raw.([]interface{}); ok {
 			for _, item := range list {
 				if mapped, ok := item.(map[string]interface{}); ok {
@@ -226,6 +228,8 @@ func upstreamTextItems(req relaycommon.TaskSubmitReq) []string {
 				}
 			}
 		}
+	} else {
+		items = req.Content
 	}
 	texts := make([]string, 0, len(items))
 	for _, item := range items {

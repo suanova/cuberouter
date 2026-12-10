@@ -204,20 +204,23 @@ func validateTaskDurationBounds(req TaskSubmitReq, allowAuto bool) *dto.TaskErro
 }
 
 // TaskRequestsAutoDuration 判断任务请求是否使用了自动时长哨兵
-// （duration/seconds/metadata.duration 为 -1，Ark 风格语义）。优先级与
-// doubao/astraflow 的成形链路一致：metadata.duration > 顶层 duration > seconds。
+// （duration/seconds/metadata.duration 为 -1，Ark 风格语义）。
+// 各入口的时长优先级并不一致（doubao 插件顶层 seconds/duration 覆盖
+// metadata.duration；doubao/astraflow Go 适配器 metadata 覆盖顶层），
+// 所以任一来源为 -1 都按自动时长打标：完成结算按上游实际秒数折算，
+// 上游实际收到的是显式时长时折算即 no-op，两种优先级下都不会错账。
 // 命中意味着提交时只能按兜底秒数预扣、完成时按上游实际时长结算。
 func TaskRequestsAutoDuration(req TaskSubmitReq) bool {
 	if raw, ok := req.Metadata["duration"]; ok {
-		if seconds, numeric := taskDurationNumber(raw); numeric {
-			return seconds == AutoTaskDurationSeconds
+		if seconds, numeric := taskDurationNumber(raw); numeric && seconds == AutoTaskDurationSeconds {
+			return true
 		}
 	}
-	if req.Duration != 0 {
-		return req.Duration == AutoTaskDurationSeconds
+	if req.Duration == AutoTaskDurationSeconds {
+		return true
 	}
-	if seconds, err := strconv.Atoi(strings.TrimSpace(req.Seconds)); err == nil {
-		return seconds == AutoTaskDurationSeconds
+	if seconds, err := strconv.Atoi(strings.TrimSpace(req.Seconds)); err == nil && seconds == AutoTaskDurationSeconds {
+		return true
 	}
 	return false
 }

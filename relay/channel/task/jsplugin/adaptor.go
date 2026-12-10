@@ -1360,9 +1360,12 @@ func (a *TaskAdaptor) validateResolvedUsageValue(value any) error {
 					return err
 				}
 			} else if limit, canonical := canonicalUsageLimit(key); canonical {
-				if isAutoDurationSentinel(key, item) {
+				if a.supportsAutoTaskDuration() && isAutoDurationSentinel(key, item) {
 					// Ark 自动时长哨兵：透传给上游、不参与计费乘数；
-					// 成功任务在完成时按上游实际时长结算。
+					// 成功任务在完成时按上游实际时长结算。只对确认支持
+					// 该语义的 Ark 渠道放行——其余插件渠道收到 -1 仍按原
+					// 规则拒绝，避免被插件静默改写为缺省时长后按错误时长
+					// 计费（如 alibaba 会把 -1 换成 5 秒提交）。
 					continue
 				}
 				if err := validateUsageLimit(item, limit, true); err != nil {
@@ -1381,6 +1384,16 @@ func (a *TaskAdaptor) validateResolvedUsageValue(value any) error {
 		}
 	}
 	return nil
+}
+
+// supportsAutoTaskDuration 判断当前渠道是否接受 Ark 自动时长哨兵
+// （duration:-1）。目前只有 doubao/VolcEngine 渠道（doubao 插件的
+// channelTypes）确认上游支持；其余渠道保持原有拒绝路径。
+func (a *TaskAdaptor) supportsAutoTaskDuration() bool {
+	if a.info == nil {
+		return false
+	}
+	return a.info.ChannelType == constant.ChannelTypeDoubaoVideo || a.info.ChannelType == constant.ChannelTypeVolcEngine
 }
 
 func (a *TaskAdaptor) validatedUsageRatios(facts map[string]any) (map[string]float64, error) {

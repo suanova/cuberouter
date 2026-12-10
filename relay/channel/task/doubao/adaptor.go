@@ -281,7 +281,7 @@ func (a *TaskAdaptor) BuildRequestHeader(_ *gin.Context, req *http.Request, _ *r
 // (table-wins,与 JS 插件任务适配器语义一致);未配表才回退本渠道内置的
 // video_input 静态倍率表(按输出分辨率与是否含视频输入,相对基准价计费)。
 func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
-	if ratios := helper.VideoPriceRatiosFromTaskContext(c, info.OriginModelName); ratios != nil {
+	if ratios := helper.VideoPriceRatiosFromTaskContext(c, info.OriginModelName, true); ratios != nil {
 		return ratios
 	}
 	req, err := relaycommon.GetTaskRequest(c)

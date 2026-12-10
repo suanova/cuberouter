@@ -780,8 +780,17 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		// 自动时长（duration:-1）任务提交时只能按兜底秒数预扣，上游实际
 		// 时长只有完成响应才知道：按实际秒数等比例折算差额。其余按次任务
 		// 保持预扣（固定价格不因上游回显改变）。
-		if bc.AutoDuration {
+		// 组织计费除外：组织账本会话在提交时已按预扣额结算（BillingSession
+		// .Settle），完成阶段再按不同金额结算会撞 organization idempotency
+		// conflict——该约束同样存在于 tiered 表达式结算。这里保持组织任务
+		// 预扣（与改动前一致），不引入新的报错噪音。
+		if bc.AutoDuration && !IsOrganizationBilling(TaskBillingRelayInfo(task)) {
 			if actualQuota, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult); ok {
+				// 饱和必须可审计：即使差额为 0（RecalculateTaskQuota 会提前
+				// 返回、不落 log 标记），也要发一条与请求关联的告警。
+				if clamp != nil {
+					logger.LogWarn(ctx, fmt.Sprintf("任务 %s 自动时长结算额度发生饱和: %+v", task.TaskID, clamp))
+				}
 				RecalculateTaskQuota(ctx, task, actualQuota, "自动时长按实际时长结算", clamp)
 				return true
 			}
