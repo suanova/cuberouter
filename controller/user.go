@@ -746,7 +746,8 @@ func filterChatModels(models []string, groups []string) []string {
 
 func GetUserModels(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
+	isSelfView := err != nil
+	if isSelfView {
 		id = c.GetInt("id")
 	}
 	user, err := model.GetUserCache(id)
@@ -754,7 +755,16 @@ func GetUserModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	groups := service.GetUserUsableGroups(user.Group)
+	// 本人视图跟随账户上下文（与模型广场同口径）：组织上下文用组织分组，
+	// 个人上下文/解析失败退回个人分组。管理员按 :id 查他人时始终用被查用户
+	// 的个人分组，不受查看者上下文影响。
+	accountGroup := user.Group
+	if isSelfView {
+		if ctx, ctxErr := service.ResolveCurrentAccountContext(id); ctxErr == nil && ctx != nil && ctx.Group != "" {
+			accountGroup = ctx.Group
+		}
+	}
+	groups := service.GetUserUsableGroups(accountGroup)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
@@ -764,7 +774,7 @@ func GetUserModels(c *gin.Context) {
 		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group)
+			groupsToQuery = service.GetUserAutoGroup(accountGroup)
 		}
 	default:
 		if _, ok := groups[group]; ok {

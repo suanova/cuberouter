@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -68,6 +69,7 @@ func setupUserModelAccessTestDB(t *testing.T) *gorm.DB {
 	model.DB, model.LOG_DB = db, db
 	require.NoError(t, db.AutoMigrate(
 		&model.User{}, &model.Organization{}, &model.OrganizationMember{}, &model.Ability{},
+		&model.UserAccountContext{}, &model.OrganizationDisableRecord{},
 	))
 
 	t.Cleanup(func() {
@@ -118,11 +120,16 @@ func attachMemberModelAccess(t *testing.T, db *gorm.DB, userId int, slug string,
 
 // seedMemberModelAccessGroupAbilities 让给定模型在 default 分组可见。
 func seedMemberModelAccessGroupAbilities(t *testing.T, db *gorm.DB, models ...string) {
+	seedGroupAbilities(t, db, "default", models...)
+}
+
+// seedGroupAbilities 让给定模型在指定分组可见。
+func seedGroupAbilities(t *testing.T, db *gorm.DB, group string, models ...string) {
 	t.Helper()
 	abilities := make([]model.Ability, 0, len(models))
 	for _, modelName := range models {
 		abilities = append(abilities, model.Ability{
-			Group: "default", Model: modelName, ChannelId: 1, Enabled: true,
+			Group: group, Model: modelName, ChannelId: 1, Enabled: true,
 		})
 	}
 	require.NoError(t, db.Create(&abilities).Error)
@@ -225,4 +232,54 @@ func TestGetUserModelsMemberModelAccessExemptsAdminTarget(t *testing.T) {
 
 	require.Len(t, models, 3, "管理员目标必须仍看到全部三个分组可见模型")
 	require.Equal(t, service.GetGroupsEnabledModels([]string{"default"}), models)
+}
+
+
+// TestGetUserModelsSelfUsesAccountContextGroup 本人视图跟随账户上下文：当前上下文停在
+// 组织时，模型列表按组织分组取（与模型广场同一解析口径）。组织分组通过
+// GroupSpecialUsableGroup 的「-:default/-:vip」把全局分组剔掉，正是生产上
+// 「组织成员只看组织模型」的配置方式。
+func TestGetUserModelsSelfUsesAccountContextGroup(t *testing.T) {
+	restoreUsableGroupSettings(t)
+	specialGroups := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup
+	specialGroups.Set("org-g", map[string]string{"-:default": "", "-:vip": ""})
+
+	db := setupUserModelAccessTestDB(t)
+	seedGroupAbilities(t, db, "default", "zz-personal-only")
+	seedGroupAbilities(t, db, "org-g", "zz-org-only")
+	user := createMemberModelAccessTestUser(t, db, "ctx-group-self", common.RoleCommonUser)
+	org := model.Organization{Name: "ctx-group-org", Slug: "ctx-group-org", Group: "org-g", Status: model.OrganizationStatusActive, CreatedBy: user.Id}
+	require.NoError(t, db.Create(&org).Error)
+	require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: org.Id, UserId: user.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+	require.NoError(t, db.Create(&model.UserAccountContext{UserId: user.Id, ContextType: model.AccountContextTypeOrganization, ContextId: org.Id}).Error)
+
+	models := decodeUserModelsResponse(t, performGetUserModelsRequest(t, "", user.Id))
+
+	require.ElementsMatch(t, []string{"zz-org-only"}, models)
+}
+
+// restoreUsableGroupSettings 在测试结束时还原分组设置全局：本文件有多个用例
+// 读写 setting/ratio_setting 的进程级状态，不复原会串到包内其他用例。
+func restoreUsableGroupSettings(t *testing.T) {
+	t.Helper()
+	originalSpecialGroups := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.ReadAll()
+	t.Cleanup(func() {
+		specialGroups := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup
+		specialGroups.Clear()
+		specialGroups.AddAll(originalSpecialGroups)
+	})
+}
+
+// TestGetUserModelsAdminTargetKeepsTargetPersonalGroup 管理员按 :id 查他人时不受查看者
+// 上下文影响，仍按被查用户的个人分组出模型。
+func TestGetUserModelsAdminTargetKeepsTargetPersonalGroup(t *testing.T) {
+	db := setupUserModelAccessTestDB(t)
+	seedGroupAbilities(t, db, "default", "zz-personal-only")
+	seedGroupAbilities(t, db, "org-g", "zz-org-only")
+	operator := createMemberModelAccessTestUser(t, db, "ctx-group-operator", common.RoleAdminUser)
+	target := createMemberModelAccessTestUser(t, db, "ctx-group-target", common.RoleCommonUser)
+
+	models := decodeUserModelsResponse(t, performGetUserModelsRequest(t, strconv.Itoa(target.Id), operator.Id))
+
+	require.ElementsMatch(t, []string{"zz-personal-only"}, models)
 }
