@@ -22,6 +22,7 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
+import { useAccountContextStore } from '@/stores/account-context-store'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getUserGroups, getUserModels } from '../../api'
@@ -72,6 +73,7 @@ afterEach(() => {
   useAuthStore.setState((state) => ({
     auth: { ...state.auth, user: null },
   }))
+  useAccountContextStore.getState().accountContext.setCurrent(null)
 })
 
 describe('playground options', () => {
@@ -157,6 +159,55 @@ describe('playground options', () => {
     await waitFor(() => {
       expect(mockedGetUserModels).toHaveBeenCalledWith('suanova')
       expect(setModels).toHaveBeenLastCalledWith(suanovaModels)
+    })
+  })
+  test('models follow the organization group of the current account context', async () => {
+    useAuthStore.setState((state) => ({
+      auth: {
+        ...state.auth,
+        user: { id: 1, username: 'org-user', role: 1, group: 'personal-g' },
+      },
+    }))
+    useAccountContextStore.getState().accountContext.setCurrent({
+      type: 'organization',
+      id: 7,
+      name: 'Org',
+      group: 'org-g',
+    })
+    mockedGetUserModels.mockResolvedValue([
+      { label: 'org-model', value: 'org-model' },
+    ])
+
+    renderOptions({
+      currentGroup: 'personal-g',
+      currentModel: '',
+      onGroupChange: vi.fn(),
+    })
+
+    await waitFor(() => {
+      expect(mockedGetUserModels).toHaveBeenCalledWith('org-g')
+    })
+  })
+
+  test('models fall back to the personal group without an organization context', async () => {
+    useAuthStore.setState((state) => ({
+      auth: {
+        ...state.auth,
+        user: { id: 1, username: 'personal-user', role: 1, group: 'personal-g' },
+      },
+    }))
+    mockedGetUserModels.mockResolvedValue([
+      { label: 'personal-model', value: 'personal-model' },
+    ])
+
+    renderOptions({
+      currentGroup: 'personal-g',
+      currentModel: '',
+      onGroupChange: vi.fn(),
+    })
+
+    await waitFor(() => {
+      expect(mockedGetUserModels).toHaveBeenCalledWith('personal-g')
     })
   })
 })
