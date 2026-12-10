@@ -181,15 +181,65 @@ func validatePrompt(prompt string) *dto.TaskError {
 // overflow quota calculation into a negative charge.
 const MaxTaskDurationSeconds = 3600
 
-func validateTaskDurationBounds(req TaskSubmitReq) *dto.TaskError {
+// AutoTaskDurationSeconds 是 Ark 视频模型的自动时长哨兵（duration:-1）：
+// 由上游按提示词决定成片长度（实测 8~12s）。仅 Ark 风格渠道接受该值；
+// 计费不能把它当乘数，预扣按显式兜底值估算、完成时按上游实际时长结算。
+const AutoTaskDurationSeconds = -1
+
+// validateTaskDurationBounds 校验 user-supplied 时长。allowAuto 只在
+// Ark 风格渠道（接受 duration:-1 的 doubao/astraflow）为 true：-1 是透传
+// 给上游的哨兵，不是计费乘数；其余负数与超上限值一律拒绝。
+func validateTaskDurationBounds(req TaskSubmitReq, allowAuto bool) *dto.TaskError {
 	seconds := req.Duration
 	if seconds == 0 && req.Seconds != "" {
 		seconds, _ = strconv.Atoi(req.Seconds)
+	}
+	if allowAuto && seconds == AutoTaskDurationSeconds {
+		return nil
 	}
 	if seconds < 0 || seconds > MaxTaskDurationSeconds {
 		return createTaskError(fmt.Errorf("seconds must be between 1 and %d", MaxTaskDurationSeconds), "invalid_seconds", http.StatusBadRequest, true)
 	}
 	return nil
+}
+
+// TaskRequestsAutoDuration 判断任务请求是否使用了自动时长哨兵
+// （duration/seconds/metadata.duration 为 -1，Ark 风格语义）。优先级与
+// doubao/astraflow 的成形链路一致：metadata.duration > 顶层 duration > seconds。
+// 命中意味着提交时只能按兜底秒数预扣、完成时按上游实际时长结算。
+func TaskRequestsAutoDuration(req TaskSubmitReq) bool {
+	if raw, ok := req.Metadata["duration"]; ok {
+		if seconds, numeric := taskDurationNumber(raw); numeric {
+			return seconds == AutoTaskDurationSeconds
+		}
+	}
+	if req.Duration != 0 {
+		return req.Duration == AutoTaskDurationSeconds
+	}
+	if seconds, err := strconv.Atoi(strings.TrimSpace(req.Seconds)); err == nil {
+		return seconds == AutoTaskDurationSeconds
+	}
+	return false
+}
+
+// taskDurationNumber 把 metadata 里可能出现的时长形态（JSON 数值/整型/字符串）
+// 归一为整数秒；无法解析时返回 false（成形链路会忽略该值、走下一优先级）。
+func taskDurationNumber(value any) (int, bool) {
+	switch typed := value.(type) {
+	case float64:
+		if typed != float64(int(typed)) {
+			return 0, false
+		}
+		return int(typed), true
+	case int:
+		return typed, true
+	case int64:
+		return int(typed), true
+	case string:
+		seconds, err := strconv.Atoi(strings.TrimSpace(typed))
+		return seconds, err == nil
+	}
+	return 0, false
 }
 
 func validateMultipartTaskRequest(c *gin.Context, info *RelayInfo, action string) (TaskSubmitReq, error) {
@@ -276,7 +326,7 @@ func ValidateMultipartDirect(c *gin.Context, info *RelayInfo) *dto.TaskError {
 		return taskErr
 	}
 
-	if taskErr := validateTaskDurationBounds(req); taskErr != nil {
+	if taskErr := validateTaskDurationBounds(req, false); taskErr != nil {
 		return taskErr
 	}
 
@@ -370,7 +420,9 @@ func validateBasicTaskRequest(c *gin.Context, info *RelayInfo, action string, al
 		return taskErr
 	}
 
-	if taskErr := validateTaskDurationBounds(req); taskErr != nil {
+	// -1（自动时长）只在 Ark 风格渠道放行：它是透传给上游的哨兵，
+	// 计费在提交时按兜底值估算、完成时按上游实际时长结算。
+	if taskErr := validateTaskDurationBounds(req, allowArkContent); taskErr != nil {
 		return taskErr
 	}
 

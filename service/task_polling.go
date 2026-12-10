@@ -709,6 +709,41 @@ func truncateBase64(s string) string {
 	return s[:maxKeep] + "..."
 }
 
+// autoDurationAdjustedQuota 把自动时长任务的预扣额度按上游实际秒数折算。
+// 预扣额 = 基础价 × 各倍率（含 seconds 快照），按秒表的计费额度与 seconds
+// 线性；上游实际秒数来自完成事实 UsageFacts["seconds"]。快照缺失、事实
+// 非法（≤0、超上限、非数值）或与快照相等时返回 false，保留预扣——宁可
+// 不动也不能拿不可信的值当乘数。
+func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, taskResult *relaycommon.TaskInfo) (int, *common.QuotaClamp, bool) {
+	preSeconds, ok := bc.OtherRatios["seconds"]
+	if !ok || preSeconds <= 0 || taskResult == nil {
+		return 0, nil, false
+	}
+	raw, ok := taskResult.UsageFacts["seconds"]
+	if !ok {
+		return 0, nil, false
+	}
+	var actualSeconds float64
+	switch value := raw.(type) {
+	case float64:
+		actualSeconds = value
+	case int:
+		actualSeconds = float64(value)
+	case int64:
+		actualSeconds = float64(value)
+	default:
+		return 0, nil, false
+	}
+	if actualSeconds <= 0 || actualSeconds > float64(relaycommon.MaxTaskDurationSeconds) {
+		return 0, nil, false
+	}
+	if actualSeconds == preSeconds {
+		return 0, nil, false
+	}
+	quota, clamp := common.QuotaRoundChecked(float64(task.Quota) * actualSeconds / preSeconds)
+	return quota, clamp, true
+}
+
 // settleTaskBillingOnComplete 任务完成时的统一计费调整。
 // 返回 true 表示用量结算路径已接管最终计费；失败任务仅在返回 false 时补做全额退款。
 // 优先级：1. tiered snapshot → 2. adaptor 调整 → 3. token 重算。
@@ -742,6 +777,15 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 	}
 	// 按次计费的成功任务保持预扣；失败任务由调用方全额退款。
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
+		// 自动时长（duration:-1）任务提交时只能按兜底秒数预扣，上游实际
+		// 时长只有完成响应才知道：按实际秒数等比例折算差额。其余按次任务
+		// 保持预扣（固定价格不因上游回显改变）。
+		if bc.AutoDuration {
+			if actualQuota, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult); ok {
+				RecalculateTaskQuota(ctx, task, actualQuota, "自动时长按实际时长结算", clamp)
+				return true
+			}
+		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 按次计费，跳过差额结算", task.TaskID))
 		return false
 	}

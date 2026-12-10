@@ -7,7 +7,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
     zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
   },
-  version: "1.0.5",
+  version: "1.0.6",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: [
@@ -176,6 +176,16 @@ function resolutionMaxPixels(resolution) {
 function estimateTokens(seconds, resolution) {
   const dims = resolutionMaxPixels(resolution);
   return (seconds * dims[0] * dims[1] * 24) / 1024;
+}
+
+// Ark 的 duration:-1 是自动时长哨兵：由上游按提示词决定成片长度（实测
+// 8~12s）。解码入口放行该值，上行原样透传；预扣按兜底 5 秒估算，完成时
+// host 按上游实际时长结算（extractUsageOnComplete 上报 seconds 事实）。
+// 其余负数仍然拒绝。
+const AUTO_DURATION_SECONDS = -1;
+
+function isAutoDuration(value) {
+  return Number(value) === AUTO_DURATION_SECONDS;
 }
 
 function videoInputRatio(model, resolution, content) {
@@ -349,7 +359,8 @@ export function buildSubmitRequest(ctx) {
   const frames = Number(body.frames);
   const hasRequestedDuration = Number.isFinite(requestedDuration) && requestedDuration !== 0;
   const hasFrames = Number.isFinite(frames) && frames > 0;
-  if (seconds > 0) body.duration = seconds;
+  if (isAutoDuration(seconds)) body.duration = AUTO_DURATION_SECONDS;
+  else if (seconds > 0) body.duration = seconds;
   else if (!hasRequestedDuration && !hasFrames) body.duration = 5;
   body.model = ctx.upstreamModel || body.model;
   return {
@@ -456,6 +467,10 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const content = body.content || {};
   const resolution = trimmed(content.resolution || body.resolution).toLowerCase();
   if (["480p", "720p", "1080p", "4k"].includes(resolution)) facts.resolution = resolution;
+  // 上游实际时长：自动时长（duration:-1）的按秒计费任务在完成时按实际秒数
+  // 折算差额；显式时长任务带上也无害（一致时结算为 no-op）。
+  const seconds = Number(body.duration);
+  if (Number.isFinite(seconds) && seconds > 0 && seconds <= 3600) facts.seconds = seconds;
   return facts;
 }
 
@@ -549,7 +564,7 @@ protocols.openai_video = {
       if (!ctx.body.value || Array.isArray(ctx.body.value)) throw new Error("JSON object required");
       const req = ctx.body.value;
       const seconds = req.seconds === undefined ? req.duration : req.seconds;
-      if (seconds !== undefined && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
+      if (seconds !== undefined && !isAutoDuration(seconds) && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
         throw new Error("seconds must be between 1 and 3600");
       // 时长必须是整数：小数秒上行会被 parseInt 截断，而 TaskSubmitReq 的
       // seconds/duration 解码只接受整数，计费读不到就落回缺省 5 秒；按次
@@ -591,7 +606,7 @@ protocols.openai_video = {
     if (req.seconds !== undefined) req.seconds = Number(req.seconds);
     else if (req.duration !== undefined) req.seconds = Number(req.duration);
     const seconds = req.seconds === undefined ? req.duration : req.seconds;
-    if (seconds !== undefined && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
+    if (seconds !== undefined && !isAutoDuration(seconds) && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
       throw new Error("seconds must be between 1 and 3600");
     // 与 JSON 分支同规则：小数或相互冲突的时长会造就"上行一套、计费一套"。
     for (const name of ["seconds", "duration"]) {

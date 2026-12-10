@@ -813,6 +813,12 @@ func executeTaskSubmissionWith(
 	task.PrivateData.SubscriptionId = relayInfo.SubscriptionId
 	task.PrivateData.TokenId = relayInfo.TokenId
 	task.PrivateData.NodeName = common.NodeName
+	// 自动时长（duration:-1）的预扣只能按兜底秒数估算，完成时按上游实际
+	// 时长结算；标记必须进计费快照，轮询阶段才知道要折算出差额。
+	autoDuration := false
+	if taskReq, reqErr := relaycommon.GetTaskRequestCoerced(c); reqErr == nil {
+		autoDuration = relaycommon.TaskRequestsAutoDuration(taskReq)
+	}
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
 		ModelPrice:        relayInfo.PriceData.ModelPrice,
 		GroupRatio:        relayInfo.PriceData.GroupRatioInfo.GroupRatio,
@@ -821,6 +827,7 @@ func executeTaskSubmissionWith(
 		OtherRatios:       relayInfo.PriceData.OtherRatios(),
 		OriginModelName:   relayInfo.OriginModelName,
 		PerCallBilling:    common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
+		AutoDuration:      autoDuration,
 		TieredSnapshot:    relayInfo.TieredBillingSnapshot,
 	}
 	task.Quota = result.Quota

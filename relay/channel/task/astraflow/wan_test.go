@@ -194,12 +194,15 @@ func TestWanDurationPriorityAndBounds(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 9, int(*body.Parameters.Duration))
 
-	// 上游 -1（自动时长）在计费上不可表达：拒绝而不是按缺省 5 秒静默计费。
-	_, err = deriveWanRequest(&relaycommon.TaskSubmitReq{
+	// -1（自动时长）原样下发：宿主校验按 Ark 渠道放行，成形保持同一口径；
+	// 上游不支持时由它拒绝（异步失败退款），不静默改写为缺省 5 秒。
+	body, err = deriveWanRequest(&relaycommon.TaskSubmitReq{
 		Model: "wan3.0-video", Prompt: "x",
 		Metadata: map[string]interface{}{"duration": -1},
 	}, "wan3.0-video")
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.NotNil(t, body.Parameters.Duration)
+	assert.Equal(t, relaycommon.AutoTaskDurationSeconds, int(*body.Parameters.Duration))
 
 	_, err = deriveWanRequest(&relaycommon.TaskSubmitReq{
 		Model: "wan3.0-video", Prompt: "x",

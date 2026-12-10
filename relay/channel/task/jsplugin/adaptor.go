@@ -1360,6 +1360,11 @@ func (a *TaskAdaptor) validateResolvedUsageValue(value any) error {
 					return err
 				}
 			} else if limit, canonical := canonicalUsageLimit(key); canonical {
+				if isAutoDurationSentinel(key, item) {
+					// Ark 自动时长哨兵：透传给上游、不参与计费乘数；
+					// 成功任务在完成时按上游实际时长结算。
+					continue
+				}
 				if err := validateUsageLimit(item, limit, true); err != nil {
 					return err
 				}
@@ -1391,6 +1396,9 @@ func (a *TaskAdaptor) validatedUsageRatios(facts map[string]any) (map[string]flo
 				if number > 0 {
 					ratios[key] = number
 				}
+			} else if canonical, ok := canonicalUsageEnum(value, schema.Enum); ok {
+				// 枚举事实归一成声明值，保证计费表达式按声明大小写匹配。
+				facts[key] = canonical
 			}
 			continue
 		}
@@ -1433,6 +1441,8 @@ func (a *TaskAdaptor) validatedCompletionUsageFacts(facts any) (map[string]any, 
 			}
 			if schema.Type == "number" {
 				validated[key] = number
+			} else if canonical, ok := canonicalUsageEnum(value, schema.Enum); ok {
+				validated[key] = canonical
 			}
 			continue
 		}
@@ -1459,16 +1469,31 @@ func (a *TaskAdaptor) validatedCompletionUsageFacts(facts any) (map[string]any, 
 	return validated, nil
 }
 
+// canonicalUsageEnum 按插件声明的枚举值做大小写不敏感匹配，返回声明的大小写。
+// 上游普遍接受大小写不同的取值（如 Ark 的 resolution "720P"），而计费表达式
+// 按声明值精确匹配——事实归一成声明值才能让校验与表达式两边一致。
+func canonicalUsageEnum(value any, enum []string) (string, bool) {
+	text, ok := value.(string)
+	if !ok {
+		return "", false
+	}
+	for _, declared := range enum {
+		if strings.EqualFold(declared, text) {
+			return declared, true
+		}
+	}
+	return "", false
+}
+
 func validateUsageValue(value any, schema pluginruntime.UsageFieldSchema, allowNumericString bool) (float64, error) {
 	if len(schema.Enum) > 0 {
-		text, ok := value.(string)
-		if !ok {
-			return 0, fmt.Errorf("plugin usage enum must be a string")
+		if _, ok := canonicalUsageEnum(value, schema.Enum); !ok {
+			if _, isString := value.(string); !isString {
+				return 0, fmt.Errorf("plugin usage enum must be a string")
+			}
+			return 0, fmt.Errorf("plugin usage enum is not an allowed value")
 		}
-		if slices.Contains(schema.Enum, text) {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("plugin usage enum is not an allowed value")
+		return 0, nil
 	}
 	if schema.Type == "boolean" {
 		if _, ok := value.(bool); !ok {
@@ -1548,6 +1573,20 @@ func canonicalUsageLimit(key string) (int, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// isAutoDurationSentinel 判断时长键上的 -1（Ark 自动时长哨兵）。该值只允许
+// 出现在请求体的厂商参数里（透传给上游、由上游决定成片长度），不允许出现
+// 在 usage 钩子返回的计费事实里——那会变成负数计费乘数。
+func isAutoDurationSentinel(key string, value any) bool {
+	normalized := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(key))
+	switch normalized {
+	case "duration", "durationseconds", "second", "seconds":
+	default:
+		return false
+	}
+	number, ok := usageNumber(value, true)
+	return ok && number == float64(relaycommon.AutoTaskDurationSeconds)
 }
 
 func (a *TaskAdaptor) logRejectedUsage(hook string, _ error) {

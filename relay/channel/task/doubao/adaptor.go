@@ -147,13 +147,19 @@ func deriveSeedanceRequestSettings(req *relaycommon.TaskSubmitReq) (seedanceRequ
 		resolution = normalizeSeedanceResolution(resolution)
 	}
 
+	// 时长优先级：metadata > 顶层 duration > seconds > 缺省 5。
+	// -1（Ark 自动时长哨兵）是合法值：原样透传给上游，计费按兜底 5 秒
+	// 预扣、完成时按上游实际时长结算。被忽略的只有 ≤0 的其他值。
 	duration := 5
-	if meta.Duration != nil && int(*meta.Duration) > 0 {
+	switch {
+	case meta.Duration != nil && isEffectiveSeedanceDuration(int(*meta.Duration)):
 		duration = int(*meta.Duration)
-	} else if req.Duration > 0 {
+	case isEffectiveSeedanceDuration(req.Duration):
 		duration = req.Duration
-	} else if seconds, err := strconv.Atoi(strings.TrimSpace(req.Seconds)); err == nil && seconds > 0 {
-		duration = seconds
+	default:
+		if seconds, err := strconv.Atoi(strings.TrimSpace(req.Seconds)); err == nil && isEffectiveSeedanceDuration(seconds) {
+			duration = seconds
+		}
 	}
 	if duration > relaycommon.MaxTaskDurationSeconds {
 		return seedanceRequestSettings{}, fmt.Errorf("duration %d exceeds max %d", duration, relaycommon.MaxTaskDurationSeconds)
@@ -164,6 +170,12 @@ func deriveSeedanceRequestSettings(req *relaycommon.TaskSubmitReq) (seedanceRequ
 		Duration:   duration,
 		HasVideo:   hasVideoReference(req),
 	}, nil
+}
+
+// isEffectiveSeedanceDuration 判断时长取值是否参与优先级选择：正数是显式
+// 时长，-1 是 Ark 自动时长哨兵；0 与其余负数视为未提供。
+func isEffectiveSeedanceDuration(seconds int) bool {
+	return seconds > 0 || seconds == relaycommon.AutoTaskDurationSeconds
 }
 
 // ExtractUsageFacts 是计费事实接口的兼容包装（tiered 闸门按
@@ -568,8 +580,9 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, res
 		if tokens == 0 {
 			tokens = resTask.Usage.TotalTokens
 		}
+		var facts map[string]any
 		if tokens > 0 {
-			facts := map[string]any{"tokens": float64(tokens)}
+			facts = map[string]any{"tokens": float64(tokens)}
 			if task != nil && task.PrivateData.BillingContext != nil && task.PrivateData.BillingContext.TieredSnapshot != nil {
 				snapshotFacts := task.PrivateData.BillingContext.TieredSnapshot.UsageFacts
 				resolution, _ := snapshotFacts["resolution"].(string)
@@ -590,8 +603,16 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, res
 					}
 				}
 			}
-			taskResult.UsageFacts = facts
 		}
+		// 上游实际时长：自动时长（duration:-1）的按秒计费任务在完成时按
+		// 实际秒数折算差额；显式时长任务带上也无害（一致时为 no-op）。
+		if resTask.Duration > 0 && resTask.Duration <= relaycommon.MaxTaskDurationSeconds {
+			if facts == nil {
+				facts = map[string]any{}
+			}
+			facts["seconds"] = float64(resTask.Duration)
+		}
+		taskResult.UsageFacts = facts
 	case "failed":
 		taskResult.Status = model.TaskStatusFailure
 		taskResult.Progress = "100%"

@@ -1576,3 +1576,169 @@ export function extractUsage(ctx) {
 		assert.Equal(t, map[string]float64{"seconds": 2, "size": 0.3}, ratios)
 	})
 }
+
+// Ark 接受 resolution 的大写写法（"720P"），阿里系用户习惯大写。宿主原先对
+// usageSchema enum 做区分大小写的精确比较，插件把客户端原值作为事实返回时
+// 会被 400 拒绝（plugin usage enum is not an allowed value）。这里锁定：
+// 1) 插件声明的小写枚举，事实值以任意大小写给出都应通过；
+// 2) 通过后归一成声明的大小写，保证计费表达式按声明值匹配；
+// 3) 非枚举值仍按原样拒绝，不许放宽成"任意字符串"。
+func TestTaskAdaptorUsageEnumCaseInsensitive(t *testing.T) {
+	const model = "enum-case-model"
+	source := `
+export const meta = {
+  apiVersion: 1, key: "enum-case", name: "Enum Case", version: "1.0.0",
+  author: {name: "Test"},
+  models: ["enum-case-model"], fetchMode: "per_task",
+  usageSchema: {seconds: {type: "number", unit: "second"}, resolution: {enum: ["480p", "720p", "1080p"]}},
+  usageExamples: [{label: "720p · 5s", facts: {seconds: 5, resolution: "720p"}}],
+};
+export function buildSubmitRequest(ctx) { return {url: ctx.baseUrl + "/submit", method: "POST", body: {}}; }
+export function parseSubmitResponse() { return {taskId: "1"}; }
+export function buildQueryRequest() { return {url: "https://provider.example/tasks/1"}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+export function extractUsage(ctx) {
+  const request = ctx.requestBody || {};
+  return {seconds: 5, resolution: String(request.resolution || "720p")};
+}
+`
+	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{})
+	require.NoError(t, err)
+
+	facts := func(t *testing.T, requestBody map[string]any) (map[string]any, error) {
+		t.Helper()
+		adaptor := New(plugin)
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: "https://provider.example"},
+			TaskRelayInfo:   &relaycommon.TaskRelayInfo{},
+			OriginModelName: model,
+		}
+		adaptor.Init(info)
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		context.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", nil)
+		context.Set("task_request", requestBody)
+		return adaptor.ExtractUsageFactsValidated(context, info)
+	}
+
+	t.Run("uppercase enum value is accepted and canonicalized", func(t *testing.T) {
+		got, err := facts(t, map[string]any{"prompt": "p", "resolution": "720P"})
+		require.NoError(t, err)
+		assert.Equal(t, "720p", got["resolution"])
+	})
+
+	t.Run("mixed case enum value is accepted and canonicalized", func(t *testing.T) {
+		got, err := facts(t, map[string]any{"prompt": "p", "resolution": "1080P"})
+		require.NoError(t, err)
+		assert.Equal(t, "1080p", got["resolution"])
+	})
+
+	t.Run("declared case is preserved", func(t *testing.T) {
+		got, err := facts(t, map[string]any{"prompt": "p", "resolution": "720p"})
+		require.NoError(t, err)
+		assert.Equal(t, "720p", got["resolution"])
+	})
+
+	t.Run("unknown enum value is still rejected", func(t *testing.T) {
+		_, err := facts(t, map[string]any{"prompt": "p", "resolution": "2k"})
+		require.Error(t, err)
+	})
+
+	t.Run("resolved request metadata accepts uppercase enum", func(t *testing.T) {
+		// 请求体里 metadata.resolution 走 validateResolvedUsageRequest 的递归
+		// 校验路径，也必须接受大写（客户在 Ark 原生入口把 resolution 放顶层，
+		// 插件把它当作 requestBody.resolution 读取）。
+		adaptor := New(plugin)
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:   &relaycommon.ChannelMeta{ChannelBaseUrl: "https://provider.example"},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+		}
+		adaptor.Init(info)
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		context.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", nil)
+		context.Set("task_request", map[string]any{
+			"prompt":   "p",
+			"metadata": map[string]any{"resolution": "480P"},
+		})
+		assert.NoError(t, adaptor.validateResolvedUsageRequest(context.MustGet("task_request")))
+	})
+}
+
+// Ark 视频模型支持 duration:-1（自动时长）。插件渠道（/v1/videos 与原生
+// Ark 路由都经 pinned 插件适配器）的宿主校验原先递归拒绝任何负数 duration，
+// 合法请求被 400 挡掉。这里锁定：请求体里的 duration:-1 放行；其余负数
+// 仍拒绝；usage 钩子返回的负数事实（计费乘数）保持拒绝。
+func TestTaskAdaptorAutoDurationRequestAccepted(t *testing.T) {
+	const model = "auto-duration-model"
+	source := `
+export const meta = {
+  apiVersion: 1, key: "auto-duration", name: "Auto Duration", version: "1.0.0",
+  author: {name: "Test"},
+  models: ["auto-duration-model"], fetchMode: "per_task",
+  usageSchema: {seconds: {type: "number", unit: "second"}},
+  usageExamples: [{label: "5s", facts: {seconds: 5}}],
+};
+export function buildSubmitRequest(ctx) { return {url: ctx.baseUrl + "/submit", method: "POST", body: {}}; }
+export function parseSubmitResponse() { return {taskId: "1"}; }
+export function buildQueryRequest() { return {url: "https://provider.example/tasks/1"}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+export function extractUsage(ctx) {
+  const request = ctx.requestBody || {};
+  const entries = request.hookUsageEntries || [];
+  if (entries.length) {
+    const facts = {};
+    entries.forEach(function(entry) { facts[entry.name] = entry.value; });
+    return facts;
+  }
+  const seconds = Number(request.duration);
+  return {seconds: Number.isFinite(seconds) && seconds > 0 ? seconds : 5};
+}
+`
+	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{})
+	require.NoError(t, err)
+
+	newRequest := func(t *testing.T, requestBody map[string]any) (*TaskAdaptor, *gin.Context, *relaycommon.RelayInfo) {
+		t.Helper()
+		adaptor := New(plugin)
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:   &relaycommon.ChannelMeta{ChannelBaseUrl: "https://provider.example"},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+		}
+		adaptor.Init(info)
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		context.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		context.Set("task_request", requestBody)
+		return adaptor, context, info
+	}
+
+	t.Run("auto duration passes request validation", func(t *testing.T) {
+		adaptor, context, info := newRequest(t, map[string]any{"prompt": "p", "duration": float64(-1)})
+		assert.Nil(t, adaptor.ValidateRequestAndSetAction(context, info))
+	})
+
+	t.Run("auto duration estimates the fallback seconds", func(t *testing.T) {
+		adaptor, context, info := newRequest(t, map[string]any{"prompt": "p", "duration": float64(-1)})
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(context, info))
+		facts, err := adaptor.ExtractUsageFactsValidated(context, info)
+		require.NoError(t, err)
+		assert.EqualValues(t, 5, facts["seconds"])
+	})
+
+	t.Run("other negative durations stay rejected", func(t *testing.T) {
+		adaptor, context, info := newRequest(t, map[string]any{"prompt": "p", "duration": float64(-2)})
+		taskErr := adaptor.ValidateRequestAndSetAction(context, info)
+		require.NotNil(t, taskErr)
+		assert.Equal(t, "plugin_usage_invalid", taskErr.Code)
+	})
+
+	t.Run("negative usage facts stay rejected", func(t *testing.T) {
+		adaptor, _, info := newRequest(t, map[string]any{"prompt": "p"})
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		context.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		context.Set("task_request", map[string]any{
+			"hookUsageEntries": []any{map[string]any{"name": "seconds", "value": float64(-1)}},
+		})
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(context, info))
+		_, err := adaptor.EstimateBillingValidated(context, info)
+		require.Error(t, err)
+	})
+}

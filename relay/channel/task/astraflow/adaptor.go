@@ -221,7 +221,23 @@ func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInf
 // ValidateRequestAndSetAction parses body, validates fields and sets default action.
 // Ark 风格 content 数组请求由本渠道接受。
 func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) (taskErr *taskdto.TaskError) {
-	return relaycommon.ValidateBasicTaskRequestWithArkContent(c, info, constant.TaskActionGenerate)
+	if taskErr := relaycommon.ValidateBasicTaskRequestWithArkContent(c, info, constant.TaskActionGenerate); taskErr != nil {
+		return taskErr
+	}
+	// 自动时长（duration:-1）只有 doubao/wan 家族支持；kling 没有自动时长
+	// 语义，放行到成形阶段会变成 500。按模型收窄回 400。
+	req, err := relaycommon.GetTaskRequest(c)
+	if err != nil || !relaycommon.TaskRequestsAutoDuration(req) {
+		return nil
+	}
+	model := req.Model
+	if info != nil && info.UpstreamModelName != "" {
+		model = info.UpstreamModelName
+	}
+	if isKlingModel(model) {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("kling does not support auto duration (duration:-1)"), "invalid_seconds", http.StatusBadRequest)
+	}
+	return nil
 }
 
 // BuildRequestURL constructs the upstream URL for submitting a task.
@@ -541,9 +557,9 @@ func (a *TaskAdaptor) convertToRequestPayload(req *relaycommon.TaskSubmitReq) (*
 	}
 
 	if r.Parameters.Duration == nil {
-		if req.Duration > 0 {
+		if isEffectiveAstraflowDuration(req.Duration) {
 			r.Parameters.Duration = lo.ToPtr(dto.IntValue(req.Duration))
-		} else if sec, _ := strconv.Atoi(req.Seconds); sec > 0 {
+		} else if sec, _ := strconv.Atoi(req.Seconds); isEffectiveAstraflowDuration(sec) {
 			r.Parameters.Duration = lo.ToPtr(dto.IntValue(sec))
 		}
 	}
@@ -868,6 +884,13 @@ func isWanModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "wan3.")
 }
 
+// isEffectiveAstraflowDuration 判断时长取值是否参与优先级选择：正数是显式
+// 时长，-1 是 Ark 自动时长哨兵（宿主校验已按 Ark 渠道放行，成形保持同一
+// 口径）；0 与其余负数视为未提供。
+func isEffectiveAstraflowDuration(seconds int) bool {
+	return seconds > 0 || seconds == relaycommon.AutoTaskDurationSeconds
+}
+
 // deriveWanRequest 把统一任务请求成形为 wan 方言提交体。时长 / 分辨率优先级
 // 与计费推导（relay/helper/video_price.go ComputeVideoPriceRatiosForTaskSubmit）
 // 保持一致，避免"发给上游的参数"与"计费读取的档位"漂移。
@@ -893,11 +916,12 @@ func deriveWanRequest(req *relaycommon.TaskSubmitReq, model string) (*wanRequest
 
 	// 时长优先级（与计费一致）：metadata > 顶层 duration > seconds > 缺省 5。
 	// 上游限制 2~30 秒（-1 为自动），越界交给上游拒绝（异步失败会退款）；
-	// 这里只拦住计费上不可表达的值（≤0 及超过 MaxTaskDurationSeconds）。
+	// 这里只拦住计费上不可表达的值（≤0 及超过 MaxTaskDurationSeconds），
+	// -1 哨兵原样透传。
 	if payload.Parameters.Duration == nil {
-		if req.Duration > 0 {
+		if isEffectiveAstraflowDuration(req.Duration) {
 			payload.Parameters.Duration = lo.ToPtr(dto.IntValue(req.Duration))
-		} else if sec, parseErr := strconv.Atoi(strings.TrimSpace(req.Seconds)); parseErr == nil && sec > 0 {
+		} else if sec, parseErr := strconv.Atoi(strings.TrimSpace(req.Seconds)); parseErr == nil && isEffectiveAstraflowDuration(sec) {
 			payload.Parameters.Duration = lo.ToPtr(dto.IntValue(sec))
 		}
 	}
@@ -905,7 +929,7 @@ func deriveWanRequest(req *relaycommon.TaskSubmitReq, model string) (*wanRequest
 		payload.Parameters.Duration = lo.ToPtr(dto.IntValue(wanDefaultSec))
 	}
 	seconds := int(*payload.Parameters.Duration)
-	if seconds <= 0 || seconds > relaycommon.MaxTaskDurationSeconds {
+	if seconds != relaycommon.AutoTaskDurationSeconds && (seconds <= 0 || seconds > relaycommon.MaxTaskDurationSeconds) {
 		return nil, fmt.Errorf("wan: duration %d out of range", seconds)
 	}
 
