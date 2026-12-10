@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -369,4 +370,88 @@ func TestVideoPriceRatiosFromTaskContext(t *testing.T) {
 		got := VideoPriceRatiosFromTaskContext(c, model)
 		assert.Equal(t, map[string]float64{"seconds": 5, "size": 0.8}, got)
 	})
+}
+
+// Ark 会执行 text 项里的 --resolution/--rs 参数后缀（实测：顶层 resolution
+// 胜过后缀、首个出现的键生效、键名大小写敏感、值大小写不敏感、
+// --resolution=value 等号形式不生效）。Go 任务适配器（doubao/astraflow）
+// 共用本 helper 推导按秒计费系数：顶层缺省时必须按同一口径读后缀，
+// 否则 text 内指定的高档位按缺省 720p 计费（实测 1080p 出片只收 720p 的钱）。
+func TestComputeVideoPriceRatiosForTaskSubmitReadsArkTextResolutionSuffix(t *testing.T) {
+	seedVideoPrice(t)
+	peak := beijing("2006-01-02 15:04:05", "2026-09-01 12:00:00")
+
+	tests := []struct {
+		name string
+		req  relaycommon.TaskSubmitReq
+		want map[string]float64
+	}{
+		{
+			name: "suffix 1080p drives the size ratio",
+			req: relaycommon.TaskSubmitReq{
+				Duration: 5,
+				Content:  []relaycommon.TaskContentItem{{Type: "text", Text: lo.ToPtr("猫咪奔跑 --resolution 1080p")}},
+			},
+			want: map[string]float64{"seconds": 5},
+		},
+		{
+			name: "alias --rs",
+			req: relaycommon.TaskSubmitReq{
+				Duration: 5,
+				Content:  []relaycommon.TaskContentItem{{Type: "text", Text: lo.ToPtr("猫咪奔跑 --rs 1080p")}},
+			},
+			want: map[string]float64{"seconds": 5},
+		},
+		{
+			name: "first suffix wins",
+			req: relaycommon.TaskSubmitReq{
+				Duration: 5,
+				Content:  []relaycommon.TaskContentItem{{Type: "text", Text: lo.ToPtr("p --resolution 1080p --rs 720p")}},
+			},
+			want: map[string]float64{"seconds": 5},
+		},
+		{
+			name: "first suffix wins reversed",
+			req: relaycommon.TaskSubmitReq{
+				Duration: 5,
+				Content:  []relaycommon.TaskContentItem{{Type: "text", Text: lo.ToPtr("p --rs 720p --resolution 1080p")}},
+			},
+			want: map[string]float64{"seconds": 5, "size": 5.0 / 6.0},
+		},
+		{
+			name: "top-level resolution beats suffix",
+			req: relaycommon.TaskSubmitReq{
+				Duration:   5,
+				Resolution: "720p",
+				Content:    []relaycommon.TaskContentItem{{Type: "text", Text: lo.ToPtr("p --resolution 1080p")}},
+			},
+			want: map[string]float64{"seconds": 5, "size": 5.0 / 6.0},
+		},
+		{
+			name: "metadata resolution beats suffix",
+			req: relaycommon.TaskSubmitReq{
+				Duration: 5,
+				Metadata: map[string]interface{}{
+					"resolution": "540p",
+					"content":    []interface{}{map[string]interface{}{"type": "text", "text": "p --resolution 1080p"}},
+				},
+			},
+			want: map[string]float64{"seconds": 5, "size": 3.0 / 8.0},
+		},
+		{
+			name: "text prompt suffix on legacy prompt field",
+			req: relaycommon.TaskSubmitReq{
+				Duration: 5,
+				Prompt:   "p --resolution 1080p",
+			},
+			want: map[string]float64{"seconds": 5},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ComputeVideoPriceRatiosForTaskSubmit(tt.req, "viduq3-pro", peak)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
