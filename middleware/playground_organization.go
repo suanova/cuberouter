@@ -41,6 +41,13 @@ import (
 // 必须注册在 UserAuth 之后（需要会话用户）、Distribute 之前（分组影响渠道选择）。
 // 任一步失败都 fail-open 降级为个人路径：上下文解析是增强，不该挡住正常请求。
 func PlaygroundOrganizationFallback() gin.HandlerFunc {
+	return PlaygroundOrganizationFallbackWithGroupAllowed(nil)
+}
+
+// PlaygroundOrganizationFallbackWithGroupAllowed 是带分组过滤的变体：组织分组
+// 不满足 groupAllowed 时保持个人路径。媒体工作室用它在「组织分组没有 studio
+// 渠道」时退回个人分组，避免把个人本可用的图片任务打成 503。
+func PlaygroundOrganizationFallbackWithGroupAllowed(groupAllowed func(group string) bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method != http.MethodPost ||
 			c.GetBool("use_access_token") ||
@@ -65,6 +72,10 @@ func PlaygroundOrganizationFallback() gin.HandlerFunc {
 			return
 		}
 		group := service.NormalizeOrganizationGroup(organization.Group)
+		if groupAllowed != nil && !groupAllowed(group) {
+			c.Next()
+			return
+		}
 		tempToken := &model.Token{
 			UserId:         userId,
 			Name:           "playground-org-" + group,

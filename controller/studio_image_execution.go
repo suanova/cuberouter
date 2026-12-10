@@ -70,7 +70,9 @@ func reserveStudioImage(r studioqueue.Request, job string) *studioqueue.Reservat
 	c.Set(common.RequestIdKey, job)
 	user.ToBaseUser().WriteContext(c)
 	common.SetContextKey(c, constant.ContextKeyUsingGroup, user.Group)
-	middleware.PlaygroundOrganizationFallback()(c)
+	// 与提交路径同一过滤：提交时没有切组织，这里也必须保持个人，否则
+	// studio_scope_changed 会把任务打成失败。
+	middleware.PlaygroundOrganizationFallbackWithGroupAllowed(service.StudioImageGroupAllowed)(c)
 	group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	if group != r.Group || common.GetContextKeyInt(c, constant.ContextKeyOrganizationId) != r.OrganizationID {
 		return failedStudioReservation("studio_scope_changed")

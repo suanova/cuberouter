@@ -234,7 +234,6 @@ func TestGetUserModelsMemberModelAccessExemptsAdminTarget(t *testing.T) {
 	require.Equal(t, service.GetGroupsEnabledModels([]string{"default"}), models)
 }
 
-
 // TestGetUserModelsSelfUsesAccountContextGroup 本人视图跟随账户上下文：当前上下文停在
 // 组织时，模型列表按组织分组取（与模型广场同一解析口径）。组织分组通过
 // GroupSpecialUsableGroup 的「-:default/-:vip」把全局分组剔掉，正是生产上

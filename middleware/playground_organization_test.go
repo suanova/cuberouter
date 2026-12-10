@@ -43,7 +43,6 @@ func setupPlaygroundFallbackTestDB(t *testing.T) {
 		&model.Token{},
 		&model.Organization{},
 		&model.OrganizationMember{},
-		&model.UserSubscription{},
 		&model.UserAccountContext{},
 	)
 }
@@ -212,9 +211,15 @@ func TestPlaygroundOrganizationFallbackSkipConditions(t *testing.T) {
 	})
 }
 
+// TestPlaygroundOrganizationFallbackFailsOpenOnQueryError 解析链路出错时放行
+// （不阻断、不写组织作用域）。组织表被删时 ResolveCurrentAccountContext 会先
+// 回退个人并持久化，中间件随之走个人路径——这正是 fail-open 的口径。
 func TestPlaygroundOrganizationFallbackFailsOpenOnQueryError(t *testing.T) {
 	setupPlaygroundFallbackTestDB(t)
 	user := createPlaygroundFallbackUser(t, "pg-fb-failopen", "pg-fb-user", 0)
+	organization := createPlaygroundFallbackOrg(t, "failopen org", "pg-fb-org", 100000, 0)
+	joinPlaygroundFallbackOrg(t, user.Id, organization.Id)
+	setPlaygroundAccountContext(t, user.Id, organization.Id)
 	require.NoError(t, model.DB.Migrator().DropTable(&model.Organization{}))
 
 	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
@@ -224,4 +229,30 @@ func TestPlaygroundOrganizationFallbackFailsOpenOnQueryError(t *testing.T) {
 
 	require.False(t, c.IsAborted())
 	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
+}
+
+// TestPlaygroundFallbackGroupAllowedFilterKeepsPersonalForDisallowedGroups
+// 带分组过滤的变体：组织分组不在允许集合里时保持个人——媒体工作室据此避免
+// 「组织分组没有 studio 渠道」把个人可用的图片任务打成 503。
+func TestPlaygroundFallbackGroupAllowedFilterKeepsPersonalForDisallowedGroups(t *testing.T) {
+	setupPlaygroundFallbackTestDB(t)
+	user := createPlaygroundFallbackUser(t, "pg-ctx-filter", "pg-ctx-user", 1000000)
+	organization := createPlaygroundFallbackOrg(t, "ctx filter org", "org-plain", 100000, 0)
+	joinPlaygroundFallbackOrg(t, user.Id, organization.Id)
+	setPlaygroundAccountContext(t, user.Id, organization.Id)
+
+	allowStudioOnly := func(group string) bool { return group == "image-studio" }
+
+	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
+	PlaygroundOrganizationFallbackWithGroupAllowed(allowStudioOnly)(c)
+	require.False(t, c.IsAborted())
+	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
+
+	c = playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
+	organization.Group = "image-studio"
+	require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", organization.Id).Update("group", "image-studio").Error)
+	PlaygroundOrganizationFallbackWithGroupAllowed(allowStudioOnly)(c)
+	require.False(t, c.IsAborted())
+	assert.Equal(t, model.AccountContextTypeOrganization, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
+	assert.Equal(t, "image-studio", common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
 }
