@@ -36,6 +36,7 @@ type AccountContext struct {
 	Id           int                            `json:"id"`
 	Name         string                         `json:"name"`
 	Slug         string                         `json:"slug,omitempty"`
+	Group        string                         `json:"group"`
 	Role         string                         `json:"role,omitempty"`
 	Status       string                         `json:"status,omitempty"`
 	AccessMode   string                         `json:"access_mode,omitempty"`
@@ -126,12 +127,15 @@ func availableAccountContexts(userId int) ([]AccountContext, error) {
 		Id          int
 		Name        string
 		Slug        string
+		Group       string
 		Role        string
 		Status      string
 		OwnerUserId int
 	}
+	// 用 organizations.* 而不是逐列列出：group 是保留字，手写列名在 SQLite 下
+	// 会撞语法错误；Scan 按列名映射到行结构体，多余列忽略。
 	err = model.DB.Table("organizations").
-		Select("organizations.id, organizations.name, organizations.slug, organizations.status, organizations.owner_user_id, organization_members.role").
+		Select("organizations.*, organization_members.role").
 		Joins("JOIN organization_members ON organization_members.organization_id = organizations.id").
 		Where("organization_members.user_id = ? AND organization_members.status = ? AND organizations.status = ?", userId, model.OrganizationMemberStatusActive, model.OrganizationStatusActive).
 		Order("organizations.id desc").
@@ -140,7 +144,7 @@ func availableAccountContexts(userId int) ([]AccountContext, error) {
 		return nil, err
 	}
 	for _, row := range rows {
-		organization := model.Organization{Id: row.Id, Name: row.Name, Slug: row.Slug, Status: row.Status, OwnerUserId: row.OwnerUserId}
+		organization := model.Organization{Id: row.Id, Name: row.Name, Slug: row.Slug, Group: row.Group, Status: row.Status, OwnerUserId: row.OwnerUserId}
 		member := model.OrganizationMember{OrganizationId: row.Id, UserId: userId, Role: row.Role, Status: model.OrganizationMemberStatusActive}
 		context, err := organizationAccountContext(userId, &organization, &member, OrganizationAccessModeWorkspace)
 		if err != nil {
@@ -196,6 +200,7 @@ func organizationAccountContext(userId int, organization *model.Organization, me
 		Id:           organization.Id,
 		Name:         organization.Name,
 		Slug:         organization.Slug,
+		Group:        normalizeOrganizationGroup(organization.Group),
 		Role:         decision.Role,
 		Status:       organization.Status,
 		AccessMode:   decision.AccessMode,
@@ -212,7 +217,7 @@ func personalAccountContext(userId int) (*AccountContext, error) {
 	if name == "" {
 		name = user.Username
 	}
-	return &AccountContext{Type: model.AccountContextTypePersonal, Id: userId, Name: name}, nil
+	return &AccountContext{Type: model.AccountContextTypePersonal, Id: userId, Name: name, Group: user.Group}, nil
 }
 
 func saveUserAccountContext(userId int, typ string, id int) error {

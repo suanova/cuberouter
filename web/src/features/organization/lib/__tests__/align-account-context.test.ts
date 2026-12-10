@@ -53,7 +53,7 @@ function setCurrentContext(context: AccountContext | null) {
 
 /** Only `type` and `id` decide whether alignment is needed. */
 function organizationContext(id: number): AccountContext {
-  return { type: 'organization', id, name: `org-${id}` }
+  return { type: 'organization', id, name: `org-${id}`, group: 'default' }
 }
 
 beforeEach(() => {
@@ -102,7 +102,7 @@ describe('alignOrganizationAccountContext', () => {
     getOrganizationMock.mockRejectedValue(
       serverError('organization_context_mismatch')
     )
-    switchAccountContext.mockResolvedValue({ type: 'organization', id: 42 })
+    switchAccountContext.mockResolvedValue({ type: 'organization', id: 42, group: 'default' })
     const queryClient = makeQueryClient()
 
     await expect(
@@ -118,7 +118,7 @@ describe('alignOrganizationAccountContext', () => {
     getOrganizationMock.mockRejectedValue(
       serverError('organization_context_mismatch')
     )
-    switchAccountContext.mockResolvedValue({ type: 'organization', id: 42 })
+    switchAccountContext.mockResolvedValue({ type: 'organization', id: 42, group: 'default' })
 
     await expect(
       alignOrganizationAccountContext(42, makeQueryClient())

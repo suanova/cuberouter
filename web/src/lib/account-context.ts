@@ -77,6 +77,7 @@ export const accountContextSchema = z.object({
   id: z.number(),
   name: z.string(),
   slug: z.string().optional(),
+  group: z.string(),
   role: z.string().optional(),
   status: z.string().optional(),
   access_mode: z.string().optional(),

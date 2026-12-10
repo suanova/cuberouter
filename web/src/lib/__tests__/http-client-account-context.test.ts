@@ -30,7 +30,7 @@ vi.mock('sonner', () => ({
 }))
 
 function organizationContext(id = 7) {
-  return { type: 'organization' as const, id, name: `Org ${id}`, role: 'member' }
+  return { type: 'organization' as const, id, name: `Org ${id}`, group: 'default', role: 'member' }
 }
 
 function okResponse(config: AxiosRequestConfig): AxiosResponse {
