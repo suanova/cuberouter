@@ -173,6 +173,15 @@ func init() {
 		"sound":   {Type: "string", Enum: []string{klingSoundOn, klingSoundOff}},
 		"variant": {Type: "string", Enum: []string{klingTypeT2V, klingTypeI2V, klingTypeMotion}},
 	})
+	// happywan 上游按"输入视频秒数 + 输出视频秒数"分别计价（且 prime 的输入、
+	// 输出单价不同），事实必须拆成 input_seconds/output_seconds；seconds 保留
+	// 上游 usage.duration（输入+输出的总秒数）。
+	billingexpr.RegisterTaskUsageSchema(isHappyWanModel, map[string]billingexpr.UsageFieldSchema{
+		"seconds":        {Type: "number", Unit: "second"},
+		"input_seconds":  {Type: "number", Unit: "second"},
+		"output_seconds": {Type: "number", Unit: "second"},
+		"resolution":     {Type: "string", Enum: []string{"480p", "720p", "1080p"}},
+	})
 }
 
 type submitResponseBody struct {
@@ -189,8 +198,11 @@ type queryTaskResponseBody struct {
 		ErrorMessage string   `json:"error_message"`
 	} `json:"output"`
 	Usage struct {
-		Duration         int `json:"duration"`
-		CompletionTokens int `json:"completion_tokens"`
+		Duration            int      `json:"duration"`
+		InputVideoDuration  *float64 `json:"input_video_duration"`
+		OutputVideoDuration *float64 `json:"output_video_duration"`
+		SR                  int      `json:"SR"`
+		CompletionTokens    int      `json:"completion_tokens"`
 	} `json:"usage"`
 }
 
@@ -275,6 +287,8 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 		body, err = a.convertKlingRequestPayload(&req, model)
 	case isWanModel(model):
 		body, err = deriveWanRequest(&req, model)
+	case isHappyWanModel(model):
+		body, err = a.convertHappyWanRequestPayload(&req, model)
 	default:
 		body, err = a.convertToRequestPayload(&req)
 	}
@@ -384,6 +398,16 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, res
 		Code: 0,
 	}
 
+	// 终态事实按模型家族分流：happywan 需要把输入/输出视频秒数拆开（prime
+	// 两种秒数的单价不同）；其余模型沿用 seconds=duration 的旧口径。
+	taskModel := ""
+	if task != nil {
+		taskModel = task.Properties.UpstreamModelName
+		if taskModel == "" {
+			taskModel = task.Properties.OriginModelName
+		}
+	}
+
 	// 上游任务状态：Pending / Running / Success / Failure / Expired
 	switch resTask.Output.TaskStatus {
 	case "Pending":
@@ -405,7 +429,45 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, res
 		taskResult.CompletionTokens = resTask.Usage.CompletionTokens
 		taskResult.TotalTokens = resTask.Usage.CompletionTokens
 		// 终态事实：结算时与提交事实合并后重跑表达式（例如上游修正后的时长）。
-		if resTask.Usage.Duration > 0 {
+		// happywan 只上报实际出现的字段——缺失字段保留提交阶段的估算值，
+		// 否则成功但缺 usage 的响应会把预扣清零；负数时长视为未上报（计费事实
+		// 必须非负，见 pkg/billingexpr/expr.md Task Usage 节）。
+		if isHappyWanModel(taskModel) {
+			facts := map[string]any{}
+			if resTask.Usage.Duration > 0 {
+				facts["seconds"] = float64(resTask.Usage.Duration)
+			}
+			inputSeconds, outputSeconds := 0.0, 0.0
+			inputKnown := resTask.Usage.InputVideoDuration != nil && *resTask.Usage.InputVideoDuration >= 0
+			outputKnown := resTask.Usage.OutputVideoDuration != nil && *resTask.Usage.OutputVideoDuration >= 0
+			if inputKnown {
+				inputSeconds = *resTask.Usage.InputVideoDuration
+			}
+			if outputKnown {
+				outputSeconds = *resTask.Usage.OutputVideoDuration
+			} else if total := float64(resTask.Usage.Duration); total > 0 && total >= inputSeconds {
+				if derived := total - inputSeconds; derived >= 0 {
+					outputSeconds = derived
+					outputKnown = true
+				}
+			}
+			if inputKnown {
+				facts["input_seconds"] = inputSeconds
+			}
+			if outputKnown {
+				facts["output_seconds"] = outputSeconds
+			}
+			if _, ok := facts["seconds"]; !ok && (inputKnown || outputKnown) {
+				facts["seconds"] = inputSeconds + outputSeconds
+			}
+			switch resTask.Usage.SR {
+			case 480, 720, 1080:
+				facts["resolution"] = fmt.Sprintf("%dp", resTask.Usage.SR)
+			}
+			if len(facts) > 0 {
+				taskResult.UsageFacts = facts
+			}
+		} else if resTask.Usage.Duration > 0 {
 			taskResult.UsageFacts = map[string]any{"seconds": float64(resTask.Usage.Duration)}
 		}
 	case "Failure", "Expired":
@@ -1052,6 +1114,145 @@ func deriveWanMedia(req *relaycommon.TaskSubmitReq) []wanMedia {
 	return media
 }
 
+// ============================
+// happywan 家族：happywan / happywan-prime（阿里 HappyWan 全模态参考）
+// ============================
+
+// happywan 与 wan3 同属 Aliyun 风格方言：提示词在 input.prompt，参考素材统一
+// 放 input.media 的 {type, url} 数组（first_frame / last_frame /
+// reference_image / reference_video / reference_audio），其余参数在
+// parameters。差异在于参数集合：reference_task_type（auto/reference/edit/
+// extend）、audio、return_last_frame、output_format、watermark；上游默认
+// 分辨率 1080P，而计费缺省档是 720p——必须显式下发缺省分辨率，否则按 720p
+// 收费却按 1080P 出片。
+type happyWanParameters struct {
+	ReferenceTaskType string         `json:"reference_task_type,omitempty"`
+	Resolution        string         `json:"resolution,omitempty"`
+	Ratio             string         `json:"ratio,omitempty"`
+	Duration          *dto.IntValue  `json:"duration,omitempty"`
+	Audio             *dto.BoolValue `json:"audio,omitempty"`
+	ReturnLastFrame   *dto.BoolValue `json:"return_last_frame,omitempty"`
+	OutputFormat      string         `json:"output_format,omitempty"`
+	Watermark         *dto.BoolValue `json:"watermark,omitempty"`
+}
+
+// happyWanRequestPayload 是 happywan 家族的提交体：
+// { "model": "...", "input": {"prompt": ..., "media": [...]}, "parameters": {...} }。
+type happyWanRequestPayload struct {
+	Model      string             `json:"model"`
+	Input      wanInput           `json:"input"`
+	Parameters happyWanParameters `json:"parameters,omitempty"`
+}
+
+const (
+	// happyWanDefaultResolution 与 wan 家族同理：上游缺省 1080P，计费缺省
+	// 720p，下发值必须与计费读取的档位一致。
+	happyWanDefaultResolution = "720p"
+	happyWanDefaultSec        = 5
+	happyWanRatioAdaptive     = "adaptive"
+)
+
+// isHappyWanModel 判断模型是否属于 happywan 家族（happywan / happywan-prime）。
+func isHappyWanModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(model), "happywan")
+}
+
+// convertHappyWanRequestPayload 把统一任务请求成形为 happywan 提交体。
+func (a *TaskAdaptor) convertHappyWanRequestPayload(req *relaycommon.TaskSubmitReq, model string) (*happyWanRequestPayload, error) {
+	payload, _, err := deriveHappyWanRequest(req, model)
+	return payload, err
+}
+
+// deriveHappyWanRequest 同时产出成形载荷与计费事实（提交阶段），两条链路
+// 共用同一份推导，避免"发给上游的参数"与"计费读取的档位"漂移。
+func deriveHappyWanRequest(req *relaycommon.TaskSubmitReq, model string) (*happyWanRequestPayload, map[string]any, error) {
+	payload := &happyWanRequestPayload{Model: model}
+	if err := req.UnmarshalMetadata(&payload.Parameters); err != nil {
+		return nil, nil, errors.Wrap(err, "unmarshal happywan metadata parameters failed")
+	}
+	// metadata.media 显式覆盖：reference_video / reference_audio 只能由此通道
+	// 下发（统一请求没有对应的顶层字段）。
+	var metaShim struct {
+		Media []wanMedia `json:"media"`
+	}
+	if err := req.UnmarshalMetadata(&metaShim); err != nil {
+		return nil, nil, errors.Wrap(err, "unmarshal happywan metadata media failed")
+	}
+	payload.Input.Prompt = req.Prompt
+	if len(metaShim.Media) > 0 {
+		payload.Input.Media = metaShim.Media
+	} else {
+		payload.Input.Media = deriveWanMedia(req)
+	}
+
+	// 时长优先级与 wan 一致：metadata > 顶层 duration > seconds > 缺省 5；
+	// -1（自动时长）原样透传，越界交给上游拒绝（异步失败退款）。
+	if payload.Parameters.Duration == nil {
+		if isEffectiveAstraflowDuration(req.Duration) {
+			payload.Parameters.Duration = lo.ToPtr(dto.IntValue(req.Duration))
+		} else if sec, parseErr := strconv.Atoi(strings.TrimSpace(req.Seconds)); parseErr == nil && isEffectiveAstraflowDuration(sec) {
+			payload.Parameters.Duration = lo.ToPtr(dto.IntValue(sec))
+		}
+	}
+	if payload.Parameters.Duration == nil {
+		payload.Parameters.Duration = lo.ToPtr(dto.IntValue(happyWanDefaultSec))
+	}
+	seconds := int(*payload.Parameters.Duration)
+	if seconds != relaycommon.AutoTaskDurationSeconds && (seconds <= 0 || seconds > relaycommon.MaxTaskDurationSeconds) {
+		return nil, nil, fmt.Errorf("happywan: duration %d out of range", seconds)
+	}
+
+	// 分辨率：metadata > 顶层 resolution > size 归一 > 缺省 720p（见
+	// happyWanDefaultResolution 注释）。无法识别的非空取值原样下发，交给上游拒绝。
+	if payload.Parameters.Resolution == "" {
+		payload.Parameters.Resolution = strings.TrimSpace(req.Resolution)
+		if payload.Parameters.Resolution == "" {
+			payload.Parameters.Resolution = helper.VideoResolutionTier(req.Size)
+		}
+	}
+	if tier := helper.VideoResolutionTier(payload.Parameters.Resolution); tier != "" {
+		payload.Parameters.Resolution = tier
+	} else if payload.Parameters.Resolution == "" {
+		payload.Parameters.Resolution = happyWanDefaultResolution
+	}
+
+	// 宽高比：metadata/顶层显式值优先；上游文档缺省 adaptive（按输入媒体与
+	// 意图自动推荐），因此缺省显式下发 adaptive，不依赖上游隐含缺省。
+	if payload.Parameters.Ratio == "" && req.Ratio != nil {
+		payload.Parameters.Ratio = *req.Ratio
+	}
+	if payload.Parameters.Ratio == "" {
+		payload.Parameters.Ratio = happyWanRatioAdaptive
+	}
+
+	// 提交阶段事实：输出秒数 = 请求时长（自动时长 -1 无法预知，按缺省 5 估算，
+	// 结算时用上游 usage 的 input/output 秒数覆盖）；输入视频秒数在提交阶段
+	// 不可知，按 0 预扣。
+	outputSeconds := float64(seconds)
+	if seconds == relaycommon.AutoTaskDurationSeconds || seconds <= 0 {
+		outputSeconds = happyWanDefaultSec
+	}
+	resolutionFact := strings.ToLower(strings.TrimSpace(payload.Parameters.Resolution))
+	switch resolutionFact {
+	case "480p", "720p", "1080p":
+	default:
+		resolutionFact = happyWanDefaultResolution
+	}
+	facts := map[string]any{
+		"seconds":        outputSeconds,
+		"input_seconds":  float64(0),
+		"output_seconds": outputSeconds,
+		"resolution":     resolutionFact,
+	}
+	return payload, facts, nil
+}
+
+// happyWanUsageFacts 与 klingUsageFacts 同形：供 ExtractUsageFacts 复用同一条推导。
+func happyWanUsageFacts(req *relaycommon.TaskSubmitReq, model string) (map[string]any, error) {
+	_, facts, err := deriveHappyWanRequest(req, model)
+	return facts, err
+}
+
 // ExtractUsageFacts 是计费事实接口的兼容包装（tiered 闸门按
 // TaskUsageFactsProvider 判定，故两个接口都要实现）。
 func (a *TaskAdaptor) ExtractUsageFacts(c *gin.Context, info *relaycommon.RelayInfo) map[string]any {
@@ -1063,7 +1264,8 @@ func (a *TaskAdaptor) ExtractUsageFacts(c *gin.Context, info *relaycommon.RelayI
 }
 
 // ExtractUsageFactsValidated 为 tiered_expr 任务计费提供事实：kling 家族给出
-// seconds/mode/sound/variant|reference；其余模型返回空事实（非本适配器职责）。
+// seconds/mode/sound/variant|reference；happywan 家族给出 seconds/input_seconds/
+// output_seconds/resolution；其余模型返回空事实（非本适配器职责）。
 func (a *TaskAdaptor) ExtractUsageFactsValidated(c *gin.Context, info *relaycommon.RelayInfo) (map[string]any, error) {
 	req, err := relaycommon.GetTaskRequest(c)
 	if err != nil {
@@ -1073,8 +1275,12 @@ func (a *TaskAdaptor) ExtractUsageFactsValidated(c *gin.Context, info *relaycomm
 	if info != nil && info.UpstreamModelName != "" {
 		model = info.UpstreamModelName
 	}
-	if !isKlingModel(model) {
+	switch {
+	case isKlingModel(model):
+		return klingUsageFacts(&req, model)
+	case isHappyWanModel(model):
+		return happyWanUsageFacts(&req, model)
+	default:
 		return map[string]any{}, nil
 	}
-	return klingUsageFacts(&req, model)
 }
