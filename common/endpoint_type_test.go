@@ -70,6 +70,16 @@ func TestAstraFlowMultiModelEndpointTypes(t *testing.T) {
 			wantTypes: []constant.EndpointType{constant.EndpointTypeArkVideo},
 		},
 		{
+			name:      "happywan video model uses ark-video",
+			model:     "happywan",
+			wantTypes: []constant.EndpointType{constant.EndpointTypeArkVideo},
+		},
+		{
+			name:      "happywan-prime video model uses ark-video",
+			model:     "happywan-prime",
+			wantTypes: []constant.EndpointType{constant.EndpointTypeArkVideo},
+		},
+		{
 			name:      "minimax h3 context ir text model keeps chat endpoints",
 			model:     "minimax-h3-context-ir",
 			wantTypes: []constant.EndpointType{constant.EndpointTypeOpenAI, constant.EndpointTypeOpenAIResponse},

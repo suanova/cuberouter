@@ -34,6 +34,7 @@ var (
 		"kling",
 		"wan3.0-video",
 		"minimax-h3",
+		"happywan",
 	}
 )
 
