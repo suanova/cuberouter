@@ -157,7 +157,7 @@ func (a *TaskAdaptor) GetModelList() []string {
 // EstimateBilling 模型命中视频按秒表时按请求推导计费系数；未配表返回 nil，
 // 保持倍率模型的差额结算路径不变。
 func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
-	return helper.VideoPriceRatiosFromTaskContext(c, info.OriginModelName)
+	return helper.VideoPriceRatiosFromTaskContext(c, info.OriginModelName, false)
 }
 
 // resolveMetadata 解析统一请求里的 metadata 覆盖项。

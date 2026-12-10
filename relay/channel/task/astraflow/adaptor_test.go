@@ -159,6 +159,58 @@ func TestConvertToRequestPayloadDurationPriority(t *testing.T) {
 	assert.Equal(t, 4, int(*body.Parameters.Duration))
 }
 
+// Ark 的 duration:-1 是自动时长哨兵：宿主校验已放行，成形链路必须原样
+// 下发——静默改写为缺省 5 会让上游按固定 5 秒出片，客户端拿不到自动时长
+// 语义（上游不支持时由其拒绝、异步失败退款，好过静默错档）。
+func TestConvertToRequestPayloadAutoDurationPassthrough(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+
+	topLevel := relaycommon.TaskSubmitReq{
+		Model:    "doubao-seedance-2-0-260128",
+		Prompt:   "p",
+		Duration: relaycommon.AutoTaskDurationSeconds,
+	}
+	body, err := adaptor.convertToRequestPayload(&topLevel)
+	require.NoError(t, err)
+	require.NotNil(t, body.Parameters.Duration)
+	assert.Equal(t, relaycommon.AutoTaskDurationSeconds, int(*body.Parameters.Duration))
+
+	fromSeconds := relaycommon.TaskSubmitReq{
+		Model:   "doubao-seedance-2-0-260128",
+		Prompt:  "p",
+		Seconds: "-1",
+	}
+	body, err = adaptor.convertToRequestPayload(&fromSeconds)
+	require.NoError(t, err)
+	require.NotNil(t, body.Parameters.Duration)
+	assert.Equal(t, relaycommon.AutoTaskDurationSeconds, int(*body.Parameters.Duration))
+}
+
+// kling 没有自动时长语义：宿主按 Ark 渠道放行 -1 后，必须在校验阶段按
+// 模型收窄回 400（本地错误），而不是放行到成形阶段变成 500。
+func TestAstraflowRejectsAutoDurationForKling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	validate := func(t *testing.T, model string) *taskdto.TaskError {
+		t.Helper()
+		adaptor := &TaskAdaptor{}
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+		adaptor.Init(info)
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		context.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", strings.NewReader(`{"model":"`+model+`","prompt":"p","duration":-1}`))
+		context.Request.Header.Set("Content-Type", "application/json")
+		return adaptor.ValidateRequestAndSetAction(context, info)
+	}
+
+	taskErr := validate(t, "kling-v3")
+	require.NotNil(t, taskErr)
+	assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+	assert.True(t, taskErr.LocalError)
+
+	assert.Nil(t, validate(t, "doubao-seedance-2-0-260128"))
+	assert.Nil(t, validate(t, "wan3.0-video"))
+}
+
 // TestConvertToRequestPayloadRatioDefault 锁定 ratio 转发契约：客户端显式
 // 传 ratio 时原样落到 parameters；缺失时按 Ark 规范默认 "adaptive"，避免
 // 上游报 "ratio is required"。

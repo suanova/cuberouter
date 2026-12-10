@@ -7,7 +7,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
     zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
   },
-  version: "1.0.4",
+  version: "1.0.6",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: [
@@ -102,6 +102,50 @@ function rewriteDraftTaskContent(content, originTasks) {
   });
 }
 
+// 上游会执行 text 项里的 --resolution/--rs 参数后缀（实测：顶层 resolution
+// 缺省时生效、首个出现的键生效、键名大小写敏感、值大小写不敏感、
+// --resolution=value 等号形式不生效）。计费必须按同一口径解析，否则 text 内
+// 指定高档位会按缺省 720p 少收（按次计费成功任务不做差额结算）。
+function arkTextResolution(texts) {
+  const tiers = ["480p", "720p", "1080p", "4k"];
+  for (const text of texts) {
+    const tokens = String(text || "").split(/\s+/);
+    for (let i = 0; i + 1 < tokens.length; i++) {
+      if (tokens[i] !== "--resolution" && tokens[i] !== "--rs") continue;
+      const value = tokens[i + 1].toLowerCase();
+      return tiers.includes(value) ? value : "";
+    }
+  }
+  return "";
+}
+
+// 实际发往上游的 text 项：客户端 content 非空时逐项透传，否则合成分支只把
+// 顶层 prompt 作为唯一的 text 项（metadata.content 的 text 项会被过滤掉）。
+function upstreamTexts(req) {
+  if (Array.isArray(req.content) && req.content.length > 0) {
+    return req.content
+      .filter(function (item) {
+        return item && item.type === "text" && typeof item.text === "string" && trimmed(item.text);
+      })
+      .map(function (item) {
+        return item.text;
+      });
+  }
+  return trimmed(req.prompt) ? [String(req.prompt)] : [];
+}
+
+// OpenAI /v1/videos 的 size 必须归一成上游 resolution：插件原先不转发 size，
+// 上游按缺省 720p 出片而计费按 size 档位收款（实测 size=1920x1080 出 720p、
+// 收 1080p 的价）。无法解析的 size 保持原样（不凭空注入档位）。
+function resolutionTierFromSize(size) {
+  const raw = trimmed(size).toLowerCase();
+  if (!raw) return "";
+  if (["480p", "720p", "1080p", "4k"].includes(raw) || raw.replace("*", "x").split("x").length === 2) {
+    return normalizeResolution(size);
+  }
+  return "";
+}
+
 function normalizeResolution(value) {
   const raw = trimmed(value).toLowerCase();
   if (["480p", "720p", "1080p", "4k"].includes(raw)) return raw;
@@ -132,6 +176,16 @@ function resolutionMaxPixels(resolution) {
 function estimateTokens(seconds, resolution) {
   const dims = resolutionMaxPixels(resolution);
   return (seconds * dims[0] * dims[1] * 24) / 1024;
+}
+
+// Ark 的 duration:-1 是自动时长哨兵：由上游按提示词决定成片长度（实测
+// 8~12s）。解码入口放行该值，上行原样透传；预扣按兜底 5 秒估算，完成时
+// host 按上游实际时长结算（extractUsageOnComplete 上报 seconds 事实）。
+// 其余负数仍然拒绝。
+const AUTO_DURATION_SECONDS = -1;
+
+function isAutoDuration(value) {
+  return Number(value) === AUTO_DURATION_SECONDS;
 }
 
 function videoInputRatio(model, resolution, content) {
@@ -284,6 +338,14 @@ export function buildSubmitRequest(ctx) {
   }
   if (Array.isArray(body.content)) body.content = rewriteDraftTaskContent(body.content, ctx.originTasks);
   const hasReference = body.content.some((item) => item && item.type !== "text");
+  // 显式 resolution（metadata 或顶层）缺省时把 size 档位补到顶层 resolution
+  // （与计费口径一致）。text 后缀由上游自行执行，这里不注入，避免与上游解析
+  // 口径漂移。
+  if (!trimmed(body.resolution) && trimmed(req.resolution)) body.resolution = trimmed(req.resolution);
+  if (!trimmed(body.resolution)) {
+    const sizeTier = resolutionTierFromSize(req.size);
+    if (sizeTier) body.resolution = sizeTier;
+  }
   // 与 Go doubao 适配器（deriveSeedanceRequestSettings）保持一致：客户端未给
   // 时长时显式下发 5 秒。Ark 对 seedance-2.5 的缺省时长是 10 秒，不显式下发
   // 会让产出时长与按秒预扣（缺省 5 秒）不一致。frames 与 duration 不可同时
@@ -297,7 +359,8 @@ export function buildSubmitRequest(ctx) {
   const frames = Number(body.frames);
   const hasRequestedDuration = Number.isFinite(requestedDuration) && requestedDuration !== 0;
   const hasFrames = Number.isFinite(frames) && frames > 0;
-  if (seconds > 0) body.duration = seconds;
+  if (isAutoDuration(seconds)) body.duration = AUTO_DURATION_SECONDS;
+  else if (seconds > 0) body.duration = seconds;
   else if (!hasRequestedDuration && !hasFrames) body.duration = 5;
   body.model = ctx.upstreamModel || body.model;
   return {
@@ -318,8 +381,13 @@ export function parseSubmitResponse(ctx, resp) {
 export function extractUsage(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.metadata || {};
+  const suffixResolution = arkTextResolution(upstreamTexts(req));
+  const rawResolution = metadata.resolution || req.resolution || req.size || suffixResolution;
+  const raw = trimmed(rawResolution).toLowerCase();
+  const recognized = ["480p", "720p", "1080p", "4k"].includes(raw) || raw.replace("*", "x").split("x").length === 2;
+  const resolution = recognized ? normalizeResolution(rawResolution) : "720p";
   if (ctx.usagePurpose === "billing_ratios") {
-    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, metadata.resolution, metadata.content);
+    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, resolution, metadata.content);
     return ratio === 1 ? null : { video_input_ratio: ratio };
   }
   let seconds = Number(req.seconds || req.duration || metadata.duration || 0);
@@ -332,13 +400,6 @@ export function extractUsage(ctx) {
   }
   if (seconds <= 0) seconds = 5;
   seconds = Math.min(seconds, 3600);
-  const rawResolution = metadata.resolution || req.size;
-  const raw = trimmed(rawResolution).toLowerCase();
-  const recognized = ["480p", "720p", "1080p", "4k"].includes(raw) || raw.replace("*", "x").split("x").length === 2;
-  // 与 Go doubao 适配器一致：无法解析时按 720p 计费，这必须与上游缺省档
-  // 相同。VideoPrice 按次计费成功任务不做差额结算，缺省档一旦偏差就是
-  // 系统性多收/少收。实测 Ark 在未指定分辨率时按 720p 出片。
-  const resolution = recognized ? normalizeResolution(rawResolution) : "720p";
   return {
     tokens: estimateTokens(seconds, resolution),
     resolution: resolution,
@@ -406,6 +467,10 @@ export function extractUsageOnComplete(task, taskResult, body) {
   const content = body.content || {};
   const resolution = trimmed(content.resolution || body.resolution).toLowerCase();
   if (["480p", "720p", "1080p", "4k"].includes(resolution)) facts.resolution = resolution;
+  // 上游实际时长：自动时长（duration:-1）的按秒计费任务在完成时按实际秒数
+  // 折算差额；显式时长任务带上也无害（一致时结算为 no-op）。
+  const seconds = Number(body.duration);
+  if (Number.isFinite(seconds) && seconds > 0 && seconds <= 3600) facts.seconds = seconds;
   return facts;
 }
 
@@ -499,7 +564,7 @@ protocols.openai_video = {
       if (!ctx.body.value || Array.isArray(ctx.body.value)) throw new Error("JSON object required");
       const req = ctx.body.value;
       const seconds = req.seconds === undefined ? req.duration : req.seconds;
-      if (seconds !== undefined && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
+      if (seconds !== undefined && !isAutoDuration(seconds) && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
         throw new Error("seconds must be between 1 and 3600");
       // 时长必须是整数：小数秒上行会被 parseInt 截断，而 TaskSubmitReq 的
       // seconds/duration 解码只接受整数，计费读不到就落回缺省 5 秒；按次
@@ -541,7 +606,7 @@ protocols.openai_video = {
     if (req.seconds !== undefined) req.seconds = Number(req.seconds);
     else if (req.duration !== undefined) req.seconds = Number(req.duration);
     const seconds = req.seconds === undefined ? req.duration : req.seconds;
-    if (seconds !== undefined && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
+    if (seconds !== undefined && !isAutoDuration(seconds) && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
       throw new Error("seconds must be between 1 and 3600");
     // 与 JSON 分支同规则：小数或相互冲突的时长会造就"上行一套、计费一套"。
     for (const name of ["seconds", "duration"]) {

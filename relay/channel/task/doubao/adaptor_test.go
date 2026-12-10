@@ -475,3 +475,64 @@ func TestConvertToRequestPayloadResolutionFromSize(t *testing.T) {
 		})
 	}
 }
+
+// Ark 的 duration:-1 是自动时长哨兵（由上游决定成片长度，实测 8~12s）。
+// 成形链路必须把它原样下发：改成缺省 5 会让上游按固定 5 秒出片，客户端
+// 拿不到自动时长语义。metadata.duration 优先于顶层 duration。
+func TestConvertToRequestPayloadAutoDurationPassthrough(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+
+	topLevel := relaycommon.TaskSubmitReq{
+		Model:    "doubao-seedance-2-0-260128",
+		Prompt:   "x",
+		Duration: relaycommon.AutoTaskDurationSeconds,
+	}
+	body, err := adaptor.convertToRequestPayload(&topLevel)
+	require.NoError(t, err)
+	require.NotNil(t, body.Duration)
+	assert.Equal(t, relaycommon.AutoTaskDurationSeconds, int(*body.Duration))
+
+	metadata := relaycommon.TaskSubmitReq{
+		Model:  "doubao-seedance-2-0-260128",
+		Prompt: "x",
+		Metadata: map[string]interface{}{
+			"duration": float64(relaycommon.AutoTaskDurationSeconds),
+		},
+	}
+	body, err = adaptor.convertToRequestPayload(&metadata)
+	require.NoError(t, err)
+	require.NotNil(t, body.Duration)
+	assert.Equal(t, relaycommon.AutoTaskDurationSeconds, int(*body.Duration))
+}
+
+// 完成响应带回上游实际时长：doubao 的 succeeded 响应含顶层 duration。
+// 自动时长任务的计费事实要带出 seconds，供完成结算按实际时长折算。
+// 显式时长任务同样带出（与实际一致时结算为 no-op，不一致时按实际修正）。
+func TestParseTaskResultReportsActualSeconds(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+
+	taskInfo, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"id":"t1","status":"succeeded","duration":12,"usage":{"completion_tokens":100}}`))
+	require.NoError(t, err)
+	require.NotNil(t, taskInfo.UsageFacts)
+	assert.Equal(t, float64(12), taskInfo.UsageFacts["seconds"])
+}
+
+// 估算对自动时长必须给兜底值（缺省 5 秒），不能把 -1 当乘数。
+func TestExtractUsageFactsAutoDurationEstimatesFallback(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+	gin.SetMode(gin.TestMode)
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", nil)
+	context.Set("task_request", relaycommon.TaskSubmitReq{
+		Model:    "doubao-seedance-2-0-260128",
+		Prompt:   "x",
+		Duration: relaycommon.AutoTaskDurationSeconds,
+	})
+
+	facts, err := adaptor.ExtractUsageFactsValidated(context, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}})
+	require.NoError(t, err)
+	require.NotNil(t, facts)
+	assert.Equal(t, "720p", facts["resolution"])
+	// 兜底 5 秒 × 2.0 的 720p 速率（21608.7 token/s）= 108044（向上取整）
+	assert.Equal(t, float64(108044), facts["tokens"])
+}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -259,4 +260,130 @@ func TestGetTaskRequestCoercedAcceptsNumericSeconds(t *testing.T) {
 	context = newContext(`{"model":"kling-v3","prompt":"p","seconds":"5","duration":-1}`)
 	_, err = GetTaskRequestCoerced(context)
 	require.NoError(t, err)
+}
+
+// Ark 视频模型支持 duration:-1（自动时长，由模型决定成片长度，实测 8~12s）。
+// -1 只在 Ark 风格渠道（doubao/astraflow）放行：它不是计费乘数，而是"交给
+// 上游决定"的哨兵；其余渠道（sora 等）保持拒绝，避免把无效值静默改写。
+func TestTaskDurationAutoSentinel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newContext := func(body string) (*gin.Context, *RelayInfo) {
+		request := httptest.NewRequest(http.MethodPost, "/v1/video/generations", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		context.Request = request
+		return context, &RelayInfo{TaskRelayInfo: &TaskRelayInfo{}}
+	}
+
+	tests := []struct {
+		name               string
+		body               string
+		arrow              bool // true = Ark 风格渠道入口
+		wantErr            bool
+		wantDurationStored int
+	}{
+		{
+			name:               "auto duration accepted on ark channel",
+			body:               `{"model":"doubao-seedance-2-0-260128","prompt":"a cat","duration":-1}`,
+			arrow:              true,
+			wantDurationStored: -1,
+		},
+		{
+			name:    "auto duration rejected on non-ark channel",
+			body:    `{"model":"sora-2","prompt":"a cat","duration":-1}`,
+			wantErr: true,
+		},
+		{
+			name:    "other negative durations stay rejected on ark channel",
+			body:    `{"model":"doubao-seedance-2-0-260128","prompt":"a cat","duration":-2}`,
+			wantErr: true,
+		},
+		{
+			name:    "huge duration stays rejected on ark channel",
+			body:    `{"model":"doubao-seedance-2-0-260128","prompt":"a cat","duration":9999999999}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			context, info := newContext(tt.body)
+			var taskErr *taskdto.TaskError
+			if tt.arrow {
+				taskErr = ValidateBasicTaskRequestWithArkContent(context, info, constant.TaskActionGenerate)
+			} else {
+				taskErr = ValidateBasicTaskRequest(context, info, constant.TaskActionGenerate)
+			}
+			if tt.wantErr {
+				require.NotNil(t, taskErr)
+				return
+			}
+			require.Nil(t, taskErr)
+			stored, err := GetTaskRequest(context)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantDurationStored, stored.Duration)
+		})
+	}
+}
+
+// 自动时长（duration:-1）的识别口径必须与校验/成形/计费三处一致：
+// 顶层 duration、seconds 字符串，以及 Ark 原生入口放进 metadata.duration 的
+// 形态都要识别。识别结果用于给任务打 AutoDuration 标记——完成时按上游实际
+// 时长结算，缺少标记就会把自动时长请求变成系统性少收。
+func TestTaskRequestsAutoDuration(t *testing.T) {
+	tests := []struct {
+		name string
+		req  TaskSubmitReq
+		want bool
+	}{
+		{
+			name: "top-level duration -1",
+			req:  TaskSubmitReq{Duration: -1},
+			want: true,
+		},
+		{
+			name: "seconds string -1",
+			req:  TaskSubmitReq{Seconds: "-1"},
+			want: true,
+		},
+		{
+			name: "metadata duration -1",
+			req:  TaskSubmitReq{Metadata: map[string]interface{}{"duration": float64(-1)}},
+			want: true,
+		},
+		{
+			name: "metadata duration string -1",
+			req:  TaskSubmitReq{Metadata: map[string]interface{}{"duration": "-1"}},
+			want: true,
+		},
+		{
+			name: "explicit duration",
+			req:  TaskSubmitReq{Duration: 8},
+			want: false,
+		},
+		{
+			name: "metadata duration overrides explicit top-level",
+			req:  TaskSubmitReq{Duration: 8, Metadata: map[string]interface{}{"duration": float64(-1)}},
+			want: true,
+		},
+		{
+			// doubao 插件顶层 duration 优先于 metadata.duration：顶层 -1 时
+			// 上游收到的是自动时长，打标不能因 metadata 显式值而漏掉。
+			name: "explicit metadata with auto top-level",
+			req:  TaskSubmitReq{Duration: -1, Metadata: map[string]interface{}{"duration": float64(8)}},
+			want: true,
+		},
+		{
+			name: "absent duration",
+			req:  TaskSubmitReq{},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, TaskRequestsAutoDuration(tt.req))
+		})
+	}
 }

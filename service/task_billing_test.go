@@ -1365,6 +1365,168 @@ func (m *mockAdaptor) AdjustBillingOnComplete(_ *model.Task, _ *relaycommon.Task
 // PerCallBilling tests — settleTaskBillingOnComplete
 // ===========================================================================
 
+// 自动时长（duration:-1）任务：提交时只能按兜底 5 秒预扣，上游实际产出
+// 8~12 秒，按次计费又不做差额结算——不折算就是系统性少收。BillingContext
+// 标记 AutoDuration 的任务在完成时按上游实际秒数等比例折算：
+// actual = round(预扣 × 实际秒数 / 预扣时快照秒数)。
+func TestSettle_PerCallAutoDurationScalesByActualSeconds(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 35, 35, 35
+	const initQuota, preConsumed = 10000, 5000 // 预扣 = 5 秒 × 1000/s
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-auto", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	// 实际 10 秒 = 预扣 5 秒的两倍：补扣 5000。
+	assert.True(t, settled)
+	assert.Equal(t, 10000-preConsumed, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-preConsumed, getTokenRemainQuota(t, tokenID))
+	assert.Equal(t, 2*preConsumed, task.Quota)
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, preConsumed, log.Quota)
+}
+
+// 上游实际时长小于预扣快照（例如上游把显式时长截短）时反向退还差额。
+func TestSettle_PerCallAutoDurationRefundsLongerEstimate(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 36, 36, 36
+	const initQuota, preConsumed = 10000, 5000 // 预扣按 10 秒
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-auto-refund", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 10}
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(4)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	assert.True(t, settled)
+	assert.Equal(t, initQuota+(preConsumed-2000), getUserQuota(t, userID))
+	assert.Equal(t, 2000, task.Quota)
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeRefund, log.Type)
+}
+
+// 没有 AutoDuration 标记的按次任务保持原契约：即便完成事实带 seconds 也
+// 不折算（显式固定时长的按次模型不因上游回显而改变价格）。
+func TestSettle_PerCallWithoutAutoDurationKeepsPreCharge(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 37, 37, 37
+	const initQuota, preConsumed = 10000, 5000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-fixed", 8000)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	assert.False(t, settled)
+	assert.Equal(t, initQuota, getUserQuota(t, userID))
+	assert.Equal(t, preConsumed, task.Quota)
+	assert.Equal(t, int64(0), countLogs(t))
+}
+
+// 完成事实缺失/非法（无 seconds、0、负数、超上限）时保留预扣：不能用一个
+// 不可信的值当计费乘数。
+func TestSettle_PerCallAutoDurationRejectsInvalidSeconds(t *testing.T) {
+	cases := []struct {
+		name  string
+		facts map[string]any
+	}{
+		{name: "missing seconds", facts: map[string]any{"tokens": float64(100)}},
+		{name: "zero seconds", facts: map[string]any{"seconds": float64(0)}},
+		{name: "negative seconds", facts: map[string]any{"seconds": float64(-3)}},
+		{name: "over limit", facts: map[string]any{"seconds": float64(relaycommon.MaxTaskDurationSeconds + 1)}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			truncate(t)
+			ctx := context.Background()
+
+			const userID, preConsumed = 38, 5000
+			seedUser(t, userID, 10000)
+
+			task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
+			task.PrivateData.BillingContext.PerCallBilling = true
+			task.PrivateData.BillingContext.AutoDuration = true
+			task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+
+			settled := settleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{
+				Status:     model.TaskStatusSuccess,
+				UsageFacts: testCase.facts,
+			})
+
+			assert.False(t, settled)
+			assert.Equal(t, preConsumed, task.Quota)
+			assert.Equal(t, int64(0), countLogs(t))
+		})
+	}
+}
+
+// 组织计费任务不走自动时长差额结算：组织账本会话在提交时已按预扣额结算，
+// 完成阶段按不同金额结算会撞 organization idempotency conflict（与 tiered
+// 表达式结算同一既有约束）。这里保持预扣，不产生错误日志。
+func TestSettle_PerCallAutoDurationSkipsOrganizationBilling(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, preConsumed = 39, 5000
+	seedUser(t, userID, 10000)
+
+	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
+	task.BillingAccountType = model.AccountContextTypeOrganization
+	task.BillingAccountId = userID
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+
+	settled := settleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"seconds": float64(10)},
+	})
+
+	assert.False(t, settled)
+	assert.Equal(t, preConsumed, task.Quota)
+	assert.Equal(t, int64(0), countLogs(t))
+}
+
 func TestSettle_PerCallBilling_SkipsAdaptorAdjust(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
