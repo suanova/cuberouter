@@ -16,7 +16,9 @@ type UserSetting struct {
 	SidebarModules                   string  `json:"sidebar_modules,omitempty"`                      // SidebarModules 左侧边栏模块配置
 	BillingPreference                string  `json:"billing_preference,omitempty"`                   // BillingPreference 扣费策略（订阅/钱包）
 	Language                         string  `json:"language,omitempty"`                             // Language 用户语言偏好 (zh, en)
-	PlaygroundLastOrganizationId     int     `json:"playground_last_organization_id,omitempty"`      // PlaygroundLastOrganizationId 游乐场组织额度兜底最近一次选中的组织（仅服务端写入）
+	// PlaygroundLastOrganizationId 是已下线「游乐场低余额兜底」的历史字段：保留仅为
+	// 兼容存量用户设置 JSON，现有代码不再读写它。
+	PlaygroundLastOrganizationId int `json:"playground_last_organization_id,omitempty"`
 }
 
 var (
