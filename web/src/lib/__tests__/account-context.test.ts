@@ -40,6 +40,7 @@ function organizationContext(id = 7) {
     type: 'organization' as const,
     id,
     name: `Org ${id}`,
+    group: 'default',
     role: 'member',
   }
 }

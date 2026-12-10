@@ -123,7 +123,7 @@ func setupRelayRouterTestDB(t *testing.T) {
 	require.NoError(t, os.Setenv("SQL_DSN", "local"))
 	require.NoError(t, model.InitDB())
 	model.LOG_DB = model.DB
-	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}, &model.Organization{}, &model.OrganizationMember{}, &model.UserSubscription{}, &model.UserSession{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}, &model.Organization{}, &model.OrganizationMember{}, &model.UserSubscription{}, &model.UserSession{}, &model.UserAccountContext{}, &model.OrganizationDisableRecord{}))
 
 	t.Cleanup(func() {
 		if sqlDB, err := model.DB.DB(); err == nil {
@@ -164,9 +164,9 @@ func TestPgVideoRoutesRegisterWithoutConflict(t *testing.T) {
 	}, pgVideoPaths)
 }
 
-// seedPlaygroundOrgFallbackFixture 造一个「钱包耗尽 + 组织可用」的会话用户，
-// 返回其登录 access token 与组织分组名。
-func seedPlaygroundOrgFallbackFixture(t *testing.T, userGroup, orgGroup string, userQuota, orgQuota int) string {
+// seedPlaygroundOrgFallbackFixture 造一个「组织可用」的会话用户；withOrgContext
+// 为 true 时还会把该用户的账户上下文停在这个组织上。返回登录 access token。
+func seedPlaygroundOrgFallbackFixture(t *testing.T, userGroup, orgGroup string, userQuota, orgQuota int, withOrgContext bool) string {
 	t.Helper()
 	user := model.User{
 		Username:    "pg-fb-" + userGroup,
@@ -194,6 +194,13 @@ func seedPlaygroundOrgFallbackFixture(t *testing.T, userGroup, orgGroup string, 
 		Role:           model.OrganizationRoleOwner,
 		Status:         model.OrganizationMemberStatusActive,
 	}).Error)
+	if withOrgContext {
+		require.NoError(t, model.DB.Create(&model.UserAccountContext{
+			UserId:      user.Id,
+			ContextType: model.AccountContextTypeOrganization,
+			ContextId:   organization.Id,
+		}).Error)
+	}
 	bundle, err := service.CreateLoginSession(user.Id, "test", "", "")
 	require.NoError(t, err)
 	return bundle.AccessToken
@@ -209,17 +216,15 @@ func postPlaygroundChatCompletion(t *testing.T, engine *gin.Engine, accessToken 
 	return recorder
 }
 
-// TestPlaygroundOrganizationFallbackSwitchesGroupBeforeDistribute 用真实中间件链
-// 验证顺序：会话鉴权通过后、渠道选择之前，钱包耗尽用户的 usingGroup 已切到组织
-// 分组（Distribute 的「无可用渠道」报错里带的就是这个分组名）。
-// 顺序若错（兜底在 UserAuth 前拿不到用户、在 Distribute 后才生效），报错里只会
-// 出现个人分组。
-func TestPlaygroundOrganizationFallbackSwitchesGroupBeforeDistribute(t *testing.T) {
+// TestPlaygroundUsesOrganizationGroupInOrganizationContext 用真实中间件链验证：
+// 账户上下文停在组织时，渠道选择用的分组是组织分组（Distribute 的「无可用渠道」
+// 报错里带的就是这个分组名）。钱包充足也照切——不再看余额。
+func TestPlaygroundUsesOrganizationGroupInOrganizationContext(t *testing.T) {
 	// 断言对象是 Distribute 经 i18n.T 渲染的报错文本，而 i18n bundle 只在
 	// main.go 初始化，测试须自行初始化（sync.Once，与 controller 测试同规）。
 	require.NoError(t, i18n.Init())
 	setupRelayRouterTestDB(t)
-	accessToken := seedPlaygroundOrgFallbackFixture(t, "pg-fb-user", "pg-fb-org", 0, 100000)
+	accessToken := seedPlaygroundOrgFallbackFixture(t, "pg-fb-user", "pg-fb-org", 1000000, 100000, true)
 
 	engine := gin.New()
 	SetRelayRouter(engine)
@@ -230,11 +235,12 @@ func TestPlaygroundOrganizationFallbackSwitchesGroupBeforeDistribute(t *testing.
 	assert.NotContains(t, recorder.Body.String(), "pg-fb-user")
 }
 
-func TestPlaygroundOrganizationFallbackKeepsPersonalGroupAboveThreshold(t *testing.T) {
-	// 同上：报错文本由 i18n.T 渲染，bundle 需先初始化。
+// TestPlaygroundUsesPersonalGroupWithoutOrganizationContext 没有组织上下文时保持
+// 个人分组——余额为 0 也不再静默切组织。
+func TestPlaygroundUsesPersonalGroupWithoutOrganizationContext(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	setupRelayRouterTestDB(t)
-	accessToken := seedPlaygroundOrgFallbackFixture(t, "pg-fb-user", "pg-fb-org", 1000000, 100000)
+	accessToken := seedPlaygroundOrgFallbackFixture(t, "pg-fb-user", "pg-fb-org", 0, 100000, false)
 
 	engine := gin.New()
 	SetRelayRouter(engine)

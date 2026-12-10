@@ -30,7 +30,7 @@ import {
 } from '../account-context-store'
 
 function organizationContext(id = 7): AccountContext {
-  return { type: 'organization', id, name: `Org ${id}`, role: 'member' }
+  return { type: 'organization', id, name: `Org ${id}`, group: 'default', role: 'member' }
 }
 
 describe('account context headers', () => {

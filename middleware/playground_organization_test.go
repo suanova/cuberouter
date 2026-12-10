@@ -28,13 +28,12 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// setupPlaygroundFallbackTestDB 打开游乐场兜底用例需要的内存 SQLite。
+// setupPlaygroundFallbackTestDB 打开游乐场中间件用例需要的内存 SQLite。
 // 复用包内共享的 setupOrganizationMiddlewareTestDB：除了建表，它还负责还原
 // model.DB / LOG_DB、数据库类型等进程级全局，不还原就会和本包其他用例互相污染。
 func setupPlaygroundFallbackTestDB(t *testing.T) {
@@ -44,7 +43,7 @@ func setupPlaygroundFallbackTestDB(t *testing.T) {
 		&model.Token{},
 		&model.Organization{},
 		&model.OrganizationMember{},
-		&model.UserSubscription{},
+		&model.UserAccountContext{},
 	)
 }
 
@@ -87,23 +86,11 @@ func joinPlaygroundFallbackOrg(t *testing.T, userId, organizationId int) {
 	}).Error)
 }
 
-func createActivePlaygroundSubscription(t *testing.T, userId int) {
+func setPlaygroundAccountContext(t *testing.T, userId, organizationId int) {
 	t.Helper()
-	require.NoError(t, model.DB.Create(&model.UserSubscription{
-		UserId:      userId,
-		AmountTotal: 1000000,
-		Status:      "active",
-		StartTime:   common.GetTimestamp() - 60,
-		EndTime:     common.GetTimestamp() + 3600,
+	require.NoError(t, model.DB.Create(&model.UserAccountContext{
+		UserId: userId, ContextType: model.AccountContextTypeOrganization, ContextId: organizationId,
 	}).Error)
-}
-
-func setPlaygroundFallbackPreference(t *testing.T, userId int, preference string) {
-	t.Helper()
-	userSetting, err := model.GetUserSetting(userId, false)
-	require.NoError(t, err)
-	userSetting.BillingPreference = preference
-	require.NoError(t, model.UpdateUserSetting(userId, userSetting))
 }
 
 func playbackFallbackContext(method, path string, userId int) *gin.Context {
@@ -117,64 +104,14 @@ func playbackFallbackContext(method, path string, userId int) *gin.Context {
 	return c
 }
 
-func TestShouldSwitchToOrganizationThresholdBoundary(t *testing.T) {
+// TestPlaygroundFallbackSwitchesToCurrentOrganizationContext 当前上下文停在组织时
+// 写组织作用域——不看余额（钱包再充足也切），也不再写用户设置。
+func TestPlaygroundFallbackSwitchesToCurrentOrganizationContext(t *testing.T) {
 	setupPlaygroundFallbackTestDB(t)
-	threshold := setting.PlaygroundOrgFallbackThreshold()
-
-	tests := []struct {
-		name  string
-		quota int
-		want  bool
-	}{
-		{name: "below threshold", quota: threshold - 1, want: true},
-		{name: "exactly threshold", quota: threshold, want: false},
-		{name: "above threshold", quota: threshold + 1, want: false},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			user := createPlaygroundFallbackUser(t, "pg-fb-"+strings.ReplaceAll(test.name, " ", "-"), "pg-fb-user", test.quota)
-			require.Equal(t, test.want, shouldSwitchToOrganization(user.Id))
-		})
-	}
-}
-
-func TestShouldSwitchToOrganizationSubscriptionGuard(t *testing.T) {
-	setupPlaygroundFallbackTestDB(t)
-
-	tests := []struct {
-		name       string
-		preference string
-		withSub    bool
-		want       bool
-	}{
-		{name: "subscription_first with subscription keeps subscription", preference: "subscription_first", withSub: true, want: false},
-		{name: "subscription_first without subscription falls to wallet", preference: "subscription_first", withSub: false, want: true},
-		{name: "subscription_only with subscription keeps subscription", preference: "subscription_only", withSub: true, want: false},
-		{name: "subscription_only without subscription falls to wallet", preference: "subscription_only", withSub: false, want: true},
-		{name: "wallet_first with subscription keeps subscription fallback", preference: "wallet_first", withSub: true, want: false},
-		{name: "wallet_first without subscription falls to wallet", preference: "wallet_first", withSub: false, want: true},
-		{name: "wallet_only ignores subscription", preference: "wallet_only", withSub: true, want: true},
-		{name: "default preference behaves as subscription_first", preference: "", withSub: true, want: false},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			user := createPlaygroundFallbackUser(t, "pg-fb-sub-"+strings.ReplaceAll(test.name, " ", "-"), "pg-fb-user", 0)
-			if test.preference != "" {
-				setPlaygroundFallbackPreference(t, user.Id, test.preference)
-			}
-			if test.withSub {
-				createActivePlaygroundSubscription(t, user.Id)
-			}
-			require.Equal(t, test.want, shouldSwitchToOrganization(user.Id))
-		})
-	}
-}
-
-func TestPlaygroundOrganizationFallbackSwitchesContext(t *testing.T) {
-	setupPlaygroundFallbackTestDB(t)
-	user := createPlaygroundFallbackUser(t, "pg-fb-switch", "pg-fb-user", 0)
-	organization := createPlaygroundFallbackOrg(t, "switch org", "pg-fb-org", 100000, 0)
+	user := createPlaygroundFallbackUser(t, "pg-ctx-switch", "pg-ctx-user", 1000000)
+	organization := createPlaygroundFallbackOrg(t, "ctx switch org", "pg-ctx-org", 100000, 0)
 	joinPlaygroundFallbackOrg(t, user.Id, organization.Id)
+	setPlaygroundAccountContext(t, user.Id, organization.Id)
 
 	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
 	PlaygroundOrganizationFallback()(c)
@@ -184,14 +121,66 @@ func TestPlaygroundOrganizationFallbackSwitchesContext(t *testing.T) {
 	assert.Equal(t, organization.Id, common.GetContextKeyInt(c, constant.ContextKeyBillingAccountId))
 	assert.Equal(t, organization.Id, common.GetContextKeyInt(c, constant.ContextKeyOrganizationId))
 	assert.Equal(t, user.Id, common.GetContextKeyInt(c, constant.ContextKeyActorUserId))
-	assert.Equal(t, "pg-fb-org", common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
-	assert.Equal(t, "pg-fb-org", common.GetContextKeyString(c, constant.ContextKeyUserGroup))
-	assert.Equal(t, "playground-org-pg-fb-org", c.GetString("token_name"))
-	assert.Equal(t, 0, c.GetInt("token_id"))
-
+	assert.Equal(t, "pg-ctx-org", common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
+	assert.Equal(t, "pg-ctx-org", common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+	assert.Equal(t, "playground-org-pg-ctx-org", c.GetString("token_name"))
+	// 不再写用户设置
 	userSetting, err := model.GetUserSetting(user.Id, false)
 	require.NoError(t, err)
-	assert.Equal(t, organization.Id, userSetting.PlaygroundLastOrganizationId)
+	assert.Zero(t, userSetting.PlaygroundLastOrganizationId)
+}
+
+// TestPlaygroundFallbackKeepsPersonalWithoutOrganizationContext 没有组织上下文时
+// 保持个人路径——余额为 0 也不再静默切组织。
+func TestPlaygroundFallbackKeepsPersonalWithoutOrganizationContext(t *testing.T) {
+	setupPlaygroundFallbackTestDB(t)
+	user := createPlaygroundFallbackUser(t, "pg-ctx-personal", "pg-ctx-user", 0)
+	organization := createPlaygroundFallbackOrg(t, "ctx personal org", "pg-ctx-org", 100000, 0)
+	joinPlaygroundFallbackOrg(t, user.Id, organization.Id)
+
+	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
+	PlaygroundOrganizationFallback()(c)
+
+	require.False(t, c.IsAborted())
+	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
+	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
+}
+
+// TestPlaygroundFallbackKeepsOrganizationBillingWhenQuotaExhausted 组织额度耗尽
+// 仍走组织账：结算阶段报额度不足，不静默回退个人钱包。
+func TestPlaygroundFallbackKeepsOrganizationBillingWhenQuotaExhausted(t *testing.T) {
+	setupPlaygroundFallbackTestDB(t)
+	user := createPlaygroundFallbackUser(t, "pg-ctx-exhausted", "pg-ctx-user", 1000)
+	organization := createPlaygroundFallbackOrg(t, "ctx exhausted org", "pg-ctx-org", 50000, 50000)
+	joinPlaygroundFallbackOrg(t, user.Id, organization.Id)
+	setPlaygroundAccountContext(t, user.Id, organization.Id)
+
+	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
+	PlaygroundOrganizationFallback()(c)
+
+	require.False(t, c.IsAborted())
+	assert.Equal(t, model.AccountContextTypeOrganization, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
+	assert.Equal(t, "pg-ctx-org", common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
+}
+
+// TestPlaygroundFallbackFallsBackToPersonalWhenContextOrganizationUnusable 存的组织
+// 上下文不可用（此处是已退出的成员）时，ResolveCurrentAccountContext 回退个人，
+// 操练场随之走个人路径。
+func TestPlaygroundFallbackFallsBackToPersonalWhenContextOrganizationUnusable(t *testing.T) {
+	setupPlaygroundFallbackTestDB(t)
+	user := createPlaygroundFallbackUser(t, "pg-ctx-unusable", "pg-ctx-user", 1000)
+	organization := createPlaygroundFallbackOrg(t, "ctx unusable org", "pg-ctx-org", 100000, 0)
+	setPlaygroundAccountContext(t, user.Id, organization.Id)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{
+		OrganizationId: organization.Id, UserId: user.Id,
+		Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusExited,
+	}).Error)
+
+	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
+	PlaygroundOrganizationFallback()(c)
+
+	require.False(t, c.IsAborted())
+	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
 }
 
 func TestPlaygroundOrganizationFallbackSkipConditions(t *testing.T) {
@@ -199,6 +188,7 @@ func TestPlaygroundOrganizationFallbackSkipConditions(t *testing.T) {
 	user := createPlaygroundFallbackUser(t, "pg-fb-skip", "pg-fb-user", 0)
 	organization := createPlaygroundFallbackOrg(t, "skip org", "pg-fb-org", 100000, 0)
 	joinPlaygroundFallbackOrg(t, user.Id, organization.Id)
+	setPlaygroundAccountContext(t, user.Id, organization.Id)
 
 	t.Run("GET request", func(t *testing.T) {
 		c := playbackFallbackContext(http.MethodGet, "/pg/video/generations/t1", user.Id)
@@ -221,21 +211,15 @@ func TestPlaygroundOrganizationFallbackSkipConditions(t *testing.T) {
 	})
 }
 
-func TestPlaygroundOrganizationFallbackKeepsPersonalWithoutUsableOrganization(t *testing.T) {
-	setupPlaygroundFallbackTestDB(t)
-	user := createPlaygroundFallbackUser(t, "pg-fb-noorg", "pg-fb-user", 0)
-
-	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
-	PlaygroundOrganizationFallback()(c)
-
-	require.False(t, c.IsAborted())
-	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
-	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
-}
-
+// TestPlaygroundOrganizationFallbackFailsOpenOnQueryError 解析链路出错时放行
+// （不阻断、不写组织作用域）。组织表被删时 ResolveCurrentAccountContext 会先
+// 回退个人并持久化，中间件随之走个人路径——这正是 fail-open 的口径。
 func TestPlaygroundOrganizationFallbackFailsOpenOnQueryError(t *testing.T) {
 	setupPlaygroundFallbackTestDB(t)
 	user := createPlaygroundFallbackUser(t, "pg-fb-failopen", "pg-fb-user", 0)
+	organization := createPlaygroundFallbackOrg(t, "failopen org", "pg-fb-org", 100000, 0)
+	joinPlaygroundFallbackOrg(t, user.Id, organization.Id)
+	setPlaygroundAccountContext(t, user.Id, organization.Id)
 	require.NoError(t, model.DB.Migrator().DropTable(&model.Organization{}))
 
 	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
@@ -245,4 +229,30 @@ func TestPlaygroundOrganizationFallbackFailsOpenOnQueryError(t *testing.T) {
 
 	require.False(t, c.IsAborted())
 	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
+}
+
+// TestPlaygroundFallbackGroupAllowedFilterKeepsPersonalForDisallowedGroups
+// 带分组过滤的变体：组织分组不在允许集合里时保持个人——媒体工作室据此避免
+// 「组织分组没有 studio 渠道」把个人可用的图片任务打成 503。
+func TestPlaygroundFallbackGroupAllowedFilterKeepsPersonalForDisallowedGroups(t *testing.T) {
+	setupPlaygroundFallbackTestDB(t)
+	user := createPlaygroundFallbackUser(t, "pg-ctx-filter", "pg-ctx-user", 1000000)
+	organization := createPlaygroundFallbackOrg(t, "ctx filter org", "org-plain", 100000, 0)
+	joinPlaygroundFallbackOrg(t, user.Id, organization.Id)
+	setPlaygroundAccountContext(t, user.Id, organization.Id)
+
+	allowStudioOnly := func(group string) bool { return group == "image-studio" }
+
+	c := playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
+	PlaygroundOrganizationFallbackWithGroupAllowed(allowStudioOnly)(c)
+	require.False(t, c.IsAborted())
+	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
+
+	c = playbackFallbackContext(http.MethodPost, "/pg/chat/completions", user.Id)
+	organization.Group = "image-studio"
+	require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", organization.Id).Update("group", "image-studio").Error)
+	PlaygroundOrganizationFallbackWithGroupAllowed(allowStudioOnly)(c)
+	require.False(t, c.IsAborted())
+	assert.Equal(t, model.AccountContextTypeOrganization, common.GetContextKeyString(c, constant.ContextKeyBillingAccountType))
+	assert.Equal(t, "image-studio", common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
 }

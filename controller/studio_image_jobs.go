@@ -166,7 +166,9 @@ func SubmitStudioImageJob(c *gin.Context) {
 			studioJobError(c, 403, "studio_model_denied")
 			return
 		}
-		middleware.PlaygroundOrganizationFallback()(c)
+		// 工作室的准入门按个人分组判定；组织分组只有在 studio 白名单内时才切换，
+		// 否则保持个人分组——避免把个人本可用的图片任务打成 studio_capacity_unavailable。
+		middleware.PlaygroundOrganizationFallbackWithGroupAllowed(service.StudioImageGroupAllowed)(c)
 		group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 		if group == "" {
 			group = user.Group

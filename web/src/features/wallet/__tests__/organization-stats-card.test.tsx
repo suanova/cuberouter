@@ -88,6 +88,7 @@ describe('wallet organization statistics', () => {
       type: 'organization',
       id: platform.id,
       name: platform.name,
+      group: 'default',
     })
 
     render(<OrganizationStatsCard organizations={[research, platform]} />)

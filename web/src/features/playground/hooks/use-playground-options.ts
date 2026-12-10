@@ -21,6 +21,10 @@ import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import {
+  ACCOUNT_CONTEXT_TYPE,
+  useAccountContextStore,
+} from '@/stores/account-context-store'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getUserGroups, getUserModels } from '../api'
@@ -52,8 +56,17 @@ export function usePlaygroundOptions({
   updateConfig,
 }: UsePlaygroundOptionsParams) {
   const { t } = useTranslation()
-  // 分组与模型都跟着账号自己的分组走：选择器隐藏时，账号分组就是唯一可选分组。
-  const ownGroup = useAuthStore((state) => state.auth.user?.group ?? '')
+  // 分组与模型都跟着账户上下文走：组织上下文用组织分组，个人上下文用
+  // auth.user.group。选择器隐藏时，账户分组就是唯一可选分组。上下文接口失败
+  // 或加载中时 current 为 null，退回个人分组（读不出的上下文不该挡下拉）。
+  const currentContext = useAccountContextStore(
+    (state) => state.accountContext.current
+  )
+  const authGroup = useAuthStore((state) => state.auth.user?.group ?? '')
+  const ownGroup =
+    (currentContext?.type === ACCOUNT_CONTEXT_TYPE.ORGANIZATION
+      ? currentContext.group
+      : '') || authGroup
   const queryGroup = SHOW_PLAYGROUND_GROUP_SELECTOR
     ? currentGroup
     : ownGroup || DEFAULT_GROUP

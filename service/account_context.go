@@ -36,6 +36,7 @@ type AccountContext struct {
 	Id           int                            `json:"id"`
 	Name         string                         `json:"name"`
 	Slug         string                         `json:"slug,omitempty"`
+	Group        string                         `json:"group"`
 	Role         string                         `json:"role,omitempty"`
 	Status       string                         `json:"status,omitempty"`
 	AccessMode   string                         `json:"access_mode,omitempty"`
@@ -51,6 +52,10 @@ type AccountContextError struct {
 	Status  int
 	Code    types.ErrorCode
 	Message string
+	// Invalidated 标记「保存的组织上下文确认失效」（组织不存在/停用/解散、成员不在
+	// 或已退出），区别于瞬时数据库错误。只有确认失效才允许把个人回退持久化，
+	// 瞬时错误只影响本次请求。
+	Invalidated bool
 }
 
 func (err *AccountContextError) Error() string {
@@ -109,7 +114,13 @@ func ResolveCurrentAccountContext(userId int) (*AccountContext, error) {
 		if personalErr != nil {
 			return nil, personalErr
 		}
-		_ = saveUserAccountContext(userId, personal.Type, personal.Id)
+		// 只有确认失效（组织不存在/停用/解散、成员不在或已退出）才回写个人；
+		// 瞬时数据库错误只让本次请求回退，保存的组织选择必须原样保留，否则
+		// 数据库恢复后用户会一直以个人上下文发请求。
+		var contextErr *AccountContextError
+		if errors.As(err, &contextErr) && contextErr.Invalidated {
+			_ = saveUserAccountContext(userId, personal.Type, personal.Id)
+		}
 		return personal, nil
 	}
 	return context, nil
@@ -126,12 +137,15 @@ func availableAccountContexts(userId int) ([]AccountContext, error) {
 		Id          int
 		Name        string
 		Slug        string
+		Group       string
 		Role        string
 		Status      string
 		OwnerUserId int
 	}
+	// 用 organizations.* 而不是逐列列出：group 是保留字，手写列名在 SQLite 下
+	// 会撞语法错误；Scan 按列名映射到行结构体，多余列忽略。
 	err = model.DB.Table("organizations").
-		Select("organizations.id, organizations.name, organizations.slug, organizations.status, organizations.owner_user_id, organization_members.role").
+		Select("organizations.*, organization_members.role").
 		Joins("JOIN organization_members ON organization_members.organization_id = organizations.id").
 		Where("organization_members.user_id = ? AND organization_members.status = ? AND organizations.status = ?", userId, model.OrganizationMemberStatusActive, model.OrganizationStatusActive).
 		Order("organizations.id desc").
@@ -140,7 +154,7 @@ func availableAccountContexts(userId int) ([]AccountContext, error) {
 		return nil, err
 	}
 	for _, row := range rows {
-		organization := model.Organization{Id: row.Id, Name: row.Name, Slug: row.Slug, Status: row.Status, OwnerUserId: row.OwnerUserId}
+		organization := model.Organization{Id: row.Id, Name: row.Name, Slug: row.Slug, Group: row.Group, Status: row.Status, OwnerUserId: row.OwnerUserId}
 		member := model.OrganizationMember{OrganizationId: row.Id, UserId: userId, Role: row.Role, Status: model.OrganizationMemberStatusActive}
 		context, err := organizationAccountContext(userId, &organization, &member, OrganizationAccessModeWorkspace)
 		if err != nil {
@@ -196,6 +210,7 @@ func organizationAccountContext(userId int, organization *model.Organization, me
 		Id:           organization.Id,
 		Name:         organization.Name,
 		Slug:         organization.Slug,
+		Group:        normalizeOrganizationGroup(organization.Group),
 		Role:         decision.Role,
 		Status:       organization.Status,
 		AccessMode:   decision.AccessMode,
@@ -212,7 +227,7 @@ func personalAccountContext(userId int) (*AccountContext, error) {
 	if name == "" {
 		name = user.Username
 	}
-	return &AccountContext{Type: model.AccountContextTypePersonal, Id: userId, Name: name}, nil
+	return &AccountContext{Type: model.AccountContextTypePersonal, Id: userId, Name: name, Group: user.Group}, nil
 }
 
 func saveUserAccountContext(userId int, typ string, id int) error {
@@ -230,9 +245,13 @@ func accountContextErrorFromErr(err error) *AccountContextError {
 	message := err.Error()
 	switch {
 	case strings.Contains(message, "organization disabled"):
-		return newAccountContextError(http.StatusForbidden, types.ErrorCodeOrganizationDisabled, message)
+		return &AccountContextError{Status: http.StatusForbidden, Code: types.ErrorCodeOrganizationDisabled, Message: message, Invalidated: true}
 	case strings.Contains(message, "organization dissolved"):
-		return newAccountContextError(http.StatusGone, types.ErrorCodeOrganizationDissolved, message)
+		return &AccountContextError{Status: http.StatusGone, Code: types.ErrorCodeOrganizationDissolved, Message: message, Invalidated: true}
+	case errors.Is(err, gorm.ErrRecordNotFound), message == "permission denied":
+		// 组织行不存在（record not found）或成员不在/已退出（permission denied）
+		// 都是确认失效；其余错误是瞬时数据库错误，不能据此覆盖用户保存的选择。
+		return &AccountContextError{Status: http.StatusForbidden, Code: types.ErrorCodeOrganizationAccessDenied, Message: message, Invalidated: true}
 	default:
 		return newAccountContextError(http.StatusForbidden, types.ErrorCodeOrganizationAccessDenied, message)
 	}
@@ -249,5 +268,6 @@ func accountContextErrorFromPolicyDecision(decision OrganizationPolicyDecision) 
 	if message == "" {
 		message = "organization access denied"
 	}
-	return newAccountContextError(status, decision.Code, message)
+	// 策略决策基于已成功加载的组织/成员状态，属于确认结论。
+	return &AccountContextError{Status: status, Code: decision.Code, Message: message, Invalidated: true}
 }
