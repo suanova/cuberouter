@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -136,4 +137,32 @@ func pricingByModel(pricings []Pricing) map[string]Pricing {
 		result[pricing.ModelName] = pricing
 	}
 	return result
+}
+
+// TestPricingCarriesGoAdapterTaskUsageSchema 锁定 Go 任务适配器注册的 usage
+// schema 也随价目表下发：前端解析 u() 任务表达式依赖 billing_usage_schema，
+// 缺失时模型详情只剩档位、没有单价（happywan/kling 等 Go 适配器家族）。
+func TestPricingCarriesGoAdapterTaskUsageSchema(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	const modelName = "go-schema-probe-model"
+	billingexpr.RegisterTaskUsageSchema(func(model string) bool {
+		return model == modelName
+	}, map[string]billingexpr.UsageFieldSchema{
+		"seconds":       {Type: "number", Unit: "second"},
+		"input_seconds": {Type: "number", Unit: "second"},
+		"resolution":    {Type: "string", Enum: []string{"480p", "720p"}},
+	})
+
+	insertPricingEndpointChannel(t, 902, constant.ChannelTypeAstraFlow, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 902, modelName)
+
+	pricing := pricingByModel(GetPricing())
+	require.Contains(t, pricing, modelName)
+	schema := pricing[modelName].BillingUsageSchema
+	require.NotEmpty(t, schema)
+	assert.Equal(t, "number", schema["seconds"].Type)
+	assert.Equal(t, "second", schema["seconds"].Unit)
+	assert.Equal(t, "number", schema["input_seconds"].Type)
+	assert.Equal(t, "string", schema["resolution"].Type)
+	assert.Equal(t, []string{"480p", "720p"}, schema["resolution"].Enum)
 }

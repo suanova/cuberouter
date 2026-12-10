@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -539,6 +540,18 @@ func updatePricing() {
 						Label: example.Label,
 						Facts: facts,
 					}
+				}
+			}
+		} else if schema, found := billingexpr.LookupTaskUsageSchema(model); found && len(schema) > 0 {
+			// Go 任务适配器注册的 usage schema（kling/happywan 等）同样要随价目表
+			// 下发，否则前端无法把 u() 表达式解析成“档位 + 单价”，详情抽屉只剩
+			// 档位没有价格。插件 schema 优先（校验路径同序）。
+			pricing.BillingUsageSchema = make(map[string]jsplugin.UsageFieldSchema, len(schema))
+			for key, field := range schema {
+				pricing.BillingUsageSchema[key] = jsplugin.UsageFieldSchema{
+					Type: field.Type,
+					Unit: field.Unit,
+					Enum: append([]string(nil), field.Enum...),
 				}
 			}
 		}
