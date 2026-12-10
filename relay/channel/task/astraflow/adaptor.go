@@ -429,30 +429,44 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, res
 		taskResult.CompletionTokens = resTask.Usage.CompletionTokens
 		taskResult.TotalTokens = resTask.Usage.CompletionTokens
 		// 终态事实：结算时与提交事实合并后重跑表达式（例如上游修正后的时长）。
+		// happywan 只上报实际出现的字段——缺失字段保留提交阶段的估算值，
+		// 否则成功但缺 usage 的响应会把预扣清零；负数时长视为未上报（计费事实
+		// 必须非负，见 pkg/billingexpr/expr.md Task Usage 节）。
 		if isHappyWanModel(taskModel) {
 			facts := map[string]any{}
 			if resTask.Usage.Duration > 0 {
 				facts["seconds"] = float64(resTask.Usage.Duration)
 			}
 			inputSeconds, outputSeconds := 0.0, 0.0
-			if resTask.Usage.InputVideoDuration != nil {
+			inputKnown := resTask.Usage.InputVideoDuration != nil && *resTask.Usage.InputVideoDuration >= 0
+			outputKnown := resTask.Usage.OutputVideoDuration != nil && *resTask.Usage.OutputVideoDuration >= 0
+			if inputKnown {
 				inputSeconds = *resTask.Usage.InputVideoDuration
 			}
-			if resTask.Usage.OutputVideoDuration != nil {
+			if outputKnown {
 				outputSeconds = *resTask.Usage.OutputVideoDuration
-			} else if total := float64(resTask.Usage.Duration); total > inputSeconds {
-				outputSeconds = total - inputSeconds
+			} else if total := float64(resTask.Usage.Duration); total > 0 && total >= inputSeconds {
+				if derived := total - inputSeconds; derived >= 0 {
+					outputSeconds = derived
+					outputKnown = true
+				}
 			}
-			facts["input_seconds"] = inputSeconds
-			facts["output_seconds"] = outputSeconds
-			if _, ok := facts["seconds"]; !ok {
+			if inputKnown {
+				facts["input_seconds"] = inputSeconds
+			}
+			if outputKnown {
+				facts["output_seconds"] = outputSeconds
+			}
+			if _, ok := facts["seconds"]; !ok && (inputKnown || outputKnown) {
 				facts["seconds"] = inputSeconds + outputSeconds
 			}
 			switch resTask.Usage.SR {
 			case 480, 720, 1080:
 				facts["resolution"] = fmt.Sprintf("%dp", resTask.Usage.SR)
 			}
-			taskResult.UsageFacts = facts
+			if len(facts) > 0 {
+				taskResult.UsageFacts = facts
+			}
 		} else if resTask.Usage.Duration > 0 {
 			taskResult.UsageFacts = map[string]any{"seconds": float64(resTask.Usage.Duration)}
 		}

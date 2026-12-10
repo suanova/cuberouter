@@ -201,3 +201,32 @@ func TestParseTaskResultHappyWanUsageFacts(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"seconds": 4.0}, info.UsageFacts)
 }
+
+// TestParseTaskResultHappyWanMissingUsageKeepsEstimates 锁定缺 usage 的契约：
+// 成功但对账字段缺失时不得把 input_seconds/output_seconds 写成 0——留空让
+// 结算合并保留提交阶段的估算，避免成功任务按零结算。
+func TestParseTaskResultHappyWanMissingUsageKeepsEstimates(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+	body := []byte(`{"output": {"task_id": "t1", "task_status": "Success", "urls": ["https://cdn.example.com/v.mp4"]}}`)
+
+	task := &model.Task{Properties: model.Properties{UpstreamModelName: "happywan"}}
+	info, err := adaptor.ParseTaskResult(task, nil, body)
+	require.NoError(t, err)
+	assert.Empty(t, info.UsageFacts)
+}
+
+// TestParseTaskResultHappyWanNegativeDurationIgnored 锁定非负约束：上游回显
+// 负数秒数时视为未上报，不把负值当计费乘子；仅从总时长推导输出秒数。
+func TestParseTaskResultHappyWanNegativeDurationIgnored(t *testing.T) {
+	adaptor := &TaskAdaptor{}
+	body := []byte(`{"output": {"task_status": "Success"}, "usage": {"duration": 4, "input_video_duration": -2}}`)
+
+	task := &model.Task{Properties: model.Properties{UpstreamModelName: "happywan"}}
+	info, err := adaptor.ParseTaskResult(task, nil, body)
+	require.NoError(t, err)
+	require.NotNil(t, info.UsageFacts)
+	assert.Equal(t, 4.0, info.UsageFacts["seconds"])
+	assert.Equal(t, 4.0, info.UsageFacts["output_seconds"])
+	_, hasInput := info.UsageFacts["input_seconds"]
+	assert.False(t, hasInput)
+}
