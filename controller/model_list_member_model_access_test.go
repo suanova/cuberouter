@@ -120,9 +120,10 @@ func TestListModelsMemberModelAccessNilLeavesListingUnchanged(t *testing.T) {
 	baseline := service.GetGroupsEnabledModels([]string{"default"})
 	require.Len(t, baseline, 3, "fixture 必须真的提供了分组可见模型，否则这条回归退化为空对空")
 	ownerByModel := getPreferredModelOwners(baseline, []string{"default"})
+	endpointsByModel := model.GetModelSupportEndpointTypesByGroups([]string{"default"})
 	expectedModels := make([]dto.OpenAIModels, 0, len(baseline))
 	for _, modelName := range baseline {
-		expectedModels = append(expectedModels, buildOpenAIModel(modelName, ownerByModel))
+		expectedModels = append(expectedModels, buildOpenAIModelWithEndpoints(modelName, ownerByModel, endpointsByModel[modelName]))
 	}
 	baselineRecorder := httptest.NewRecorder()
 	baselineCtx, _ := gin.CreateTestContext(baselineRecorder)

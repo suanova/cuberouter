@@ -39,6 +39,11 @@ const (
 	FilterRequestPath        ChannelFilterKind = "request_path"
 	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
 	FilterStudioCapacity     ChannelFilterKind = "studio_capacity"
+	// FilterArkVideoChannel 把候选渠道收窄到能承载 Ark 风格视频任务端点
+	// （/v1/videos/generations/tasks）的渠道类型（doubao / astraflow）。
+	// 该端点由 relay.RelayTaskSubmit 按渠道类型硬性校验，选中不兼容渠道
+	// 只会换来一个不重试的 400，因此必须在选择阶段就过滤掉。
+	FilterArkVideoChannel ChannelFilterKind = "ark_video_channel"
 )
 
 type ChannelFilter struct {

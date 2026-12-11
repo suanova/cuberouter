@@ -10,6 +10,7 @@ import (
 var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterStudioCapacity,
 	dto.FilterRequestPath,
+	dto.FilterArkVideoChannel,
 	dto.FilterTaskPluginIdentity,
 }
 
@@ -100,6 +101,8 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		}
 		config := ch.GetOtherSettings().AdvancedCustom
 		return config != nil && config.SupportsPathForModel(filter.RequestPath, modelName)
+	case dto.FilterArkVideoChannel:
+		return ch.Type == constant.ChannelTypeDoubaoVideo || ch.Type == constant.ChannelTypeAstraFlow
 	case dto.FilterTaskPluginIdentity:
 		if ch.Type == constant.ChannelTypeTaskPlugin {
 			return filter.TaskPluginKey != "" && ch.GetSetting().TaskPluginKey == filter.TaskPluginKey

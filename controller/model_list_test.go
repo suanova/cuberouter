@@ -568,3 +568,58 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
 }
+
+// TestListModelsScopesArkVideoEndpointToGroup 锁定端点广告的分组边界：
+// 同一模型名在不同分组挂在能力不同的渠道上时，/v1/models 只能广告本组渠道
+// 真实支持的端点。否则混合分组会把聊天渠道上的模型标成 ark-video，客户端
+// 据此调用 /v1/videos/generations/tasks 必然失败。
+func TestListModelsScopesArkVideoEndpointToGroup(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	withTieredBillingConfig(t, map[string]string{
+		"wan3.0-video": "tiered_expr",
+	}, map[string]string{
+		"wan3.0-video": `tier("base", u("seconds") * 0.1)`,
+	})
+	db := setupModelListControllerTestDB(t)
+
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 702, Type: constant.ChannelTypeAstraFlow, Key: "astraflow-key", Status: common.ChannelStatusEnabled, Name: "astraflow-video", Group: "ark-group", Models: "wan3.0-video"},
+		{Id: 703, Type: constant.ChannelTypeOpenAI, Key: "openai-key", Status: common.ChannelStatusEnabled, Name: "chat-video", Group: "chat-group", Models: "wan3.0-video"},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "ark-group", Model: "wan3.0-video", ChannelId: 702, Enabled: true},
+		{Group: "chat-group", Model: "wan3.0-video", ChannelId: 703, Enabled: true},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.User{
+		{Id: 1004, Username: "ark-group-user", Password: "password", AffCode: "aff-ark-group", Group: "ark-group", Status: common.UserStatusEnabled},
+		{Id: 1005, Username: "chat-group-user", Password: "password", AffCode: "aff-chat-group", Group: "chat-group", Status: common.UserStatusEnabled},
+	}).Error)
+	// 元数据显式声明 ark-video 端点：它只应在有兼容渠道（AstraFlow）的分组里
+	// 合并进广告，不能因为模型级声明把仅聊天渠道的分组也标成可走 Ark 任务端点。
+	require.NoError(t, db.Create(&model.Model{
+		ModelName: "wan3.0-video",
+		Endpoints: `{"ark-video":{"path":"/v1/videos/generations/tasks","method":"POST"}}`,
+		Status:    1,
+	}).Error)
+
+	model.InitChannelCache()
+	model.InvalidatePricingCache()
+
+	listFor := func(t *testing.T, userId int) []constant.EndpointType {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		ctx.Set("id", userId)
+		ListModels(ctx, constant.ChannelTypeOpenAI)
+		payload := decodeListModelsPayload(t, recorder)
+		require.Len(t, payload.Data, 1)
+		require.Equal(t, "wan3.0-video", payload.Data[0].Id)
+		return payload.Data[0].SupportedEndpointTypes
+	}
+
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeArkVideo}, listFor(t, 1004))
+	chatEndpoints := listFor(t, 1005)
+	assert.NotContains(t, chatEndpoints, constant.EndpointTypeArkVideo)
+	assert.Contains(t, chatEndpoints, constant.EndpointTypeOpenAI)
+}
