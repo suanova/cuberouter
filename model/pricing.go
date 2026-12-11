@@ -315,14 +315,33 @@ func updatePricing() {
 	modelSupportEndpointsStr := make(map[string][]string)
 	modelGroupEndpointsStr := make(map[string]map[string][]string)
 	advancedCustomConfigs := loadPricingAdvancedCustomConfigs(enableAbilities)
+	// 记录「模型 × 分组」里是否有能承载 Ark 视频任务的渠道（doubao / astraflow）。
+	// 元数据声明的 ark-video 端点只在这样的分组里合并；否则会把只有聊天渠道的
+	// 分组也标成可走 /v1/videos/generations/tasks，而分发器的 ark 过滤器又会把
+	// 该组渠道全部剔除，广告出去的端点实际不可用。
+	arkCapableGroup := make(map[string]map[string]bool)
 
 	// 先根据已有能力填充原生端点
 	for _, ability := range enableAbilities {
+		// abilities.enabled 可能与 channels.status 不一致（禁用渠道时更新能力
+		// 状态失败会留下 stale enabled 行）。渠道行存在且非启用时，不为它推导
+		// 任何端点，否则价目表/端点广告会承诺一个分发路由已经排除的渠道。
+		if ability.ChannelStatus != nil && *ability.ChannelStatus != common.ChannelStatusEnabled {
+			continue
+		}
 		endpoints := modelSupportEndpointsStr[ability.Model]
 		groupEndpoints, ok := modelGroupEndpointsStr[ability.Model]
 		if !ok {
 			groupEndpoints = make(map[string][]string)
 			modelGroupEndpointsStr[ability.Model] = groupEndpoints
+		}
+		if ability.ChannelType == constant.ChannelTypeDoubaoVideo || ability.ChannelType == constant.ChannelTypeAstraFlow {
+			groups, exists := arkCapableGroup[ability.Model]
+			if !exists {
+				groups = make(map[string]bool)
+				arkCapableGroup[ability.Model] = groups
+			}
+			groups[ability.Group] = true
 		}
 		channelTypes := getPricingEndpointTypesForAbility(ability, advancedCustomConfigs)
 		for _, channelType := range channelTypes {
@@ -388,6 +407,9 @@ func updatePricing() {
 	for modelName, metaEndpoints := range modelMetaEndpoints {
 		for group, groupEndpoints := range modelGroupEndpointsStr[modelName] {
 			for _, metaEndpoint := range metaEndpoints {
+				if metaEndpoint == string(constant.EndpointTypeArkVideo) && !arkCapableGroup[modelName][group] {
+					continue
+				}
 				groupEndpoints = appendPricingEndpoint(groupEndpoints, metaEndpoint)
 			}
 			modelGroupEndpointsStr[modelName][group] = groupEndpoints

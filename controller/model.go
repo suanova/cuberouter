@@ -161,6 +161,13 @@ func getPreferredModelOwners(modelNames []string, groups []string) map[string]st
 }
 
 func buildOpenAIModel(modelName string, ownerByModel map[string]string) dto.OpenAIModels {
+	return buildOpenAIModelWithEndpoints(modelName, ownerByModel, model.GetModelSupportEndpointTypes(modelName))
+}
+
+// buildOpenAIModelWithEndpoints 按调用方给定的端点集合构模型条目。/v1/models
+// 必须使用按请求分组收窄的端点（GetModelSupportEndpointTypesByGroups），否则
+// 同组里只有聊天渠道的模型也会被标成 ark-video，客户端据此调用必然失败。
+func buildOpenAIModelWithEndpoints(modelName string, ownerByModel map[string]string, endpointTypes []constant.EndpointType) dto.OpenAIModels {
 	var oaiModel dto.OpenAIModels
 	if staticModel, ok := openAIModelsMap[modelName]; ok {
 		oaiModel = staticModel
@@ -175,7 +182,10 @@ func buildOpenAIModel(modelName string, ownerByModel map[string]string) dto.Open
 	if owner, ok := ownerByModel[modelName]; ok && owner != "" {
 		oaiModel.OwnedBy = owner
 	}
-	oaiModel.SupportedEndpointTypes = model.GetModelSupportEndpointTypes(modelName)
+	if endpointTypes == nil {
+		endpointTypes = make([]constant.EndpointType, 0)
+	}
+	oaiModel.SupportedEndpointTypes = endpointTypes
 	return oaiModel
 }
 
@@ -278,9 +288,12 @@ func ListModels(c *gin.Context, modelType int) {
 	if len(ownerGroups) > 0 {
 		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
 	}
+	// 端点广告按请求分组收窄：同一模型名在不同分组可能挂在能力不同的渠道上，
+	// 用全站合并后的端点会把「这组只能聊天」的模型也标成 ark-video 等媒体端点。
+	endpointsByModel := model.GetModelSupportEndpointTypesByGroups(ownerGroups)
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
-		userOpenAiModels = append(userOpenAiModels, buildOpenAIModel(modelName, ownerByModel))
+		userOpenAiModels = append(userOpenAiModels, buildOpenAIModelWithEndpoints(modelName, ownerByModel, endpointsByModel[modelName]))
 	}
 
 	switch modelType {

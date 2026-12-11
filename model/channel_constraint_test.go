@@ -19,6 +19,8 @@ func TestFilterCandidateIDs(t *testing.T) {
 	ordinary := &Channel{Id: 900003, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}
 	kling := &Channel{Id: 900004, Type: constant.ChannelTypeKling, Status: common.ChannelStatusEnabled}
 	jimeng := &Channel{Id: 900005, Type: constant.ChannelTypeJimeng, Status: common.ChannelStatusEnabled}
+	astraflow := &Channel{Id: 900006, Type: constant.ChannelTypeAstraFlow, Status: common.ChannelStatusEnabled}
+	doubaoVideo := &Channel{Id: 900007, Type: constant.ChannelTypeDoubaoVideo, Status: common.ChannelStatusEnabled}
 	matchingCustom := &Channel{Id: 900010, Type: constant.ChannelTypeAdvancedCustom, Status: common.ChannelStatusEnabled}
 	matchingCustom.SetOtherSettings(kitdto.ChannelOtherSettings{
 		AdvancedCustom: &kitdto.AdvancedCustomConfig{
@@ -40,6 +42,7 @@ func TestFilterCandidateIDs(t *testing.T) {
 
 	pathFilter := dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: "/v1/chat/completions"}
 	emptyPathFilter := dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: ""}
+	arkFilter := dto.ChannelFilter{Kind: dto.FilterArkVideoChannel}
 
 	tests := []struct {
 		name      string
@@ -145,6 +148,21 @@ func TestFilterCandidateIDs(t *testing.T) {
 			wantKept:  []int{},
 			wantEmpty: dto.FilterRequestPath,
 		},
+		{
+			name:      "ark video keeps only doubao and astraflow",
+			ids:       []int{900003, 900006, 900007, 900004},
+			modelName: "happywan",
+			filters:   []dto.ChannelFilter{arkFilter},
+			wantKept:  []int{900006, 900007},
+		},
+		{
+			name:      "ark video empties when only incompatible channels remain",
+			ids:       []int{900003, 900004},
+			modelName: "happywan",
+			filters:   []dto.ChannelFilter{arkFilter},
+			wantKept:  []int{},
+			wantEmpty: dto.FilterArkVideoChannel,
+		},
 	}
 
 	channelSyncLock.Lock()
@@ -155,6 +173,8 @@ func TestFilterCandidateIDs(t *testing.T) {
 		900003: ordinary,
 		900004: kling,
 		900005: jimeng,
+		900006: astraflow,
+		900007: doubaoVideo,
 		900010: matchingCustom,
 		900011: otherCustom,
 	}
@@ -215,4 +235,16 @@ func TestChannelSatisfiesFilters(t *testing.T) {
 	}})
 	assert.False(t, ok)
 	assert.Equal(t, dto.FilterRequestPath, kind)
+
+	arkFilter := []dto.ChannelFilter{{Kind: dto.FilterArkVideoChannel}}
+	ok, kind = ChannelSatisfiesFilters(&Channel{Id: 4, Type: constant.ChannelTypeAstraFlow}, "happywan", arkFilter)
+	require.True(t, ok)
+	assert.Equal(t, dto.ChannelFilterKind(""), kind)
+
+	ok, kind = ChannelSatisfiesFilters(&Channel{Id: 5, Type: constant.ChannelTypeDoubaoVideo}, "happywan", arkFilter)
+	require.True(t, ok)
+
+	ok, kind = ChannelSatisfiesFilters(ordinary, "happywan", arkFilter)
+	assert.False(t, ok)
+	assert.Equal(t, dto.FilterArkVideoChannel, kind)
 }

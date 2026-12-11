@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -45,6 +46,12 @@ func Distribute() func(c *gin.Context) {
 			Kind:        taskdto.FilterRequestPath,
 			RequestPath: c.Request.URL.Path,
 		})
+		// Ark 风格视频端点只由 doubao/astraflow 渠道承载：选择阶段就剔除其余
+		// 渠道，否则选中不兼容渠道会在 RelayTaskSubmit 得到一个不重试的 400，
+		// 同组里明明有可用渠道也发不出去。
+		if relaycommon.IsArkVideoPath(c) {
+			constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterArkVideoChannel})
+		}
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
 		if err != nil {
