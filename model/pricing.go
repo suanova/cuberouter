@@ -322,6 +322,12 @@ func updatePricing() {
 
 	// 先根据已有能力填充原生端点
 	for _, ability := range enableAbilities {
+		// abilities.enabled 可能与 channels.status 不一致（禁用渠道时更新能力
+		// 状态失败会留下 stale enabled 行）。渠道行存在且非启用时，不为它推导
+		// 任何端点，否则价目表/端点广告会承诺一个分发路由已经排除的渠道。
+		if ability.ChannelStatus != nil && *ability.ChannelStatus != common.ChannelStatusEnabled {
+			continue
+		}
 		endpoints := modelSupportEndpointsStr[ability.Model]
 		groupEndpoints, ok := modelGroupEndpointsStr[ability.Model]
 		if !ok {

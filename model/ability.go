@@ -28,12 +28,16 @@ type Ability struct {
 type AbilityWithChannel struct {
 	Ability
 	ChannelType int `json:"channel_type"`
+	// ChannelStatus 是渠道当前状态（渠道行缺失时为 nil）。abilities.enabled
+	// 可能与 channels.status 不一致（更新能力状态失败会留下 stale enabled 行），
+	// 价目表据为分组推导端点时必须同时校验渠道状态，避免广告不可路由的端点。
+	ChannelStatus *int `json:"channel_status,omitempty"`
 }
 
 func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type").
+		Select("abilities.*, channels.type as channel_type, channels.status as channel_status").
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Where("abilities.enabled = ?", true).
 		Scan(&abilities).Error

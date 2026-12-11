@@ -623,3 +623,50 @@ func TestListModelsScopesArkVideoEndpointToGroup(t *testing.T) {
 	assert.NotContains(t, chatEndpoints, constant.EndpointTypeArkVideo)
 	assert.Contains(t, chatEndpoints, constant.EndpointTypeOpenAI)
 }
+
+// TestListModelsDoesNotAdvertiseArkVideoForStaleAbility 锁定 stale 能力行的
+// 端点广告边界：渠道已禁用但 abilities.enabled 仍为 true（禁用时更新能力状态
+// 失败）时，价目表不得把该渠道的原生或元数据端点算进分组广告——分发路由已经
+// 排除禁用渠道，广告 ark-video 只会换来 503。
+func TestListModelsDoesNotAdvertiseArkVideoForStaleAbility(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	withTieredBillingConfig(t, map[string]string{
+		"wan3.0-video": "tiered_expr",
+	}, map[string]string{
+		"wan3.0-video": `tier("base", u("seconds") * 0.1)`,
+	})
+	db := setupModelListControllerTestDB(t)
+
+	require.NoError(t, db.Create(&[]model.Channel{
+		// AstraFlow 已禁用，但下面仍保留 enabled 的 stale ability。
+		{Id: 704, Type: constant.ChannelTypeAstraFlow, Key: "astraflow-key", Status: common.ChannelStatusManuallyDisabled, Name: "astraflow-disabled", Group: "stale-group", Models: "wan3.0-video"},
+		{Id: 705, Type: constant.ChannelTypeOpenAI, Key: "openai-key", Status: common.ChannelStatusEnabled, Name: "chat-enabled", Group: "stale-group", Models: "wan3.0-video"},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "stale-group", Model: "wan3.0-video", ChannelId: 704, Enabled: true},
+		{Group: "stale-group", Model: "wan3.0-video", ChannelId: 705, Enabled: true},
+	}).Error)
+	require.NoError(t, db.Create(&model.Model{
+		ModelName: "wan3.0-video",
+		Endpoints: `{"ark-video":{"path":"/v1/videos/generations/tasks","method":"POST"}}`,
+		Status:    1,
+	}).Error)
+	require.NoError(t, db.Create(&model.User{
+		Id: 1006, Username: "stale-group-user", Password: "password", AffCode: "aff-stale-group", Group: "stale-group", Status: common.UserStatusEnabled,
+	}).Error)
+
+	model.InitChannelCache()
+	model.InvalidatePricingCache()
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	ctx.Set("id", 1006)
+	ListModels(ctx, constant.ChannelTypeOpenAI)
+
+	payload := decodeListModelsPayload(t, recorder)
+	require.Len(t, payload.Data, 1)
+	require.Equal(t, "wan3.0-video", payload.Data[0].Id)
+	assert.NotContains(t, payload.Data[0].SupportedEndpointTypes, constant.EndpointTypeArkVideo)
+	assert.Contains(t, payload.Data[0].SupportedEndpointTypes, constant.EndpointTypeOpenAI)
+}
