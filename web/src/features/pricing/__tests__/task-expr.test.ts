@@ -31,6 +31,7 @@ import {
   tryParseTaskVisualConfig,
   type TaskVisualConfig,
 } from '../lib/task-expr'
+import { getDynamicPricingSummary } from '../lib/dynamic-price'
 import type { BillingUsageSchema } from '../types'
 
 const schema: BillingUsageSchema = {
@@ -377,5 +378,65 @@ describe('task visual pricing preview', () => {
       ),
       []
     )
+  })
+})
+
+// happywan（AstraFlow）真实表达式：档位按 resolution 枚举，单价分别挂在
+// input_seconds / output_seconds 上。只要价目表携带 Go 适配器注册的
+// billing_usage_schema，详情抽屉与卡片就应解析出“档位 + 每秒单价”。
+describe('happywan task expression display', () => {
+  const happySchema: BillingUsageSchema = {
+    seconds: { type: 'number', unit: 'second' },
+    input_seconds: { type: 'number', unit: 'second' },
+    output_seconds: { type: 'number', unit: 'second' },
+    resolution: { enum: ['480p', '720p', '1080p'] },
+  }
+  const expression =
+    'u("resolution") == "480p" ? tier("480P", u("input_seconds") * 0.0410958904109589 + u("output_seconds") * 0.0410958904109589) : u("resolution") == "1080p" ? tier("1080P", u("input_seconds") * 0.1643835616438356 + u("output_seconds") * 0.1643835616438356) : tier("720P", u("input_seconds") * 0.0821917808219178 + u("output_seconds") * 0.0821917808219178)'
+
+  test('parses resolution tiers and per-second unit prices', () => {
+    const tiers = parseTaskTiersFromExpr(expression, happySchema)
+    assert.equal(tiers.length, 3)
+    const byLabel = new Map(tiers.map((tier) => [tier.label, tier]))
+
+    const tier480 = byLabel.get('480P')
+    assert.ok(tier480)
+    assert.deepEqual(tier480.conditions, [
+      { field: 'resolution', value: '480p' },
+    ])
+    assert.equal(tier480.unitPrices.input_seconds, 0.0410958904109589)
+    assert.equal(tier480.unitPrices.output_seconds, 0.0410958904109589)
+
+    const tier1080 = byLabel.get('1080P')
+    assert.ok(tier1080)
+    assert.equal(tier1080.unitPrices.output_seconds, 0.1643835616438356)
+
+    const tier720 = byLabel.get('720P')
+    assert.ok(tier720)
+    assert.deepEqual(tier720.conditions, [])
+    assert.equal(tier720.unitPrices.input_seconds, 0.0821917808219178)
+  })
+
+  test('yields unit price entries and cross-tier ranges', () => {
+    const summary = getDynamicPricingSummary(
+      {
+        model_name: 'happywan',
+        billing_mode: 'tiered_expr',
+        billing_expr: expression,
+        billing_usage_schema: happySchema,
+      } as unknown as Parameters<typeof getDynamicPricingSummary>[0],
+      { tokenUnit: 'M', usageSchema: happySchema }
+    )
+    assert.ok(summary)
+    assert.equal(summary.tierCount, 3)
+    const fields = summary.entries.map((entry) => entry.field)
+    assert.ok(fields.includes('input_seconds'))
+    assert.ok(fields.includes('output_seconds'))
+    const outputEntry = summary.entries.find(
+      (entry) => entry.field === 'output_seconds'
+    )
+    assert.ok(outputEntry)
+    assert.ok(outputEntry.formatted.length > 0)
+    assert.ok(outputEntry.formattedRange)
   })
 })
