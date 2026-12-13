@@ -25,6 +25,8 @@ export const phoneBindFormSchema = z.object({
     .trim()
     .min(1, 'Phone number is required')
     .max(32, 'Phone number is too long'),
+  // Required only when SMS verification is on; the dialog enforces that.
+  code: z.string().trim().optional(),
 })
 
 export type PhoneBindFormData = z.infer<typeof phoneBindFormSchema>

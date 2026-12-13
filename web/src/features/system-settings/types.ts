@@ -119,6 +119,16 @@ export type AuthSettings = {
   PasswordLoginEnabled: boolean
   PasswordRegisterEnabled: boolean
   EmailVerificationEnabled: boolean
+  SmsVerificationEnabled: boolean
+  SmsDebugMode: boolean
+  UsmsEndpoint: string
+  UsmsPublicKey: string
+  UsmsPrivateKey: string
+  UsmsProjectId: string
+  UsmsTemplateId: string
+  UsmsSigContent: string
+  UsmsTemplateParams: string
+  UsmsTimeoutSeconds: number
   RegisterEnabled: boolean
   EmailDomainRestrictionEnabled: boolean
   EmailAliasRestrictionEnabled: boolean

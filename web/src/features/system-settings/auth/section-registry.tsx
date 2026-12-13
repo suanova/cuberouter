@@ -23,6 +23,7 @@ import { BotProtectionSection } from './bot-protection-section'
 import { CustomOAuthSection } from './custom-oauth/custom-oauth-section'
 import { OAuthSection } from './oauth-section'
 import { PasskeySection } from './passkey-section'
+import { SmsVerificationSection } from './sms-verification-section'
 
 const AUTH_SECTIONS = [
   {
@@ -41,6 +42,26 @@ const AUTH_SECTIONS = [
           EmailDomainBlacklistEnabled: settings.EmailDomainBlacklistEnabled,
           EmailDomainBlacklist: settings.EmailDomainBlacklist,
           EmailDisposableCheckEnabled: settings.EmailDisposableCheckEnabled,
+        }}
+      />
+    ),
+  },
+  {
+    id: 'sms',
+    titleKey: 'SMS Verification',
+    build: (settings: AuthSettings) => (
+      <SmsVerificationSection
+        defaultValues={{
+          SmsVerificationEnabled: settings.SmsVerificationEnabled,
+          SmsDebugMode: settings.SmsDebugMode,
+          UsmsEndpoint: settings.UsmsEndpoint,
+          UsmsPublicKey: settings.UsmsPublicKey,
+          UsmsPrivateKey: settings.UsmsPrivateKey,
+          UsmsProjectId: settings.UsmsProjectId,
+          UsmsTemplateId: settings.UsmsTemplateId,
+          UsmsSigContent: settings.UsmsSigContent,
+          UsmsTemplateParams: settings.UsmsTemplateParams,
+          UsmsTimeoutSeconds: settings.UsmsTimeoutSeconds,
         }}
       />
     ),
