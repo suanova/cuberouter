@@ -80,6 +80,7 @@ require (
 	github.com/rogpeppe/go-internal v1.13.1 // indirect
 	github.com/samber/go-singleflightx v0.3.2 // indirect
 	github.com/segmentio/asm v1.2.0 // indirect
+	github.com/sirupsen/logrus v1.9.3 // indirect
 	github.com/smartwalle/ncrypto v1.0.4 // indirect
 	github.com/smartwalle/ngx v1.1.2 // indirect
 	github.com/smartwalle/nsign v1.0.9 // indirect
@@ -171,6 +172,7 @@ require (
 	github.com/tidwall/gjson v1.19.0
 	github.com/tidwall/sjson v1.2.5
 	github.com/tiktoken-go/tokenizer v0.6.2
+	github.com/ucloud/ucloud-sdk-go v0.22.153
 	github.com/waffo-com/waffo-go v1.3.2
 	github.com/waffo-com/waffo-pancake-sdk-go v0.3.1
 	github.com/xuri/excelize/v2 v2.11.1

@@ -94,28 +94,36 @@ type User struct {
 	UsedQuota        int     `json:"used_quota" gorm:"type:int;default:0;column:used_quota"` // used quota
 	// ManualCashTopUpTotal 管理员按「现金账户」手动充值的累计额度（仅用于管理端
 	// 现金/赠金拆分展示；历史手动充值没有该标记，默认 0，按赠金口径处理）。
-	ManualCashTopUpTotal  int64                      `json:"-" gorm:"type:bigint;default:0;column:manual_cash_topup_total"`
-	RequestCount          int                        `json:"request_count" gorm:"type:int;default:0;"` // request number
-	TotalPromptTokens     int64                      `json:"total_prompt_tokens" gorm:"type:bigint;default:0;column:total_prompt_tokens"`
-	TotalCompletionTokens int64                      `json:"total_completion_tokens" gorm:"type:bigint;default:0;column:total_completion_tokens"`
-	TotalCacheTokens      int64                      `json:"total_cache_tokens" gorm:"type:bigint;default:0;column:total_cache_tokens"`
-	Group                 string                     `json:"group" gorm:"type:varchar(64);default:'default'"`
-	AffCode               string                     `json:"aff_code" gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
-	AffCount              int                        `json:"aff_count" gorm:"type:int;default:0;column:aff_count"`
-	AffQuota              int                        `json:"aff_quota" gorm:"type:int;default:0;column:aff_quota"`           // 邀请剩余额度
-	AffHistoryQuota       int                        `json:"aff_history_quota" gorm:"type:int;default:0;column:aff_history"` // 邀请历史额度
-	InviterId             int                        `json:"inviter_id" gorm:"type:int;column:inviter_id;index"`
-	DeletedAt             gorm.DeletedAt             `gorm:"index"`
-	LinuxDOId             string                     `json:"linux_do_id" gorm:"column:linux_do_id;index"`
-	Setting               string                     `json:"setting" gorm:"type:text;column:setting"`
-	ModelDiscounts        string                     `json:"-" gorm:"type:text;column:model_discounts"`
-	Remark                string                     `json:"remark,omitempty" gorm:"type:varchar(255)" validate:"max=255"`
-	Phone                 string                     `json:"phone" gorm:"type:varchar(32);index" validate:"max=32"`
-	StripeCustomer        string                     `json:"stripe_customer" gorm:"type:varchar(64);column:stripe_customer;index"`
-	CreatedAt             int64                      `json:"created_at" gorm:"autoCreateTime;column:created_at"`
-	LastLoginAt           int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
-	AuthVersion           int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
-	AdminPermissions      map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
+	ManualCashTopUpTotal  int64          `json:"-" gorm:"type:bigint;default:0;column:manual_cash_topup_total"`
+	RequestCount          int            `json:"request_count" gorm:"type:int;default:0;"` // request number
+	TotalPromptTokens     int64          `json:"total_prompt_tokens" gorm:"type:bigint;default:0;column:total_prompt_tokens"`
+	TotalCompletionTokens int64          `json:"total_completion_tokens" gorm:"type:bigint;default:0;column:total_completion_tokens"`
+	TotalCacheTokens      int64          `json:"total_cache_tokens" gorm:"type:bigint;default:0;column:total_cache_tokens"`
+	Group                 string         `json:"group" gorm:"type:varchar(64);default:'default'"`
+	AffCode               string         `json:"aff_code" gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
+	AffCount              int            `json:"aff_count" gorm:"type:int;default:0;column:aff_count"`
+	AffQuota              int            `json:"aff_quota" gorm:"type:int;default:0;column:aff_quota"`           // 邀请剩余额度
+	AffHistoryQuota       int            `json:"aff_history_quota" gorm:"type:int;default:0;column:aff_history"` // 邀请历史额度
+	InviterId             int            `json:"inviter_id" gorm:"type:int;column:inviter_id;index"`
+	DeletedAt             gorm.DeletedAt `gorm:"index"`
+	LinuxDOId             string         `json:"linux_do_id" gorm:"column:linux_do_id;index"`
+	Setting               string         `json:"setting" gorm:"type:text;column:setting"`
+	ModelDiscounts        string         `json:"-" gorm:"type:text;column:model_discounts"`
+	Remark                string         `json:"remark,omitempty" gorm:"type:varchar(255)" validate:"max=255"`
+	Phone                 string         `json:"phone" gorm:"type:varchar(32);index" validate:"max=32"`
+	// PhoneVerifiedAt is set only after a code sent to that number was
+	// redeemed. Rules that reward a filled phone number must key on this
+	// rather than on Phone being non-empty: the profile form has always let
+	// users store any string there.
+	PhoneVerifiedAt int64 `json:"phone_verified_at" gorm:"type:bigint;not null;default:0;column:phone_verified_at"`
+	// VerificationChannel is a request-only hint for registration: which
+	// identifier the submitted code belongs to. It is never persisted.
+	VerificationChannel string                     `json:"verification_channel,omitempty" gorm:"-:all"`
+	StripeCustomer      string                     `json:"stripe_customer" gorm:"type:varchar(64);column:stripe_customer;index"`
+	CreatedAt           int64                      `json:"created_at" gorm:"autoCreateTime;column:created_at"`
+	LastLoginAt         int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
+	AuthVersion         int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
+	AdminPermissions    map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
 
 	// 以下为非持久化字段（port from develop 51b3f79/#86）：用户有效订阅
 	//（status=active 且 end_time>now）的原生 token 额度统计，由 controller 层查询
@@ -328,6 +336,96 @@ func CheckUserExistOrDeleted(username string, email string) (bool, error) {
 
 func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
+}
+
+// NormalizePhone canonicalises a number to E.164 so that the same person
+// cannot occupy two rows by typing the number differently.
+func NormalizePhone(phone string) string {
+	return common.NormalizePhone(phone)
+}
+
+// phoneQuery scopes a lookup to the canonical form. Rows written before the
+// number was normalised keep their original spelling, so the comparison
+// covers both sides.
+func phoneQuery(tx *gorm.DB, phone string) *gorm.DB {
+	if tx == nil {
+		tx = DB
+	}
+	normalized := NormalizePhone(phone)
+	return tx.Model(&User{}).Where("phone = ?", normalized)
+}
+
+func IsPhoneAvailable(phone string, excludeUserID int) (bool, error) {
+	if NormalizePhone(phone) == "" {
+		return true, nil
+	}
+	query := phoneQuery(nil, phone)
+	if excludeUserID > 0 {
+		query = query.Where("id <> ?", excludeUserID)
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count == 0, nil
+}
+
+func IsPhoneAlreadyTaken(phone string) bool {
+	available, err := IsPhoneAvailable(phone, 0)
+	if err != nil {
+		return false
+	}
+	return !available
+}
+
+func EnsurePhoneAvailable(phone string, excludeUserID int) error {
+	available, err := IsPhoneAvailable(phone, excludeUserID)
+	if err != nil {
+		return err
+	}
+	if !available {
+		return ErrPhoneAlreadyTaken
+	}
+	return nil
+}
+
+func ensurePhoneAvailableWithTx(tx *gorm.DB, phone string, excludeUserID int) error {
+	if NormalizePhone(phone) == "" {
+		return nil
+	}
+	query := phoneQuery(tx, phone)
+	if excludeUserID > 0 {
+		query = query.Where("id <> ?", excludeUserID)
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrPhoneAlreadyTaken
+	}
+	return nil
+}
+
+// BindPhoneToUser attaches a verified number to an account.
+//
+// Unlike BindEmailToUser this does not take the per-value advisory lock. A
+// phone collision is caught by the check inside the transaction and by
+// EnsurePhoneAvailable at the call site; adding a second locking protocol
+// for one column is not worth the complexity until it is shown to matter.
+func BindPhoneToUser(user *User, phone string) error {
+	phone = NormalizePhone(phone)
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := ensurePhoneAvailableWithTx(tx, phone, user.Id); err != nil {
+			return err
+		}
+		user.Phone = phone
+		user.PhoneVerifiedAt = common.GetTimestamp()
+		return user.UpdateWithTx(tx, false)
+	}); err != nil {
+		return err
+	}
+	return updateUserCache(*user)
 }
 
 func emailQuery(tx *gorm.DB, email string) *gorm.DB {

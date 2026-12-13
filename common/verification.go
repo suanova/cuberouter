@@ -21,6 +21,10 @@ type verificationValue struct {
 const (
 	EmailVerificationPurpose = "v"
 	PasswordResetPurpose     = "r"
+	// SmsVerificationPurpose is the phone channel. Codes are stored under a
+	// (purpose, key) pair, so a code issued for an email can never be
+	// redeemed for a phone number.
+	SmsVerificationPurpose = "s"
 )
 
 var verificationMutex sync.Mutex

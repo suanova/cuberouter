@@ -52,6 +52,16 @@ func InitOptionMap() {
 	common.OptionMap["PasswordLoginEnabled"] = strconv.FormatBool(common.PasswordLoginEnabled)
 	common.OptionMap["PasswordRegisterEnabled"] = strconv.FormatBool(common.PasswordRegisterEnabled)
 	common.OptionMap["EmailVerificationEnabled"] = strconv.FormatBool(common.EmailVerificationEnabled)
+	common.OptionMap["SmsVerificationEnabled"] = strconv.FormatBool(common.SmsVerificationEnabled)
+	common.OptionMap["SmsDebugMode"] = strconv.FormatBool(common.SmsDebugMode)
+	common.OptionMap["UsmsEndpoint"] = common.UsmsEndpoint
+	common.OptionMap["UsmsPublicKey"] = common.UsmsPublicKey
+	common.OptionMap["UsmsPrivateKey"] = common.UsmsPrivateKey
+	common.OptionMap["UsmsProjectId"] = common.UsmsProjectId
+	common.OptionMap["UsmsTemplateId"] = common.UsmsTemplateId
+	common.OptionMap["UsmsSigContent"] = common.UsmsSigContent
+	common.OptionMap["UsmsTemplateParams"] = common.UsmsTemplateParams
+	common.OptionMap["UsmsTimeoutSeconds"] = strconv.Itoa(common.UsmsTimeoutSeconds)
 	common.OptionMap["GitHubOAuthEnabled"] = strconv.FormatBool(common.GitHubOAuthEnabled)
 	common.OptionMap["LinuxDOOAuthEnabled"] = strconv.FormatBool(common.LinuxDOOAuthEnabled)
 	common.OptionMap["TelegramOAuthEnabled"] = strconv.FormatBool(common.TelegramOAuthEnabled)
@@ -407,7 +417,7 @@ func updateOptionMap(key string, value string) (err error) {
 			common.ImageDownloadPermission = intValue
 		}
 	}
-	if strings.HasSuffix(key, "Enabled") || key == "DefaultCollapseSidebar" || key == "DefaultUseAutoGroup" || key == "SMTPForceAuthLogin" || key == "SMTPInsecureSkipVerify" {
+	if strings.HasSuffix(key, "Enabled") || key == "SmsDebugMode" || key == "DefaultCollapseSidebar" || key == "DefaultUseAutoGroup" || key == "SMTPForceAuthLogin" || key == "SMTPInsecureSkipVerify" {
 		boolValue := value == "true"
 		switch key {
 		case "PasswordRegisterEnabled":
@@ -416,6 +426,10 @@ func updateOptionMap(key string, value string) (err error) {
 			common.PasswordLoginEnabled = boolValue
 		case "EmailVerificationEnabled":
 			common.EmailVerificationEnabled = boolValue
+		case "SmsVerificationEnabled":
+			common.SmsVerificationEnabled = boolValue
+		case "SmsDebugMode":
+			common.SmsDebugMode = boolValue
 		case "GitHubOAuthEnabled":
 			common.GitHubOAuthEnabled = boolValue
 		case "LinuxDOOAuthEnabled":
@@ -514,6 +528,25 @@ func updateOptionMap(key string, value string) (err error) {
 		common.EmailDomainWhitelist = strings.Split(value, ",")
 	case "EmailDomainBlacklist":
 		common.EmailDomainBlacklist = common.ParseEmailDomainList(value)
+	case "UsmsEndpoint":
+		common.UsmsEndpoint = value
+	case "UsmsPublicKey":
+		common.UsmsPublicKey = value
+	case "UsmsPrivateKey":
+		common.UsmsPrivateKey = value
+	case "UsmsProjectId":
+		common.UsmsProjectId = value
+	case "UsmsTemplateId":
+		common.UsmsTemplateId = value
+	case "UsmsSigContent":
+		common.UsmsSigContent = value
+	case "UsmsTemplateParams":
+		common.UsmsTemplateParams = value
+	case "UsmsTimeoutSeconds":
+		intValue, _ := strconv.Atoi(value)
+		if intValue > 0 {
+			common.UsmsTimeoutSeconds = intValue
+		}
 	case "SMTPServer":
 		common.SMTPServer = value
 	case "SMTPPort":
