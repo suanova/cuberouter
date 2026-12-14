@@ -20,9 +20,11 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/glebarez/sqlite"
@@ -157,6 +159,34 @@ func TestOrganizationFoundationAutoMigrateCreatesRequiredColumns(t *testing.T) {
 		require.True(t, DB.Migrator().HasColumn(&Task{}, column), "missing task column %s", column)
 		require.True(t, DB.Migrator().HasColumn(&Midjourney{}, column), "missing midjourney column %s", column)
 	}
+}
+
+// TestOrganizationBillingRecordSnapshotColumnsAreNotNull 锁定账本快照列的 DDL 契约：
+// price_anchor / rate_at 必须是 NOT NULL 并带默认值——历史行靠数据库默认值读成
+// 空串 / 0（分别等同 CNY 与 created_at），列可空会让 MySQL/PostgreSQL 上出现锚定
+// 为 NULL 的行、把「未回填」和「未知」混在一起。同时验证重复 AutoMigrate 幂等。
+func TestOrganizationBillingRecordSnapshotColumnsAreNotNull(t *testing.T) {
+	setupModelTestDB(t)
+
+	columnTypes, err := DB.Migrator().ColumnTypes(&OrganizationBillingRecord{})
+	require.NoError(t, err)
+	byName := make(map[string]gorm.ColumnType, len(columnTypes))
+	for _, columnType := range columnTypes {
+		byName[strings.ToLower(columnType.Name())] = columnType
+	}
+	for name, expectedDefault := range map[string]string{"price_anchor": "", "rate_at": "0"} {
+		columnType, ok := byName[name]
+		require.True(t, ok, "organization_billing_records must have a %s column", name)
+		nullable, ok := columnType.Nullable()
+		require.True(t, ok, "%s must report nullability", name)
+		assert.False(t, nullable, "%s must be NOT NULL", name)
+		defaultValue, ok := columnType.DefaultValue()
+		require.True(t, ok, "%s must declare a database default", name)
+		assert.Equal(t, expectedDefault, strings.TrimSpace(strings.Trim(defaultValue, "'")), "%s default", name)
+	}
+
+	// 第二次 AutoMigrate 必须幂等：不报错、不改表。
+	require.NoError(t, DB.AutoMigrate(&OrganizationBillingRecord{}))
 }
 
 func TestOrganizationInviteJSONHidesDeliveryErrorAndToken(t *testing.T) {

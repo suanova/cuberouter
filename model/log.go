@@ -618,19 +618,19 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 	if params.Group != "" {
 		updates["group_name"] = params.Group
 	}
+	// 本列引入前的历史 settle 行锚定是空串（等同 CNY）。日志带回模型名后补一次快照，
+	// 已有锚定的记录保持原值，避免改写历史口径。用 CASE 折进同一条 UPDATE，
+	// 避免每次写日志都多发一条多半匹配不到行的语句。
+	if params.ModelName != "" {
+		updates["price_anchor"] = gorm.Expr(
+			"CASE WHEN price_anchor = '' OR price_anchor IS NULL THEN ? ELSE price_anchor END",
+			GetModelPriceAnchor(params.ModelName),
+		)
+	}
 	if err := DB.Model(&OrganizationBillingRecord{}).
 		Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).
 		UpdateColumns(updates).Error; err != nil {
 		common.SysError("failed to sync organization billing record usage: " + err.Error())
-	}
-	// 结算时模型未知的账本行锚定为空（等同 CNY）。日志带回模型名后补一次快照；
-	// 已有锚定（包括结算时已解析出的非空值）保持不动，避免改写历史口径。
-	if params.ModelName != "" {
-		if err := DB.Model(&OrganizationBillingRecord{}).
-			Where("organization_id = ? AND session_id = ? AND record_type = ? AND (price_anchor = '' OR price_anchor IS NULL)", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).
-			UpdateColumn("price_anchor", GetModelPriceAnchor(params.ModelName)).Error; err != nil {
-			common.SysError("failed to backfill organization billing record price anchor: " + err.Error())
-		}
 	}
 }
 
