@@ -49,6 +49,11 @@ type DynamicPriceOptions = {
   usdExchangeRate?: number
   groupRatioMultiplier?: number
   usageSchema?: BillingUsageSchema
+  /**
+   * Organization settlement rate override (USD→CNY) resolved via
+   * `getPricingDisplayRate`. Recharge prices keep the site rate.
+   */
+  displayExchangeRate?: number
 }
 
 export type DynamicPriceLabelKind = 'i18n' | 'schema'
@@ -192,6 +197,9 @@ export function formatDynamicUnitPrice(
     digitsLarge: 4,
     digitsSmall: 6,
     abbreviate: false,
+    displayExchangeRate: options.showRechargePrice
+      ? undefined
+      : options.displayExchangeRate,
   })
 }
 
@@ -214,6 +222,9 @@ export function formatTaskUsageUnitPrice(
     digitsLarge: 4,
     digitsSmall: 6,
     abbreviate: false,
+    displayExchangeRate: options.showRechargePrice
+      ? undefined
+      : options.displayExchangeRate,
   })
 }
 

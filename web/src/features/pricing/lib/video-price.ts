@@ -67,6 +67,12 @@ export type VideoPriceMoneyOptions = {
    * are base rates; the charged rate scales by the viewer's billing group.
    */
   groupRatioMultiplier?: number
+  /**
+   * Organization settlement rate override (USD→CNY). Only pass the value
+   * resolved by `getPricingDisplayRate`; the currency formatter ignores it
+   * unless the display currency is CNY.
+   */
+  displayExchangeRate?: number
 }
 
 /**
@@ -85,6 +91,7 @@ export function formatVideoPriceMoney(
   return formatBillingCurrencyFromUSD(scaled, {
     ...VIDEO_PRICE_FORMAT_OPTIONS,
     showSymbol: options?.showSymbol ?? true,
+    displayExchangeRate: options?.displayExchangeRate,
   })
 }
 

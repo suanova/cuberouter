@@ -40,6 +40,7 @@ import { getViewerModelDiscount, isTokenBasedModel } from '../lib/model-helpers'
 import {
   formatPrice,
   formatRequestPrice,
+  getPricingDisplayRate,
   stripTrailingZeros,
 } from '../lib/price'
 import { formatVideoPriceMoney } from '../lib/video-price'
@@ -54,6 +55,11 @@ export interface PricingColumnsOptions {
   tokenUnit?: TokenUnit
   priceRate?: number
   usdExchangeRate?: number
+  /**
+   * Organization settlement USD→CNY rate. Only USD-anchored models display at
+   * this rate; each cell resolves it against the row's `price_anchor`.
+   */
+  organizationExchangeRate?: number
   showRechargePrice?: boolean
   selectedGroup?: string
   /** Per-model discounts of the current viewer, keyed by model name. */
@@ -68,6 +74,7 @@ export function usePricingColumns(
     tokenUnit = DEFAULT_TOKEN_UNIT,
     priceRate = 1,
     usdExchangeRate = 1,
+    organizationExchangeRate,
     showRechargePrice = false,
     selectedGroup,
     userModelDiscounts,
@@ -127,13 +134,19 @@ export function usePricingColumns(
           userModelDiscounts,
           model.model_name
         )
+        const displayRate = getPricingDisplayRate(
+          model,
+          organizationExchangeRate
+        )
         const videoPrices = model.video_prices
         if (videoPrices && videoPrices.rows.length > 0) {
           return (
             <div className='max-w-full min-w-0'>
               <span className='font-mono text-sm tabular-nums'>
-                {formatVideoPriceMoney(videoPrices.rows[0].normal_price)}/
-                {t('s')}
+                {formatVideoPriceMoney(videoPrices.rows[0].normal_price, {
+                  displayExchangeRate: displayRate,
+                })}
+                /{t('s')}
               </span>
               <div className='text-muted-foreground/50 text-[10px]'>
                 {t('Video per second')}
@@ -146,7 +159,10 @@ export function usePricingColumns(
           return (
             <div className='max-w-full min-w-0'>
               <span className='font-mono text-sm tabular-nums'>
-                {formatVideoPriceMoney(imagePrices.rows[0].price)}/{t('image')}
+                {formatVideoPriceMoney(imagePrices.rows[0].price, {
+                  displayExchangeRate: displayRate,
+                })}
+                /{t('image')}
               </span>
               <div className='text-muted-foreground/50 text-[10px]'>
                 {t('Image per image')}
@@ -160,6 +176,7 @@ export function usePricingColumns(
           showRechargePrice,
           priceRate,
           usdExchangeRate,
+          displayExchangeRate: displayRate,
           groupRatioMultiplier:
             getDynamicDisplayGroupRatio(model, selectedGroup) * modelDiscount,
         })
@@ -243,7 +260,8 @@ export function usePricingColumns(
               priceRate,
               usdExchangeRate,
               selectedGroup,
-              modelDiscount
+              modelDiscount,
+              displayRate
             )
           )
           const outputPrice = stripTrailingZeros(
@@ -255,7 +273,8 @@ export function usePricingColumns(
               priceRate,
               usdExchangeRate,
               selectedGroup,
-              modelDiscount
+              modelDiscount,
+              displayRate
             )
           )
 
@@ -280,7 +299,8 @@ export function usePricingColumns(
             priceRate,
             usdExchangeRate,
             selectedGroup,
-            modelDiscount
+            modelDiscount,
+            displayRate
           )
         )
 
@@ -307,11 +327,16 @@ export function usePricingColumns(
           userModelDiscounts,
           model.model_name
         )
+        const displayRate = getPricingDisplayRate(
+          model,
+          organizationExchangeRate
+        )
         const dynamicSummary = getDynamicPricingSummary(model, {
           tokenUnit,
           showRechargePrice,
           priceRate,
           usdExchangeRate,
+          displayExchangeRate: displayRate,
           groupRatioMultiplier:
             getDynamicDisplayGroupRatio(model, selectedGroup) * modelDiscount,
         })
@@ -363,7 +388,8 @@ export function usePricingColumns(
             priceRate,
             usdExchangeRate,
             selectedGroup,
-            modelDiscount
+            modelDiscount,
+            displayRate
           )
         )
 

@@ -53,6 +53,7 @@ export function Pricing() {
     isLoading,
     priceRate,
     usdExchangeRate,
+    organizationExchangeRate,
     offPeakWindow,
   } = usePricingData()
 
@@ -130,6 +131,7 @@ export function Pricing() {
           onModelClick={handleModelClick}
           priceRate={priceRate}
           usdExchangeRate={usdExchangeRate}
+          organizationExchangeRate={organizationExchangeRate}
           tokenUnit={tokenUnit}
           showRechargePrice={showRechargePrice}
           selectedGroup={groupFilter}
@@ -143,6 +145,7 @@ export function Pricing() {
         models={filteredModels}
         priceRate={priceRate}
         usdExchangeRate={usdExchangeRate}
+        organizationExchangeRate={organizationExchangeRate}
         tokenUnit={tokenUnit}
         showRechargePrice={showRechargePrice}
         selectedGroup={groupFilter}
@@ -282,6 +285,7 @@ export function Pricing() {
               autoGroups={autoGroups || []}
               priceRate={priceRate ?? 1}
               usdExchangeRate={usdExchangeRate ?? 1}
+              organizationExchangeRate={organizationExchangeRate}
               tokenUnit={tokenUnit}
               showRechargePrice={showRechargePrice}
               offPeakWindow={offPeakWindow}

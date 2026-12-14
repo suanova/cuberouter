@@ -706,6 +706,8 @@ export function formatLocalCurrencyAmount(
 export type BillingCurrencyMeta = {
   kind: 'currency' | 'custom'
   symbol: string
+  /** ISO code for currency displays (e.g. CNY); absent for custom currencies. */
+  currencyCode?: string
   exchangeRate: number
 }
 
@@ -714,6 +716,7 @@ function billingCurrencyMeta(config: CurrencyConfig): BillingCurrencyMeta {
   return {
     kind: meta.kind,
     symbol: meta.symbol,
+    currencyCode: meta.kind === 'currency' ? meta.currencyCode : undefined,
     exchangeRate: meta.exchangeRate > 0 ? meta.exchangeRate : 1,
   }
 }

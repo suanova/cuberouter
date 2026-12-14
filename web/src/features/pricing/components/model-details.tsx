@@ -73,7 +73,11 @@ import {
   getViewerModelDiscount,
   isTokenBasedModel,
 } from '../lib/model-helpers'
-import { formatFixedPrice, formatGroupPrice } from '../lib/price'
+import {
+  formatFixedPrice,
+  formatGroupPrice,
+  getPricingDisplayRate,
+} from '../lib/price'
 import { getTaskEnumFields, getTaskNumberFields } from '../lib/task-expr'
 import type {
   ModelCapability,
@@ -219,7 +223,10 @@ function OverviewMetric(props: {
 
   return (
     <div className='flex min-w-0 items-center gap-2 px-3 py-2'>
-      <Icon className='text-muted-foreground/70 size-3.5 shrink-0' aria-hidden='true' />
+      <Icon
+        className='text-muted-foreground/70 size-3.5 shrink-0'
+        aria-hidden='true'
+      />
       <div className='min-w-0 flex-1'>
         <div className='text-muted-foreground truncate text-[10px] font-medium tracking-wider uppercase'>
           {props.label}
@@ -276,8 +283,7 @@ function OverviewSummaryGrid(props: { model: PricingModel }) {
   const avgTtft =
     ttftValues.length > 0
       ? Math.round(
-          ttftValues.reduce((sum, value) => sum + value, 0) /
-            ttftValues.length
+          ttftValues.reduce((sum, value) => sum + value, 0) / ttftValues.length
         )
       : 0
 
@@ -626,6 +632,8 @@ function PriceSection(props: {
   tokenUnit: TokenUnit
   showRechargePrice: boolean
   offPeakWindow?: OffPeakWindow
+  /** Organization settlement rate resolved for this model's anchor. */
+  displayExchangeRate?: number
   /** Billing group ratio of the current viewer (1 = base price). */
   viewerGroupRatio: number
   /** Per-model discount of the current viewer (1 = list price). */
@@ -640,11 +648,17 @@ function PriceSection(props: {
         groupRatioMultiplier={
           props.viewerGroupRatio * props.viewerModelDiscount
         }
+        displayExchangeRate={props.displayExchangeRate}
       />
     )
   }
   if (props.model.image_prices) {
-    return <ImagePriceTable table={props.model.image_prices} />
+    return (
+      <ImagePriceTable
+        table={props.model.image_prices}
+        displayExchangeRate={props.displayExchangeRate}
+      />
+    )
   }
   const isTokenBased = isTokenBasedModel(props.model)
   const tokenUnitLabel = props.tokenUnit === 'K' ? '1K' : '1M'
@@ -655,6 +669,7 @@ function PriceSection(props: {
     showRechargePrice: props.showRechargePrice,
     priceRate: props.priceRate,
     usdExchangeRate: props.usdExchangeRate,
+    displayExchangeRate: props.displayExchangeRate,
     groupRatioMultiplier: props.viewerGroupRatio * props.viewerModelDiscount,
   })
 
@@ -794,7 +809,8 @@ function PriceSection(props: {
             props.priceRate,
             props.usdExchangeRate,
             viewerGroupRatioMap,
-            props.viewerModelDiscount
+            props.viewerModelDiscount,
+            props.displayExchangeRate
           )}
         </span>
       </div>
@@ -813,7 +829,8 @@ function PriceSection(props: {
         props.priceRate,
         props.usdExchangeRate,
         viewerGroupRatioMap,
-        props.viewerModelDiscount
+        props.viewerModelDiscount,
+        props.displayExchangeRate
       )}
       <span className='text-muted-foreground/40 ml-1 text-xs font-normal'>
         / {tokenUnitLabel}
@@ -876,6 +893,11 @@ export interface ModelDetailsContentProps {
   autoGroups: string[]
   priceRate: number
   usdExchangeRate: number
+  /**
+   * Organization settlement USD→CNY rate. Only USD-anchored models display at
+   * this rate; the component resolves it against the current model's anchor.
+   */
+  organizationExchangeRate?: number
   tokenUnit: TokenUnit
   showRechargePrice?: boolean
   offPeakWindow?: OffPeakWindow
@@ -886,6 +908,12 @@ export interface ModelDetailsContentProps {
 export function ModelDetailsContent(props: ModelDetailsContentProps) {
   const { t } = useTranslation()
   const showRechargePrice = props.showRechargePrice ?? false
+  // Resolve the org rate against this model's anchor before it reaches any
+  // formatter: CNY-anchored models always keep the site rate.
+  const displayExchangeRate = getPricingDisplayRate(
+    props.model,
+    props.organizationExchangeRate
+  )
 
   const isDynamic =
     props.model.billing_mode === 'tiered_expr' &&
@@ -945,6 +973,7 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
               tokenUnit={props.tokenUnit}
               showRechargePrice={showRechargePrice}
               offPeakWindow={props.offPeakWindow}
+              displayExchangeRate={displayExchangeRate}
               viewerGroupRatio={viewerGroupRatio}
               viewerModelDiscount={viewerModelDiscount}
             />
@@ -952,6 +981,7 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
               <DynamicPricingBreakdown
                 billingExpr={props.model.billing_expr}
                 usageSchema={props.model.billing_usage_schema}
+                displayExchangeRate={displayExchangeRate}
               />
             )}
           </section>
@@ -1022,6 +1052,7 @@ export function ModelDetails() {
     isLoading,
     priceRate,
     usdExchangeRate,
+    organizationExchangeRate,
     offPeakWindow,
     userModelDiscounts,
   } = usePricingData()
@@ -1101,6 +1132,7 @@ export function ModelDetails() {
           autoGroups={autoGroups || []}
           priceRate={priceRate ?? 1}
           usdExchangeRate={usdExchangeRate ?? 1}
+          organizationExchangeRate={organizationExchangeRate}
           tokenUnit={tokenUnit}
           showRechargePrice={search.rechargePrice ?? false}
           endpointMap={

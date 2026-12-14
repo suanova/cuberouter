@@ -80,6 +80,11 @@ type DynamicPricingBreakdownProps = {
    * any synthesized combination label.
    */
   usageFacts?: Record<string, string | number>
+  /**
+   * Organization settlement rate override (USD→CNY), resolved via
+   * `getPricingDisplayRate`. Non-CNY display currencies ignore it.
+   */
+  displayExchangeRate?: number
 }
 
 type BreakdownTier = ParsedTier | ParsedTaskTier
@@ -244,13 +249,18 @@ export function DynamicPricingBreakdown({
   compact = false,
   usageSchema,
   usageFacts,
+  displayExchangeRate,
 }: DynamicPricingBreakdownProps) {
   const { t } = useTranslation()
   const expr = billingExpr || ''
   // 金额走 billing 货币语义(与 formatBillingCurrencyFromUSD 同一出口):
-  // CNY/CUSTOM 用配置汇率与符号,USD/TOKENS 回落 $/rate 1。
-  // 响应式订阅:展示货币配置变化时符号/汇率随挂载视图更新。
-  const { symbol, exchangeRate: rate } = useBillingCurrency()
+  // CNY/CUSTOM 用配置汇率与符号,USD/TOKENS 回落 $/rate 1。组织结算汇率
+  // 仅替换 CNY 展示汇率;响应式订阅保证展示货币变化时符号/汇率随之更新。
+  const { symbol, exchangeRate: siteRate, currencyCode } = useBillingCurrency()
+  const rate =
+    currencyCode === 'CNY' && displayExchangeRate && displayExchangeRate > 0
+      ? displayExchangeRate
+      : siteRate
 
   const { tiers, ruleGroups } = useMemo(() => {
     const split = splitBillingExprAndRequestRules(expr)

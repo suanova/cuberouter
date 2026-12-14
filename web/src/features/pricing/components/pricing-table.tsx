@@ -36,6 +36,8 @@ export interface PricingTableProps {
   isLoading?: boolean
   priceRate?: number
   usdExchangeRate?: number
+  /** Organization settlement USD→CNY rate; resolved per model anchor. */
+  organizationExchangeRate?: number
   tokenUnit?: TokenUnit
   showRechargePrice?: boolean
   selectedGroup?: string
@@ -51,6 +53,7 @@ export function PricingTable(props: PricingTableProps) {
     isLoading = false,
     priceRate = 1,
     usdExchangeRate = 1,
+    organizationExchangeRate,
     tokenUnit = DEFAULT_TOKEN_UNIT,
     showRechargePrice = false,
     selectedGroup,
@@ -67,6 +70,7 @@ export function PricingTable(props: PricingTableProps) {
     tokenUnit,
     priceRate,
     usdExchangeRate,
+    organizationExchangeRate,
     showRechargePrice,
     selectedGroup,
     userModelDiscounts,

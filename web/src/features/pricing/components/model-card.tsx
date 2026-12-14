@@ -44,7 +44,11 @@ import {
   getViewerModelDiscount,
   isTokenBasedModel,
 } from '../lib/model-helpers'
-import { formatPrice, formatRequestPrice } from '../lib/price'
+import {
+  formatPrice,
+  formatRequestPrice,
+  getPricingDisplayRate,
+} from '../lib/price'
 import { getTaskNumberFields } from '../lib/task-expr'
 import { formatVideoPriceMoney } from '../lib/video-price'
 import type { PricingModel, TokenUnit } from '../types'
@@ -55,6 +59,11 @@ export interface ModelCardProps {
   onClick: () => void
   priceRate?: number
   usdExchangeRate?: number
+  /**
+   * Organization settlement USD→CNY rate. Only USD-anchored models display at
+   * this rate; pass the raw organization rate and let the card resolve it.
+   */
+  organizationExchangeRate?: number
   tokenUnit?: TokenUnit
   showRechargePrice?: boolean
   selectedGroup?: string
@@ -70,6 +79,12 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
   const priceRate = props.priceRate ?? 1
   const usdExchangeRate = props.usdExchangeRate ?? 1
   const showRechargePrice = props.showRechargePrice ?? false
+  // Resolve the org rate against this model's anchor before it reaches any
+  // formatter: CNY-anchored models always keep the site rate.
+  const displayRate = getPricingDisplayRate(
+    props.model,
+    props.organizationExchangeRate
+  )
   const isTokenBased = isTokenBasedModel(props.model)
   const tags = parseTags(props.model.tags)
   const modelIconKey = props.model.icon || props.model.vendor_icon
@@ -93,6 +108,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
     showRechargePrice,
     priceRate,
     usdExchangeRate,
+    displayExchangeRate: displayRate,
     groupRatioMultiplier:
       getDynamicDisplayGroupRatio(props.model, props.selectedGroup) *
       modelDiscount,
@@ -130,7 +146,9 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
           {t('Output')}{' '}
           <span className='text-foreground font-mono font-semibold'>
             {t('From {{price}}', {
-              price: formatVideoPriceMoney(minNormalPrice),
+              price: formatVideoPriceMoney(minNormalPrice, {
+                displayExchangeRate: displayRate,
+              }),
             })}
             /{t('s')}
           </span>
@@ -156,7 +174,10 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
               >
                 <span className='text-muted-foreground'>{rowLabel}</span>
                 <span className='text-foreground font-mono tabular-nums'>
-                  {formatVideoPriceMoney(row.price)}/{t('image')}
+                  {formatVideoPriceMoney(row.price, {
+                    displayExchangeRate: displayRate,
+                  })}
+                  /{t('image')}
                 </span>
               </div>
             )
@@ -249,7 +270,8 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
               priceRate,
               usdExchangeRate,
               props.selectedGroup,
-              modelDiscount
+              modelDiscount,
+              displayRate
             )}
           </span>
         </span>
@@ -264,7 +286,8 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
               priceRate,
               usdExchangeRate,
               props.selectedGroup,
-              modelDiscount
+              modelDiscount,
+              displayRate
             )}
           </span>
         </span>
@@ -280,7 +303,8 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
             priceRate,
             usdExchangeRate,
             props.selectedGroup,
-            modelDiscount
+            modelDiscount,
+            displayRate
           )}
         </span>{' '}
         / {t('request')}

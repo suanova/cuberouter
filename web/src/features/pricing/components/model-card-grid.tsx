@@ -37,6 +37,8 @@ export interface ModelCardGridProps {
   onModelClick: (modelName: string) => void
   priceRate?: number
   usdExchangeRate?: number
+  /** Organization settlement USD→CNY rate; resolved per model anchor. */
+  organizationExchangeRate?: number
   tokenUnit?: TokenUnit
   showRechargePrice?: boolean
   selectedGroup?: string
@@ -95,6 +97,7 @@ export function ModelCardGrid(props: ModelCardGridProps) {
             tokenUnit={tokenUnit}
             priceRate={props.priceRate}
             usdExchangeRate={props.usdExchangeRate}
+            organizationExchangeRate={props.organizationExchangeRate}
             showRechargePrice={props.showRechargePrice}
             selectedGroup={props.selectedGroup}
             userModelDiscounts={props.userModelDiscounts}

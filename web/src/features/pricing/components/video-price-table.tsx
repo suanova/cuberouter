@@ -22,7 +22,10 @@ import { StaticDataTable } from '@/components/data-table'
 import { useBillingCurrency } from '@/lib/currency'
 import { cn } from '@/lib/utils'
 
-import { formatVideoPriceMoney, getOffPeakWindowLabel } from '../lib/video-price'
+import {
+  formatVideoPriceMoney,
+  getOffPeakWindowLabel,
+} from '../lib/video-price'
 import type { OffPeakWindow, VideoPriceTable } from '../types'
 
 export interface VideoPriceTableProps {
@@ -31,6 +34,11 @@ export interface VideoPriceTableProps {
   offPeakWindow?: OffPeakWindow
   /** Viewer billing group ratio; stored USD/s rates scale by it. */
   groupRatioMultiplier?: number
+  /**
+   * Organization settlement rate override (USD→CNY), resolved via
+   * `getPricingDisplayRate`. Non-CNY display currencies ignore it.
+   */
+  displayExchangeRate?: number
   className?: string
   tableClassName?: string
 }
@@ -82,6 +90,7 @@ export function VideoPriceTable(props: VideoPriceTableProps) {
               formatVideoPriceMoney(row.normal_price, {
                 showSymbol: false,
                 groupRatioMultiplier: props.groupRatioMultiplier,
+                displayExchangeRate: props.displayExchangeRate,
               }),
           },
           {
@@ -93,6 +102,7 @@ export function VideoPriceTable(props: VideoPriceTableProps) {
               formatVideoPriceMoney(row.off_peak_price, {
                 showSymbol: false,
                 groupRatioMultiplier: props.groupRatioMultiplier,
+                displayExchangeRate: props.displayExchangeRate,
               }),
           },
         ]}
