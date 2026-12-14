@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package service
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -755,4 +756,144 @@ func TestOrganizationBillingMonthlySummariesSettlementAmounts(t *testing.T) {
 	require.Nil(t, previous.ExchangeRates[0].Rate, "上月首行之前跟随站点汇率")
 	require.Equal(t, previousRateAt.Unix(), previous.ExchangeRates[1].EffectiveAt)
 	require.Equal(t, 8.0, *previous.ExchangeRates[1].Rate)
+}
+
+// TestListOrganizationBillingUserSummariesDefaultsToActiveMembers 锁定默认行为：
+// 已移除成员即使在区间内有账本记录，也不出现在成员汇总里。
+func TestListOrganizationBillingUserSummariesDefaultsToActiveMembers(t *testing.T) {
+	admin, member, organization, _, _ := createOrganizationLogFixture(t)
+	now := time.Now()
+	require.NoError(t, model.DB.Model(&model.OrganizationMember{}).
+		Where("organization_id = ? AND user_id = ?", organization.Id, member.Id).
+		Update("status", model.OrganizationMemberStatusRemoved).Error)
+
+	response, err := ListOrganizationBillingUserSummaries(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationBillingUserSummaryRequest{Month: now.Format("2006-01")})
+
+	require.NoError(t, err)
+	require.Len(t, response.Items, 1)
+	require.Equal(t, admin.Id, response.Items[0].ResponsibleUserId)
+	require.Equal(t, model.OrganizationMemberStatusActive, response.Items[0].Status)
+}
+
+// TestListOrganizationBillingUserSummariesIncludesInactive 锁定结算视图的成员集合：
+// 现有在册成员 ∪ 区间账本里出现过的 responsible_user_id；已移除成员沿用成员行
+// 的 role/status，没有成员行（含用户已删除）时回落 removed / 空 role / 用户#id；
+// 成员结算金额之和必须等于组织总额。
+func TestListOrganizationBillingUserSummariesIncludesInactive(t *testing.T) {
+	pinOrganizationSettlementSiteRate(t, 7.3)
+	admin, member, organization, _, _ := createOrganizationLogFixture(t)
+	clearOrganizationBillingSummaryFacts(t, organization.Id)
+	now := time.Now()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	rateAt := monthStart.AddDate(0, 0, 12).Unix()
+	seedOrganizationExchangeRateRow(t, organization.Id, monthStart.AddDate(0, 0, 10).Unix(), exchangeRatePtr(8.0))
+
+	former := createServiceTestUser(t, "billing-former-member", common.RoleCommonUser)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{
+		OrganizationId: organization.Id,
+		UserId:         former.Id,
+		Role:           model.OrganizationRoleMember,
+		Status:         model.OrganizationMemberStatusRemoved,
+	}).Error)
+	ghost := createServiceTestUser(t, "billing-deleted-ghost", common.RoleCommonUser)
+	require.NoError(t, model.DB.Delete(&model.User{}, ghost.Id).Error)
+
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 801, "inactive-active-usd", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 1_000_000, rateAt, rateAt)
+	insertOrganizationSettlementRecord(t, organization.Id, former.Id, 802, "inactive-former-usd", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 500_000, rateAt, rateAt)
+	insertOrganizationSettlementRecord(t, organization.Id, ghost.Id, 803, "inactive-ghost-cny", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorCNY, 1_500_000, rateAt, rateAt)
+
+	response, err := ListOrganizationBillingUserSummaries(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationBillingUserSummaryRequest{Month: now.Format("2006-01"), IncludeInactive: true})
+
+	require.NoError(t, err)
+	require.Len(t, response.Items, 4)
+	itemsByUserId := make(map[int]*OrganizationBillingUserSummaryItem, len(response.Items))
+	for i := range response.Items {
+		itemsByUserId[response.Items[i].ResponsibleUserId] = &response.Items[i]
+	}
+
+	activeItem := itemsByUserId[member.Id]
+	require.NotNil(t, activeItem)
+	require.Equal(t, 14.6, activeItem.PlatformAmount)
+	require.Equal(t, 16.0, activeItem.SettlementAmount)
+
+	formerItem := itemsByUserId[former.Id]
+	require.NotNil(t, formerItem)
+	require.Equal(t, "billing-former-member", formerItem.ResponsibleUsername)
+	require.Equal(t, model.OrganizationRoleMember, formerItem.Role)
+	require.Equal(t, model.OrganizationMemberStatusRemoved, formerItem.Status)
+	require.Equal(t, 1, formerItem.RequestCount)
+	require.Equal(t, 7.3, formerItem.PlatformAmount)
+	require.Equal(t, 8.0, formerItem.SettlementAmount)
+
+	ghostName := "用户#" + strconv.Itoa(ghost.Id)
+	ghostItem := itemsByUserId[ghost.Id]
+	require.NotNil(t, ghostItem)
+	require.Equal(t, ghostName, ghostItem.ResponsibleUsername)
+	require.Equal(t, ghostName, ghostItem.ResponsibleDisplayName)
+	require.Empty(t, ghostItem.Role)
+	require.Equal(t, model.OrganizationMemberStatusRemoved, ghostItem.Status)
+	require.Equal(t, 21.9, ghostItem.PlatformAmount)
+	require.Equal(t, 21.9, ghostItem.SettlementAmount)
+
+	// 成员合计必须等于组织总额：两者都从同一账本、同一汇率分段聚合。
+	_, orgSettlement, _, err := organizationSettlementForWindow(organization.Id, monthStart.Unix(), monthStart.AddDate(0, 1, 0).Unix())
+	require.NoError(t, err)
+	var memberSettlementTotal float64
+	for _, item := range response.Items {
+		memberSettlementTotal += item.SettlementAmount
+	}
+	require.InDelta(t, orgSettlement, memberSettlementTotal, 1e-9)
+	require.Equal(t, 45.9, orgSettlement)
+}
+
+// TestListOrganizationBillingUserSummariesRangeAcrossRates 覆盖跨月区间的按记录汇率结算：
+// 每个汇率分段做一次聚合、逐成员合并，成员金额按各自记录的 rate_at 所在分段生效；
+// exchange_rates 时间轴覆盖区间内全部生效点（含起点合成点）。
+func TestListOrganizationBillingUserSummariesRangeAcrossRates(t *testing.T) {
+	pinOrganizationSettlementSiteRate(t, 7.3)
+	admin, member, organization, _, _ := createOrganizationLogFixture(t)
+	clearOrganizationBillingSummaryFacts(t, organization.Id)
+	now := time.Now()
+	currentMonthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	previousMonthStart := currentMonthStart.AddDate(0, -1, 0)
+	previousRateAt := previousMonthStart.AddDate(0, 0, 10).Unix()
+	currentRateAt := currentMonthStart.AddDate(0, 0, 10).Unix()
+	seedOrganizationExchangeRateRow(t, organization.Id, previousRateAt, exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organization.Id, currentRateAt, exchangeRatePtr(8.2))
+	previousSettleAt := previousMonthStart.AddDate(0, 0, 12).Unix()
+	currentSettleAt := currentMonthStart.AddDate(0, 0, 12).Unix()
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 811, "range-previous-usd", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 1_000_000, previousSettleAt, previousSettleAt)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 812, "range-current-usd", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 2_000_000, currentSettleAt, currentSettleAt)
+	insertOrganizationSettlementRecord(t, organization.Id, admin.Id, 813, "range-current-cny", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorCNY, 500_000, currentSettleAt, currentSettleAt)
+
+	response, err := ListOrganizationBillingUserSummaries(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationBillingUserSummaryRequest{
+		StartMonth: previousMonthStart.Format("2006-01"),
+		EndMonth:   currentMonthStart.Format("2006-01"),
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, previousMonthStart.Format("2006-01")+"~"+currentMonthStart.Format("2006-01"), response.Month)
+	require.Equal(t, 7.3, response.SiteExchangeRate)
+	itemsByUserId := make(map[int]*OrganizationBillingUserSummaryItem, len(response.Items))
+	for i := range response.Items {
+		itemsByUserId[response.Items[i].ResponsibleUserId] = &response.Items[i]
+	}
+	memberItem := itemsByUserId[member.Id]
+	require.NotNil(t, memberItem)
+	// 平台口径：6 个 QuotaPerUnit 单位 × 站点汇率 7.3；结算口径：2×8.0 + 4×8.2。
+	require.Equal(t, 43.8, memberItem.PlatformAmount)
+	require.Equal(t, 48.8, memberItem.SettlementAmount)
+	require.Equal(t, 2, memberItem.RequestCount)
+	adminItem := itemsByUserId[admin.Id]
+	require.NotNil(t, adminItem)
+	require.Equal(t, 7.3, adminItem.PlatformAmount)
+	require.Equal(t, 7.3, adminItem.SettlementAmount)
+
+	require.Len(t, response.ExchangeRates, 3)
+	require.Equal(t, previousMonthStart.Unix(), response.ExchangeRates[0].EffectiveAt)
+	require.Nil(t, response.ExchangeRates[0].Rate)
+	require.Equal(t, previousRateAt, response.ExchangeRates[1].EffectiveAt)
+	require.Equal(t, 8.0, *response.ExchangeRates[1].Rate)
+	require.Equal(t, currentRateAt, response.ExchangeRates[2].EffectiveAt)
+	require.Equal(t, 8.2, *response.ExchangeRates[2].Rate)
 }

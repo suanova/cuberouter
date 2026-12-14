@@ -21,6 +21,7 @@ package controller
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/service"
@@ -62,7 +63,13 @@ func ListOrganizationBillingUserSummaries(c *gin.Context) {
 	if !ok {
 		return
 	}
-	response, err := service.ListOrganizationBillingUserSummaries(c.GetInt("id"), organizationId, organizationAccessMode(c), service.OrganizationBillingUserSummaryRequest{Month: c.Query("month"), StartMonth: c.Query("start_month"), EndMonth: c.Query("end_month")})
+	includeInactive := c.Query("include_inactive")
+	response, err := service.ListOrganizationBillingUserSummaries(c.GetInt("id"), organizationId, organizationAccessMode(c), service.OrganizationBillingUserSummaryRequest{
+		Month:           c.Query("month"),
+		StartMonth:      c.Query("start_month"),
+		EndMonth:        c.Query("end_month"),
+		IncludeInactive: includeInactive == "1" || strings.EqualFold(includeInactive, "true"),
+	})
 	if err != nil {
 		writeOrganizationError(c, err)
 		return
