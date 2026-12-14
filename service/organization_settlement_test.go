@@ -1,0 +1,235 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package service
+
+import (
+	"testing"
+
+	"github.com/QuantumNous/new-api/model"
+
+	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/require"
+)
+
+func seedOrganizationExchangeRateRow(t *testing.T, organizationId int, effectiveAt int64, rate *float64) {
+	t.Helper()
+	require.NoError(t, model.DB.Create(&model.OrganizationExchangeRate{
+		OrganizationId: organizationId,
+		EffectiveAt:    effectiveAt,
+		Rate:           rate,
+		CreatedAt:      effectiveAt,
+		UpdatedAt:      effectiveAt,
+	}).Error)
+}
+
+func insertOrganizationSettlementRecord(t *testing.T, organizationId, responsibleUserId, sessionId int, recordKey, recordType, priceAnchor string, usageQuota int, rateAt, createdAt int64) {
+	t.Helper()
+	require.NoError(t, model.DB.Create(&model.OrganizationBillingRecord{
+		OrganizationId:    organizationId,
+		SessionId:         sessionId,
+		RecordKey:         recordKey,
+		RecordType:        recordType,
+		UsageQuota:        usageQuota,
+		ResponsibleUserId: responsibleUserId,
+		ModelName:         "gpt-settlement",
+		PriceAnchor:       priceAnchor,
+		RateAt:            rateAt,
+		CreatedAt:         createdAt,
+	}).Error)
+}
+
+// TestOrganizationExchangeRateResolverRateAt 覆盖汇率解析边界：首行之前回落站点汇率、
+// 生效时刻当秒即按新行、NULL 行阻断继承回到站点汇率、endAt 之后的行不加载。
+func TestOrganizationExchangeRateResolverRateAt(t *testing.T) {
+	_, _, _, organization := createExchangeRateTestOrg(t)
+	seedOrganizationExchangeRateRow(t, organization.Id, 100, exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organization.Id, 200, nil)
+	seedOrganizationExchangeRateRow(t, organization.Id, 300, exchangeRatePtr(8.2))
+
+	resolver, err := newOrganizationExchangeRateResolver(organization.Id, 1000, 7.3)
+
+	require.NoError(t, err)
+	require.EqualValues(t, 7.3, resolver.rateAt(50), "首行之前必须回落站点汇率")
+	require.EqualValues(t, 7.3, resolver.rateAt(99), "生效前一刻仍是站点汇率")
+	require.EqualValues(t, 8.0, resolver.rateAt(100), "生效时刻当秒即按新汇率")
+	require.EqualValues(t, 8.0, resolver.rateAt(199))
+	require.EqualValues(t, 7.3, resolver.rateAt(250), "NULL 行阻断继承，回到站点汇率")
+	require.EqualValues(t, 8.2, resolver.rateAt(300))
+	require.EqualValues(t, 8.2, resolver.rateAt(1000))
+
+	require.Nil(t, resolver.configuredRateAt(50))
+	require.Equal(t, 8.0, *resolver.configuredRateAt(100))
+	require.Nil(t, resolver.configuredRateAt(250))
+	require.Equal(t, 8.2, *resolver.configuredRateAt(300))
+
+	// endAt 之后的行不加载，解析结果停留在 endAt 之前最后一行。
+	trimmed, err := newOrganizationExchangeRateResolver(organization.Id, 150, 7.3)
+	require.NoError(t, err)
+	require.EqualValues(t, 7.3, trimmed.rateAt(0))
+	require.EqualValues(t, 8.0, trimmed.rateAt(500))
+}
+
+// TestOrganizationExchangeRateSegmentsUntil 覆盖分段：[0, firstEffectiveAt) 吃站点汇率，
+// 每行在 effective_at 处切段；没有汇率行时整窗单段站点汇率。
+func TestOrganizationExchangeRateSegmentsUntil(t *testing.T) {
+	_, _, _, organization := createExchangeRateTestOrg(t)
+	seedOrganizationExchangeRateRow(t, organization.Id, 100, exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organization.Id, 200, nil)
+	seedOrganizationExchangeRateRow(t, organization.Id, 300, exchangeRatePtr(8.2))
+
+	resolver, err := newOrganizationExchangeRateResolver(organization.Id, 1000, 7.3)
+	require.NoError(t, err)
+
+	require.Equal(t, []organizationExchangeRateSegment{
+		{Start: 0, End: 100, Rate: 7.3},
+		{Start: 100, End: 200, Rate: 8.0},
+		{Start: 200, End: 300, Rate: 7.3},
+		{Start: 300, End: 1000, Rate: 8.2},
+	}, resolver.segmentsUntil(1000))
+
+	// 窗口在行之间结束：只保留窗口内的分段。
+	require.Equal(t, []organizationExchangeRateSegment{
+		{Start: 0, End: 100, Rate: 7.3},
+		{Start: 100, End: 200, Rate: 8.0},
+		{Start: 200, End: 250, Rate: 7.3},
+	}, resolver.segmentsUntil(250))
+
+	// 窗口恰好停在第一条行之首：该行不参与切段。
+	require.Equal(t, []organizationExchangeRateSegment{
+		{Start: 0, End: 100, Rate: 7.3},
+	}, resolver.segmentsUntil(100))
+
+	// 没有汇率行：整窗单段站点汇率。
+	emptyResolver, err := newOrganizationExchangeRateResolver(organization.Id+1, 1000, 7.3)
+	require.NoError(t, err)
+	require.Equal(t, []organizationExchangeRateSegment{
+		{Start: 0, End: 500, Rate: 7.3},
+	}, emptyResolver.segmentsUntil(500))
+}
+
+// TestOrganizationExchangeRateResolverTimeline 覆盖时间轴：起点合成一个点（含恰好
+// 在起点生效的行），区间内每行一个点，起点之前与终点及之后的行不出现。
+func TestOrganizationExchangeRateResolverTimeline(t *testing.T) {
+	_, _, _, organization := createExchangeRateTestOrg(t)
+	seedOrganizationExchangeRateRow(t, organization.Id, 100, exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organization.Id, 200, nil)
+	seedOrganizationExchangeRateRow(t, organization.Id, 300, exchangeRatePtr(8.2))
+
+	resolver, err := newOrganizationExchangeRateResolver(organization.Id, 1000, 7.3)
+	require.NoError(t, err)
+
+	points := resolver.timeline(100, 400)
+	require.Len(t, points, 3)
+	require.EqualValues(t, 100, points[0].EffectiveAt, "起点恰好有行生效时，合成点带该行配置值")
+	require.Equal(t, 8.0, *points[0].Rate)
+	require.EqualValues(t, 200, points[1].EffectiveAt)
+	require.Nil(t, points[1].Rate)
+	require.EqualValues(t, 300, points[2].EffectiveAt)
+	require.Equal(t, 8.2, *points[2].Rate)
+
+	points = resolver.timeline(50, 250)
+	require.Len(t, points, 3)
+	require.EqualValues(t, 50, points[0].EffectiveAt)
+	require.Nil(t, points[0].Rate, "起点跟随站点汇率时合成点无配置值")
+	require.EqualValues(t, 100, points[1].EffectiveAt)
+	require.Equal(t, 8.0, *points[1].Rate)
+	require.EqualValues(t, 200, points[2].EffectiveAt)
+	require.Nil(t, points[2].Rate)
+}
+
+// TestOrganizationSettlementQuotaSegments 覆盖分段聚合：按 rate_at 把记录归入段，
+// 退款继承原结算时刻即使 created_at 落在别的段；USD/CNY 锚定分开求和；
+// 预扣记录、无结算会话的退款、窗外记录都不参与；分段之和等于整窗聚合。
+func TestOrganizationSettlementQuotaSegments(t *testing.T) {
+	owner, member, _, organization := createExchangeRateTestOrg(t)
+	seedOrganizationExchangeRateRow(t, organization.Id, 100, exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organization.Id, 200, nil)
+	seedOrganizationExchangeRateRow(t, organization.Id, 300, exchangeRatePtr(8.2))
+
+	// rate_at = 0 的历史行落到首段 [0, 100)。
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 11, "settle-legacy", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 1_000_000, 0, 50)
+	// 会话 12 的结算与退款都按结算时刻 150 归入 [100, 200)；退款 created_at 在 260 也不改变归属。
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 12, "settle-usd", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 2_000_000, 150, 150)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 12, "refund-usd", model.OrganizationBillingRecordTypeRefund, model.VendorPriceAnchorUSD, -500_000, 150, 260)
+	// CNY 锚定记录落在 [200, 300)（该段在 NULL 行之后回到站点汇率）。
+	insertOrganizationSettlementRecord(t, organization.Id, owner.Id, 13, "settle-cny", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorCNY, 500_000, 250, 250)
+	insertOrganizationSettlementRecord(t, organization.Id, owner.Id, 14, "settle-usd-82", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 300_000, 350, 350)
+	// 以下三条不参与结算集：预扣记录、没有结算会话的退款、窗口外的记录。
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 0, "pre-consume", model.OrganizationBillingRecordTypePreConsume, model.VendorPriceAnchorUSD, 999_999, 150, 150)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 99, "refund-orphan", model.OrganizationBillingRecordTypeRefund, model.VendorPriceAnchorUSD, -1, 150, 160)
+	insertOrganizationSettlementRecord(t, organization.Id, owner.Id, 15, "settle-outside", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 700_000, 350, 1500)
+
+	resolver, err := newOrganizationExchangeRateResolver(organization.Id, 1000, 7.3)
+	require.NoError(t, err)
+	segments := resolver.segmentsUntil(1000)
+	require.Len(t, segments, 4)
+
+	expected := map[int64][]organizationSettlementQuotaRow{
+		0:   {{ResponsibleUserId: member.Id, USDQuota: 1_000_000, CNYQuota: 0}},
+		100: {{ResponsibleUserId: member.Id, USDQuota: 1_500_000, CNYQuota: 0}},
+		200: {{ResponsibleUserId: owner.Id, USDQuota: 0, CNYQuota: 500_000}},
+		300: {{ResponsibleUserId: owner.Id, USDQuota: 300_000, CNYQuota: 0}},
+	}
+	totalsByUser := make(map[int]organizationSettlementQuotaRow, 2)
+	for _, segment := range segments {
+		rows, err := aggregateOrganizationSettlementQuota(organization.Id, 0, 1000, segment)
+		require.NoError(t, err)
+		require.ElementsMatch(t, expected[segment.Start], rows, "segment [%d,%d)", segment.Start, segment.End)
+		for _, row := range rows {
+			total := totalsByUser[row.ResponsibleUserId]
+			total.ResponsibleUserId = row.ResponsibleUserId
+			total.USDQuota += row.USDQuota
+			total.CNYQuota += row.CNYQuota
+			totalsByUser[row.ResponsibleUserId] = total
+		}
+	}
+
+	whole, err := aggregateOrganizationSettlementQuota(organization.Id, 0, 1000, organizationExchangeRateSegment{Start: 0, End: 1000, Rate: 7.3})
+	require.NoError(t, err)
+	require.Len(t, whole, 2)
+	for _, row := range whole {
+		require.Equal(t, row, totalsByUser[row.ResponsibleUserId], "分段之和必须等于整窗聚合")
+	}
+	require.Equal(t, organizationSettlementQuotaRow{ResponsibleUserId: member.Id, USDQuota: 2_500_000, CNYQuota: 0}, totalsByUser[member.Id])
+	require.Equal(t, organizationSettlementQuotaRow{ResponsibleUserId: owner.Id, USDQuota: 300_000, CNYQuota: 500_000}, totalsByUser[owner.Id])
+}
+
+// TestOrganizationSettlementAmounts 锁定额度换算金额的精确算术（不取整）：
+// usd=1,000,000 cny=68,493 rate=8.0 site=7.3 → 平台 15.5999978 / 结算 16.9999978，
+// 两位小数取整后为 15.60 / 17.00；负数退款原样反向；只有 CNY 时两者相等。
+func TestOrganizationSettlementAmounts(t *testing.T) {
+	platform, settlement := organizationSettlementAmounts(1_000_000, 68_493, 8.0, 7.3)
+	require.True(t, platform.Equal(decimal.RequireFromString("15.5999978")), "platform: %s", platform)
+	require.True(t, settlement.Equal(decimal.RequireFromString("16.9999978")), "settlement: %s", settlement)
+	require.Equal(t, "15.60", platform.StringFixed(2))
+	require.Equal(t, "17.00", settlement.StringFixed(2))
+
+	refundPlatform, refundSettlement := organizationSettlementAmounts(-1_000_000, -68_493, 8.0, 7.3)
+	require.True(t, refundPlatform.Equal(platform.Neg()), "refund platform: %s", refundPlatform)
+	require.True(t, refundSettlement.Equal(settlement.Neg()), "refund settlement: %s", refundSettlement)
+
+	cnyPlatform, cnySettlement := organizationSettlementAmounts(0, 500_000, 8.0, 7.3)
+	require.True(t, cnyPlatform.Equal(cnySettlement), "CNY 锚定部分恒按站点汇率，平台与结算相同: %s vs %s", cnyPlatform, cnySettlement)
+	require.True(t, cnySettlement.Equal(decimal.RequireFromString("7.3")))
+
+	zeroPlatform, zeroSettlement := organizationSettlementAmounts(0, 0, 8.0, 7.3)
+	require.True(t, zeroPlatform.IsZero())
+	require.True(t, zeroSettlement.IsZero())
+}
