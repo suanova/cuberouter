@@ -44,6 +44,7 @@ type OrganizationActorCapabilities struct {
 	CanManageMemberDiscounts          bool `json:"can_manage_member_discounts"`
 	CanManageMemberModels             bool `json:"can_manage_member_models"`
 	CanManageMemberQuotas             bool `json:"can_manage_member_quotas"`
+	CanManageOrganizationExchangeRate bool `json:"can_manage_organization_exchange_rate"`
 	CanTransferOwner                  bool `json:"can_transfer_owner"`
 	CanAddMembersDirectly             bool `json:"can_add_members_directly"`
 	CanExitOrganization               bool `json:"can_exit_organization"`
@@ -196,6 +197,7 @@ func organizationActorCapabilitiesFromPolicy(decision OrganizationPolicyDecision
 		CanManageMemberDiscounts:          decision.HasCapability(OrganizationCapabilityManageMemberDiscounts),
 		CanManageMemberModels:             decision.HasCapability(OrganizationCapabilityManageMemberModels),
 		CanManageMemberQuotas:             decision.HasCapability(OrganizationCapabilityManageMemberQuotas),
+		CanManageOrganizationExchangeRate: decision.HasCapability(OrganizationCapabilityManageOrganizationExchangeRate),
 		CanTransferOwner:                  decision.HasCapability(OrganizationCapabilityTransferOwner),
 		CanAddMembersDirectly:             isPlatform && decision.HasCapability(OrganizationCapabilityManageMembers),
 		CanExitOrganization:               isOrganizationActor && decision.HasCapability(OrganizationCapabilityExitOrganization),

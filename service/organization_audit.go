@@ -56,6 +56,7 @@ const (
 	organizationAuditActionMemberModelDiscountsUpdate = "organization.member.model_discounts.update"
 	organizationAuditActionMemberModelAccessUpdate    = "organization.member.model_access.update"
 	organizationAuditActionMemberQuotaUpdate          = "organization.member.quota.update"
+	organizationAuditActionExchangeRateUpdate         = "organization.exchange_rate.update"
 	organizationAuditActionOwnerTransfer              = "organization.owner.transfer"
 	organizationAuditActionTokenCreate                = "organization.token.create"
 	organizationAuditActionTokenUpdate                = "organization.token.update"
@@ -81,7 +82,9 @@ const (
 	// 配额是成员在组织内的累计实际消费上限，0 表示不限制（共享组织总额度）。
 	// 审计里要把这层语义说清楚。
 	organizationAuditReasonMemberQuotaUpdate = "sets this member's cumulative organization consumption cap; zero means no cap"
-	organizationAuditOperatorRoleSystem      = "system"
+	// 汇率行按生效时间追加：rate 为 NULL 表示从该时刻起回到站点汇率。审计里要把这层语义说清楚。
+	organizationAuditReasonExchangeRateUpdate = "sets the USD to CNY settlement rate effective from this time; null follows the site rate"
+	organizationAuditOperatorRoleSystem       = "system"
 )
 
 type OrganizationAuditRequestMetadata struct {

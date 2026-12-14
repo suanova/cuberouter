@@ -359,6 +359,10 @@ custom_oauth.provider_id_field_invalid: "無法從供應者響應中提取使用
 
 # 組織相關訊息
 organization.quota_data_time_span_too_long: "時間跨度不能超過 1 個月"
+organization.exchange_rate_required: "必須填寫結算匯率；跟隨站點匯率請傳 null"
+organization.exchange_rate_out_of_range: "結算匯率必須大於 0 且不超過 1000"
+organization.exchange_rate_effective_at_past: "生效時間不能早於目前時間"
+organization.exchange_rate_effective_at_invalid: "生效時間無效"
 
 # Price sheet messages
 pricesheet.invalid_date: "報價日期無效（應為 YYYY-MM-DD）"

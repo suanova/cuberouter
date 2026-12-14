@@ -431,4 +431,8 @@ const (
 // Organization (组织) related messages
 const (
 	MsgOrganizationQuotaDataTimeSpanTooLong = "organization.quota_data_time_span_too_long"
+	MsgOrganizationExchangeRateRequired     = "organization.exchange_rate_required"
+	MsgOrganizationExchangeRateRange        = "organization.exchange_rate_out_of_range"
+	MsgOrganizationExchangeRatePast         = "organization.exchange_rate_effective_at_past"
+	MsgOrganizationExchangeRateTime         = "organization.exchange_rate_effective_at_invalid"
 )

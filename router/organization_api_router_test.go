@@ -93,6 +93,8 @@ func TestOrganizationCanonicalRestfulRoutesAreRegistered(t *testing.T) {
 	require.Contains(t, routes, "GET /api/organizations/:id/billing/monthly-summaries")
 	require.Contains(t, routes, "GET /api/organizations/:id/billing/records")
 	require.Contains(t, routes, "GET /api/organizations/:id/audit-logs")
+	require.Contains(t, routes, "GET /api/organizations/:id/exchange-rate")
+	require.Contains(t, routes, "PUT /api/organizations/:id/exchange-rate")
 	require.Contains(t, routes, "GET /api/admin/organizations")
 	require.Contains(t, routes, "GET /api/admin/organizations/:id")
 	require.Contains(t, routes, "PATCH /api/admin/organizations/:id")

@@ -358,6 +358,10 @@ custom_oauth.provider_id_field_invalid: "Could not extract user ID from provider
 
 # Organization messages
 organization.quota_data_time_span_too_long: "Time span cannot exceed 1 month"
+organization.exchange_rate_required: "Exchange rate is required; send null to follow the site rate"
+organization.exchange_rate_out_of_range: "Exchange rate must be greater than 0 and at most 1000"
+organization.exchange_rate_effective_at_past: "Effective time cannot be in the past"
+organization.exchange_rate_effective_at_invalid: "Effective time is invalid"
 
 # Price sheet messages
 pricesheet.invalid_date: "Invalid quote date (expected YYYY-MM-DD)"

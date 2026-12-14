@@ -76,6 +76,7 @@ func setupControllerOrganizationTestDB(t *testing.T) *gorm.DB {
 		&model.OrganizationTokenSystemBlocker{},
 		&model.OrganizationIdempotencyRecord{},
 		&model.OrganizationBillingSession{},
+		&model.OrganizationExchangeRate{},
 		&model.Task{},
 		&model.Midjourney{},
 		// 账号生命周期表：硬删账号会连同这些表里的行一起删除（见
