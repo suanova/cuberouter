@@ -103,13 +103,20 @@ export interface CurrencyFormatOptions {
   showSymbol?: boolean
   /** Locale used for number formatting (defaults to the runtime locale) */
   locale?: Intl.LocalesArgument | undefined
+  /**
+   * Per-call USD→CNY rate override (organization settlement rate). Applied
+   * only when the display currency is CNY; ignored for USD, custom currency,
+   * and token displays. Absent or non-positive falls back to the site rate.
+   */
+  displayExchangeRate?: number
 }
 
 type ResolvedCurrencyFormatOptions = Omit<
   Required<CurrencyFormatOptions>,
-  'locale'
+  'locale' | 'displayExchangeRate'
 > & {
   locale: Intl.LocalesArgument | undefined
+  displayExchangeRate?: number
 }
 
 type DisplayMeta =
@@ -180,8 +187,7 @@ function normalizeCurrencyConfig(currency?: CurrencyConfig): CurrencyConfig {
         ? source.usdExchangeRate
         : DEFAULT_CURRENCY_CONFIG.usdExchangeRate,
     customCurrencyExchangeRate:
-      source.customCurrencyExchangeRate &&
-      source.customCurrencyExchangeRate > 0
+      source.customCurrencyExchangeRate && source.customCurrencyExchangeRate > 0
         ? source.customCurrencyExchangeRate
         : DEFAULT_CURRENCY_CONFIG.customCurrencyExchangeRate,
     customCurrencySymbol:
@@ -252,7 +258,30 @@ function mergeOptions(
     compact: options.compact ?? DEFAULT_FORMAT_OPTIONS.compact,
     showSymbol: options.showSymbol ?? DEFAULT_FORMAT_OPTIONS.showSymbol,
     locale: options.locale ?? DEFAULT_FORMAT_OPTIONS.locale,
+    displayExchangeRate: options.displayExchangeRate,
   }
+}
+
+/**
+ * Resolve the USD→local rate for one formatting call.
+ *
+ * A positive `displayExchangeRate` replaces the site rate only when the
+ * display currency is CNY: USD and custom currencies keep their configured
+ * rate, and token displays never reach this conversion.
+ */
+function resolveExchangeRate(
+  meta: BillingDisplayMeta,
+  options: ResolvedCurrencyFormatOptions
+): number {
+  if (
+    meta.kind === 'currency' &&
+    meta.currencyCode === 'CNY' &&
+    options.displayExchangeRate &&
+    options.displayExchangeRate > 0
+  ) {
+    return options.displayExchangeRate
+  }
+  return meta.exchangeRate
 }
 
 function getFractionDigits(
@@ -441,10 +470,7 @@ export function formatCurrencyFromUSD(
     )
   }
 
-  const value =
-    meta.kind === 'currency'
-      ? amountUSD * meta.exchangeRate
-      : amountUSD * meta.exchangeRate
+  const value = amountUSD * resolveExchangeRate(meta, merged)
 
   return formatCurrencyValue(value, merged, meta)
 }
@@ -488,10 +514,7 @@ export function formatBillingCurrencyFromUSD(
   const { config } = getCurrencyDisplay()
   const meta = getBillingDisplayMeta(config)
   const merged = mergeOptions(options)
-  const value =
-    meta.kind === 'currency' || meta.kind === 'custom'
-      ? amountUSD * meta.exchangeRate
-      : amountUSD
+  const value = amountUSD * resolveExchangeRate(meta, merged)
 
   return formatCurrencyValue(value, merged, meta)
 }

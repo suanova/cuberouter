@@ -61,6 +61,8 @@ export type PricingModel = {
   image_ratio?: number | null
   audio_ratio?: number | null
   audio_completion_ratio?: number | null
+  /** Currency anchor inherited from the vendor; only USD prices use an organization rate. */
+  price_anchor?: 'CNY' | 'USD'
   enable_groups: string[]
   tags?: string
   supported_endpoint_types?: string[]
@@ -178,6 +180,13 @@ export type PricingData = {
   usable_group: Record<string, { desc: string; ratio: number }>
   supported_endpoint: Record<string, string>
   auto_groups: string[]
+  /**
+   * Organization settlement USD→CNY rate of the current viewer's organization
+   * context. 0 or absent means no override — display follows the site rate.
+   */
+  organization_exchange_rate?: number
+  /** Unix time (seconds) from which the organization rate applies; 0 when none. */
+  organization_exchange_rate_effective_at?: number
 }
 
 export type TokenUnit = 'M' | 'K'

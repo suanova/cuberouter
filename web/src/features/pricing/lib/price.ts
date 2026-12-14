@@ -145,6 +145,28 @@ function applyRechargeRate(
 }
 
 /**
+ * Resolve the organization settlement rate a pricing display may use.
+ *
+ * Only USD-anchored models convert at the organization rate: CNY-anchored
+ * models keep their RMB list price at the site rate, and a missing or
+ * non-positive rate means the organization follows the site rate.
+ */
+export function getPricingDisplayRate(
+  model: PricingModel,
+  organizationExchangeRate?: number
+): number | undefined {
+  if (model.price_anchor !== 'USD') return undefined
+  if (
+    typeof organizationExchangeRate !== 'number' ||
+    !Number.isFinite(organizationExchangeRate) ||
+    organizationExchangeRate <= 0
+  ) {
+    return undefined
+  }
+  return organizationExchangeRate
+}
+
+/**
  * Format token-based price for display
  */
 export function formatPrice(
@@ -155,7 +177,8 @@ export function formatPrice(
   priceRate = 1,
   usdExchangeRate = 1,
   selectedGroup?: string,
-  modelDiscount = 1
+  modelDiscount = 1,
+  displayExchangeRate?: number
 ): string {
   if (model.quota_type === QUOTA_TYPE_VALUES.REQUEST) {
     return '-'
@@ -181,6 +204,7 @@ export function formatPrice(
     digitsLarge: 4,
     digitsSmall: 6,
     abbreviate: false,
+    displayExchangeRate: showWithRecharge ? undefined : displayExchangeRate,
   })
 }
 
@@ -196,7 +220,8 @@ export function formatGroupPrice(
   priceRate = 1,
   usdExchangeRate = 1,
   groupRatio: Record<string, number>,
-  modelDiscount = 1
+  modelDiscount = 1,
+  displayExchangeRate?: number
 ): string {
   if (model.quota_type === QUOTA_TYPE_VALUES.REQUEST) {
     return '-'
@@ -217,6 +242,7 @@ export function formatGroupPrice(
     digitsLarge: 4,
     digitsSmall: 6,
     abbreviate: false,
+    displayExchangeRate: showWithRecharge ? undefined : displayExchangeRate,
   })
 }
 
@@ -230,7 +256,8 @@ export function formatFixedPrice(
   priceRate = 1,
   usdExchangeRate = 1,
   groupRatio: Record<string, number>,
-  modelDiscount = 1
+  modelDiscount = 1,
+  displayExchangeRate?: number
 ): string {
   if (model.quota_type !== QUOTA_TYPE_VALUES.REQUEST) {
     return '-'
@@ -250,6 +277,7 @@ export function formatFixedPrice(
     digitsLarge: 4,
     digitsSmall: 4,
     abbreviate: false,
+    displayExchangeRate: showWithRecharge ? undefined : displayExchangeRate,
   })
 }
 
@@ -262,7 +290,8 @@ export function formatRequestPrice(
   priceRate = 1,
   usdExchangeRate = 1,
   selectedGroup?: string,
-  modelDiscount = 1
+  modelDiscount = 1,
+  displayExchangeRate?: number
 ): string {
   if (model.quota_type !== QUOTA_TYPE_VALUES.REQUEST) {
     return '-'
@@ -283,5 +312,6 @@ export function formatRequestPrice(
     digitsLarge: 4,
     digitsSmall: 4,
     abbreviate: false,
+    displayExchangeRate: showWithRecharge ? undefined : displayExchangeRate,
   })
 }
