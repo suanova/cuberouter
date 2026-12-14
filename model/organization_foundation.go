@@ -180,9 +180,11 @@ type OrganizationBillingRecord struct {
 	TokenCount        int    `json:"token_count" gorm:"not null;default:0"`
 	CreatedAt         int64  `json:"created_at" gorm:"bigint;index"`
 
-	ResponsibleUsername    string `json:"responsible_username,omitempty" gorm:"-"`
-	ResponsibleDisplayName string `json:"responsible_display_name,omitempty" gorm:"-"`
-	LedgerQuotaDelta       int    `json:"ledger_quota_delta" gorm:"-"`
+	ResponsibleUsername    string  `json:"responsible_username,omitempty" gorm:"-"`
+	ResponsibleDisplayName string  `json:"responsible_display_name,omitempty" gorm:"-"`
+	LedgerQuotaDelta       int     `json:"ledger_quota_delta" gorm:"-"`
+	SettlementRate         float64 `json:"settlement_rate" gorm:"-"`
+	SettlementAmount       float64 `json:"settlement_amount" gorm:"-"`
 }
 
 func (record *OrganizationBillingRecord) BeforeSave(tx *gorm.DB) error {

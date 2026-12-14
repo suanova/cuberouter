@@ -643,6 +643,55 @@ func TestOrganizationBillingDetailsInvalidMonthFails(t *testing.T) {
 	require.Contains(t, err.Error(), "invalid billing month")
 }
 
+// TestListOrganizationBillingDetailsSettlementFields 覆盖明细列表的逐条结算字段：
+// USD 锚定按记录 rate_at 时点的组织汇率结算；CNY 与空锚定按站点汇率结算，但
+// settlement_rate 仍回显该时点的组织汇率；退款按结算时快照的 rate_at 取原汇率
+// 并给出负金额；金额最终 2 位小数四舍五入。
+func TestListOrganizationBillingDetailsSettlementFields(t *testing.T) {
+	pinOrganizationSettlementSiteRate(t, 7.3)
+	admin, member, organization, _, _ := createOrganizationLogFixture(t)
+	clearOrganizationBillingSummaryFacts(t, organization.Id)
+	base := time.Now().Add(-24 * time.Hour).Unix()
+	firstRateAt := base
+	secondRateAt := base + 6*3600
+	seedOrganizationExchangeRateRow(t, organization.Id, firstRateAt, exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organization.Id, secondRateAt, exchangeRatePtr(8.2))
+
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 931, "detail-settle-usd", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 1_000_000, firstRateAt+3600, firstRateAt+3600)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 932, "detail-settle-cny", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorCNY, 500_000, firstRateAt+7200, firstRateAt+7200)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 933, "detail-settle-legacy-anchor", model.OrganizationBillingRecordTypeSettle, "", 125_000, secondRateAt+3600, secondRateAt+3600)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 934, "detail-refund-usd", model.OrganizationBillingRecordTypeRefund, model.VendorPriceAnchorUSD, -400_000, firstRateAt+3600, secondRateAt+7200)
+
+	records, total, err := ListOrganizationBillingDetails(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationBillingDetailListRequest{Limit: 20})
+
+	require.NoError(t, err)
+	require.EqualValues(t, 4, total)
+	recordsByKey := make(map[string]*model.OrganizationBillingRecord, len(records))
+	for _, record := range records {
+		recordsByKey[record.RecordKey] = record
+	}
+
+	usdRecord := recordsByKey["detail-settle-usd"]
+	require.NotNil(t, usdRecord)
+	require.Equal(t, 8.0, usdRecord.SettlementRate)
+	require.Equal(t, 16.0, usdRecord.SettlementAmount, "2 个 QuotaPerUnit 单位 × 组织汇率 8.0")
+
+	cnyRecord := recordsByKey["detail-settle-cny"]
+	require.NotNil(t, cnyRecord)
+	require.Equal(t, 8.0, cnyRecord.SettlementRate)
+	require.Equal(t, 7.3, cnyRecord.SettlementAmount, "CNY 锚定恒按站点汇率")
+
+	legacyRecord := recordsByKey["detail-settle-legacy-anchor"]
+	require.NotNil(t, legacyRecord)
+	require.Equal(t, 8.2, legacyRecord.SettlementRate)
+	require.Equal(t, 1.83, legacyRecord.SettlementAmount, "空锚定按站点汇率且 2 位小数四舍五入（1.825 → 1.83）")
+
+	refundRecord := recordsByKey["detail-refund-usd"]
+	require.NotNil(t, refundRecord)
+	require.Equal(t, 8.0, refundRecord.SettlementRate, "退款按结算时快照的 rate_at 取原汇率")
+	require.Equal(t, -6.4, refundRecord.SettlementAmount)
+}
+
 // seedOrganizationCurrentMonthRateSegments 在当月内造两个组织汇率生效点
 // （+10 天 8.0、+20 天 8.2），返回当月起点供时间轴断言使用。
 func seedOrganizationCurrentMonthRateSegments(t *testing.T, organizationId int) time.Time {

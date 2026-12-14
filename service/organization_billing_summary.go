@@ -26,6 +26,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -555,7 +556,51 @@ func ListOrganizationBillingDetails(operatorUserId, organizationId int, accessMo
 	if err := hydrateOrganizationBillingRecordLedgerQuotaDeltas(records); err != nil {
 		return nil, 0, err
 	}
+	if err := hydrateOrganizationBillingRecordSettlement(records); err != nil {
+		return nil, 0, err
+	}
 	return records, total, nil
+}
+
+// hydrateOrganizationBillingRecordSettlement 为每条账本明细计算只读的结算回显字段：
+// settlement_rate 是记录时点（rate_at，缺失回落 created_at）的组织汇率；
+// settlement_amount 是按 PriceAnchor 换算的 CNY 金额，USD 锚定用组织汇率，
+// CNY/空锚定用站点汇率，最终 2 位小数四舍五入。汇率只用于报表展示，不进入计费。
+func hydrateOrganizationBillingRecordSettlement(records []*model.OrganizationBillingRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	endAt := records[0].CreatedAt
+	for _, record := range records[1:] {
+		if record.CreatedAt > endAt {
+			endAt = record.CreatedAt
+		}
+	}
+	if endAt <= 0 {
+		endAt = time.Now().Unix()
+	}
+	siteRate := operation_setting.USDExchangeRate
+	resolver, err := newOrganizationExchangeRateResolver(records[0].OrganizationId, endAt, siteRate)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		at := record.RateAt
+		if at <= 0 {
+			at = record.CreatedAt
+		}
+		rate := resolver.rateAt(at)
+		record.SettlementRate = rate
+		settleRate := siteRate
+		if record.PriceAnchor == model.VendorPriceAnchorUSD {
+			settleRate = rate
+		}
+		amount := decimal.NewFromInt(int64(record.UsageQuota)).
+			Div(decimal.NewFromFloat(common.QuotaPerUnit)).
+			Mul(decimal.NewFromFloat(settleRate))
+		record.SettlementAmount, _ = amount.Round(2).Float64()
+	}
+	return nil
 }
 
 func hydrateOrganizationBillingRecordLedgerQuotaDeltas(records []*model.OrganizationBillingRecord) error {
