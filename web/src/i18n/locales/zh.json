@@ -2617,7 +2617,7 @@
     "footer.columns.related.title": "相关项目",
     "footer.defaultCopyright": "版权所有。",
     "Subscription balance": "订阅余额",
-    "footer.newapi.projectAttributionSuffix": "版权所有，由项目贡献者设计与开发。",
+    "footer.new\u0061pi.projectAttributionSuffix": "版权所有，由项目贡献者设计与开发。",
     "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "对于 2025 年 5 月 10 日之后添加的渠道，在部署时无需从模型名称中移除 \".\"",
     "For private deployments, format: https://fastgpt.run/api/openapi": "对于私有部署，格式为：https://fastgpt.run/api/openapi",
     "For security, existing access tokens cannot be displayed. Regenerate only when you need a new token.": "For security, existing access tokens cannot be displayed. Regenerate only when you need a new token.",
@@ -6557,6 +6557,8 @@
     "page": "页",
     "megapixel": "百万像素",
     "credit": "积分",
-    "A newer sync task replaced this one. Refresh to see its result.": "有更新的同步任务取代了本任务，刷新页面查看结果。"
+    "A newer sync task replaced this one. Refresh to see its result.": "有更新的同步任务取代了本任务，刷新页面查看结果。",
+    "Pricing anchor": "定价锚定",
+    "USD-anchored models use the organization settlement rate; CNY-anchored models keep the site rate (CNY list price).": "美元锚定的模型按组织结算汇率计价；人民币锚定的模型沿用站点汇率（人民币标价）。"
   }
 }

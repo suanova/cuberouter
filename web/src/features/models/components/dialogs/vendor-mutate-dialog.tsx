@@ -36,6 +36,13 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 
 import { createVendor, updateVendor } from '../../api'
@@ -67,6 +74,7 @@ export function VendorMutateDialog({
       description: '',
       icon: '',
       status: 1,
+      price_anchor: 'CNY',
     },
   })
 
@@ -79,6 +87,7 @@ export function VendorMutateDialog({
         description: currentVendor.description || '',
         icon: currentVendor.icon || '',
         status: currentVendor.status || 1,
+        price_anchor: currentVendor.price_anchor || 'CNY',
       })
     } else if (open && !isEdit) {
       form.reset({
@@ -86,6 +95,7 @@ export function VendorMutateDialog({
         description: '',
         icon: '',
         status: 1,
+        price_anchor: 'CNY',
       })
     }
   }, [open, isEdit, currentVendor, form])
@@ -93,8 +103,9 @@ export function VendorMutateDialog({
   const onSubmit = async (values: Record<string, unknown>) => {
     setIsSaving(true)
     try {
-      const response = isEdit
-        ? await updateVendor({ ...values, id: currentVendor!.id })
+      const vendorId = currentVendor?.id
+      const response = vendorId
+        ? await updateVendor({ ...values, id: vendorId })
         : await createVendor(values)
 
       if (response.success) {
@@ -113,6 +124,10 @@ export function VendorMutateDialog({
       setIsSaving(false)
     }
   }
+
+  let submitLabel = t('Create')
+  if (isEdit) submitLabel = t('Update')
+  if (isSaving) submitLabel = t('Saving...')
 
   return (
     <Dialog
@@ -146,7 +161,7 @@ export function VendorMutateDialog({
             {isSaving ? (
               <Loader2 className='mr-2 h-4 w-4 animate-spin' />
             ) : null}
-            {isSaving ? t('Saving...') : isEdit ? t('Update') : t('Create')}
+            {submitLabel}
           </Button>
         </>
       }
@@ -209,6 +224,40 @@ export function VendorMutateDialog({
                 </FormControl>
                 <FormDescription>
                   {t('@lobehub/icons key name')}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='price_anchor'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Pricing anchor')}</FormLabel>
+                <Select
+                  items={[
+                    { value: 'CNY', label: t('CNY') },
+                    { value: 'USD', label: t('USD') },
+                  ]}
+                  value={field.value}
+                  onValueChange={field.onChange}
+                >
+                  <FormControl>
+                    <SelectTrigger className='w-full'>
+                      <SelectValue />
+                    </SelectTrigger>
+                  </FormControl>
+                  <SelectContent>
+                    <SelectItem value='CNY'>{t('CNY')}</SelectItem>
+                    <SelectItem value='USD'>{t('USD')}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <FormDescription>
+                  {t(
+                    'USD-anchored models use the organization settlement rate; CNY-anchored models keep the site rate (CNY list price).'
+                  )}
                 </FormDescription>
                 <FormMessage />
               </FormItem>
