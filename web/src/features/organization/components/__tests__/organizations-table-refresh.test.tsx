@@ -104,6 +104,7 @@ function organization(name = 'yeebo'): UserOrganization {
       can_manage_member_discounts: false,
       can_manage_member_models: false,
       can_manage_member_quotas: false,
+      can_manage_organization_exchange_rate: false,
       can_transfer_owner: false,
       can_add_members_directly: false,
       can_exit_organization: true,

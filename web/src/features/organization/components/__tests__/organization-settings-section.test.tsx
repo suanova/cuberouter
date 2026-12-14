@@ -17,21 +17,25 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import { parseQuotaFromDollars, quotaUnitsToEditableAmount } from '@/lib/format'
 
-import { updateOrganization } from '../../api'
+import { getOrganizationExchangeRate, updateOrganization } from '../../api'
 import type { Organization } from '../../types'
 import { OrganizationPageProvider } from '../organization-page-provider'
 import { OrganizationSettingsSection } from '../organization-settings-section'
 
 vi.mock('../../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../api')>()),
+  getOrganizationExchangeRate: vi.fn(),
   updateOrganization: vi.fn(),
 }))
+
+const getExchangeRateMock = vi.mocked(getOrganizationExchangeRate)
 
 const ORGANIZATION: Organization = {
   id: 7,
@@ -51,19 +55,37 @@ const ORGANIZATION: Organization = {
 }
 
 function renderSection(organization: Organization = ORGANIZATION) {
+  getExchangeRateMock.mockResolvedValue({
+    success: true,
+    data: {
+      site_exchange_rate: 7.3,
+      configured_rate: null,
+      effective_rate: 7.3,
+      effective_at: 0,
+      history: [],
+    },
+  })
   return render(
-    <OrganizationPageProvider
-      surface='member'
-      search={{}}
-      navigate={() => undefined}
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
     >
-      <OrganizationSettingsSection
-        organization={organization}
-        canUpdate
-        readOnly={false}
-        onUpdated={() => undefined}
-      />
-    </OrganizationPageProvider>
+      <OrganizationPageProvider
+        surface='member'
+        search={{}}
+        navigate={() => undefined}
+      >
+        <OrganizationSettingsSection
+          organization={organization}
+          canUpdate
+          canManageExchangeRate
+          canBackdate={false}
+          readOnly={false}
+          onUpdated={() => undefined}
+        />
+      </OrganizationPageProvider>
+    </QueryClientProvider>
   )
 }
 

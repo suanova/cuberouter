@@ -654,6 +654,43 @@ export interface OrganizationQuotaDataRow {
 }
 
 // ============================================================================
+// Settlement Exchange Rate
+// ============================================================================
+
+/**
+ * One row of the organization's settlement-rate history.
+ *
+ * `rate` of `null` means the organization follows the site rate from
+ * `effective_at` onward, which is not the same as having no row at all: it
+ * blocks inheriting an earlier custom rate. `scheduled` marks a row that has
+ * not taken effect yet.
+ */
+export interface OrganizationExchangeRateHistoryItem {
+  effective_at: number
+  rate: number | null
+  created_by: number
+  created_at: number
+  scheduled: boolean
+}
+
+/**
+ * The organization's settlement rate as the settings card reads it.
+ *
+ * `configured_rate` is the custom rate in effect now (`null` = following the
+ * site rate); `effective_rate` is what actually applies — the custom rate when
+ * one is configured, the site rate otherwise. The rate only affects how
+ * USD-anchored prices are displayed and settled inside the organization; it
+ * never enters any billing formula.
+ */
+export interface OrganizationExchangeRateView {
+  site_exchange_rate: number
+  configured_rate: number | null
+  effective_rate: number
+  effective_at: number
+  history: OrganizationExchangeRateHistoryItem[]
+}
+
+// ============================================================================
 // Billing
 // ============================================================================
 

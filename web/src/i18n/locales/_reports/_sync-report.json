@@ -9,9 +9,9 @@
     },
     "zh-TW": {
       "file": "zh-TW.json",
-      "missingCount": 0,
+      "missingCount": 21,
       "extrasCount": 0,
-      "untranslatedCount": 34
+      "untranslatedCount": 54
     },
     "zh": {
       "file": "zh.json",

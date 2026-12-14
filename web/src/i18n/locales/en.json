@@ -6559,6 +6559,27 @@
     "credit": "credit",
     "A newer sync task replaced this one. Refresh to see its result.": "A newer sync task replaced this one. Refresh to see its result.",
     "Pricing anchor": "Pricing anchor",
-    "USD-anchored models use the organization settlement rate; CNY-anchored models keep the site rate (CNY list price).": "USD-anchored models use the organization settlement rate; CNY-anchored models keep the site rate (CNY list price)."
+    "USD-anchored models use the organization settlement rate; CNY-anchored models keep the site rate (CNY list price).": "USD-anchored models use the organization settlement rate; CNY-anchored models keep the site rate (CNY list price).",
+    "Settlement exchange rate": "Settlement exchange rate",
+    "Converts USD-anchored prices for this organization. CNY-anchored models keep the site rate. The rate never changes what the platform charges.": "Converts USD-anchored prices for this organization. CNY-anchored models keep the site rate. The rate never changes what the platform charges.",
+    "Site rate": "Site rate",
+    "Configured rate": "Configured rate",
+    "Following site rate": "Following site rate",
+    "Effective rate": "Effective rate",
+    "Rate": "Rate",
+    "Leave empty to follow the site rate": "Leave empty to follow the site rate",
+    "Effective time": "Effective time",
+    "Leave the time empty to take effect immediately.": "Leave the time empty to take effect immediately.",
+    "Leave the time empty to take effect immediately. Only a platform administrator can set a past time.": "Leave the time empty to take effect immediately. Only a platform administrator can set a past time.",
+    "Enter a rate greater than 0 and at most 1000.": "Enter a rate greater than 0 and at most 1000.",
+    "Enter a valid effective time.": "Enter a valid effective time.",
+    "The effective time cannot be in the past.": "The effective time cannot be in the past.",
+    "Follow site rate": "Follow site rate",
+    "Save rate": "Save rate",
+    "Failed to load the exchange rate.": "Failed to load the exchange rate.",
+    "Rate history": "Rate history",
+    "No rate history yet.": "No rate history yet.",
+    "Scheduled": "Scheduled",
+    "Exchange rate updated": "Exchange rate updated"
   }
 }

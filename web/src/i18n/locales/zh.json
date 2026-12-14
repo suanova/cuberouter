@@ -6559,6 +6559,27 @@
     "credit": "积分",
     "A newer sync task replaced this one. Refresh to see its result.": "有更新的同步任务取代了本任务，刷新页面查看结果。",
     "Pricing anchor": "定价锚定",
-    "USD-anchored models use the organization settlement rate; CNY-anchored models keep the site rate (CNY list price).": "美元锚定的模型按组织结算汇率计价；人民币锚定的模型沿用站点汇率（人民币标价）。"
+    "USD-anchored models use the organization settlement rate; CNY-anchored models keep the site rate (CNY list price).": "美元锚定的模型按组织结算汇率计价；人民币锚定的模型沿用站点汇率（人民币标价）。",
+    "Settlement exchange rate": "结算汇率",
+    "Converts USD-anchored prices for this organization. CNY-anchored models keep the site rate. The rate never changes what the platform charges.": "按此汇率换算本组织中美元锚定模型的价格；人民币锚定的模型沿用站点汇率。汇率不会改变平台向组织收取的费用。",
+    "Site rate": "站点汇率",
+    "Configured rate": "已配置汇率",
+    "Following site rate": "跟随站点汇率",
+    "Effective rate": "生效汇率",
+    "Rate": "汇率",
+    "Leave empty to follow the site rate": "留空则跟随站点汇率",
+    "Effective time": "生效时间",
+    "Leave the time empty to take effect immediately.": "生效时间留空表示立即生效。",
+    "Leave the time empty to take effect immediately. Only a platform administrator can set a past time.": "生效时间留空表示立即生效。仅平台管理员可以设置过去的时间。",
+    "Enter a rate greater than 0 and at most 1000.": "请输入大于 0 且不超过 1000 的汇率。",
+    "Enter a valid effective time.": "请输入有效的生效时间。",
+    "The effective time cannot be in the past.": "生效时间不能早于当前时间。",
+    "Follow site rate": "跟随站点汇率",
+    "Save rate": "保存汇率",
+    "Failed to load the exchange rate.": "加载汇率失败。",
+    "Rate history": "汇率历史",
+    "No rate history yet.": "暂无汇率历史。",
+    "Scheduled": "已预约",
+    "Exchange rate updated": "汇率已更新"
   }
 }

@@ -54,6 +54,7 @@ export const organizationCapabilitiesSchema = z.object({
   can_manage_member_discounts: z.boolean(),
   can_manage_member_models: z.boolean(),
   can_manage_member_quotas: z.boolean(),
+  can_manage_organization_exchange_rate: z.boolean(),
   can_transfer_owner: z.boolean(),
   can_add_members_directly: z.boolean(),
   can_exit_organization: z.boolean(),
