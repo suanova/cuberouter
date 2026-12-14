@@ -1727,6 +1727,115 @@ func TestOrganizationBillingConcurrentConsumeStopsAtQuota(t *testing.T) {
 	require.Equal(t, successCount, stored.RequestCount)
 }
 
+// TestOrganizationBillingRecordSnapshotsAnchorAndRateAt 锁定账本记录的结算快照：
+// 锚定币种按会话模型快照，汇率解析时间取会话结算时间（SettledAt），
+// 退款记录继承同一会话的 SettledAt——否则退款会按「退款时刻」解析汇率，
+// 跨越汇率变更时冲销金额对不上。
+func TestOrganizationBillingRecordSnapshotsAnchorAndRateAt(t *testing.T) {
+	_, _, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "snapshot-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 902, Type: constant.ChannelTypeOpenAI, Key: "snapshot-channel-key", Status: common.ChannelStatusEnabled, Name: "snapshot-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "usd-model", ChannelId: 902, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+	require.Equal(t, model.VendorPriceAnchorUSD, model.GetModelPriceAnchor("usd-model"))
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		ModelName:      "usd-model",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      12345,
+	}
+	before, after := *organization, *organization
+	builder := buildOrganizationBillingRecordFromSession(session, "settle:1", model.OrganizationBillingRecordTypeSettle, 10, 20, before, after, 99999)
+	require.Equal(t, model.VendorPriceAnchorUSD, builder.PriceAnchor)
+	require.Equal(t, int64(12345), builder.RateAt)
+
+	refund := buildOrganizationBillingRecordFromSession(session, "refund:1", model.OrganizationBillingRecordTypeRefund, -10, -20, before, after, 99999)
+	require.Equal(t, model.VendorPriceAnchorUSD, refund.PriceAnchor)
+	require.Equal(t, int64(12345), refund.RateAt)
+}
+
+// TestOrganizationBillingRecordRateAtFallsBackToNow 锁定历史会话（SettledAt=0）的回落：
+// 没有结算时间时用记录创建时间，rate_at 不能停在 0 以外的地方。
+func TestOrganizationBillingRecordRateAtFallsBackToNow(t *testing.T) {
+	_, _, organization := createOrganizationTokenTestOrg(t)
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		ModelName:      "unknown-model",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+	}
+	before, after := *organization, *organization
+	record := buildOrganizationBillingRecordFromSession(session, "settle:1", model.OrganizationBillingRecordTypeSettle, 0, 0, before, after, 777)
+	require.Equal(t, model.VendorPriceAnchorCNY, record.PriceAnchor)
+	require.Equal(t, int64(777), record.RateAt)
+}
+
+// TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog 锁定日志回填：
+// 上线前的历史账本行没有锚定（空串，等同 CNY），消费日志带回模型名后补一次快照；
+// 已有锚定的记录保持不动，避免改写历史口径。
+func TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "backfill-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 903, Type: constant.ChannelTypeOpenAI, Key: "backfill-channel-key", Status: common.ChannelStatusEnabled, Name: "backfill-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "backfill-usd-model", ChannelId: 903, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "backfill-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		IdempotencyKey: "backfill-anchor-session",
+		ModelName:      "unknown-at-settle",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, model.DB.Create(&session).Error)
+	// 直接落一条锚定为空的记录，模拟本列引入前的历史行。
+	legacyRecord := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "settle:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeSettle,
+		ModelName:      session.ModelName,
+		RateAt:         session.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, model.DB.Create(&legacyRecord).Error)
+
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		ModelName:                    "backfill-usd-model",
+		TokenName:                    "backfill-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+
+	var stored model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&stored, legacyRecord.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
+	require.Equal(t, "backfill-usd-model", stored.ModelName)
+	require.Equal(t, int64(555), stored.RateAt)
+
+	// 已快照过的记录不再被回填改写：换个模型名再写日志，锚定保持首次快照的值。
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		ModelName:                    "unknown-at-settle",
+		TokenName:                    "backfill-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+	require.NoError(t, model.DB.First(&stored, legacyRecord.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
+}
+
 func TestOrganizationRelayLogFieldsComplete(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "log-key", ExpiredTime: -1, RemainQuota: 1000})

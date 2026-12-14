@@ -303,6 +303,12 @@ func createOrganizationBillingRecordTx(tx *gorm.DB, record *model.OrganizationBi
 }
 
 func buildOrganizationBillingRecordFromSession(session model.OrganizationBillingSession, recordKey string, recordType string, usedQuotaDelta int, usageQuota int, before model.Organization, after model.Organization, now int64) model.OrganizationBillingRecord {
+	// 汇率解析时间取会话结算时刻，退款才能按原结算汇率冲销；
+	// 历史会话（结算时间缺失）回落到记录创建时间。
+	rateAt := session.SettledAt
+	if rateAt <= 0 {
+		rateAt = now
+	}
 	return model.OrganizationBillingRecord{
 		OrganizationId:    session.OrganizationId,
 		SessionId:         session.Id,
@@ -322,6 +328,8 @@ func buildOrganizationBillingRecordFromSession(session model.OrganizationBilling
 		ResponsibleUserId: session.ResponsibleUserId,
 		CreatorUserId:     session.CreatorUserId,
 		ModelName:         session.ModelName,
+		PriceAnchor:       model.GetModelPriceAnchor(session.ModelName),
+		RateAt:            rateAt,
 		Group:             session.Group,
 		CreatedAt:         now,
 	}

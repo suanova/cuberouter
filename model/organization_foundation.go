@@ -172,6 +172,8 @@ type OrganizationBillingRecord struct {
 	ResponsibleUserId int    `json:"responsible_user_id" gorm:"index;default:0"`
 	CreatorUserId     int    `json:"creator_user_id" gorm:"index;default:0"`
 	ModelName         string `json:"model_name" gorm:"type:varchar(255);index;default:''"`
+	PriceAnchor       string `json:"price_anchor" gorm:"type:varchar(8);default:''"`
+	RateAt            int64  `json:"rate_at" gorm:"bigint;default:0"`
 	Group             string `json:"group" gorm:"column:group_name;type:varchar(64);index;default:''"`
 	PromptTokens      int    `json:"prompt_tokens" gorm:"not null;default:0"`
 	CompletionTokens  int    `json:"completion_tokens" gorm:"not null;default:0"`
