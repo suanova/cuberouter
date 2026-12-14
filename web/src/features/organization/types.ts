@@ -715,6 +715,12 @@ export interface OrganizationMemberBillingSummary {
   responsible_key_count: number
   current_month_quota: number
   request_count: number
+  site_exchange_rate: number
+  exchange_rates: OrganizationBillingExchangeRatePoint[]
+  /** Platform-view amount in CNY: quota × site rate. Already CNY. */
+  platform_amount: number
+  /** Settlement amount in CNY, resolved per record at its own rate. Already CNY. */
+  settlement_amount: number
 }
 
 export interface OrganizationBillingUserSummaryItem {

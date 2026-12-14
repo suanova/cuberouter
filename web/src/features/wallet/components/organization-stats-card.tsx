@@ -29,12 +29,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { formatLocalCurrencyAmount } from '@/lib/currency'
 import { formatQuota } from '@/lib/format'
 import {
   ACCOUNT_CONTEXT_TYPE,
   useAccountContextStore,
 } from '@/stores/account-context-store'
 
+import { useWalletOrganizationMemberBilling } from '../hooks/use-wallet-organization-member-billing'
 import type { WalletOrganization } from '../types'
 
 interface OrganizationStatsCardProps {
@@ -50,16 +52,21 @@ export function OrganizationStatsCard(props: OrganizationStatsCardProps) {
       : null
   )
 
-  if (props.organizations.length === 0) {
-    return null
-  }
-
   const selected =
     props.organizations.find((organization) => organization.id === pickedId) ??
     props.organizations.find(
       (organization) => organization.id === contextOrganizationId
     ) ??
     props.organizations[0]
+  // Supplementary read for the selected organization; it is disabled while the
+  // member belongs to none and never blocks the quota figures above it.
+  const { data: memberBilling } = useWalletOrganizationMemberBilling(
+    selected?.id
+  )
+
+  if (!selected) {
+    return null
+  }
   // A member without a configured limit draws from the organization's pool,
   // so the pool total is the ceiling shown for them.
   const quotaLimit =
@@ -122,6 +129,35 @@ export function OrganizationStatsCard(props: OrganizationStatsCardProps) {
           </div>
         </div>
       </div>
+
+      {memberBilling ? (
+        <section
+          aria-label={t('Current month settlement')}
+          className='border-t'
+        >
+          <div className='text-muted-foreground truncate px-2.5 pt-2.5 text-[11px] font-medium tracking-wider uppercase sm:px-5 sm:pt-4 sm:text-xs'>
+            {t('Current month settlement')}
+          </div>
+          <div className='grid grid-cols-2 divide-x'>
+            <div className='min-w-0 px-2.5 py-2.5 sm:px-5 sm:py-4'>
+              <div className='text-muted-foreground truncate text-[11px] font-medium tracking-wider uppercase sm:text-xs'>
+                {t('Platform amount')}
+              </div>
+              <div className='text-foreground mt-1.5 font-mono text-sm font-bold tracking-tight break-all tabular-nums sm:mt-2.5 sm:text-2xl'>
+                {formatLocalCurrencyAmount(memberBilling.platform_amount)}
+              </div>
+            </div>
+            <div className='min-w-0 px-2.5 py-2.5 sm:px-5 sm:py-4'>
+              <div className='text-muted-foreground truncate text-[11px] font-medium tracking-wider uppercase sm:text-xs'>
+                {t('Settlement amount')}
+              </div>
+              <div className='text-foreground mt-1.5 font-mono text-sm font-bold tracking-tight break-all tabular-nums sm:mt-2.5 sm:text-2xl'>
+                {formatLocalCurrencyAmount(memberBilling.settlement_amount)}
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
     </div>
   )
 }
