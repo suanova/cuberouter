@@ -61,6 +61,12 @@ func CreateVendorMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	priceAnchor, err := model.NormalizeVendorPriceAnchor(v.PriceAnchor)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	v.PriceAnchor = priceAnchor
 	if v.Name == "" {
 		common.ApiErrorMsg(c, "供应商名称不能为空")
 		return
@@ -92,6 +98,18 @@ func UpdateVendorMeta(c *gin.Context) {
 		common.ApiErrorMsg(c, "缺少供应商 ID")
 		return
 	}
+	// 旧版客户端不提交 price_anchor：保留既有锚定，避免保存时回落默认值
+	if v.PriceAnchor == "" {
+		if existing, err := model.GetVendorByID(v.Id); err == nil {
+			v.PriceAnchor = existing.PriceAnchor
+		}
+	}
+	priceAnchor, err := model.NormalizeVendorPriceAnchor(v.PriceAnchor)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	v.PriceAnchor = priceAnchor
 	// 名称冲突检查
 	if dup, err := model.IsVendorNameDuplicated(v.Id, v.Name); err != nil {
 		common.ApiError(c, err)

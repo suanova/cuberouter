@@ -44,6 +44,7 @@ type Pricing struct {
 	VideoPrices            *ratio_setting.VideoPriceTable       `json:"video_prices,omitempty"`
 	ImagePrices            *ratio_setting.ImagePriceTable       `json:"image_prices,omitempty"`
 	PricingVersion         string                               `json:"pricing_version,omitempty"`
+	PriceAnchor            string                               `json:"price_anchor"`
 }
 
 type PricingVendor struct {
@@ -51,6 +52,7 @@ type PricingVendor struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Icon        string `json:"icon,omitempty"`
+	PriceAnchor string `json:"price_anchor"`
 }
 
 var (
@@ -64,6 +66,11 @@ var (
 	modelEnableGroups     = make(map[string][]string)
 	modelQuotaTypeMap     = make(map[string]int)
 	modelEnableGroupsLock = sync.RWMutex{}
+
+	// 缓存映射：模型名 -> 定价锚定币种（CNY / USD）。随价目表一起重建，
+	// 缺失时按 CNY（站点汇率）处理。
+	priceAnchorMap  = make(map[string]string)
+	priceAnchorLock = sync.RWMutex{}
 )
 
 var (
@@ -96,6 +103,31 @@ func InvalidatePricingCache() {
 	pricingMap = nil
 	vendorsList = nil
 	lastGetPricingTime = time.Time{}
+
+	priceAnchorLock.Lock()
+	priceAnchorMap = nil
+	priceAnchorLock.Unlock()
+}
+
+// GetModelPriceAnchor 返回模型继承自供应商的定价锚定币种，从不返回空串：
+// 未知模型 / 未配置回落 CNY（站点汇率）。价目表缓存未命中时先刷新一次再查。
+func GetModelPriceAnchor(modelName string) string {
+	priceAnchorLock.RLock()
+	anchor := priceAnchorMap[modelName]
+	priceAnchorLock.RUnlock()
+	if anchor != "" {
+		return anchor
+	}
+	// GetPricing 会重建 priceAnchorMap；不能在持有 priceAnchorLock 时调用，
+	// 避免与 updatePricing 的写锁形成锁序死锁。
+	GetPricing()
+	priceAnchorLock.RLock()
+	anchor = priceAnchorMap[modelName]
+	priceAnchorLock.RUnlock()
+	if anchor != "" {
+		return anchor
+	}
+	return VendorPriceAnchorCNY
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
@@ -292,11 +324,16 @@ func updatePricing() {
 	// 构建对前端友好的供应商列表
 	vendorsList = make([]PricingVendor, 0, len(vendorMap))
 	for _, v := range vendorMap {
+		priceAnchor, err := NormalizeVendorPriceAnchor(v.PriceAnchor)
+		if err != nil {
+			priceAnchor = VendorPriceAnchorCNY
+		}
 		vendorsList = append(vendorsList, PricingVendor{
 			ID:          v.Id,
 			Name:        v.Name,
 			Description: v.Description,
 			Icon:        v.Icon,
+			PriceAnchor: priceAnchor,
 		})
 	}
 
@@ -470,6 +507,7 @@ func updatePricing() {
 	}
 
 	pricingMap = make([]Pricing, 0)
+	anchors := make(map[string]string, len(enableAbilities))
 	pluginGeneration := jsplugin.DefaultRegistry.Generation()
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
@@ -488,7 +526,18 @@ func updatePricing() {
 			pricing.Icon = meta.Icon
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
+			// USD 锚定模型在组织上下文按组织汇率展示/结算；无供应商或
+			// 未配置回落 CNY（站点汇率），既有行为不变。
+			if vendor, exists := vendorMap[meta.VendorID]; exists {
+				if anchor, err := NormalizeVendorPriceAnchor(vendor.PriceAnchor); err == nil {
+					pricing.PriceAnchor = anchor
+				}
+			}
 		}
+		if pricing.PriceAnchor == "" {
+			pricing.PriceAnchor = VendorPriceAnchorCNY
+		}
+		anchors[model] = pricing.PriceAnchor
 		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
 		if findPrice {
 			pricing.ModelPrice = modelPrice
@@ -595,6 +644,11 @@ func updatePricing() {
 		modelQuotaTypeMap[p.ModelName] = p.QuotaType
 	}
 	modelEnableGroupsLock.Unlock()
+
+	// 锚定映射跟随价目表整体重建，保持与 pricingMap 同一代
+	priceAnchorLock.Lock()
+	priceAnchorMap = anchors
+	priceAnchorLock.Unlock()
 
 	lastGetPricingTime = time.Now()
 }
