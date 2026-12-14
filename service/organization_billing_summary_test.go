@@ -25,9 +25,18 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+// pinOrganizationSettlementSiteRate 固定站点汇率，避免用例依赖全局默认值。
+func pinOrganizationSettlementSiteRate(t *testing.T, rate float64) {
+	t.Helper()
+	previous := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = rate
+	t.Cleanup(func() { operation_setting.USDExchangeRate = previous })
+}
 
 func insertOrganizationBillingSummaryRecord(t *testing.T, organizationId int, token *model.Token, recordType string, usedQuotaDelta int, recordKey string, createdAt int64, sessionIds ...int) {
 	t.Helper()
@@ -631,4 +640,119 @@ func TestOrganizationBillingDetailsInvalidMonthFails(t *testing.T) {
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid billing month")
+}
+
+// seedOrganizationCurrentMonthRateSegments 在当月内造两个组织汇率生效点
+// （+10 天 8.0、+20 天 8.2），返回当月起点供时间轴断言使用。
+func seedOrganizationCurrentMonthRateSegments(t *testing.T, organizationId int) time.Time {
+	t.Helper()
+	now := time.Now()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	seedOrganizationExchangeRateRow(t, organizationId, monthStart.AddDate(0, 0, 10).Unix(), exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organizationId, monthStart.AddDate(0, 0, 20).Unix(), exchangeRatePtr(8.2))
+	return monthStart
+}
+
+// TestOrganizationBillingSummarySettlementAmounts 覆盖总览接口的结算金额：
+// USD 锚定记录按各自 rate_at 所在分段组织汇率结算，CNY 锚定记录恒按站点汇率，
+// platform_amount 全部按站点汇率；exchange_rates 返回当月内（含起点）的时间轴。
+func TestOrganizationBillingSummarySettlementAmounts(t *testing.T) {
+	pinOrganizationSettlementSiteRate(t, 7.3)
+	admin, member, organization, _, _ := createOrganizationLogFixture(t)
+	clearOrganizationBillingSummaryFacts(t, organization.Id)
+	monthStart := seedOrganizationCurrentMonthRateSegments(t, organization.Id)
+	rateAt80 := monthStart.AddDate(0, 0, 12).Unix()
+	rateAt82 := monthStart.AddDate(0, 0, 22).Unix()
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 901, "summary-settle-usd-80", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 1_000_000, rateAt80, rateAt80)
+	insertOrganizationSettlementRecord(t, organization.Id, admin.Id, 902, "summary-settle-usd-82", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 2_000_000, rateAt82, rateAt82)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 903, "summary-settle-cny", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorCNY, 500_000, rateAt82, rateAt82)
+
+	summary, err := GetOrganizationBillingSummary(admin.Id, organization.Id, OrganizationAccessModeWorkspace)
+
+	require.NoError(t, err)
+	require.Equal(t, 3_500_000, summary.CurrentMonthQuota)
+	require.Equal(t, 7.3, summary.SiteExchangeRate)
+	// 平台口径：7 个 QuotaPerUnit 单位 × 站点汇率 7.3 = 51.1。
+	require.Equal(t, 51.1, summary.PlatformAmount)
+	// 结算口径：2×8.0（USD 段 1）+ 4×8.2（USD 段 2）+ 1×7.3（CNY）= 56.1。
+	require.Equal(t, 56.1, summary.SettlementAmount)
+	require.Len(t, summary.ExchangeRates, 3)
+	require.Equal(t, monthStart.Unix(), summary.ExchangeRates[0].EffectiveAt)
+	require.Nil(t, summary.ExchangeRates[0].Rate)
+	require.Equal(t, monthStart.AddDate(0, 0, 10).Unix(), summary.ExchangeRates[1].EffectiveAt)
+	require.Equal(t, 8.0, *summary.ExchangeRates[1].Rate)
+	require.Equal(t, monthStart.AddDate(0, 0, 20).Unix(), summary.ExchangeRates[2].EffectiveAt)
+	require.Equal(t, 8.2, *summary.ExchangeRates[2].Rate)
+}
+
+// TestGetMyOrganizationMemberBillingSettlementAmounts 覆盖成员本人结算视图：
+// 金额只统计该成员自己的账本记录，其他成员的结算不入账。
+func TestGetMyOrganizationMemberBillingSettlementAmounts(t *testing.T) {
+	pinOrganizationSettlementSiteRate(t, 7.3)
+	admin, member, organization, _, _ := createOrganizationLogFixture(t)
+	clearOrganizationBillingSummaryFacts(t, organization.Id)
+	monthStart := seedOrganizationCurrentMonthRateSegments(t, organization.Id)
+	rateAt80 := monthStart.AddDate(0, 0, 12).Unix()
+	rateAt82 := monthStart.AddDate(0, 0, 22).Unix()
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 911, "member-settle-usd-80", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 1_000_000, rateAt80, rateAt80)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 912, "member-settle-cny", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorCNY, 500_000, rateAt82, rateAt82)
+	insertOrganizationSettlementRecord(t, organization.Id, admin.Id, 913, "member-settle-admin-usd", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 9_000_000, rateAt82, rateAt82)
+
+	summary, err := GetMyOrganizationMemberBilling(member.Id, organization.Id, OrganizationAccessModeWorkspace)
+
+	require.NoError(t, err)
+	require.Equal(t, member.Id, summary.ResponsibleUserId)
+	require.Equal(t, 1_500_000, summary.CurrentMonthQuota)
+	require.Equal(t, 2, summary.RequestCount)
+	require.Equal(t, 7.3, summary.SiteExchangeRate)
+	// 平台口径：(2 + 1) × 7.3 = 21.9；结算口径：2×8.0 + 1×7.3 = 23.3。
+	require.Equal(t, 21.9, summary.PlatformAmount)
+	require.Equal(t, 23.3, summary.SettlementAmount)
+	require.Len(t, summary.ExchangeRates, 3)
+}
+
+// TestOrganizationBillingMonthlySummariesSettlementAmounts 覆盖月度汇总：
+// 每个月按该月窗口内的汇率分段结算，exchange_rates 只含该月区间（含起点）的生效点。
+func TestOrganizationBillingMonthlySummariesSettlementAmounts(t *testing.T) {
+	pinOrganizationSettlementSiteRate(t, 7.3)
+	admin, member, organization, _, _ := createOrganizationLogFixture(t)
+	now := time.Now()
+	currentMonthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	previousMonthStart := currentMonthStart.AddDate(0, -1, 0)
+	require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", organization.Id).Update("created_at", previousMonthStart.Add(time.Hour).Unix()).Error)
+	clearOrganizationBillingSummaryFacts(t, organization.Id)
+	previousRateAt := previousMonthStart.AddDate(0, 0, 10)
+	currentRateAt := currentMonthStart.AddDate(0, 0, 10)
+	seedOrganizationExchangeRateRow(t, organization.Id, previousRateAt.Unix(), exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organization.Id, currentRateAt.Unix(), exchangeRatePtr(8.2))
+	previousSettleAt := previousMonthStart.AddDate(0, 0, 12).Unix()
+	currentSettleAt := currentMonthStart.AddDate(0, 0, 12).Unix()
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 921, "monthly-settle-previous", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 1_000_000, previousSettleAt, previousSettleAt)
+	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 922, "monthly-settle-current", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 2_000_000, currentSettleAt, currentSettleAt)
+
+	response, err := ListOrganizationBillingMonthlySummaries(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationBillingMonthlySummaryRequest{Months: 2})
+
+	require.NoError(t, err)
+	require.Len(t, response.Items, 2)
+	current := response.Items[0]
+	require.Equal(t, currentMonthStart.Format("2006-01"), current.Month)
+	require.Equal(t, 2_000_000, current.Quota)
+	require.Equal(t, 29.2, current.PlatformAmount)
+	require.Equal(t, 32.8, current.SettlementAmount)
+	require.Len(t, current.ExchangeRates, 2)
+	require.Equal(t, currentMonthStart.Unix(), current.ExchangeRates[0].EffectiveAt)
+	require.Equal(t, 8.0, *current.ExchangeRates[0].Rate, "月初仍沿用上月的组织汇率")
+	require.Equal(t, currentRateAt.Unix(), current.ExchangeRates[1].EffectiveAt)
+	require.Equal(t, 8.2, *current.ExchangeRates[1].Rate)
+
+	previous := response.Items[1]
+	require.Equal(t, previousMonthStart.Format("2006-01"), previous.Month)
+	require.Equal(t, 1_000_000, previous.Quota)
+	require.Equal(t, 14.6, previous.PlatformAmount)
+	require.Equal(t, 16.0, previous.SettlementAmount)
+	require.Len(t, previous.ExchangeRates, 2)
+	require.Equal(t, previousMonthStart.Unix(), previous.ExchangeRates[0].EffectiveAt)
+	require.Nil(t, previous.ExchangeRates[0].Rate, "上月首行之前跟随站点汇率")
+	require.Equal(t, previousRateAt.Unix(), previous.ExchangeRates[1].EffectiveAt)
+	require.Equal(t, 8.0, *previous.ExchangeRates[1].Rate)
 }

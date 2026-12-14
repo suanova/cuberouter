@@ -24,6 +24,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/shopspring/decimal"
 )
@@ -155,4 +156,43 @@ func organizationSettlementAmounts(usdQuota, cnyQuota int64, rate, siteRate floa
 	settlement = decimal.NewFromInt(usdQuota).Div(quotaPerUnit).Mul(decimal.NewFromFloat(rate)).
 		Add(decimal.NewFromInt(cnyQuota).Div(quotaPerUnit).Mul(site))
 	return platform, settlement
+}
+
+// organizationSettlementForWindow 汇总组织在 [start, end) 窗口内的平台金额与
+// 结算金额（CNY，最终 2 位小数，四舍五入）以及窗口内的汇率时间轴。
+// 站点汇率取 operation_setting.USDExchangeRate；汇率只用于报表展示，不进入计费。
+func organizationSettlementForWindow(organizationId int, start, end int64) (platform, settlement float64, timeline []OrganizationExchangeRatePoint, err error) {
+	return organizationSettlementForMember(organizationId, 0, start, end)
+}
+
+// organizationSettlementForMember 是 organizationSettlementForWindow 的成员过滤版本：
+// memberUserId > 0 时只汇总该成员名下的记录（成员本人结算视图）。
+//
+// 注意：分段聚合是多条独立查询（每段一条，无事务）。只读报表容忍这个窗口——
+// 在两次查询之间提交的结算可能被归到已扫过的段；既有摘要查询同样不包事务。
+func organizationSettlementForMember(organizationId int, memberUserId int, start, end int64) (platform, settlement float64, timeline []OrganizationExchangeRatePoint, err error) {
+	siteRate := operation_setting.USDExchangeRate
+	resolver, err := newOrganizationExchangeRateResolver(organizationId, end, siteRate)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	platformAmount := decimal.Zero
+	settlementAmount := decimal.Zero
+	for _, segment := range resolver.segmentsUntil(end) {
+		rows, err := aggregateOrganizationSettlementQuota(organizationId, start, end, segment)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		for _, row := range rows {
+			if memberUserId > 0 && row.ResponsibleUserId != memberUserId {
+				continue
+			}
+			rowPlatform, rowSettlement := organizationSettlementAmounts(row.USDQuota, row.CNYQuota, segment.Rate, siteRate)
+			platformAmount = platformAmount.Add(rowPlatform)
+			settlementAmount = settlementAmount.Add(rowSettlement)
+		}
+	}
+	platform, _ = platformAmount.Round(2).Float64()
+	settlement, _ = settlementAmount.Round(2).Float64()
+	return platform, settlement, resolver.timeline(start, end), nil
 }

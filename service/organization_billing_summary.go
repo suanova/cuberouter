@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"gorm.io/gorm"
 )
@@ -42,15 +43,23 @@ type OrganizationBillingSummary struct {
 	UsedQuota         int                             `json:"used_quota"`
 	AvailableQuota    int                             `json:"available_quota"`
 	CurrentMonthQuota int                             `json:"current_month_quota"`
+	SiteExchangeRate  float64                         `json:"site_exchange_rate"`
+	ExchangeRates     []OrganizationExchangeRatePoint `json:"exchange_rates"`
+	PlatformAmount    float64                         `json:"platform_amount"`
+	SettlementAmount  float64                         `json:"settlement_amount"`
 	OrganizationKeys  int64                           `json:"organization_keys"`
 	Members           []OrganizationMemberBillingItem `json:"members"`
 }
 
 type OrganizationMemberBillingSummary struct {
-	ResponsibleUserId   int `json:"responsible_user_id"`
-	ResponsibleKeyCount int `json:"responsible_key_count"`
-	CurrentMonthQuota   int `json:"current_month_quota"`
-	RequestCount        int `json:"request_count"`
+	ResponsibleUserId   int                             `json:"responsible_user_id"`
+	ResponsibleKeyCount int                             `json:"responsible_key_count"`
+	CurrentMonthQuota   int                             `json:"current_month_quota"`
+	SiteExchangeRate    float64                         `json:"site_exchange_rate"`
+	ExchangeRates       []OrganizationExchangeRatePoint `json:"exchange_rates"`
+	PlatformAmount      float64                         `json:"platform_amount"`
+	SettlementAmount    float64                         `json:"settlement_amount"`
+	RequestCount        int                             `json:"request_count"`
 }
 
 type OrganizationBillingUserSummaryRequest struct {
@@ -84,15 +93,18 @@ type OrganizationBillingMonthlySummaryRequest struct {
 }
 
 type OrganizationBillingMonthlySummaryItem struct {
-	Month                string `json:"month"`
-	MonthStart           int64  `json:"month_start"`
-	MonthEnd             int64  `json:"month_end"`
-	Quota                int    `json:"quota"`
-	RequestCount         int    `json:"request_count"`
-	PromptTokens         int    `json:"prompt_tokens"`
-	CompletionTokens     int    `json:"completion_tokens"`
-	TokenCount           int    `json:"token_count"`
-	ResponsibleUserCount int    `json:"responsible_user_count"`
+	Month                string                          `json:"month"`
+	MonthStart           int64                           `json:"month_start"`
+	MonthEnd             int64                           `json:"month_end"`
+	Quota                int                             `json:"quota"`
+	PlatformAmount       float64                         `json:"platform_amount"`
+	SettlementAmount     float64                         `json:"settlement_amount"`
+	ExchangeRates        []OrganizationExchangeRatePoint `json:"exchange_rates"`
+	RequestCount         int                             `json:"request_count"`
+	PromptTokens         int                             `json:"prompt_tokens"`
+	CompletionTokens     int                             `json:"completion_tokens"`
+	TokenCount           int                             `json:"token_count"`
+	ResponsibleUserCount int                             `json:"responsible_user_count"`
 }
 
 type OrganizationBillingMonthlySummaryResponse struct {
@@ -121,12 +133,16 @@ func GetOrganizationBillingSummary(operatorUserId, organizationId int, accessMod
 		return nil, errors.New("permission denied")
 	}
 	organization := actor.Organization
-	monthStart := currentMonthStartTimestamp()
+	monthStart, monthEnd := currentMonthRangeTimestamps()
 	var monthQuota int
 	if err := organizationBillingRecordUsageQuery(model.DB.Model(&model.OrganizationBillingRecord{}), organizationId).
 		Where("created_at >= ?", monthStart).
 		Select("COALESCE(SUM(usage_quota), 0)").
 		Scan(&monthQuota).Error; err != nil {
+		return nil, err
+	}
+	platformAmount, settlementAmount, exchangeRates, err := organizationSettlementForWindow(organizationId, monthStart, monthEnd)
+	if err != nil {
 		return nil, err
 	}
 	var keyCount int64
@@ -137,7 +153,18 @@ func GetOrganizationBillingSummary(operatorUserId, organizationId int, accessMod
 	if err != nil {
 		return nil, err
 	}
-	return &OrganizationBillingSummary{Quota: organization.Quota, UsedQuota: organization.UsedQuota, AvailableQuota: organization.Quota - organization.UsedQuota, CurrentMonthQuota: monthQuota, OrganizationKeys: keyCount, Members: members}, nil
+	return &OrganizationBillingSummary{
+		Quota:             organization.Quota,
+		UsedQuota:         organization.UsedQuota,
+		AvailableQuota:    organization.Quota - organization.UsedQuota,
+		CurrentMonthQuota: monthQuota,
+		SiteExchangeRate:  operation_setting.USDExchangeRate,
+		ExchangeRates:     exchangeRates,
+		PlatformAmount:    platformAmount,
+		SettlementAmount:  settlementAmount,
+		OrganizationKeys:  keyCount,
+		Members:           members,
+	}, nil
 }
 
 func GetMyOrganizationMemberBilling(operatorUserId, organizationId int, accessMode string) (*OrganizationMemberBillingSummary, error) {
@@ -148,7 +175,7 @@ func GetMyOrganizationMemberBilling(operatorUserId, organizationId int, accessMo
 	if !actor.Capabilities.CanViewOrganization || !actor.Capabilities.CanViewOrganizationUsage {
 		return nil, errors.New("permission denied")
 	}
-	monthStart := currentMonthStartTimestamp()
+	monthStart, monthEnd := currentMonthRangeTimestamps()
 	var keyCount int64
 	if err := model.DB.Model(&model.Token{}).Where("scope_type = ? AND organization_id = ? AND responsible_user_id = ?", model.TokenScopeOrganization, organizationId, operatorUserId).Count(&keyCount).Error; err != nil {
 		return nil, err
@@ -163,12 +190,28 @@ func GetMyOrganizationMemberBilling(operatorUserId, organizationId int, accessMo
 		Scan(&row).Error; err != nil {
 		return nil, err
 	}
-	return &OrganizationMemberBillingSummary{ResponsibleUserId: operatorUserId, ResponsibleKeyCount: int(keyCount), CurrentMonthQuota: row.Quota, RequestCount: row.RequestCount}, nil
+	platformAmount, settlementAmount, exchangeRates, err := organizationSettlementForMember(organizationId, operatorUserId, monthStart, monthEnd)
+	if err != nil {
+		return nil, err
+	}
+	return &OrganizationMemberBillingSummary{
+		ResponsibleUserId:   operatorUserId,
+		ResponsibleKeyCount: int(keyCount),
+		CurrentMonthQuota:   row.Quota,
+		SiteExchangeRate:    operation_setting.USDExchangeRate,
+		ExchangeRates:       exchangeRates,
+		PlatformAmount:      platformAmount,
+		SettlementAmount:    settlementAmount,
+		RequestCount:        row.RequestCount,
+	}, nil
 }
 
-func currentMonthStartTimestamp() int64 {
+// currentMonthRangeTimestamps 返回当月窗口 [start, end)：两个时间戳都落在
+// 应用时区的月初零点，end 为下月月初。
+func currentMonthRangeTimestamps() (int64, int64) {
 	now := time.Now()
-	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).Unix()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	return monthStart.Unix(), monthStart.AddDate(0, 1, 0).Unix()
 }
 
 func organizationMemberBillingItems(organizationId int, monthStart int64) ([]OrganizationMemberBillingItem, error) {
@@ -324,6 +367,11 @@ func ListOrganizationBillingMonthlySummaries(operatorUserId, organizationId int,
 		ResponsibleUserCount int
 	}
 	items := make([]OrganizationBillingMonthlySummaryItem, 0, len(buckets))
+	// 金额与既有聚合同口径：无组织级查看权限的成员只结算自己名下的记录。
+	settlementUserId := 0
+	if !actor.Capabilities.CanViewOrganizationWideData {
+		settlementUserId = operatorUserId
+	}
 	for _, b := range buckets {
 		var aggregate monthAggregate
 		query := organizationBillingRecordUsageQuery(organizationBillingRecordBaseQuery(model.DB.Model(&model.OrganizationBillingRecord{}), actor, organizationId, operatorUserId), organizationId).
@@ -332,11 +380,18 @@ func ListOrganizationBillingMonthlySummaries(operatorUserId, organizationId int,
 		if err := query.Scan(&aggregate).Error; err != nil {
 			return nil, err
 		}
+		platformAmount, settlementAmount, exchangeRates, err := organizationSettlementForMember(organizationId, settlementUserId, b.startUnix, b.endUnix)
+		if err != nil {
+			return nil, err
+		}
 		items = append(items, OrganizationBillingMonthlySummaryItem{
 			Month:                b.month,
 			MonthStart:           b.startUnix,
 			MonthEnd:             b.endUnix - 1,
 			Quota:                aggregate.Quota,
+			PlatformAmount:       platformAmount,
+			SettlementAmount:     settlementAmount,
+			ExchangeRates:        exchangeRates,
 			RequestCount:         aggregate.RequestCount,
 			PromptTokens:         aggregate.PromptTokens,
 			CompletionTokens:     aggregate.CompletionTokens,
