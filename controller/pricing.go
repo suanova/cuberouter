@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -56,18 +57,29 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 	return filtered
 }
 
-// pricingAccountGroup 解析当前生效的分组：组织上下文用组织的分组，否则用用户自己的。
+// pricingAccountContext 描述本次价目表请求的计费身份：组织上下文下 Group 是
+// 组织分组、OrganizationId 是组织 id；个人上下文 OrganizationId 恒为 0。
+type pricingAccountContext struct {
+	Group          string
+	OrganizationId int
+}
+
+// resolvePricingAccountContext 解析当前生效的分组与组织：组织上下文用组织的分组，
+// 否则用用户自己的。
 //
 // 组织密钥按组织的分组倍率计费，价目表也必须按组织的可用分组过滤，
 // 否则用户在组织上下文里会看到自己根本用不了（或者价钱不对）的模型。
 // 解析不出组织时退回个人分组——切换上下文失败不该让人看不到价目表。
-func pricingAccountGroup(userId int) string {
+func resolvePricingAccountContext(userId int) pricingAccountContext {
 	context, err := service.ResolveCurrentAccountContext(userId)
 	if err == nil && context != nil && context.Type == model.AccountContextTypeOrganization {
 		var organization model.Organization
 		dbErr := model.DB.Select("id", "group").Where("id = ?", context.Id).First(&organization).Error
 		if dbErr == nil {
-			return service.NormalizeOrganizationGroup(organization.Group)
+			return pricingAccountContext{
+				Group:          service.NormalizeOrganizationGroup(organization.Group),
+				OrganizationId: organization.Id,
+			}
 		}
 		if !errors.Is(dbErr, gorm.ErrRecordNotFound) {
 			common.SysError("failed to load organization pricing group: " + dbErr.Error())
@@ -75,9 +87,14 @@ func pricingAccountGroup(userId int) string {
 	}
 	user, err := model.GetUserCache(userId)
 	if err == nil {
-		return user.Group
+		return pricingAccountContext{Group: user.Group}
 	}
-	return ""
+	return pricingAccountContext{}
+}
+
+// pricingAccountGroup 只取当前生效的分组，保留给既有调用方。
+func pricingAccountGroup(userId int) string {
+	return resolvePricingAccountContext(userId).Group
 }
 
 func GetPricing(c *gin.Context) {
@@ -89,9 +106,11 @@ func GetPricing(c *gin.Context) {
 		groupRatio[s] = f
 	}
 	var group string
+	var accountContext pricingAccountContext
 	if exists {
 		if id, ok := userId.(int); ok {
-			group = pricingAccountGroup(id)
+			accountContext = resolvePricingAccountContext(id)
+			group = accountContext.Group
 			for g := range groupRatio {
 				ratio, ok := ratio_setting.GetGroupGroupRatio(group, g)
 				if ok {
@@ -145,19 +164,38 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
+	// 组织上下文附带组织的结算汇率，供前端把 USD 锚定的条目换算成站点货币展示。
+	// 0 表示没有自定义汇率、跟随站点汇率；汇率只在展示/结算视角使用，不进入
+	// 任何计费公式。读取失败按跟随站点汇率降级，价目表不该因此 500。
+	siteExchangeRate := operation_setting.USDExchangeRate
+	organizationExchangeRate := 0.0
+	organizationExchangeRateEffectiveAt := int64(0)
+	if accountContext.OrganizationId > 0 {
+		row, err := model.GetOrganizationExchangeRateAt(accountContext.OrganizationId, common.GetTimestamp())
+		if err != nil {
+			common.SysError(fmt.Sprintf("组织结算汇率读取失败，价目表按站点汇率下发: organizationId=%d, err=%v", accountContext.OrganizationId, err))
+		} else if row != nil && row.Rate != nil {
+			organizationExchangeRate = *row.Rate
+			organizationExchangeRateEffectiveAt = row.EffectiveAt
+		}
+	}
+
 	c.JSON(200, gin.H{
 		"success": true,
 		"data": gin.H{
 			"pricings":        pricing,
 			"off_peak_window": ratio_setting.GetOffPeakWindow(),
 		},
-		"vendors":              model.GetVendors(),
-		"group_ratio":          groupRatio,
-		"user_model_discounts": userModelDiscounts,
-		"usable_group":         usableGroup,
-		"supported_endpoint":   model.GetSupportedEndpointMap(),
-		"auto_groups":          service.GetAccountAutoGroup(group),
-		"pricing_version":      "a42d372ccf0b5dd13ecf71203521f9d2",
+		"vendors":                                 model.GetVendors(),
+		"group_ratio":                             groupRatio,
+		"user_model_discounts":                    userModelDiscounts,
+		"usable_group":                            usableGroup,
+		"supported_endpoint":                      model.GetSupportedEndpointMap(),
+		"auto_groups":                             service.GetAccountAutoGroup(group),
+		"pricing_version":                         "98818c1cae4a4f0b08aaa0395fb087eb",
+		"site_exchange_rate":                      siteExchangeRate,
+		"organization_exchange_rate":              organizationExchangeRate,
+		"organization_exchange_rate_effective_at": organizationExchangeRateEffectiveAt,
 	})
 }
 
