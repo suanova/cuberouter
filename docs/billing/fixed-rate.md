@@ -1,6 +1,8 @@
 # Fixed-Rate Per-Token Billing (固定费率按 token 计费)
 
 > Last Updated: 2026-09-30
+>
+> 从价格录入到扣费/展示的全模式换算链见 `pricing-pipeline.md`。
 
 本文档讲 cuberouter 最常用的一种计费模式:**按 token 用量计费、费率固定**。kimi-k3 用的就是这种。
 

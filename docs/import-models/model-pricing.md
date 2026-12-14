@@ -1,5 +1,6 @@
 # Model Pricing
 
+> 从"提供价格"到落库、扣费、展示的完整换算链见 `../billing/pricing-pipeline.md`。
 > 完整设计文档 `pkg/billingexpr/expr.md`。
 > 本文是接入新模型时的**选型 + 配置速查**,按计费模式组织。
 
