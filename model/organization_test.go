@@ -88,6 +88,8 @@ func setupModelTestDB(t *testing.T) {
 	// uniqueIndex 标签会导致每次 AutoMigrate 整表重建），必须显式建，
 	// 否则 upsertQuotaData 的 ON CONFLICT 没有冲突目标可匹配。
 	require.NoError(t, ensureQuotaDataAccountContextIndex(DB))
+	// 组织汇率表的唯一索引同样不在结构体标签里，走显式建索引路径。
+	require.NoError(t, ensureOrganizationExchangeRateIndexes(DB))
 }
 
 type legacyOrganizationQuotaAdjustment struct {

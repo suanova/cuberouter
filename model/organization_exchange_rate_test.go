@@ -22,7 +22,9 @@ package model
 import (
 	"testing"
 
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // seedOrganizationExchangeRates 写入组织 1 的三段汇率历史（含一段跟随站点汇率）
@@ -106,7 +108,8 @@ func TestFindOrganizationExchangeRateByEffectiveAt(t *testing.T) {
 }
 
 // (organization_id, effective_at) 唯一索引必须真的存在于库上：Task 3 的写入
-// 路径依赖它把同一生效时间的重复提交收敛成一行。
+// 路径依赖它把同一生效时间的重复提交收敛成一行。断言必须是「重复键错误」而不是
+// 任意错误，否则连接/类型错误也能让用例通过。
 func TestOrganizationExchangeRateEffectiveAtIsUniquePerOrganization(t *testing.T) {
 	setupModelTestDB(t)
 	seedOrganizationExchangeRates(t)
@@ -121,4 +124,23 @@ func TestOrganizationExchangeRateEffectiveAtIsUniquePerOrganization(t *testing.T
 	}
 	err := DB.Create(&duplicate).Error
 	require.Error(t, err, "同一组织的同一生效时间不允许多行")
+	require.True(t, IsDuplicateKeyError(DB, err), "唯一冲突必须是重复键错误，实际: %v", err)
+}
+
+// 唯一索引不能写在 uniqueIndex 标签里：SQLite 上那会让每次 AutoMigrate 整表
+// 重建。这里守住两条：AutoMigrate 不会自动建出该索引，而显式建索引是幂等的。
+func TestOrganizationExchangeRateUniqueIndexIsCreatedExplicitly(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/explicit-index.db"), &gorm.Config{})
+	require.NoError(t, err)
+	previousDB := DB
+	DB = db
+	t.Cleanup(func() { DB = previousDB })
+
+	require.NoError(t, DB.AutoMigrate(&OrganizationExchangeRate{}))
+	require.False(t, DB.Migrator().HasIndex(&OrganizationExchangeRate{}, "idx_org_exchange_rate_effective"),
+		"uniqueIndex 标签会在 SQLite 上让 AutoMigrate 每次重建整表，索引必须显式建")
+
+	require.NoError(t, ensureOrganizationExchangeRateIndexes(DB))
+	require.NoError(t, ensureOrganizationExchangeRateIndexes(DB), "重复执行必须幂等")
+	require.True(t, DB.Migrator().HasIndex(&OrganizationExchangeRate{}, "idx_org_exchange_rate_effective"))
 }

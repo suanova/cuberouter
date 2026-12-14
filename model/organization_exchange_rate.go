@@ -32,14 +32,32 @@ import (
 // Rate 为 NULL 表示从该时刻起主动回到站点汇率（阻断继承更早的自定义汇率），
 // 因此写入路径只新增行、不删除历史。汇率只用于组织↔成员的展示/结算视角，
 // 不进入平台计费公式。
+//
+// (organization_id, effective_at) 的唯一索引故意不写成 gorm 的 uniqueIndex 标签，
+// 而是由 ensureOrganizationExchangeRateIndexes 显式建出：SQLite 上只要表里带
+// uniqueIndex 标签，每次 AutoMigrate 都会整表重建（见 ensureModelUniqueIndex 的注释）。
+// organization_id 上的普通索引也省略：它是复合索引的最左列，单列查询直接命中。
 type OrganizationExchangeRate struct {
 	Id             int      `json:"id"`
-	OrganizationId int      `json:"organization_id" gorm:"not null;index;uniqueIndex:idx_org_exchange_rate_effective,priority:1"`
-	EffectiveAt    int64    `json:"effective_at" gorm:"bigint;not null;index;uniqueIndex:idx_org_exchange_rate_effective,priority:2"`
+	OrganizationId int      `json:"organization_id" gorm:"not null"`
+	EffectiveAt    int64    `json:"effective_at" gorm:"bigint;not null;index"`
 	Rate           *float64 `json:"rate"`
 	CreatedBy      int      `json:"created_by" gorm:"not null;default:0"`
 	CreatedAt      int64    `json:"created_at" gorm:"bigint"`
 	UpdatedAt      int64    `json:"updated_at" gorm:"bigint"`
+}
+
+// ensureOrganizationExchangeRateIndexes 幂等地补上 (organization_id, effective_at)
+// 唯一索引。索引不在结构体标签里（原因见 OrganizationExchangeRate 的注释），
+// AutoMigrate 因此不会建它，必须由迁移流程和自建测试库显式调用。
+func ensureOrganizationExchangeRateIndexes(db *gorm.DB) error {
+	return ensureModelUniqueMultiColumnIndex(
+		db,
+		"organization_exchange_rates",
+		"idx_org_exchange_rate_effective",
+		"organization_id",
+		"effective_at",
+	)
 }
 
 // GetOrganizationExchangeRateAt 解析组织在 at 时刻生效的汇率行：

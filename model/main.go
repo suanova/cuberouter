@@ -451,6 +451,9 @@ func migrateDB() error {
 	if err := ensureOrganizationBillingIndexes(); err != nil {
 		return err
 	}
+	if err := ensureOrganizationExchangeRateIndexes(DB); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -584,6 +587,9 @@ func migrateDBFast() error {
 		return err
 	}
 	if err := ensureOrganizationBillingIndexes(); err != nil {
+		return err
+	}
+	if err := ensureOrganizationExchangeRateIndexes(DB); err != nil {
 		return err
 	}
 	common.SysLog("database migrated")
