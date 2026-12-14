@@ -1262,14 +1262,34 @@ export async function getMyOrganizationMemberBilling(
   return res.data
 }
 
+/**
+ * The member settlement report: one row per responsible member for a month or
+ * month range.
+ *
+ * `include_inactive` widens the member set to everyone who was charged in the
+ * window, including members who have since exited or been removed — the
+ * settlement view must account for their consumption. The backend expects the
+ * flag as `1`, so the boolean is translated here.
+ */
 export async function listOrganizationBillingUserSummaries(
   surface: OrganizationSurface,
   organizationId: number,
-  params: { month?: string; start_month?: string; end_month?: string } = {}
+  params: {
+    month?: string
+    start_month?: string
+    end_month?: string
+    include_inactive?: boolean
+  } = {}
 ): Promise<OrganizationApiResponse<OrganizationBillingUserSummaryResponse>> {
+  const { include_inactive: includeInactive, ...monthParams } = params
   const res = await api.get(
     `${organizationResourceBase(surface, organizationId)}/billing/user-summaries`,
-    { params }
+    {
+      params: {
+        ...monthParams,
+        ...(includeInactive ? { include_inactive: 1 } : {}),
+      },
+    }
   )
   return res.data
 }

@@ -82,6 +82,8 @@ function userSummary(
     prompt_tokens: 0,
     completion_tokens: 0,
     token_count: 0,
+    platform_amount: 0,
+    settlement_amount: 0,
     ...overrides,
   }
 }

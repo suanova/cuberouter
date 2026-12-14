@@ -6580,6 +6580,11 @@
     "Rate history": "Rate history",
     "No rate history yet.": "No rate history yet.",
     "Scheduled": "Scheduled",
-    "Exchange rate updated": "Exchange rate updated"
+    "Exchange rate updated": "Exchange rate updated",
+    "Usage view": "Usage view",
+    "Usage detail": "Usage detail",
+    "Member settlement": "Member settlement",
+    "Platform amount": "Platform amount",
+    "Settlement amount": "Settlement amount"
   }
 }

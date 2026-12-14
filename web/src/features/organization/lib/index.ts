@@ -212,6 +212,7 @@ export {
 // ============================================================================
 export {
   buildOrganizationBillingCsv,
+  buildOrganizationSettlementExportSheet,
   csvCell,
   currentOrganizationBillingMonth,
   DEFAULT_ORGANIZATION_BILLING_MONTHS,
@@ -235,6 +236,7 @@ export {
   ORGANIZATION_BILLING_MONTH_COUNTS,
   ORGANIZATION_BILLING_PANELS,
   recentOrganizationBillingMonths,
+  writeOrganizationSettlementExportFile,
   type OrganizationBillingDetailFilters,
   type OrganizationBillingPanel,
   type OrganizationCsvColumn,

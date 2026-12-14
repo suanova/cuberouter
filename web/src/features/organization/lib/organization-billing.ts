@@ -18,11 +18,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { StatusVariant } from '@/components/status-badge'
+import { getCurrencyLabel } from '@/lib/currency'
+import { writeExcelSheet, type ExcelSheet } from '@/lib/excel'
 
+import { organizationMemberStatusMeta } from '../constants'
 import type {
   OrganizationBillingMonthlySummaryItem,
   OrganizationBillingRecord,
   OrganizationBillingUserSummaryItem,
+  OrganizationBillingUserSummaryResponse,
 } from '../types'
 import type { Translate } from './organization-audit'
 
@@ -437,4 +441,76 @@ export function downloadOrganizationBillingCsv(
   link.download = filename
   link.click()
   URL.revokeObjectURL(url)
+}
+
+// ============================================================================
+// Settlement export
+// ============================================================================
+
+const SETTLEMENT_TOKEN_FORMAT = '#,##0'
+const SETTLEMENT_MONEY_FORMAT = '#,##0.00'
+
+function settlementHeaderCell(value: string) {
+  return { value, fontWeight: 'bold' as const }
+}
+
+function settlementTokenCell(value: number) {
+  return { value, type: Number, format: SETTLEMENT_TOKEN_FORMAT }
+}
+
+function settlementMoneyCell(value: number) {
+  return { value, type: Number, format: SETTLEMENT_MONEY_FORMAT }
+}
+
+/**
+ * The member settlement report as a spreadsheet.
+ *
+ * The amounts are already CNY — the backend resolves each member's platform and
+ * settlement totals — so the columns are plain numbers under a currency-labelled
+ * header rather than quota units converted a second time. The file name carries
+ * the range the backend answered (`YYYY-MM` or `YYYY-MM~YYYY-MM`) so two exports
+ * for different windows can sit in the same folder.
+ */
+export function buildOrganizationSettlementExportSheet(
+  data: OrganizationBillingUserSummaryResponse,
+  translate: Translate
+): ExcelSheet {
+  const currency = getCurrencyLabel()
+
+  return {
+    rows: [
+      [
+        settlementHeaderCell(translate('Member')),
+        settlementHeaderCell(translate('Status')),
+        settlementHeaderCell(translate('Quota')),
+        settlementHeaderCell(`${translate('Platform amount')} (${currency})`),
+        settlementHeaderCell(`${translate('Settlement amount')} (${currency})`),
+        settlementHeaderCell(translate('Requests')),
+      ],
+      ...data.items.map((row) => [
+        organizationBillingResponsibleName(row),
+        translate(organizationMemberStatusMeta(row.status).labelKey),
+        settlementTokenCell(row.quota ?? 0),
+        settlementMoneyCell(row.platform_amount ?? 0),
+        settlementMoneyCell(row.settlement_amount ?? 0),
+        settlementTokenCell(row.request_count ?? 0),
+      ]),
+    ],
+    columns: [
+      { width: 20 },
+      { width: 12 },
+      { width: 14 },
+      { width: 20 },
+      { width: 20 },
+      { width: 10 },
+    ],
+    filename: `organization-settlement-${data.month}-${organizationBillingExportTimestamp()}.xlsx`,
+  }
+}
+
+/** Writes the settlement sheet through the browser build, which downloads it. */
+export async function writeOrganizationSettlementExportFile(
+  sheet: ExcelSheet
+): Promise<void> {
+  await writeExcelSheet(sheet)
 }
