@@ -644,9 +644,9 @@ func TestOrganizationBillingDetailsInvalidMonthFails(t *testing.T) {
 }
 
 // TestListOrganizationBillingDetailsSettlementFields 覆盖明细列表的逐条结算字段：
-// USD 锚定按记录 rate_at 时点的组织汇率结算；CNY 与空锚定按站点汇率结算，但
-// settlement_rate 仍回显该时点的组织汇率；退款按结算时快照的 rate_at 取原汇率
-// 并给出负金额；金额最终 2 位小数四舍五入。
+// USD 锚定按记录 rate_at 时点的组织汇率结算；CNY 与空锚定按站点汇率结算，
+// settlement_rate 同样回显实际生效的站点汇率；退款按结算时快照的 rate_at 取
+// 原汇率并给出负金额；金额最终 2 位小数四舍五入。
 func TestListOrganizationBillingDetailsSettlementFields(t *testing.T) {
 	pinOrganizationSettlementSiteRate(t, 7.3)
 	admin, member, organization, _, _ := createOrganizationLogFixture(t)
@@ -678,12 +678,12 @@ func TestListOrganizationBillingDetailsSettlementFields(t *testing.T) {
 
 	cnyRecord := recordsByKey["detail-settle-cny"]
 	require.NotNil(t, cnyRecord)
-	require.Equal(t, 8.0, cnyRecord.SettlementRate)
+	require.Equal(t, 7.3, cnyRecord.SettlementRate, "CNY 锚定的 settlement_rate 是实际生效的站点汇率")
 	require.Equal(t, 7.3, cnyRecord.SettlementAmount, "CNY 锚定恒按站点汇率")
 
 	legacyRecord := recordsByKey["detail-settle-legacy-anchor"]
 	require.NotNil(t, legacyRecord)
-	require.Equal(t, 8.2, legacyRecord.SettlementRate)
+	require.Equal(t, 7.3, legacyRecord.SettlementRate, "空锚定与 CNY 同口径，回显站点汇率")
 	require.Equal(t, 1.83, legacyRecord.SettlementAmount, "空锚定按站点汇率且 2 位小数四舍五入（1.825 → 1.83）")
 
 	refundRecord := recordsByKey["detail-refund-usd"]

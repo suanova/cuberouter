@@ -563,9 +563,10 @@ func ListOrganizationBillingDetails(operatorUserId, organizationId int, accessMo
 }
 
 // hydrateOrganizationBillingRecordSettlement 为每条账本明细计算只读的结算回显字段：
-// settlement_rate 是记录时点（rate_at，缺失回落 created_at）的组织汇率；
-// settlement_amount 是按 PriceAnchor 换算的 CNY 金额，USD 锚定用组织汇率，
-// CNY/空锚定用站点汇率，最终 2 位小数四舍五入。汇率只用于报表展示，不进入计费。
+// settlement_rate 是实际作用于该记录的汇率——USD 锚定取记录时点（rate_at，缺失回落
+// created_at）的组织汇率，CNY/空锚定取站点汇率；settlement_amount 按同一汇率换算的
+// CNY 金额，最终 2 位小数四舍五入。汇率只用于报表展示，不进入计费。逐条 2 位取整
+// 意味着明细金额之和可能与汇总金额相差每条记录至多 0.005。
 func hydrateOrganizationBillingRecordSettlement(records []*model.OrganizationBillingRecord) error {
 	if len(records) == 0 {
 		return nil
@@ -589,12 +590,11 @@ func hydrateOrganizationBillingRecordSettlement(records []*model.OrganizationBil
 		if at <= 0 {
 			at = record.CreatedAt
 		}
-		rate := resolver.rateAt(at)
-		record.SettlementRate = rate
 		settleRate := siteRate
 		if record.PriceAnchor == model.VendorPriceAnchorUSD {
-			settleRate = rate
+			settleRate = resolver.rateAt(at)
 		}
+		record.SettlementRate = settleRate
 		amount := decimal.NewFromInt(int64(record.UsageQuota)).
 			Div(decimal.NewFromFloat(common.QuotaPerUnit)).
 			Mul(decimal.NewFromFloat(settleRate))
