@@ -618,12 +618,14 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 	if params.Group != "" {
 		updates["group_name"] = params.Group
 	}
-	// 本列引入前的历史 settle 行锚定是空串（等同 CNY）。日志带回模型名后补一次快照，
-	// 已有锚定的记录保持原值，避免改写历史口径。用 CASE 折进同一条 UPDATE，
-	// 避免每次写日志都多发一条多半匹配不到行的语句。
+	// 本列引入前的历史行价格锚定为空串、rate_at 为 0（按站点汇率 / CNY 处理）；
+	// 新行在 settle 时拿不到模型名会留下空锚定但 rate_at > 0。日志带回模型名后
+	// 只给新行补一次快照，历史行保持空锚定、已有锚定的记录保持原值，避免改写
+	// 历史口径。用 CASE 折进同一条 UPDATE，避免每次写日志都多发一条多半匹配
+	// 不到行的语句。
 	if params.ModelName != "" {
 		anchorExpr := gorm.Expr(
-			"CASE WHEN price_anchor = '' OR price_anchor IS NULL THEN ? ELSE price_anchor END",
+			"CASE WHEN (price_anchor = '' OR price_anchor IS NULL) AND rate_at > 0 THEN ? ELSE price_anchor END",
 			GetModelPriceAnchor(params.ModelName),
 		)
 		updates["price_anchor"] = anchorExpr

@@ -1873,7 +1873,7 @@ func TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog(t *testing.
 		SettledAt:      555,
 	}
 	require.NoError(t, model.DB.Create(&session).Error)
-	// 直接落一条锚定为空的记录，模拟本列引入前的历史行。
+	// 直接落一条锚定为空的记录，模拟 settle 时模型名缺失（rate_at 已有值）的新行。
 	legacyRecord := model.OrganizationBillingRecord{
 		OrganizationId: organization.Id,
 		SessionId:      session.Id,
@@ -1927,6 +1927,67 @@ func TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog(t *testing.
 	})
 	require.NoError(t, model.DB.First(&stored, legacyRecord.Id).Error)
 	require.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
+}
+
+// TestOrganizationBillingRecordDoesNotBackfillHistoricalAnchor 锁定历史行边界：
+// price_anchor=” 且 rate_at=0 的历史行必须保持空锚定（站点汇率），
+// 即使消费日志后来带回了 USD 锚定模型的模型名也不能被追溯改成 USD。
+func TestOrganizationBillingRecordDoesNotBackfillHistoricalAnchor(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "historical-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 906, Type: constant.ChannelTypeOpenAI, Key: "historical-channel-key", Status: common.ChannelStatusEnabled, Name: "historical-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "historical-usd-model", ChannelId: 906, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "historical-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		IdempotencyKey: "historical-anchor-session",
+		ModelName:      "unknown-at-settle",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      700,
+	}
+	require.NoError(t, model.DB.Create(&session).Error)
+	historicalSettle := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "settle:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeSettle,
+		ModelName:      session.ModelName,
+		CreatedAt:      701,
+	}
+	require.NoError(t, model.DB.Create(&historicalSettle).Error)
+	historicalRefund := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "refund:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeRefund,
+		ModelName:      session.ModelName,
+		UsageQuota:     -100,
+		CreatedAt:      702,
+	}
+	require.NoError(t, model.DB.Create(&historicalRefund).Error)
+
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		ModelName:                    "historical-usd-model",
+		TokenName:                    "historical-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+
+	var storedSettle, storedRefund model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&storedSettle, historicalSettle.Id).Error)
+	require.Empty(t, storedSettle.PriceAnchor, "历史 settle 行不能被回填成 USD")
+	require.Equal(t, "historical-usd-model", storedSettle.ModelName)
+	require.Zero(t, storedSettle.RateAt)
+	require.NoError(t, model.DB.First(&storedRefund, historicalRefund.Id).Error)
+	require.Empty(t, storedRefund.PriceAnchor, "历史 refund 行不能被回填成 USD")
+	require.Zero(t, storedRefund.RateAt)
 }
 
 func TestOrganizationRelayLogFieldsComplete(t *testing.T) {
