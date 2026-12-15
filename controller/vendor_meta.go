@@ -86,6 +86,7 @@ func CreateVendorMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	model.InvalidatePricingCache()
 	common.ApiSuccess(c, &v)
 }
 
@@ -134,6 +135,8 @@ func UpdateVendorMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// vendor 锚定变更要立即反映到价目表与结算快照，不等 1 分钟定价缓存 TTL。
+	model.InvalidatePricingCache()
 	common.ApiSuccess(c, &v)
 }
 
@@ -149,5 +152,6 @@ func DeleteVendorMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	model.InvalidatePricingCache()
 	common.ApiSuccess(c, nil)
 }

@@ -98,10 +98,10 @@
 
 | 列 | 类型 | 说明 |
 |---|---|---|
-| `price_anchor` | `varchar(8) not null default ''` | 结算时快照的模型锚定币种；`''` = 历史行，按 `CNY` 处理 |
+| `price_anchor` | `varchar(8) not null default ''` | 结算时快照的模型锚定币种；`''` = 未解析：历史行为空串，按 `CNY`/站点汇率处理；新行在 settle 时缺 `model_name` 也留空，待消费日志回填 |
 | `rate_at` | `bigint not null default 0` | 汇率解析时间：settle = 会话结算时间（`session.SettledAt`），refund = 原 settle 的 `SettledAt`；`0` = 历史行，回落 `created_at` |
 
-- `buildOrganizationBillingRecordFromSession` 写入 **settle** 记录时按 `session.ModelName` 解析并快照 `price_anchor`，并写 `rate_at = session.SettledAt`（缺失回落记录创建时间）；**refund** 记录在同一会话的 settle 行存在时直接继承其 `price_anchor` / `rate_at`，不重新按模型名解析；只有找不到 settle 行时才回落构造器的结果，保证结算口径与现有 `organizationBillingRecordUsageQuery`（settle + 已结算会话的 refund）一致。模型缺失/未知 → `CNY`。
+- `buildOrganizationBillingRecordFromSession` 写入 **settle** 记录时按 `session.ModelName` 解析并快照 `price_anchor`，并写 `rate_at = session.SettledAt`（缺失回落记录创建时间）；**refund** 记录在同一会话的 settle 行存在时直接继承其 `price_anchor` / `rate_at`，不重新按模型名解析；只有找不到 settle 行时才回落构造器的结果，保证结算口径与现有 `organizationBillingRecordUsageQuery`（settle + 已结算会话的 refund）一致。会话缺 `session.ModelName` 时 settle/refund 留空 `price_anchor` 等待消费日志回填；模型名存在但未知/无 vendor → `CNY`。
 - `rate_at` 只用于组织汇率解析；月度归属仍按 `created_at`（现有报表口径）。
 - 消费日志回填 `model_name` 时仅对 `rate_at > 0` 的新记录补齐空锚定（settle 与 refund 使用同一 `CASE`，已有锚定不改写）；`rate_at = 0` 的历史行保持 `''`（按站点汇率 / CNY 处理），不会被追溯改成 USD 锚定。
 - 该列只用于结算报表，不参与任何计费。
@@ -161,7 +161,7 @@ settle(r) = usage_quota(r) / 500000 × (price_anchor(r) == 'USD' ? rate(r) : 站
 
 - 计算使用 `decimal`，逐成员汇总后按 2 位小数四舍五入（half-up）展示/导出；不在单条记录上提前取整。
 - `usage_quota` 为负（refund 记录）时按同公式代入；**refund 的汇率与锚定都继承其会话的 settle 记录**（按原扣费时间解析，而不是退款时刻），避免跨汇率退款产生差额。
-- 聚合实现建议按 `effective_at` 把查询区间切段，每段一次 SQL SUM 后合并；段数等于区间内的汇率变更次数。
+- 聚合实现按 `rate_at` 切段：resolver 加载所有 `effective_at <= end` 的汇率行，并从 0 到查询结束 `end` 切段（每段一次 SQL SUM 后合并）；跨月 refund 的 `rate_at` 会落到其原始时间所在的分段并按当时汇率结算，段数等于 `end` 之前的汇率变更次数 + 1。
 - 站点汇率使用**当前**全局汇率（现有报表行为；系统没有站点汇率历史快照，本次不引入）。
 - 结算金额为组织↔成员的内部结算口径，不写回任何账户余额或 quota。
 
@@ -351,7 +351,7 @@ settle(r) = usage_quota(r) / 500000 × (price_anchor(r) == 'USD' ? rate(r) : 站
 | 页面口径混淆（平台金额 vs 结算金额） | 两列并列并明确标注；余额/额度始终平台口径；v1 不改用量日志/Key 费用列 |
 | 生效时间边界/时钟偏差 | 服务端时间判定；组织管理员不允许写过去时间；响应/历史回显生效时间；多节点以共享 DB 时间为准 |
 | 汇率查询影响定价接口性能 | 单行查询 + DB 索引；必要时加缓存，v1 不做 |
-| 任务/异步结算跨月 | 汇率按 settle 记录 `created_at` 解析；refund 按原 settle 时间，与月度归属一致 |
+| 任务/异步结算跨月 | 汇率按 settle 记录的 `rate_at`（缺失回落 `created_at`）解析；refund 继承原 settle 的 `rate_at`，与月度归属一致 |
 
 ## 14. 非目标（v1 不做）
 

@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -46,7 +47,7 @@ func newVendorControllerTestDB(t *testing.T) *gorm.DB {
 	originalMainType, originalLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, db.AutoMigrate(&model.Vendor{}))
+	require.NoError(t, db.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}, &model.Option{}))
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = originalDB, originalLogDB
 		common.SetDatabaseTypes(originalMainType, originalLogType)
@@ -133,4 +134,65 @@ func TestUpdateVendorMetaOmittedAnchorDoesNotOverwriteStoredAnchor(t *testing.T)
 	var stored model.Vendor
 	require.NoError(t, db.First(&stored, vendor.Id).Error)
 	assert.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
+}
+
+// TestVendorMutationsInvalidatePricingCache 锁定供应商写路径会失效定价缓存：
+// 创建/修改/删除后，无需等待 1 分钟 TTL，价目表/结算锚定与 vendor 列表立即反映新状态。
+func TestVendorMutationsInvalidatePricingCache(t *testing.T) {
+	db := newVendorControllerTestDB(t)
+	originalMemoryCacheEnabled := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	model.InvalidatePricingCache()
+	t.Cleanup(func() {
+		model.InvalidatePricingCache()
+		common.MemoryCacheEnabled = originalMemoryCacheEnabled
+	})
+
+	vendorAnchor := func(name string) string {
+		for _, item := range model.GetVendors() {
+			if item.Name == name {
+				return item.PriceAnchor
+			}
+		}
+		return ""
+	}
+
+	vendor := model.Vendor{Name: "cache-vendor-one", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, db.Create(&vendor).Error)
+	require.NoError(t, db.Create(&model.Channel{
+		Id: 950, Type: constant.ChannelTypeOpenAI, Key: "cache-channel-key",
+		Status: common.ChannelStatusEnabled, Name: "cache-channel", Group: "default", Models: "seed-model",
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "seed-model", ChannelId: 950, Enabled: true,
+	}).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, vendorAnchor("cache-vendor-one"))
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPut, "/api/vendor", strings.NewReader(`{"id":`+strconv.Itoa(vendor.Id)+`,"name":"cache-vendor-one","status":1,"price_anchor":"CNY"}`))
+	context.Request.Header.Set("Content-Type", "application/json")
+	UpdateVendorMeta(context)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Equal(t, model.VendorPriceAnchorCNY, vendorAnchor("cache-vendor-one"))
+
+	recorder = httptest.NewRecorder()
+	context, _ = gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/vendor", strings.NewReader(`{"name":"cache-vendor-two","status":1,"price_anchor":"USD"}`))
+	context.Request.Header.Set("Content-Type", "application/json")
+	CreateVendorMeta(context)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Equal(t, model.VendorPriceAnchorUSD, vendorAnchor("cache-vendor-two"))
+
+	var created model.Vendor
+	require.NoError(t, db.First(&created, "name = ?", "cache-vendor-two").Error)
+	recorder = httptest.NewRecorder()
+	context, _ = gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodDelete, "/api/vendor/"+strconv.Itoa(created.Id), nil)
+	context.Params = gin.Params{{Key: "id", Value: strconv.Itoa(created.Id)}}
+	DeleteVendorMeta(context)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Empty(t, vendorAnchor("cache-vendor-two"))
 }
