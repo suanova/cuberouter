@@ -20,11 +20,14 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // TestPricingExposesVendorPriceAnchor 锁定供应商定价锚定币种经价目表下发的契约：
@@ -69,4 +72,60 @@ func TestPricingExposesVendorPriceAnchor(t *testing.T) {
 	}
 	require.Equal(t, "USD", vendorAnchors["usd-vendor"])
 	require.Equal(t, "CNY", vendorAnchors["cny-vendor"])
+}
+
+func seedPricingAnchorFixture(t *testing.T) {
+	t.Helper()
+	resetPricingEndpointTestTables(t)
+	require.NoError(t, DB.Create(&Vendor{
+		Id: 1, Name: "usd-vendor", PriceAnchor: VendorPriceAnchorUSD, Status: 1,
+	}).Error)
+	insertPricingEndpointChannel(t, 802, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 802, "usd-model")
+	require.NoError(t, DB.Create(&Model{
+		ModelName: "usd-model", VendorID: 1, Status: 1, NameRule: NameRuleExact,
+	}).Error)
+}
+
+// TestGetModelPriceAnchorObservesPricingTTL 锁定锚定查询同样遵守 1 分钟定价缓存 TTL：
+// 命中旧映射不能绕过刷新，否则供应商切换锚定后结算会一直按旧锚定快照。
+func TestGetModelPriceAnchorObservesPricingTTL(t *testing.T) {
+	seedPricingAnchorFixture(t)
+	InvalidatePricingCache()
+	require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+
+	require.NoError(t, DB.Model(&Vendor{}).Where("id = ?", 1).Update("price_anchor", VendorPriceAnchorCNY).Error)
+	// TTL 内保留缓存
+	require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+
+	lastGetPricingTime = time.Now().Add(-2 * time.Minute)
+	require.Equal(t, "CNY", GetModelPriceAnchor("usd-model"))
+}
+
+// TestGetPricingKeepsCachedAnchorsWhenPreloadFails 锁定价目表重建遇到预加载 DB 错误时
+// 不替换已有缓存：否则一次瞬时故障会把所有 USD 锚定当成 CNY 发布并刷新 TTL。
+func TestGetPricingKeepsCachedAnchorsWhenPreloadFails(t *testing.T) {
+	for _, failingSchema := range []string{"Model", "Vendor"} {
+		t.Run(failingSchema, func(t *testing.T) {
+			seedPricingAnchorFixture(t)
+			InvalidatePricingCache()
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+
+			failNextQuery := true
+			callbackName := "test:fail_preload_" + failingSchema
+			require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+				if !failNextQuery || tx.Statement.Schema == nil || tx.Statement.Schema.Name != failingSchema {
+					return
+				}
+				failNextQuery = false
+				_ = tx.AddError(errors.New("transient pricing preload failure"))
+			}))
+			t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+			lastGetPricingTime = time.Now().Add(-2 * time.Minute)
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+			pricing := pricingByModel(GetPricing())
+			require.Equal(t, "USD", pricing["usd-model"].PriceAnchor)
+		})
+	}
 }

@@ -1,12 +1,14 @@
 package controller
 
 import (
+	"errors"
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // GetAllVendors 获取供应商列表（分页）
@@ -98,11 +100,20 @@ func UpdateVendorMeta(c *gin.Context) {
 		common.ApiErrorMsg(c, "缺少供应商 ID")
 		return
 	}
-	// 旧版客户端不提交 price_anchor：保留既有锚定，避免保存时回落默认值
+	// 旧版客户端不提交 price_anchor：保留既有锚定，但不能把读到的旧值写回去，
+	// 否则会覆盖并发请求刚保存的锚定。读取失败（非「记录不存在」）必须中止：
+	// 把一次瞬时 DB 错误当成「没有锚定」会把 USD 供应商静默改回 CNY。
+	var omitColumns []string
 	if v.PriceAnchor == "" {
-		if existing, err := model.GetVendorByID(v.Id); err == nil {
+		existing, err := model.GetVendorByID(v.Id)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiError(c, err)
+			return
+		}
+		if err == nil {
 			v.PriceAnchor = existing.PriceAnchor
 		}
+		omitColumns = append(omitColumns, "price_anchor")
 	}
 	priceAnchor, err := model.NormalizeVendorPriceAnchor(v.PriceAnchor)
 	if err != nil {
@@ -119,7 +130,7 @@ func UpdateVendorMeta(c *gin.Context) {
 		return
 	}
 
-	if err := v.Update(); err != nil {
+	if err := v.Update(omitColumns...); err != nil {
 		common.ApiError(c, err)
 		return
 	}

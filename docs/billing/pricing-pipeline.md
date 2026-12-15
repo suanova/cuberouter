@@ -65,7 +65,7 @@
 1. `tiered_expr`（`billing_setting.billing_mode` 标记了该模型）
 2. 图像按张价目表（`ImagePrice`）
 3. 视频按秒价目表（`VideoPrice`，仅 Task）
-4. 按次 `ModelPrice`
+4. 按次 `ModelPrice`（Task/MJ 的 `ModelPriceHelperPerCall` 在缺失时回落 `GetDefaultModelPriceMap` 内置默认价）
 5. 按 token 倍率 `ModelRatio`（默认）
 6. 都没有 → 报错"模型价格未配置"（自用模式 / `AcceptUnsetRatioModel` 例外）
 

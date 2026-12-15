@@ -91,8 +91,8 @@
 - 解析规则：时间 t 的有效组织汇率 = 满足 `effective_at <= t` 的最新一行；无行或 `rate <= 0` → 站点汇率。
 - 组织管理员只能写入 `effective_at >= 当前时间`（默认保存即生效，可预约未来）；过去时间不可写。
 - `rate = NULL` 表示从该时刻起跟随站点汇率（并阻断继承更早的自定义汇率）；没有自定义行时默认就是站点汇率（当前 7.3）。
-- 未来生效的行在生效前可修改/删除；已生效的行只读。平台管理员可回填历史做纠错（审计留痕）。
-- 写入即审计；不删除历史行（平台管理员纠错删除除外）。
+- 未来生效的行在生效前可通过同一 `effective_at` 的 PUT 修改；已生效的行对组织管理员只读，组织管理员对同一秒内已生效的 `effective_at` 重复提交也拒绝。平台管理员可回填/覆盖历史行做纠错（审计留痕）。
+- 写入即审计；不提供删除接口，历史行只增不改（平台管理员纠错通过覆盖同一 `effective_at` 行实现）。
 
 ### 5.3 `organization_billing_records` 增加列
 
@@ -101,9 +101,9 @@
 | `price_anchor` | `varchar(8) not null default ''` | 结算时快照的模型锚定币种；`''` = 历史行，按 `CNY` 处理 |
 | `rate_at` | `bigint not null default 0` | 汇率解析时间：settle = 会话结算时间（`session.SettledAt`），refund = 原 settle 的 `SettledAt`；`0` = 历史行，回落 `created_at` |
 
-- 在共享的 `buildOrganizationBillingRecordFromSession` 中按 `session.ModelName` 解析并写入 **settle 和 refund** 记录；退款记录继承同一会话的模型/锚定，保证结算口径与现有 `organizationBillingRecordUsageQuery`（settle + 已结算会话的 refund）一致。模型缺失/未知 → `CNY`。
+- `buildOrganizationBillingRecordFromSession` 写入 **settle** 记录时按 `session.ModelName` 解析并快照 `price_anchor`，并写 `rate_at = session.SettledAt`（缺失回落记录创建时间）；**refund** 记录在同一会话的 settle 行存在时直接继承其 `price_anchor` / `rate_at`，不重新按模型名解析；只有找不到 settle 行时才回落构造器的结果，保证结算口径与现有 `organizationBillingRecordUsageQuery`（settle + 已结算会话的 refund）一致。模型缺失/未知 → `CNY`。
 - `rate_at` 只用于组织汇率解析；月度归属仍按 `created_at`（现有报表口径）。
-- 消费日志回填 `model_name` 时若记录锚定为空，可再解析一次（best-effort），失败保持 `''`（等同 CNY）。
+- 消费日志回填 `model_name` 时仅对 `rate_at > 0` 的新记录补齐空锚定（settle 与 refund 使用同一 `CASE`，已有锚定不改写）；`rate_at = 0` 的历史行保持 `''`（按站点汇率 / CNY 处理），不会被追溯改成 USD 锚定。
 - 该列只用于结算报表，不参与任何计费。
 
 ### 5.4 缓存
@@ -116,7 +116,7 @@
 
 ### 6.1 时间口径
 
-- 月度报表的月份边界继续复用现有组织账单口径（`currentMonthStartTimestamp()`、`time.Local`、`YYYY-MM`），但**汇率解析不按月份**，按每条记录的 `created_at` 时刻解析。
+- 月度报表的月份边界继续复用现有组织账单口径（`currentMonthStartTimestamp()`、`time.Local`、`YYYY-MM`），但**汇率解析不按月份**，按每条记录的 `rate_at` 时刻解析（`rate_at = 0` 的历史行回落 `created_at`）。
 - `effective_at` 由客户端可选（Unix 秒或 RFC3339），缺省为服务端当前时间；组织管理员不得写过去时间。
 - 服务端时间以应用节点当前时间为准；显式写入的 `effective_at` 在响应与历史中回显。
 
@@ -127,8 +127,8 @@
   - `rate = NULL`：从 `effective_at` 起跟随站点汇率（并阻断继承更早的自定义汇率）；
   - `effective_at` 缺省 = 当前时间；组织管理员不允许 `effective_at < now`（400）。
 - 校验：`rate` 必填，可为 `null`（跟随站点汇率）或 `0 < rate <= 1000` 的有限数；0、负数、NaN/Inf、非数字拒绝。
-- 同一 `(organization_id, effective_at)` 的重复提交按 upsert 处理（只允许当前/未来时间），便于修正预约行。
-- 未来生效的行可以在生效前修改/删除；已生效的行只读。平台管理员可回填历史做纠错（审计留痕），组织管理员不可。
+- 同一 `(organization_id, effective_at)` 的重复提交按 upsert 处理，便于修正预约行；组织管理员不能修改已生效的既有行（`effective_at <= now` 的重复提交也拒绝），平台管理员可覆盖历史行做纠错。
+- 未来生效的行可以在生效前修改；已生效的行对组织管理员只读。平台管理员可回填历史做纠错（审计留痕），组织管理员不可。
 - 审计动作：`organization.exchange_rate.update`，记录 `{effective_at, before, after}`（复用组织审计日志框架）。
 
 ### 6.3 示例
@@ -152,7 +152,7 @@
 
 ```
 对每条账本记录 r：
-rate(r)   = effective_at <= r.created_at 的最新组织汇率；无行/NULL → 站点汇率
+rate(r)   = effective_at <= r.rate_at 的最新组织汇率（rate_at = 0 回落 r.created_at）；无行/NULL → 站点汇率
 settle(r) = usage_quota(r) / 500000 × (price_anchor(r) == 'USD' ? rate(r) : 站点汇率)
 
 平台金额  = Σ_r usage_quota(r) / 500000 × 站点汇率
@@ -203,7 +203,7 @@ settle(r) = usage_quota(r) / 500000 × (price_anchor(r) == 'USD' ? rate(r) : 站
 | `GET /organizations/:id/billing/members/me` | 当前月 `platform_amount`、`settlement_amount`（成员本人可读） |
 | 用量页「成员结算」导出 | 结算金额（CNY）列 |
 
-- `settlement_amount` 按每条记录的 `created_at` 解析当时汇率后求和；`exchange_rates` 返回区间内的汇率时间轴（含区间起点生效的汇率），供 UI 展示分段。
+- `settlement_amount` 按每条记录的 `rate_at`（`rate_at = 0` 回落 `created_at`）解析当时汇率后求和；`exchange_rates` 返回区间内的汇率时间轴（含区间起点生效的汇率），供 UI 展示分段。
 - `include_inactive=1`（结算视图使用）：成员集合 = 现有在册成员 ∪ 该期间账本中出现过的 `responsible_user_id`；已退出/被移除成员也纳入并标注状态（`exited` / `removed`），用户已删除时回落 `responsible_name` 或 `用户#id`。默认 `0` 保持现有接口行为。
 - 结算视图默认当前月，支持月/月区间与成员筛选；每行并列展示平台金额与结算金额，并标注口径。
 - 成员本人的月度结算：`billing/members/me` 返回当前月平台金额与结算金额，供成员在「我的结算」卡查看；请求级个人用量/日志仍显示平台口径。
@@ -229,7 +229,7 @@ settle(r) = usage_quota(r) / 500000 × (price_anchor(r) == 'USD' ? rate(r) : 站
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | GET | `/api/organizations/:id/exchange-rate` | `view_organization` | 返回当前有效汇率、生效时间、站点汇率与历史时间轴 |
-| PUT | `/api/organizations/:id/exchange-rate` | 新能力 `manage_organization_exchange_rate` | `{rate, effective_at?}`，插入生效记录；`rate: null` = 跟随站点汇率；`effective_at` 缺省 now |
+| PUT | `/api/organizations/:id/exchange-rate` | 新能力 `manage_organization_exchange_rate` | `{rate, effective_at?}`，插入或覆盖未生效的同 `effective_at` 行；`rate: null` = 跟随站点汇率；`effective_at` 缺省 now；已生效行组织管理员只读 |
 
 - 新能力在组织策略中授予 `owner` / `admin`；`member` 不可读写（读可沿用 `view_organization` 或按现有策略决定）。
 - `GET` 同时返回 `configured_rate`（自定义值，`null` = 跟随站点）与 `effective_rate`（当前实际生效值；跟随站点时等于 `site_exchange_rate`）。
@@ -395,7 +395,7 @@ settle(r) = usage_quota(r) / 500000 × (price_anchor(r) == 'USD' ? rate(r) : 站
 
 - 组织设置卡片的具体位置与信息组织（现有 settings section 内 vs 独立 section）。
 - 汇率历史时间轴展示多少条、是否分页；生效时间选择器精度（建议分钟级）。
-- 未来生效行的修改/删除交互（建议生效前可改可删，生效后只读）。
+- 未来生效行的修改交互（已实现：生效前可通过同 `effective_at` 的 PUT 覆盖，不提供删除；生效后组织管理员只读）。
 - 结算金额字段的 JSON 命名与精度（建议 `settlement_amount` float CNY，2 位小数）。
 - 是否需要平台管理端组织列表的汇率列（建议 v1 仅详情/接口）。
 - 缓存策略（建议 v1 直读 DB）。

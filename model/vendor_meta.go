@@ -65,10 +65,15 @@ func IsVendorNameDuplicated(id int, name string) (bool, error) {
 	return cnt > 0, err
 }
 
-// Update 更新供应商记录
-func (v *Vendor) Update() error {
+// Update 更新供应商记录。omitColumns 用于跳过不应被本次写入覆盖的列
+// （例如旧版客户端未提交的 price_anchor，避免用读到的旧值覆盖并发更新）。
+func (v *Vendor) Update(omitColumns ...string) error {
 	v.UpdatedTime = common.GetTimestamp()
-	return DB.Save(v).Error
+	query := DB
+	if len(omitColumns) > 0 {
+		query = query.Omit(omitColumns...)
+	}
+	return query.Save(v).Error
 }
 
 // Delete 软删除供应商

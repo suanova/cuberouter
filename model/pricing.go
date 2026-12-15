@@ -110,19 +110,14 @@ func InvalidatePricingCache() {
 }
 
 // GetModelPriceAnchor 返回模型继承自供应商的定价锚定币种，从不返回空串：
-// 未知模型 / 未配置回落 CNY（站点汇率）。价目表缓存未命中时先刷新一次再查。
+// 未知模型 / 未配置回落 CNY（站点汇率）。先触发 GetPricing 的 TTL 检查再查映射，
+// 避免命中旧映射时绕过过期刷新、供应商改锚定后一直返回旧值。
 func GetModelPriceAnchor(modelName string) string {
-	priceAnchorLock.RLock()
-	anchor := priceAnchorMap[modelName]
-	priceAnchorLock.RUnlock()
-	if anchor != "" {
-		return anchor
-	}
 	// GetPricing 会重建 priceAnchorMap；不能在持有 priceAnchorLock 时调用，
 	// 避免与 updatePricing 的写锁形成锁序死锁。
 	GetPricing()
 	priceAnchorLock.RLock()
-	anchor = priceAnchorMap[modelName]
+	anchor := priceAnchorMap[modelName]
 	priceAnchorLock.RUnlock()
 	if anchor != "" {
 		return anchor
@@ -258,9 +253,13 @@ func updatePricing() {
 		common.SysLog(fmt.Sprintf("GetAllEnableAbilityWithChannels error: %v", err))
 		return
 	}
-	// 预加载模型元数据与供应商一次，避免循环查询
+	// 预加载模型元数据与供应商一次，避免循环查询。任一步读取失败都中止重建，
+	// 保留上一代缓存；否则瞬时 DB 错误会把全量锚定按 CNY 发布并刷新 TTL。
 	var allMeta []Model
-	_ = DB.Find(&allMeta).Error
+	if err := DB.Find(&allMeta).Error; err != nil {
+		common.SysLog(fmt.Sprintf("updatePricing preload model metadata error: %v", err))
+		return
+	}
 	metaMap := make(map[string]*Model)
 	prefixList := make([]*Model, 0)
 	suffixList := make([]*Model, 0)
@@ -312,7 +311,10 @@ func updatePricing() {
 
 	// 预加载供应商
 	var vendors []Vendor
-	_ = DB.Find(&vendors).Error
+	if err := DB.Find(&vendors).Error; err != nil {
+		common.SysLog(fmt.Sprintf("updatePricing preload vendors error: %v", err))
+		return
+	}
 	vendorMap := make(map[int]*Vendor)
 	for i := range vendors {
 		vendorMap[vendors[i].Id] = &vendors[i]
