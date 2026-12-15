@@ -622,10 +622,24 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 	// 已有锚定的记录保持原值，避免改写历史口径。用 CASE 折进同一条 UPDATE，
 	// 避免每次写日志都多发一条多半匹配不到行的语句。
 	if params.ModelName != "" {
-		updates["price_anchor"] = gorm.Expr(
+		anchorExpr := gorm.Expr(
 			"CASE WHEN price_anchor = '' OR price_anchor IS NULL THEN ? ELSE price_anchor END",
 			GetModelPriceAnchor(params.ModelName),
 		)
+		updates["price_anchor"] = anchorExpr
+		if err := DB.Model(&OrganizationBillingRecord{}).
+			Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).
+			UpdateColumns(updates).Error; err != nil {
+			common.SysError("failed to sync organization billing record usage: " + err.Error())
+		}
+		// 退款记录同样继承 settle 的锚定快照；settle 尚未来得及回填时，
+		// 退款行也可能带着空锚定，这里用同一 CASE 补上，保证两者口径一致。
+		if err := DB.Model(&OrganizationBillingRecord{}).
+			Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeRefund).
+			UpdateColumns(map[string]any{"price_anchor": anchorExpr}).Error; err != nil {
+			common.SysError("failed to sync organization billing refund anchor: " + err.Error())
+		}
+		return
 	}
 	if err := DB.Model(&OrganizationBillingRecord{}).
 		Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).

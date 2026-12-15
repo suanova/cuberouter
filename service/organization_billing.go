@@ -309,6 +309,12 @@ func buildOrganizationBillingRecordFromSession(session model.OrganizationBilling
 	if rateAt <= 0 {
 		rateAt = now
 	}
+	// 模型名缺失时无法判断锚定币种，留空让消费日志回填。
+	// 有模型名（哪怕未知）仍按供应商锚定回落 CNY。
+	priceAnchor := ""
+	if session.ModelName != "" {
+		priceAnchor = model.GetModelPriceAnchor(session.ModelName)
+	}
 	return model.OrganizationBillingRecord{
 		OrganizationId:    session.OrganizationId,
 		SessionId:         session.Id,
@@ -328,7 +334,7 @@ func buildOrganizationBillingRecordFromSession(session model.OrganizationBilling
 		ResponsibleUserId: session.ResponsibleUserId,
 		CreatorUserId:     session.CreatorUserId,
 		ModelName:         session.ModelName,
-		PriceAnchor:       model.GetModelPriceAnchor(session.ModelName),
+		PriceAnchor:       priceAnchor,
 		RateAt:            rateAt,
 		Group:             session.Group,
 		CreatedAt:         now,
@@ -794,6 +800,18 @@ func (f *OrganizationFunding) RefundWithToken() error {
 			usageQuota = -refundQuota
 		}
 		record := buildOrganizationBillingRecordFromSession(session, "refund:"+strconv.Itoa(session.Id), model.OrganizationBillingRecordTypeRefund, -refundQuota, usageQuota, before, after, now)
+		// 退款必须继承 settle 记录的快照（锚定币种与汇率时间），不能按退款时刻
+		// 重新解析供应商锚定——供应商从 USD 切回 CNY 时按新锚定冲销会让
+		// settlement(settle)+settlement(refund) 不为零。找不到 settle 记录
+		// （未结算会话）时保留构造器的值。
+		var settleRecord model.OrganizationBillingRecord
+		err = tx.Where("organization_id = ? AND session_id = ? AND record_type = ?", session.OrganizationId, session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error
+		if err == nil {
+			record.PriceAnchor = settleRecord.PriceAnchor
+			record.RateAt = settleRecord.RateAt
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
 		if err := createOrganizationBillingRecordTx(tx, &record); err != nil {
 			return err
 		}

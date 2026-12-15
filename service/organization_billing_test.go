@@ -1774,6 +1774,83 @@ func TestOrganizationBillingRecordRateAtFallsBackToNow(t *testing.T) {
 	require.Equal(t, int64(777), record.RateAt)
 }
 
+// TestOrganizationBillingRecordEmptyModelNameLeavesAnchorEmpty 锁定缺失模型名的场景：
+// 会话没带模型名时无法判断锚定，留空让消费日志回填；不能猜测成 CNY，
+// 否则回填的 CASE 永远不会改写这行（它只补空串）。
+func TestOrganizationBillingRecordEmptyModelNameLeavesAnchorEmpty(t *testing.T) {
+	_, _, organization := createOrganizationTokenTestOrg(t)
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      321,
+	}
+	before, after := *organization, *organization
+	record := buildOrganizationBillingRecordFromSession(session, "settle:1", model.OrganizationBillingRecordTypeSettle, 0, 0, before, after, 999)
+	require.Empty(t, record.PriceAnchor)
+	require.Equal(t, int64(321), record.RateAt)
+}
+
+// TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip 锁定跨供应商锚定变更的冲销：
+// 结算后供应商从 USD 切回 CNY，退款仍必须按 settle 记录的锚定与汇率时间冲销，
+// 否则 settlement(settle)+settlement(refund) 不为零。
+func TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "flip-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 904, Type: constant.ChannelTypeOpenAI, Key: "flip-channel-key", Status: common.ChannelStatusEnabled, Name: "flip-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "flip-usd-model", ChannelId: 904, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "flip-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+	require.Equal(t, model.VendorPriceAnchorUSD, model.GetModelPriceAnchor("flip-usd-model"))
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "flip-anchor-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "flip-anchor-session"
+	relayInfo.OriginModelName = "flip-usd-model"
+	funding := &OrganizationFunding{relayInfo: relayInfo}
+
+	require.NoError(t, funding.PreConsumeWithToken(80))
+	require.NoError(t, funding.SettleWithTokenActual(100))
+
+	var session model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&session, funding.session.Id).Error)
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor)
+	require.Equal(t, session.SettledAt, settleRecord.RateAt)
+	require.Equal(t, 100, settleRecord.UsageQuota)
+
+	// 供应商改锚：退款不能再按退款时刻重新解析供应商锚定。
+	require.NoError(t, model.DB.Model(&model.Vendor{}).Where("id = ?", usdVendor.Id).Update("price_anchor", model.VendorPriceAnchorCNY).Error)
+	model.InvalidatePricingCache()
+	require.Equal(t, model.VendorPriceAnchorCNY, model.GetModelPriceAnchor("flip-usd-model"))
+
+	require.NoError(t, funding.RefundWithToken())
+
+	var refundRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", session.Id, model.OrganizationBillingRecordTypeRefund).First(&refundRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, refundRecord.PriceAnchor)
+	require.Equal(t, settleRecord.RateAt, refundRecord.RateAt)
+	require.Equal(t, -100, refundRecord.UsageQuota)
+
+	// 同一锚定 + 同一 rate_at：settle 与 refund 的结算金额互相抵消。
+	var records []model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ?", session.Id).Find(&records).Error)
+	var usdQuota, cnyQuota int64
+	for _, record := range records {
+		if record.PriceAnchor == model.VendorPriceAnchorUSD {
+			usdQuota += int64(record.UsageQuota)
+		} else {
+			cnyQuota += int64(record.UsageQuota)
+		}
+	}
+	_, settlement := organizationSettlementAmounts(usdQuota, cnyQuota, 7.2, 7.1)
+	require.True(t, settlement.IsZero(), "settlement(settle)+settlement(refund) must be zero, got %s", settlement)
+}
+
 // TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog 锁定日志回填：
 // 上线前的历史账本行没有锚定（空串，等同 CNY），消费日志带回模型名后补一次快照；
 // 已有锚定的记录保持不动，避免改写历史口径。
@@ -1807,6 +1884,18 @@ func TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog(t *testing.
 		CreatedAt:      600,
 	}
 	require.NoError(t, model.DB.Create(&legacyRecord).Error)
+	// 同一会话的历史退款行同样可能锚定为空；回填要与 settle 口径一致。
+	legacyRefund := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "refund:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeRefund,
+		ModelName:      session.ModelName,
+		UsageQuota:     -100,
+		RateAt:         session.SettledAt,
+		CreatedAt:      601,
+	}
+	require.NoError(t, model.DB.Create(&legacyRefund).Error)
 
 	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
 		ModelName:                    "backfill-usd-model",
@@ -1822,6 +1911,10 @@ func TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog(t *testing.
 	require.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
 	require.Equal(t, "backfill-usd-model", stored.ModelName)
 	require.Equal(t, int64(555), stored.RateAt)
+	var storedRefund model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&storedRefund, legacyRefund.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, storedRefund.PriceAnchor)
+	require.Equal(t, -100, storedRefund.UsageQuota)
 
 	// 已快照过的记录不再被回填改写：换个模型名再写日志，锚定保持首次快照的值。
 	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
