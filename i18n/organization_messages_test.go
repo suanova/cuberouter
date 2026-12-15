@@ -60,6 +60,9 @@ func TestOrganizationMessages(t *testing.T) {
 		{name: "en exchange rate time invalid", lang: LangEn, key: MsgOrganizationExchangeRateTime, want: "Effective time is invalid"},
 		{name: "zh-CN exchange rate time invalid", lang: LangZhCN, key: MsgOrganizationExchangeRateTime, want: "生效时间无效"},
 		{name: "zh-TW exchange rate time invalid", lang: LangZhTW, key: MsgOrganizationExchangeRateTime, want: "生效時間無效"},
+		{name: "en exchange rate already effective", lang: LangEn, key: MsgOrganizationExchangeRateEffective, want: "This effective time has already taken effect and cannot be changed"},
+		{name: "zh-CN exchange rate already effective", lang: LangZhCN, key: MsgOrganizationExchangeRateEffective, want: "该生效时间已生效，不能修改；请设置新的生效时间"},
+		{name: "zh-TW exchange rate already effective", lang: LangZhTW, key: MsgOrganizationExchangeRateEffective, want: "該生效時間已生效，不能修改；請設定新的生效時間"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -32,10 +32,11 @@ import (
 
 // 组织结算汇率的写入校验错误。控制器按类型映射为 400 文案，其余错误走组织通用错误通道。
 var (
-	ErrOrganizationExchangeRateRequired = errors.New("organization exchange rate is required")
-	ErrOrganizationExchangeRateRange    = errors.New("organization exchange rate must be greater than 0 and at most 1000")
-	ErrOrganizationExchangeRatePast     = errors.New("organization exchange rate effective_at must not be in the past")
-	ErrOrganizationExchangeRateTime     = errors.New("organization exchange rate effective_at is invalid")
+	ErrOrganizationExchangeRateRequired  = errors.New("organization exchange rate is required")
+	ErrOrganizationExchangeRateRange     = errors.New("organization exchange rate must be greater than 0 and at most 1000")
+	ErrOrganizationExchangeRatePast      = errors.New("organization exchange rate effective_at must not be in the past")
+	ErrOrganizationExchangeRateTime      = errors.New("organization exchange rate effective_at is invalid")
+	ErrOrganizationExchangeRateEffective = errors.New("organization exchange rate effective_at is already effective")
 )
 
 const organizationExchangeRateMax = 1000
@@ -174,6 +175,11 @@ func UpdateOrganizationExchangeRate(operatorUserId, organizationId int, accessMo
 		var before any
 		switch {
 		case err == nil:
+			// 组织管理员不能改写已生效的行（包括同一 Unix 秒内的重复提交），
+			// 否则该秒内已发生用量的结算汇率会被追溯改动；平台管理员纠错可覆盖。
+			if !actor.IsPlatformAdmin && current.EffectiveAt <= now {
+				return ErrOrganizationExchangeRateEffective
+			}
 			before = map[string]any{"effective_at": current.EffectiveAt, "rate": current.Rate}
 			current.Rate = req.Rate
 			current.CreatedBy = operatorUserId

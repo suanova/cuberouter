@@ -435,4 +435,5 @@ const (
 	MsgOrganizationExchangeRateRange        = "organization.exchange_rate_out_of_range"
 	MsgOrganizationExchangeRatePast         = "organization.exchange_rate_effective_at_past"
 	MsgOrganizationExchangeRateTime         = "organization.exchange_rate_effective_at_invalid"
+	MsgOrganizationExchangeRateEffective    = "organization.exchange_rate_already_effective"
 )

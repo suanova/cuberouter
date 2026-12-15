@@ -94,6 +94,8 @@ func UpdateOrganizationExchangeRate(c *gin.Context) {
 			writeOrganizationExchangeRateBadRequest(c, i18n.MsgOrganizationExchangeRatePast)
 		case errors.Is(err, service.ErrOrganizationExchangeRateTime):
 			writeOrganizationExchangeRateBadRequest(c, i18n.MsgOrganizationExchangeRateTime)
+		case errors.Is(err, service.ErrOrganizationExchangeRateEffective):
+			writeOrganizationExchangeRateBadRequest(c, i18n.MsgOrganizationExchangeRateEffective)
 		default:
 			writeOrganizationError(c, err)
 		}

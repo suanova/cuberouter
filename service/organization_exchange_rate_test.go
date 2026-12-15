@@ -137,6 +137,27 @@ func TestUpdateOrganizationExchangeRateRejectsZeroAndPast(t *testing.T) {
 	require.Equal(t, 8.0, afterData["rate"])
 }
 
+// TestUpdateOrganizationExchangeRateRejectsEditingEffectiveRow 覆盖已生效行的只读规则：
+// 组织管理员不能覆盖已生效（effective_at <= now）的行（含同一秒内的重复提交），
+// 平台管理员仍可覆盖历史行做纠错。
+func TestUpdateOrganizationExchangeRateRejectsEditingEffectiveRow(t *testing.T) {
+	owner, _, platformAdmin, organization := createExchangeRateTestOrg(t)
+	now := common.GetTimestamp()
+	require.NoError(t, UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.0), EffectiveAt: &now}))
+
+	err := UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.5), EffectiveAt: &now})
+	require.ErrorIs(t, err, ErrOrganizationExchangeRateEffective)
+	row, err := model.FindOrganizationExchangeRateByEffectiveAt(organization.Id, now)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.Equal(t, 8.0, *row.Rate, "被拒绝的覆盖不能改写已生效的汇率")
+
+	require.NoError(t, UpdateOrganizationExchangeRate(platformAdmin.Id, organization.Id, OrganizationAccessModeAdmin, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.5), EffectiveAt: &now}))
+	row, err = model.FindOrganizationExchangeRateByEffectiveAt(organization.Id, now)
+	require.NoError(t, err)
+	require.Equal(t, 8.5, *row.Rate)
+}
+
 // TestUpdateOrganizationExchangeRatePermission 覆盖能力矩阵：普通成员没有写能力；
 // owner 走管理面、平台管理员走 admin 面都能写；能力位同时体现在 actor 上。
 func TestUpdateOrganizationExchangeRatePermission(t *testing.T) {

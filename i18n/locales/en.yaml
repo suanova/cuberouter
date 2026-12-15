@@ -362,6 +362,7 @@ organization.exchange_rate_required: "Exchange rate is required; send null to fo
 organization.exchange_rate_out_of_range: "Exchange rate must be greater than 0 and at most 1000"
 organization.exchange_rate_effective_at_past: "Effective time cannot be in the past"
 organization.exchange_rate_effective_at_invalid: "Effective time is invalid"
+organization.exchange_rate_already_effective: "This effective time has already taken effect and cannot be changed"
 
 # Price sheet messages
 pricesheet.invalid_date: "Invalid quote date (expected YYYY-MM-DD)"
