@@ -44,6 +44,7 @@ type Pricing struct {
 	VideoPrices            *ratio_setting.VideoPriceTable       `json:"video_prices,omitempty"`
 	ImagePrices            *ratio_setting.ImagePriceTable       `json:"image_prices,omitempty"`
 	PricingVersion         string                               `json:"pricing_version,omitempty"`
+	PriceAnchor            string                               `json:"price_anchor"`
 }
 
 type PricingVendor struct {
@@ -51,6 +52,7 @@ type PricingVendor struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Icon        string `json:"icon,omitempty"`
+	PriceAnchor string `json:"price_anchor"`
 }
 
 var (
@@ -64,6 +66,11 @@ var (
 	modelEnableGroups     = make(map[string][]string)
 	modelQuotaTypeMap     = make(map[string]int)
 	modelEnableGroupsLock = sync.RWMutex{}
+
+	// 缓存映射：模型名 -> 定价锚定币种（CNY / USD）。随价目表一起重建，
+	// 缺失时按 CNY（站点汇率）处理。
+	priceAnchorMap  = make(map[string]string)
+	priceAnchorLock = sync.RWMutex{}
 )
 
 var (
@@ -89,13 +96,29 @@ func GetPricing() []Pricing {
 	return pricingMap
 }
 
+// InvalidatePricingCache 只把价目表缓存标记为过期，让下一次 GetPricing 重新构建；
+// 不清空已经发布的 pricingMap / vendorsList / priceAnchorMap：重建预加载失败时
+// 上一代缓存仍然可用，避免价目表瞬间变空或把已知 USD 锚定回落成 CNY。
 func InvalidatePricingCache() {
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
-
-	pricingMap = nil
-	vendorsList = nil
 	lastGetPricingTime = time.Time{}
+}
+
+// GetModelPriceAnchor 返回模型继承自供应商的定价锚定币种，从不返回空串：
+// 未知模型 / 未配置回落 CNY（站点汇率）。先触发 GetPricing 的 TTL 检查再查映射，
+// 避免命中旧映射时绕过过期刷新、供应商改锚定后一直返回旧值。
+func GetModelPriceAnchor(modelName string) string {
+	// GetPricing 会重建 priceAnchorMap；不能在持有 priceAnchorLock 时调用，
+	// 避免与 updatePricing 的写锁形成锁序死锁。
+	GetPricing()
+	priceAnchorLock.RLock()
+	anchor := priceAnchorMap[modelName]
+	priceAnchorLock.RUnlock()
+	if anchor != "" {
+		return anchor
+	}
+	return VendorPriceAnchorCNY
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
@@ -226,9 +249,13 @@ func updatePricing() {
 		common.SysLog(fmt.Sprintf("GetAllEnableAbilityWithChannels error: %v", err))
 		return
 	}
-	// 预加载模型元数据与供应商一次，避免循环查询
+	// 预加载模型元数据与供应商一次，避免循环查询。任一步读取失败都中止重建，
+	// 保留上一代缓存；否则瞬时 DB 错误会把全量锚定按 CNY 发布并刷新 TTL。
 	var allMeta []Model
-	_ = DB.Find(&allMeta).Error
+	if err := DB.Find(&allMeta).Error; err != nil {
+		common.SysLog(fmt.Sprintf("updatePricing preload model metadata error: %v", err))
+		return
+	}
 	metaMap := make(map[string]*Model)
 	prefixList := make([]*Model, 0)
 	suffixList := make([]*Model, 0)
@@ -280,7 +307,10 @@ func updatePricing() {
 
 	// 预加载供应商
 	var vendors []Vendor
-	_ = DB.Find(&vendors).Error
+	if err := DB.Find(&vendors).Error; err != nil {
+		common.SysLog(fmt.Sprintf("updatePricing preload vendors error: %v", err))
+		return
+	}
 	vendorMap := make(map[int]*Vendor)
 	for i := range vendors {
 		vendorMap[vendors[i].Id] = &vendors[i]
@@ -292,11 +322,16 @@ func updatePricing() {
 	// 构建对前端友好的供应商列表
 	vendorsList = make([]PricingVendor, 0, len(vendorMap))
 	for _, v := range vendorMap {
+		priceAnchor, err := NormalizeVendorPriceAnchor(v.PriceAnchor)
+		if err != nil {
+			priceAnchor = VendorPriceAnchorCNY
+		}
 		vendorsList = append(vendorsList, PricingVendor{
 			ID:          v.Id,
 			Name:        v.Name,
 			Description: v.Description,
 			Icon:        v.Icon,
+			PriceAnchor: priceAnchor,
 		})
 	}
 
@@ -470,6 +505,7 @@ func updatePricing() {
 	}
 
 	pricingMap = make([]Pricing, 0)
+	anchors := make(map[string]string, len(enableAbilities))
 	pluginGeneration := jsplugin.DefaultRegistry.Generation()
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
@@ -488,7 +524,18 @@ func updatePricing() {
 			pricing.Icon = meta.Icon
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
+			// USD 锚定模型在组织上下文按组织汇率展示/结算；无供应商或
+			// 未配置回落 CNY（站点汇率），既有行为不变。
+			if vendor, exists := vendorMap[meta.VendorID]; exists {
+				if anchor, err := NormalizeVendorPriceAnchor(vendor.PriceAnchor); err == nil {
+					pricing.PriceAnchor = anchor
+				}
+			}
 		}
+		if pricing.PriceAnchor == "" {
+			pricing.PriceAnchor = VendorPriceAnchorCNY
+		}
+		anchors[model] = pricing.PriceAnchor
 		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
 		if findPrice {
 			pricing.ModelPrice = modelPrice
@@ -595,6 +642,11 @@ func updatePricing() {
 		modelQuotaTypeMap[p.ModelName] = p.QuotaType
 	}
 	modelEnableGroupsLock.Unlock()
+
+	// 锚定映射跟随价目表整体重建，保持与 pricingMap 同一代
+	priceAnchorLock.Lock()
+	priceAnchorMap = anchors
+	priceAnchorLock.Unlock()
 
 	lastGetPricingTime = time.Now()
 }

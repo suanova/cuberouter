@@ -1,0 +1,171 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package model
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+// TestPricingExposesVendorPriceAnchor 锁定供应商定价锚定币种经价目表下发的契约：
+// 模型按 vendor_id 继承锚定；无供应商的模型回落到 CNY（站点汇率），
+// GetModelPriceAnchor 对未知模型同样返回 CNY，绝不返回空串。
+func TestPricingExposesVendorPriceAnchor(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+
+	require.NoError(t, DB.Create(&Vendor{
+		Id: 1, Name: "usd-vendor", PriceAnchor: VendorPriceAnchorUSD, Status: 1,
+	}).Error)
+	require.NoError(t, DB.Create(&Vendor{
+		Id: 2, Name: "cny-vendor", PriceAnchor: VendorPriceAnchorCNY, Status: 1,
+	}).Error)
+	insertPricingEndpointChannel(t, 801, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	for _, modelName := range []string{"usd-model", "cny-model", "no-vendor-model"} {
+		insertPricingEndpointAbility(t, 801, modelName)
+	}
+	for _, meta := range []Model{
+		{ModelName: "usd-model", VendorID: 1, Status: 1, NameRule: NameRuleExact},
+		{ModelName: "cny-model", VendorID: 2, Status: 1, NameRule: NameRuleExact},
+	} {
+		require.NoError(t, DB.Create(&meta).Error)
+	}
+
+	InvalidatePricingCache()
+	pricing := pricingByModel(GetPricing())
+	require.Contains(t, pricing, "usd-model")
+	require.Contains(t, pricing, "cny-model")
+	require.Contains(t, pricing, "no-vendor-model")
+
+	require.Equal(t, "USD", pricing["usd-model"].PriceAnchor)
+	require.Equal(t, "CNY", pricing["cny-model"].PriceAnchor)
+	require.Equal(t, "CNY", pricing["no-vendor-model"].PriceAnchor)
+
+	require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+	require.Equal(t, "CNY", GetModelPriceAnchor("unknown-model"))
+
+	vendorAnchors := make(map[string]string)
+	for _, vendor := range GetVendors() {
+		vendorAnchors[vendor.Name] = vendor.PriceAnchor
+	}
+	require.Equal(t, "USD", vendorAnchors["usd-vendor"])
+	require.Equal(t, "CNY", vendorAnchors["cny-vendor"])
+}
+
+func seedPricingAnchorFixture(t *testing.T) {
+	t.Helper()
+	resetPricingEndpointTestTables(t)
+	require.NoError(t, DB.Create(&Vendor{
+		Id: 1, Name: "usd-vendor", PriceAnchor: VendorPriceAnchorUSD, Status: 1,
+	}).Error)
+	insertPricingEndpointChannel(t, 802, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 802, "usd-model")
+	require.NoError(t, DB.Create(&Model{
+		ModelName: "usd-model", VendorID: 1, Status: 1, NameRule: NameRuleExact,
+	}).Error)
+}
+
+// TestGetModelPriceAnchorObservesPricingTTL 锁定锚定查询同样遵守 1 分钟定价缓存 TTL：
+// 命中旧映射不能绕过刷新，否则供应商切换锚定后结算会一直按旧锚定快照。
+func TestGetModelPriceAnchorObservesPricingTTL(t *testing.T) {
+	seedPricingAnchorFixture(t)
+	InvalidatePricingCache()
+	require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+
+	require.NoError(t, DB.Model(&Vendor{}).Where("id = ?", 1).Update("price_anchor", VendorPriceAnchorCNY).Error)
+	// TTL 内保留缓存
+	require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+
+	lastGetPricingTime = time.Now().Add(-2 * time.Minute)
+	require.Equal(t, "CNY", GetModelPriceAnchor("usd-model"))
+}
+
+// TestGetPricingKeepsCachedAnchorsWhenPreloadFails 锁定价目表重建遇到预加载 DB 错误时
+// 不替换已有缓存：否则一次瞬时故障会把所有 USD 锚定当成 CNY 发布并刷新 TTL。
+func TestGetPricingKeepsCachedAnchorsWhenPreloadFails(t *testing.T) {
+	for _, failingSchema := range []string{"Model", "Vendor"} {
+		t.Run(failingSchema, func(t *testing.T) {
+			seedPricingAnchorFixture(t)
+			InvalidatePricingCache()
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+
+			failNextQuery := true
+			callbackName := "test:fail_preload_" + failingSchema
+			require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+				if !failNextQuery || tx.Statement.Schema == nil || tx.Statement.Schema.Name != failingSchema {
+					return
+				}
+				failNextQuery = false
+				_ = tx.AddError(errors.New("transient pricing preload failure"))
+			}))
+			t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+			lastGetPricingTime = time.Now().Add(-2 * time.Minute)
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+			pricing := pricingByModel(GetPricing())
+			require.Equal(t, "USD", pricing["usd-model"].PriceAnchor)
+		})
+	}
+}
+
+// TestInvalidatePricingCacheKeepsPreviousGeneration 锁定失效语义：InvalidatePricingCache
+// 只标记过期，不立即清空已发布缓存；重建预加载失败时上一代价目表/vendor/锚定仍然可用，
+// 避免瞬时 DB 故障期间价目表变空或把 USD 锚定回落成 CNY。
+func TestInvalidatePricingCacheKeepsPreviousGeneration(t *testing.T) {
+	for _, failingSchema := range []string{"Model", "Vendor"} {
+		t.Run(failingSchema, func(t *testing.T) {
+			seedPricingAnchorFixture(t)
+			InvalidatePricingCache()
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+			require.Contains(t, pricingByModel(GetPricing()), "usd-model")
+
+			// 模拟 vendor 写入后的失效，随后预加载持续失败：所有读取都必须落在旧一代缓存上。
+			InvalidatePricingCache()
+			failPreload := true
+			callbackName := "test:fail_after_invalidate_" + failingSchema
+			require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+				if !failPreload || tx.Statement.Schema == nil || tx.Statement.Schema.Name != failingSchema {
+					return
+				}
+				_ = tx.AddError(errors.New("transient pricing preload failure"))
+			}))
+			t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+			pricing := pricingByModel(GetPricing())
+			require.Equal(t, "USD", pricing["usd-model"].PriceAnchor)
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+			vendorAnchors := make(map[string]string)
+			for _, vendor := range GetVendors() {
+				vendorAnchors[vendor.Name] = vendor.PriceAnchor
+			}
+			require.Equal(t, "USD", vendorAnchors["usd-vendor"])
+
+			// 故障恢复后下一次读取成功重建，仍然是同一锚定。
+			failPreload = false
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+			require.Equal(t, "USD", pricingByModel(GetPricing())["usd-model"].PriceAnchor)
+		})
+	}
+}
