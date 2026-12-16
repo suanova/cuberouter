@@ -1904,6 +1904,40 @@ func TestOrganizationBillingSettleFallsBackToPreConsumeAnchorWhenMetadataLookupF
 	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor, "settle 元数据失败时使用预扣快照")
 }
 
+// TestOrganizationBillingSettleKeepsDefaultVendorAnchorAfterAbilityDisabled 锁定
+// 没有 models 元数据、只靠默认供应商规则解析的模型：请求开始后 Ability 被停用，
+// 结算仍必须按默认供应商的 USD 锚定写入，而不是回落 CNY。
+func TestOrganizationBillingSettleKeepsDefaultVendorAnchorAfterAbilityDisabled(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "OpenAI", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 911, Type: constant.ChannelTypeOpenAI, Key: "default-vendor-disabled-channel-key", Status: common.ChannelStatusEnabled, Name: "default-vendor-disabled-channel"}).Error)
+	modelName := "gpt-4o-unlisted-disabled-ability"
+	ability := model.Ability{Group: "default", Model: modelName, ChannelId: 911, Enabled: true}
+	require.NoError(t, model.DB.Create(&ability).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "default-vendor-disabled-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "default-vendor-disabled-session"
+	relayInfo.OriginModelName = modelName
+	funding := &OrganizationFunding{relayInfo: relayInfo}
+	require.NoError(t, funding.PreConsumeWithToken(0))
+
+	require.NoError(t, model.DB.Model(&model.Ability{}).
+		Where("model = ? AND channel_id = ?", ability.Model, ability.ChannelId).
+		Update("enabled", false).Error)
+	model.InvalidatePricingCache()
+
+	require.NoError(t, funding.SettleWithTokenActual(100))
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor, "停用 Ability 后默认供应商 USD 锚定仍须保留")
+}
+
 func TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
