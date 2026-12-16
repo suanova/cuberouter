@@ -1800,6 +1800,35 @@ func TestOrganizationBillingRecordEmptyModelNameLeavesAnchorEmpty(t *testing.T) 
 // TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip 锁定跨供应商锚定变更的冲销：
 // 结算后供应商从 USD 切回 CNY，退款仍必须按 settle 记录的锚定与汇率时间冲销，
 // 否则 settlement(settle)+settlement(refund) 不为零。
+func TestOrganizationBillingRefundCreatedAtCoversInheritedRateAt(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "refund-rate-month-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "org-refund-rate-month"
+	relayInfo.OriginModelName = "unknown-model"
+	session, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+	require.Nil(t, apiErr)
+	require.NoError(t, session.Settle(100))
+
+	funding := session.funding.(*OrganizationFunding)
+	require.NotNil(t, funding.session)
+	future := common.GetTimestamp() + 3600
+	var storedSession model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&storedSession, funding.session.Id).Error)
+	require.NoError(t, model.DB.Model(&storedSession).Update("settled_at", future).Error)
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.NoError(t, model.DB.Model(&settleRecord).Updates(map[string]any{"price_anchor": model.VendorPriceAnchorUSD, "rate_at": future}).Error)
+
+	require.NoError(t, funding.RefundWithToken())
+
+	var refundRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeRefund).First(&refundRecord).Error)
+	require.Equal(t, future, refundRecord.RateAt)
+	require.GreaterOrEqual(t, refundRecord.CreatedAt, refundRecord.RateAt, "refund 必须落在其继承的 rate_at 所在窗口")
+}
+
 func TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
@@ -2061,7 +2090,7 @@ func TestOrganizationBillingBackfillRefundInheritsSettleAnchor(t *testing.T) {
 		ModelName:      session.ModelName,
 		UsageQuota:     -100,
 		RateAt:         session.SettledAt,
-		CreatedAt:      601,
+		CreatedAt:      100,
 	}
 	require.NoError(t, model.DB.Create(&refund).Error)
 
@@ -2080,6 +2109,7 @@ func TestOrganizationBillingBackfillRefundInheritsSettleAnchor(t *testing.T) {
 	require.NoError(t, model.DB.First(&storedRefund, refund.Id).Error)
 	require.Equal(t, model.VendorPriceAnchorUSD, storedRefund.PriceAnchor, "refund 必须继承 settle 的锚定，不能按当前模型锚定改写")
 	require.Equal(t, storedSettle.RateAt, storedRefund.RateAt)
+	require.Equal(t, storedSettle.RateAt, storedRefund.CreatedAt, "refund 的 created_at 必须覆盖继承的 rate_at 所在窗口")
 }
 
 func TestOrganizationBillingBackfillSkipsAnchorWhenPricingRefreshFails(t *testing.T) {

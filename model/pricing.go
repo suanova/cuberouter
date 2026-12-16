@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -17,6 +18,8 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
+
+	"gorm.io/gorm"
 )
 
 type Pricing struct {
@@ -127,9 +130,75 @@ func GetModelPriceAnchor(modelName string) string {
 	return VendorPriceAnchorCNY
 }
 
+// resolveModelPriceAnchorFromMetadata 按 models / vendors 元数据解析模型锚定，
+// 不依赖价目表展示缓存（模型停用/隐藏或渠道能力禁用时仍然有效）。模型没有
+// 元数据时返回空串，由调用方按未知模型回落 CNY。
+func resolveModelPriceAnchorFromMetadata(modelName string) (string, error) {
+	var meta Model
+	err := DB.Select("id", "model_name", "vendor_id", "name_rule").
+		Where("model_name = ? AND name_rule = ?", modelName, NameRuleExact).
+		First(&meta).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", err
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		var rules []Model
+		if err := DB.Select("id", "model_name", "vendor_id", "name_rule").
+			Where("name_rule <> ?", NameRuleExact).
+			Order("id ASC").
+			Find(&rules).Error; err != nil {
+			return "", err
+		}
+		found := false
+		for _, rule := range rules {
+			if rule.NameRule == NameRulePrefix && strings.HasPrefix(modelName, rule.ModelName) {
+				meta = rule
+				found = true
+				break
+			}
+		}
+		if !found {
+			for _, rule := range rules {
+				if rule.NameRule == NameRuleSuffix && strings.HasSuffix(modelName, rule.ModelName) {
+					meta = rule
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			for _, rule := range rules {
+				if rule.NameRule == NameRuleContains && strings.Contains(modelName, rule.ModelName) {
+					meta = rule
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			return "", nil
+		}
+	}
+	if meta.VendorID == 0 {
+		return VendorPriceAnchorCNY, nil
+	}
+	var vendor Vendor
+	if err := DB.Select("id", "price_anchor").Where("id = ?", meta.VendorID).First(&vendor).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return VendorPriceAnchorCNY, nil
+		}
+		return "", err
+	}
+	if anchor, err := NormalizeVendorPriceAnchor(vendor.PriceAnchor); err == nil {
+		return anchor, nil
+	}
+	return VendorPriceAnchorCNY, nil
+}
+
 // GetModelPriceAnchorForSnapshot 返回不可变账本快照使用的定价锚定币种：
 // 与展示用的 GetModelPriceAnchor 不同，价目表刷新失败时返回错误，而不是沿用
-// 上一代缓存或把已知 USD 模型回落成 CNY；只有刷新成功且模型未知时才回落 CNY。
+// 上一代缓存或把已知 USD 模型回落成 CNY；展示缓存未命中时回查模型元数据，
+// 只有刷新成功且确实没有元数据的未知模型才回落 CNY。
 func GetModelPriceAnchorForSnapshot(modelName string) (string, error) {
 	if err := refreshPricingIfStale(); err != nil {
 		return "", err
@@ -137,6 +206,13 @@ func GetModelPriceAnchorForSnapshot(modelName string) (string, error) {
 	priceAnchorLock.RLock()
 	anchor := priceAnchorMap[modelName]
 	priceAnchorLock.RUnlock()
+	if anchor != "" {
+		return anchor, nil
+	}
+	anchor, err := resolveModelPriceAnchorFromMetadata(modelName)
+	if err != nil {
+		return "", err
+	}
 	if anchor != "" {
 		return anchor, nil
 	}

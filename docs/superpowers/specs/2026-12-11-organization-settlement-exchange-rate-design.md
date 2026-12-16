@@ -101,9 +101,9 @@
 | `price_anchor` | `varchar(8) not null default ''` | 结算时快照的模型锚定币种；`''` = 未解析：历史行为空串，按 `CNY`/站点汇率处理；新行在 settle 时缺 `model_name` 或价目表刷新失败也留空，待消费日志回填 |
 | `rate_at` | `bigint not null default 0` | 汇率解析时间：settle = 会话结算时间（`session.SettledAt`），refund = 原 settle 的 `SettledAt`；`0` = 历史行，回落 `created_at` |
 
-- 锚定币种由 `resolveOrganizationBillingPriceAnchor` 在**计费事务外**解析并传给 `buildOrganizationBillingRecordFromSession`：价目表刷新会访问全局连接池，放在事务内会在单连接池下自锁；快照查询用错误感知的 `GetModelPriceAnchorForSnapshot`（刷新失败返回错误、记录留空），只有刷新成功且模型未知/无 vendor 才回落 `CNY`。settle 记录写 `price_anchor` 与 `rate_at = session.SettledAt`（缺失回落记录创建时间）；**refund** 记录在同一会话的 settle 行存在时直接继承其 `price_anchor` / `rate_at`（读取 settle 行同样加行锁），不重新按模型名解析；只有找不到 settle 行时才回落解析结果，保证结算口径与现有 `organizationBillingRecordUsageQuery`（settle + 已结算会话的 refund）一致。会话缺 `session.ModelName` 时 settle/refund 留空 `price_anchor` 等待消费日志回填。
+- 锚定币种由 `resolveOrganizationBillingPriceAnchor` 在**计费事务外**解析并传给 `buildOrganizationBillingRecordFromSession`：价目表刷新会访问全局连接池，放在事务内会在单连接池下自锁；快照查询用错误感知的 `GetModelPriceAnchorForSnapshot`（刷新失败返回错误、记录留空），展示缓存未命中时会按 `models` 元数据（忽略停用/隐藏状态，按 exact / prefix / suffix / contains 同优先级匹配）与 `vendors.price_anchor` 回查（查询失败返回错误），只有刷新成功且确实无元数据才回落 `CNY`。settle 记录写 `price_anchor` 与 `rate_at = session.SettledAt`（缺失回落记录创建时间）；**refund** 记录在同一会话的 settle 行存在时直接继承其 `price_anchor` / `rate_at`（读取 settle 行同样加行锁；`created_at` 早于继承的 `rate_at` 时抬到 `rate_at`，时间戳在拿到会话锁后取，避免跨月等待漏算），不重新按模型名解析；只有找不到 settle 行时才回落解析结果，保证结算口径与现有 `organizationBillingRecordUsageQuery`（settle + 已结算会话的 refund）一致。会话缺 `session.ModelName` 时 settle/refund 留空 `price_anchor` 等待消费日志回填。
 - `rate_at` 只用于组织汇率解析；月度归属仍按 `created_at`（现有报表口径）。
-- 消费日志回填 `model_name` 时在**单个事务**内先 `LockForUpdate` 会话行（与 settle/refund 事务同锁序），原子更新 settle 与 refund：仅对 `rate_at > 0` 的新 settle 记录补齐空锚定（已有锚定不改写）；refund 直接继承 settle 的 `price_anchor` / `rate_at`（settle 已有快照时一并修复混合版本写入的 `rate_at = 0` 空锚定退款行），不再单独按当前模型锚定覆盖。价目表刷新失败时跳过锚定写入、保留空值待后续日志重试；`rate_at = 0` 的历史行保持 `''`（按站点汇率 / CNY 处理），不会被追溯改成 USD 锚定。回填使用回填时刻的供应商锚定；若 settle 时缺 `model_name` 且在此期间供应商锚定发生变化（如 USD → CNY），回填得到的是当前锚定而非结算时锚定——v1 接受该历史边界（未引入 vendor 锚定版本历史/请求侧结算时快照），需要严格历史稳定时应改为在请求侧留存结算时锚定或维护锚定历史。
+- 消费日志回填 `model_name` 时在**单个事务**内先 `LockForUpdate` 会话行（与 settle/refund 事务同锁序），原子更新 settle 与 refund：仅对 `rate_at > 0` 的新 settle 记录补齐空锚定（已有锚定不改写）；refund 直接继承 settle 的 `price_anchor` / `rate_at`（settle 已有快照时一并修复混合版本写入的 `rate_at = 0` 空锚定退款行，`created_at` 同样用 `CASE` 抬到不小于 settle 的 `rate_at`），不再单独按当前模型锚定覆盖。价目表刷新失败时跳过锚定写入、保留空值待后续日志重试；`rate_at = 0` 的历史行保持 `''`（按站点汇率 / CNY 处理），不会被追溯改成 USD 锚定。回填使用回填时刻的供应商锚定；若 settle 时缺 `model_name` 且在此期间供应商锚定发生变化（如 USD → CNY），回填得到的是当前锚定而非结算时锚定——v1 接受该历史边界（未引入 vendor 锚定版本历史/请求侧结算时快照），需要严格历史稳定时应改为在请求侧留存结算时锚定或维护锚定历史。
 - 混合版本/回滚窗口：旧版本 writer 写 refund 时不知道新列，会落默认值 `''` / `0`，新版本 reader 会把这类 refund 当站点汇率。只要后续有消费日志触发回填，回填会把 refund 修成 settle 快照；若旧版本节点在无后续日志的场景（如孤儿会话修复退款）写了 refund，仍可能残留，需在混跑/回滚后核对同一会话 settle 与 refund 的 `price_anchor` / `rate_at` 是否一致并按 settle 修数，或发布时避免新旧版本节点同时处理同一批会话。
   - 对账查询（混跑/回滚后执行）：`SELECT r.id, r.session_id, s.price_anchor, s.rate_at FROM organization_billing_records r JOIN organization_billing_records s ON s.organization_id = r.organization_id AND s.session_id = r.session_id AND s.record_type = 'settle' WHERE r.record_type = 'refund' AND s.rate_at > 0 AND (r.price_anchor <> s.price_anchor OR r.rate_at <> s.rate_at)`；命中的 refund 行按对应 settle 的 `price_anchor` / `rate_at` 修数即可与消费日志回填口径一致。
 - 该列只用于结算报表，不参与任何计费。
@@ -112,7 +112,7 @@
 
 - 组织汇率量小且变更低频，v1 直接 DB 读取（定价接口一次点查询，报表一次区间查询）。
 - 如后续有性能需要，可加进程内 TTL 缓存或 Redis；本设计不强制。
-- 模型锚定查询走现有 `model.GetPricing()` 内存缓存（1 分钟 TTL）；展示查询用 `GetModelPriceAnchor(modelName)`（缺失返回 `CNY`，刷新失败沿用上一代缓存），账本快照写入必须用 `GetModelPriceAnchorForSnapshot(modelName)`（刷新失败返回错误，由调用方留空锚定，区分"刷新成功但模型未知"与"刷新失败"）。
+- 模型锚定查询走现有 `model.GetPricing()` 内存缓存（1 分钟 TTL）；展示查询用 `GetModelPriceAnchor(modelName)`（缺失返回 `CNY`，刷新失败沿用上一代缓存），账本快照写入必须用 `GetModelPriceAnchorForSnapshot(modelName)`（刷新失败返回错误，由调用方留空锚定，区分"刷新成功但模型未知"与"刷新失败"；展示缓存未命中时回查 `models` / `vendors` 元数据，不因模型停用/隐藏而丢失 vendor 锚定）。
 
 ## 6. 汇率解析与生效规则
 
@@ -161,7 +161,7 @@ settle(r) = usage_quota(r) / 500000 × (price_anchor(r) == 'USD' ? rate(r) : 站
 结算金额  = Σ_r settle(r)
 ```
 
-- 计算使用 `decimal`，逐成员汇总后按 2 位小数四舍五入（half-up）展示/导出，不在单条记录上提前取整；组织总额取逐成员取整后金额之和，保证成员合计 = 组织总额。`QuotaPerUnit` 在 option 写入时校验为有限正数，换算前再次校验并返回错误（不 panic）。
+- 计算使用 `decimal`，逐成员汇总后按 2 位小数四舍五入（half-up）展示/导出，不在单条记录上提前取整；组织总额取逐成员取整后金额之和，保证成员合计 = 组织总额。`QuotaPerUnit` 在 option 写入时校验为有限正数，换算前在 `OptionMapRWMutex.RLock` 下取一次快照并校验/转换（不 panic）；refund 的 `created_at` 不小于其继承的 `rate_at`，保证按 `created_at` 归入的报表窗口能覆盖该汇率时间。
 - `usage_quota` 为负（refund 记录）时按同公式代入；**refund 的汇率与锚定都继承其会话的 settle 记录**（按原扣费时间解析，而不是退款时刻），避免跨汇率退款产生差额。该不回溯保证针对组织汇率与锚定快照；站点汇率变化会按当前值重述站点汇率口径，见下条。
 - 聚合实现按 `rate_at` 切段：resolver 加载所有 `effective_at <= end` 的汇率行，并从 0 到查询结束 `end` 切段（每段一次 SQL SUM 后合并）；跨月 refund 的 `rate_at` 会落到其原始时间所在的分段并按当时汇率结算，段数等于 `end` 之前的汇率变更次数 + 1。
 - 站点汇率使用**当前**全局汇率（现有报表行为；系统没有站点汇率历史快照，本次不引入）。因此站点汇率调整会按当前值重述历史平台金额和站点汇率口径（CNY 锚定部分）的结算金额；跨报表日期的同笔消费/退款可能呈现不同 CNY 金额（同一份报表内仍互相抵消）。

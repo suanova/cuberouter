@@ -687,9 +687,15 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 		if settleRecord.PriceAnchor != "" {
 			// 退款必须继承 settle 的锚定与汇率时间；settle 已有非空快照时不能用
 			// 当前模型锚定覆盖退款（vendor 改锚定后会让 settle/refund 失配）。
+			// created_at 按报表窗口归属，需保证不早于继承的 rate_at，否则该窗口
+			// 的汇率分段覆盖不到 rate_at，退款会被漏算。
 			return tx.Model(&OrganizationBillingRecord{}).
 				Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeRefund).
-				UpdateColumns(map[string]any{"price_anchor": settleRecord.PriceAnchor, "rate_at": settleRecord.RateAt}).Error
+				UpdateColumns(map[string]any{
+					"price_anchor": settleRecord.PriceAnchor,
+					"rate_at":      settleRecord.RateAt,
+					"created_at":   gorm.Expr("CASE WHEN created_at < ? THEN ? ELSE created_at END", settleRecord.RateAt, settleRecord.RateAt),
+				}).Error
 		}
 		return nil
 	})

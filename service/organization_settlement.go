@@ -150,10 +150,14 @@ func aggregateOrganizationSettlementQuota(organizationId int, windowStart, windo
 // organizationSettlementQuotaPerUnit 返回校验过的额度换算单位。QuotaPerUnit 为
 // 0/负数/NaN/Inf 时 decimal 除法会 panic 或产出非法金额，先转成错误向上返回。
 func organizationSettlementQuotaPerUnit() (decimal.Decimal, error) {
-	if math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) || common.QuotaPerUnit <= 0 {
+	// 校验与转换必须使用同一个快照；并发 option 重载可能在两次读取之间把值改掉。
+	common.OptionMapRWMutex.RLock()
+	quotaPerUnit := common.QuotaPerUnit
+	common.OptionMapRWMutex.RUnlock()
+	if math.IsNaN(quotaPerUnit) || math.IsInf(quotaPerUnit, 0) || quotaPerUnit <= 0 {
 		return decimal.Zero, errors.New("quota per unit must be a positive finite number")
 	}
-	return decimal.NewFromFloat(common.QuotaPerUnit), nil
+	return decimal.NewFromFloat(quotaPerUnit), nil
 }
 
 // organizationSettlementAmounts 把一段用量换算成金额（CNY，未取整）：

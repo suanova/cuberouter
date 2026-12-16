@@ -138,6 +138,69 @@ func TestGetModelPriceAnchorForSnapshotFailsWhenRefreshFails(t *testing.T) {
 	require.Equal(t, "CNY", anchor, "刷新成功的未知模型回落 CNY")
 }
 
+// TestGetModelPriceAnchorForSnapshotResolvesDisabledModelMetadata 锁定快照锚定
+// 独立于价目表展示可见性：模型被停用/隐藏或渠道能力禁用时仍按 vendor 元数据解析，
+// 不能因为展示缓存跳过该模型就回落成 CNY。
+func TestGetModelPriceAnchorForSnapshotResolvesDisabledModelMetadata(t *testing.T) {
+	seedPricingAnchorFixture(t)
+
+	// 停用模型元数据：价目表不再展示，但快照仍解析到 USD。
+	require.NoError(t, DB.Create(&Model{
+		ModelName: "disabled-usd-model", VendorID: 1, Status: 0, NameRule: NameRuleExact,
+	}).Error)
+	// 前缀规则元数据：即使没有启用中的能力，也按规则解析到供应商锚定。
+	require.NoError(t, DB.Create(&Model{
+		ModelName: "disabled-prefix-", VendorID: 1, Status: 0, NameRule: NameRulePrefix,
+	}).Error)
+	require.NoError(t, DB.Model(&Model{}).Where("model_name = ?", "usd-model").Update("status", 0).Error)
+	InvalidatePricingCache()
+	require.NotContains(t, pricingByModel(GetPricing()), "usd-model")
+
+	for _, modelName := range []string{"usd-model", "disabled-usd-model", "disabled-prefix-model"} {
+		anchor, err := GetModelPriceAnchorForSnapshot(modelName)
+		require.NoError(t, err, modelName)
+		require.Equal(t, VendorPriceAnchorUSD, anchor, modelName)
+	}
+
+	// 停用能力的可见模型同样不能丢失锚定。
+	require.NoError(t, DB.Model(&Model{}).Where("model_name = ?", "usd-model").Update("status", 1).Error)
+	require.NoError(t, DB.Model(&Ability{}).Where("model = ?", "usd-model").Update("enabled", false).Error)
+	InvalidatePricingCache()
+	anchor, err := GetModelPriceAnchorForSnapshot("usd-model")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorUSD, anchor)
+
+	anchor, err = GetModelPriceAnchorForSnapshot("truly-unknown-model")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorCNY, anchor)
+}
+
+// TestGetModelPriceAnchorForSnapshotPropagatesMetadataLookupFailure 锁定快照查询在
+// 展示缓存未命中、回落查元数据时把 DB 错误向上返回，而不是把失败当成未知模型写成 CNY。
+func TestGetModelPriceAnchorForSnapshotPropagatesMetadataLookupFailure(t *testing.T) {
+	seedPricingAnchorFixture(t)
+	require.NoError(t, DB.Create(&Model{
+		ModelName: "disabled-usd-model", VendorID: 1, Status: 0, NameRule: NameRuleExact,
+	}).Error)
+	InvalidatePricingCache()
+	anchor, err := GetModelPriceAnchorForSnapshot("usd-model")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorUSD, anchor)
+
+	failLookup := true
+	callbackName := "test:fail_snapshot_metadata_lookup"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failLookup || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Model" {
+			return
+		}
+		_ = tx.AddError(errors.New("transient metadata lookup failure"))
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+	_, err = GetModelPriceAnchorForSnapshot("disabled-usd-model")
+	require.Error(t, err, "元数据查询失败不能回落成 CNY")
+}
+
 // TestGetPricingKeepsCachedAnchorsWhenPreloadFails 锁定价目表重建遇到预加载 DB 错误时
 // 不替换已有缓存：否则一次瞬时故障会把所有 USD 锚定当成 CNY 发布并刷新 TTL。
 func TestGetPricingKeepsCachedAnchorsWhenPreloadFails(t *testing.T) {

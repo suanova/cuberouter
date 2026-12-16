@@ -748,7 +748,6 @@ func (f *OrganizationFunding) RefundWithToken() error {
 			return err
 		}
 	}
-	now := common.GetTimestamp()
 	priceAnchor := resolveOrganizationBillingPriceAnchor(f.session.ModelName)
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
@@ -761,6 +760,9 @@ func (f *OrganizationFunding) RefundWithToken() error {
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)
 			return nil
 		}
+		// 时间戳必须在拿到会话锁之后取：等待期间可能刚有 settle 提交并推进了
+		// SettledAt，用锁前的时间会让 refund 的 created_at 落在更早的月份。
+		now := common.GetTimestamp()
 		tokenRelayInfo := organizationBillingTokenQuotaRelayInfo(&session, f.relayInfo)
 		refundBasis := session.PreConsumedQuota
 		wasSettled := session.Status == model.OrganizationBillingSessionStatusSettled
@@ -822,6 +824,12 @@ func (f *OrganizationFunding) RefundWithToken() error {
 		if err == nil {
 			record.PriceAnchor = settleRecord.PriceAnchor
 			record.RateAt = settleRecord.RateAt
+			// refund 按 created_at 归入报表窗口，但按继承的 rate_at 解析汇率；
+			// 若等待 settle 期间跨了月（或节点时钟有偏差），created_at 不能早于
+			// rate_at，否则该窗口的分段覆盖不到 rate_at，退款会被漏算。
+			if record.CreatedAt < record.RateAt {
+				record.CreatedAt = record.RateAt
+			}
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
