@@ -158,6 +158,13 @@ func UpdateOrganizationExchangeRate(operatorUserId, organizationId int, accessMo
 		if err != nil {
 			return err
 		}
+		// 平台管理员豁免必须在事务内按最新角色判断：组织 owner 在等锁期间被降级后
+		// 不能继续享受回填/覆盖历史行的豁免。
+		operatorPlatformRole, err := getUserRoleWithTx(tx, operatorUserId)
+		if err != nil {
+			return err
+		}
+		isPlatformAdmin := operatorPlatformRole >= common.RoleAdminUser
 		for {
 			now := organizationExchangeRateNow()
 			effectiveAt := now
@@ -183,14 +190,14 @@ func UpdateOrganizationExchangeRate(operatorUserId, organizationId int, accessMo
 			if req.EffectiveAt == nil && freshNow != effectiveAt {
 				continue
 			}
-			if !actor.IsPlatformAdmin && effectiveAt < freshNow {
+			if !isPlatformAdmin && effectiveAt < freshNow {
 				return ErrOrganizationExchangeRatePast
 			}
 			var before any
 			if found {
 				// 组织管理员不能改写已生效的行（包括同一 Unix 秒内的重复提交），
 				// 否则该秒内已发生用量的结算汇率会被追溯改动；平台管理员纠错可覆盖。
-				if !actor.IsPlatformAdmin && current.EffectiveAt <= freshNow {
+				if !isPlatformAdmin && current.EffectiveAt <= freshNow {
 					return ErrOrganizationExchangeRateEffective
 				}
 				before = map[string]any{"effective_at": current.EffectiveAt, "rate": current.Rate}

@@ -197,6 +197,63 @@ func TestUpdateOrganizationExchangeRateRechecksClockAfterLockWait(t *testing.T) 
 	require.Equal(t, 8.0, *row.Rate, "等锁期间已生效的行不能再被修改")
 }
 
+// TestUpdateOrganizationExchangeRateRejectsDemotedPlatformAdmin 锁定平台管理员豁免
+// 必须读取事务内的最新平台角色：事务开始前还是 admin、等待组织锁期间被降级为
+// 普通用户且仍是组织 owner 的人，不能继续享受回填/覆盖历史行的豁免。
+func TestUpdateOrganizationExchangeRateRejectsDemotedPlatformAdmin(t *testing.T) {
+	demoteOnOrganizationLock := func(t *testing.T, ownerId int) {
+		t.Helper()
+		organizationQueries := 0
+		const callbackName = "test:demote_platform_admin_on_org_lock"
+		require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+			if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Organization" {
+				return
+			}
+			organizationQueries++
+			if organizationQueries != 2 {
+				return
+			}
+			if err := tx.Session(&gorm.Session{NewDB: true}).Model(&model.User{}).
+				Where("id = ?", ownerId).Update("role", common.RoleCommonUser).Error; err != nil {
+				_ = tx.AddError(err)
+			}
+		}))
+		t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callbackName) })
+	}
+
+	t.Run("past effective time", func(t *testing.T) {
+		owner, _, _, organization := createExchangeRateTestOrg(t)
+		require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", owner.Id).Update("role", common.RoleAdminUser).Error)
+		clock := int64(2000)
+		pinOrganizationExchangeRateClock(t, &clock)
+		past := int64(1900)
+		demoteOnOrganizationLock(t, owner.Id)
+
+		err := UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.0), EffectiveAt: &past})
+		require.ErrorIs(t, err, ErrOrganizationExchangeRatePast)
+		var rows int64
+		require.NoError(t, model.DB.Model(&model.OrganizationExchangeRate{}).Where("organization_id = ?", organization.Id).Count(&rows).Error)
+		require.Zero(t, rows)
+	})
+
+	t.Run("overwrite effective row", func(t *testing.T) {
+		owner, _, _, organization := createExchangeRateTestOrg(t)
+		require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", owner.Id).Update("role", common.RoleAdminUser).Error)
+		clock := int64(2000)
+		pinOrganizationExchangeRateClock(t, &clock)
+		effectiveAt := int64(2000)
+		require.NoError(t, UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.0), EffectiveAt: &effectiveAt}))
+		demoteOnOrganizationLock(t, owner.Id)
+
+		err := UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.5), EffectiveAt: &effectiveAt})
+		require.ErrorIs(t, err, ErrOrganizationExchangeRateEffective)
+		row, err := model.FindOrganizationExchangeRateByEffectiveAt(organization.Id, effectiveAt)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		require.Equal(t, 8.0, *row.Rate)
+	})
+}
+
 // TestUpdateOrganizationExchangeRatePermission 覆盖能力矩阵：普通成员没有写能力；
 // owner 走管理面、平台管理员走 admin 面都能写；能力位同时体现在 actor 上。
 func TestUpdateOrganizationExchangeRatePermission(t *testing.T) {
