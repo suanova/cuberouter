@@ -292,6 +292,14 @@ func validateOptionValue(key string, value string) error {
 			return errors.New("PaymentAsia 支付币种只支持 HKD 或 USD")
 		}
 	}
+	if key == "Price" || key == "USDExchangeRate" {
+		// 展示/充值汇率必须是有限正数：NaN/Inf 会让价目表 JSON 无法序列化，
+		// 0/负数会让展示与支付换算全部失真，在写入边界直接拒绝。
+		rate, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
+			return errors.New("汇率必须为大于 0 的有限数字")
+		}
+	}
 	return nil
 }
 

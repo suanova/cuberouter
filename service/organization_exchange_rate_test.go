@@ -28,7 +28,15 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func pinOrganizationExchangeRateClock(t *testing.T, now *int64) {
+	t.Helper()
+	original := organizationExchangeRateNow
+	organizationExchangeRateNow = func() int64 { return *now }
+	t.Cleanup(func() { organizationExchangeRateNow = original })
+}
 
 // createExchangeRateTestOrg 建一个 owner（组织创建者）+ 普通成员的组织，并额外建一个平台管理员。
 // owner 的 owner 角色由 organization.owner_user_id 决定，不靠成员行里的 role 值。
@@ -142,7 +150,9 @@ func TestUpdateOrganizationExchangeRateRejectsZeroAndPast(t *testing.T) {
 // 平台管理员仍可覆盖历史行做纠错。
 func TestUpdateOrganizationExchangeRateRejectsEditingEffectiveRow(t *testing.T) {
 	owner, _, platformAdmin, organization := createExchangeRateTestOrg(t)
-	now := common.GetTimestamp()
+	clock := int64(1000)
+	pinOrganizationExchangeRateClock(t, &clock)
+	now := clock
 	require.NoError(t, UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.0), EffectiveAt: &now}))
 
 	err := UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.5), EffectiveAt: &now})
@@ -152,10 +162,39 @@ func TestUpdateOrganizationExchangeRateRejectsEditingEffectiveRow(t *testing.T) 
 	require.NotNil(t, row)
 	require.Equal(t, 8.0, *row.Rate, "被拒绝的覆盖不能改写已生效的汇率")
 
+	// 平台管理员仍可覆盖历史行做纠错。
 	require.NoError(t, UpdateOrganizationExchangeRate(platformAdmin.Id, organization.Id, OrganizationAccessModeAdmin, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.5), EffectiveAt: &now}))
 	row, err = model.FindOrganizationExchangeRateByEffectiveAt(organization.Id, now)
 	require.NoError(t, err)
 	require.Equal(t, 8.5, *row.Rate)
+}
+
+// TestUpdateOrganizationExchangeRateRechecksClockAfterLockWait 锁定锁等待后的时间复核：
+// 请求开始时 101 还是未来时间，但等锁期间时钟推进到 102 后，不能再把 101 的已生效行改掉。
+func TestUpdateOrganizationExchangeRateRechecksClockAfterLockWait(t *testing.T) {
+	owner, _, _, organization := createExchangeRateTestOrg(t)
+	clock := int64(1000)
+	pinOrganizationExchangeRateClock(t, &clock)
+	future := int64(1001)
+	require.NoError(t, UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.0), EffectiveAt: &future}))
+
+	const callbackName = "test:advance_exchange_rate_clock_on_lock"
+	advanced := false
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if advanced || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "OrganizationExchangeRate" {
+			return
+		}
+		advanced = true
+		clock = 1002
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callbackName) })
+
+	err := UpdateOrganizationExchangeRate(owner.Id, organization.Id, OrganizationAccessModeManagement, UpdateOrganizationExchangeRateRequest{Rate: exchangeRatePtr(8.5), EffectiveAt: &future})
+	require.ErrorIs(t, err, ErrOrganizationExchangeRatePast)
+	row, err := model.FindOrganizationExchangeRateByEffectiveAt(organization.Id, future)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.Equal(t, 8.0, *row.Rate, "等锁期间已生效的行不能再被修改")
 }
 
 // TestUpdateOrganizationExchangeRatePermission 覆盖能力矩阵：普通成员没有写能力；

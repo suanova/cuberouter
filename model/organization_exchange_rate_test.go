@@ -88,6 +88,15 @@ func TestListOrganizationExchangeRatesOrdersNewestFirst(t *testing.T) {
 	require.Equal(t, int64(200), limited[1].EffectiveAt)
 }
 
+func TestValidateOptionValueRejectsInvalidExchangeRates(t *testing.T) {
+	for _, key := range []string{"Price", "USDExchangeRate"} {
+		for _, value := range []string{"NaN", "Inf", "1e400", "0", "-1", "abc"} {
+			require.Error(t, validateOptionValue(key, value), "key=%s value=%s", key, value)
+		}
+		require.NoError(t, validateOptionValue(key, "7.3"))
+	}
+}
+
 func TestFindOrganizationExchangeRateByEffectiveAt(t *testing.T) {
 	setupModelTestDB(t)
 	seedOrganizationExchangeRates(t)

@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -177,6 +178,21 @@ func TestPricingWithoutOrganizationContextHasNoOverride(t *testing.T) {
 	require.Equal(t, 0.0, *payload.OrganizationExchangeRate)
 	require.NotNil(t, payload.OrganizationExchangeRateEffectiveAt)
 	require.Zero(t, *payload.OrganizationExchangeRateEffectiveAt)
+}
+
+// TestPricingFallsBackToFiniteSiteRate 已存的站点汇率配置可能是 NaN/Inf，
+// 价目表响应必须回落到有限默认值 7.3，不能因为 JSON 无法序列化非有限数而整体失败。
+func TestPricingFallsBackToFiniteSiteRate(t *testing.T) {
+	db := setupPricingExchangeRateTestDB(t)
+	seedPricingExchangeRateModels(t, db)
+	viewer := createPricingTestUser(t, db, "pricing-rate-invalid-site", "default")
+
+	for _, invalidRate := range []float64{math.NaN(), math.Inf(1), -1} {
+		operation_setting.USDExchangeRate = invalidRate
+		payload := decodePricingExchangeRateResponse(t, performGetPricingRequest(t, viewer.Id))
+		require.NotNil(t, payload.SiteExchangeRate)
+		require.Equal(t, 7.3, *payload.SiteExchangeRate)
+	}
 }
 
 // TestPricingIgnoresFutureOrganizationRate 预约生效的未来汇率不能提前成为当前汇率：

@@ -167,7 +167,7 @@ func GetPricing(c *gin.Context) {
 	// 组织上下文附带组织的结算汇率，供前端把 USD 锚定的条目换算成站点货币展示。
 	// 0 表示没有自定义汇率、跟随站点汇率；汇率只在展示/结算视角使用，不进入
 	// 任何计费公式。读取失败按跟随站点汇率降级，价目表不该因此 500。
-	siteExchangeRate := operation_setting.USDExchangeRate
+	siteExchangeRate := operation_setting.GetUSDExchangeRate()
 	organizationExchangeRate := 0.0
 	organizationExchangeRateEffectiveAt := int64(0)
 	if accountContext.OrganizationId > 0 {

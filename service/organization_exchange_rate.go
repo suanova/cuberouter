@@ -41,6 +41,9 @@ var (
 
 const organizationExchangeRateMax = 1000
 
+// organizationExchangeRateNow 是汇率服务读取当前时间的入口（测试可替换以覆盖同秒/等锁边界）。
+var organizationExchangeRateNow = common.GetTimestamp
+
 // OrganizationExchangeRateHistoryItem 是历史时间轴上的一行。Scheduled 标记尚未生效的
 // 预约行（effective_at > 当前时刻）。
 type OrganizationExchangeRateHistoryItem struct {
@@ -98,8 +101,8 @@ func GetOrganizationExchangeRate(operatorUserId, organizationId int, accessMode 
 	if !actor.Capabilities.CanViewOrganization {
 		return nil, errors.New("permission denied")
 	}
-	now := common.GetTimestamp()
-	siteRate := operation_setting.USDExchangeRate
+	now := organizationExchangeRateNow()
+	siteRate := operation_setting.GetUSDExchangeRate()
 	view := &OrganizationExchangeRateView{
 		SiteExchangeRate: siteRate,
 		EffectiveRate:    siteRate,
@@ -143,14 +146,6 @@ func UpdateOrganizationExchangeRate(operatorUserId, organizationId int, accessMo
 	if req.Rate != nil && (math.IsNaN(*req.Rate) || math.IsInf(*req.Rate, 0) || *req.Rate <= 0 || *req.Rate > organizationExchangeRateMax) {
 		return ErrOrganizationExchangeRateRange
 	}
-	now := common.GetTimestamp()
-	effectiveAt := now
-	if req.EffectiveAt != nil {
-		effectiveAt = *req.EffectiveAt
-	}
-	if effectiveAt <= 0 {
-		return ErrOrganizationExchangeRateTime
-	}
 	actor, err := GetOrganizationActorContextForAccessMode(operatorUserId, organizationId, accessMode, true)
 	if err != nil {
 		return err
@@ -158,51 +153,68 @@ func UpdateOrganizationExchangeRate(operatorUserId, organizationId int, accessMo
 	if !actor.Capabilities.CanManageOrganizationExchangeRate {
 		return errors.New("permission denied")
 	}
-	if !actor.IsPlatformAdmin && effectiveAt < now {
-		return ErrOrganizationExchangeRatePast
-	}
 	return model.DB.Transaction(func(tx *gorm.DB) error {
 		organization, decision, err := lockedOrganizationManagementDecisionWithTx(tx, operatorUserId, organizationId, accessMode, OrganizationCapabilityManageOrganizationExchangeRate)
 		if err != nil {
 			return err
 		}
-		// 同一 (organization_id, effective_at) 的重复提交收敛到同一行：先锁住已有行
-		// 再决定更新还是新增，并发提交由唯一索引兜底报重复键。
-		var current model.OrganizationExchangeRate
-		err = model.LockForUpdate(tx).
-			Where("organization_id = ? AND effective_at = ?", organizationId, effectiveAt).
-			First(&current).Error
-		var before any
-		switch {
-		case err == nil:
-			// 组织管理员不能改写已生效的行（包括同一 Unix 秒内的重复提交），
-			// 否则该秒内已发生用量的结算汇率会被追溯改动；平台管理员纠错可覆盖。
-			if !actor.IsPlatformAdmin && current.EffectiveAt <= now {
-				return ErrOrganizationExchangeRateEffective
+		for {
+			now := organizationExchangeRateNow()
+			effectiveAt := now
+			if req.EffectiveAt != nil {
+				effectiveAt = *req.EffectiveAt
 			}
-			before = map[string]any{"effective_at": current.EffectiveAt, "rate": current.Rate}
-			current.Rate = req.Rate
-			current.CreatedBy = operatorUserId
-			current.UpdatedAt = now
-			if err := tx.Model(&current).Select("rate", "created_by", "updated_at").Updates(&current).Error; err != nil {
-				return err
+			if effectiveAt <= 0 {
+				return ErrOrganizationExchangeRateTime
 			}
-		case errors.Is(err, gorm.ErrRecordNotFound):
-			row := &model.OrganizationExchangeRate{
-				OrganizationId: organizationId,
-				EffectiveAt:    effectiveAt,
-				Rate:           req.Rate,
-				CreatedBy:      operatorUserId,
-				CreatedAt:      now,
-				UpdatedAt:      now,
+			// 同一 (organization_id, effective_at) 的重复提交收敛到同一行：先锁住已有行
+			// 再决定更新还是新增，并发提交由唯一索引兜底报重复键。
+			var current model.OrganizationExchangeRate
+			lockErr := model.LockForUpdate(tx).
+				Where("organization_id = ? AND effective_at = ?", organizationId, effectiveAt).
+				First(&current).Error
+			found := lockErr == nil
+			if lockErr != nil && !errors.Is(lockErr, gorm.ErrRecordNotFound) {
+				return lockErr
 			}
-			if err := tx.Create(row).Error; err != nil {
-				return err
+			// 锁等待可能跨过生效时刻：用拿到锁之后的最新时间做越界/只读判断；
+			// 缺省生效时间也以最新时间为准，避免默认值变成“回溯插入”。
+			freshNow := organizationExchangeRateNow()
+			if req.EffectiveAt == nil && freshNow != effectiveAt {
+				continue
 			}
-		default:
-			return err
+			if !actor.IsPlatformAdmin && effectiveAt < freshNow {
+				return ErrOrganizationExchangeRatePast
+			}
+			var before any
+			if found {
+				// 组织管理员不能改写已生效的行（包括同一 Unix 秒内的重复提交），
+				// 否则该秒内已发生用量的结算汇率会被追溯改动；平台管理员纠错可覆盖。
+				if !actor.IsPlatformAdmin && current.EffectiveAt <= freshNow {
+					return ErrOrganizationExchangeRateEffective
+				}
+				before = map[string]any{"effective_at": current.EffectiveAt, "rate": current.Rate}
+				current.Rate = req.Rate
+				current.CreatedBy = operatorUserId
+				current.UpdatedAt = freshNow
+				if err := tx.Model(&current).Select("rate", "created_by", "updated_at").Updates(&current).Error; err != nil {
+					return err
+				}
+			} else {
+				row := &model.OrganizationExchangeRate{
+					OrganizationId: organizationId,
+					EffectiveAt:    effectiveAt,
+					Rate:           req.Rate,
+					CreatedBy:      operatorUserId,
+					CreatedAt:      freshNow,
+					UpdatedAt:      freshNow,
+				}
+				if err := tx.Create(row).Error; err != nil {
+					return err
+				}
+			}
+			after := map[string]any{"effective_at": effectiveAt, "rate": req.Rate}
+			return recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionExchangeRateUpdate, "organization", organizationId, before, after, organizationAuditReasonExchangeRateUpdate, metadata...)
 		}
-		after := map[string]any{"effective_at": effectiveAt, "rate": req.Rate}
-		return recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionExchangeRateUpdate, "organization", organizationId, before, after, organizationAuditReasonExchangeRateUpdate, metadata...)
 	})
 }
