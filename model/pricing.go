@@ -82,17 +82,23 @@ var (
 	modelSupportEndpointsLock      = sync.RWMutex{}
 )
 
-func GetPricing() []Pricing {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		updatePricingLock.Lock()
-		defer updatePricingLock.Unlock()
-		// Double check after acquiring the lock
-		if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-			modelSupportEndpointsLock.Lock()
-			defer modelSupportEndpointsLock.Unlock()
-			updatePricing()
-		}
+func refreshPricingIfStale() error {
+	if time.Since(lastGetPricingTime) <= time.Minute*1 && len(pricingMap) > 0 {
+		return nil
 	}
+	updatePricingLock.Lock()
+	defer updatePricingLock.Unlock()
+	// Double check after acquiring the lock
+	if time.Since(lastGetPricingTime) <= time.Minute*1 && len(pricingMap) > 0 {
+		return nil
+	}
+	modelSupportEndpointsLock.Lock()
+	defer modelSupportEndpointsLock.Unlock()
+	return updatePricing()
+}
+
+func GetPricing() []Pricing {
+	_ = refreshPricingIfStale()
 	return pricingMap
 }
 
@@ -119,6 +125,22 @@ func GetModelPriceAnchor(modelName string) string {
 		return anchor
 	}
 	return VendorPriceAnchorCNY
+}
+
+// GetModelPriceAnchorForSnapshot 返回不可变账本快照使用的定价锚定币种：
+// 与展示用的 GetModelPriceAnchor 不同，价目表刷新失败时返回错误，而不是沿用
+// 上一代缓存或把已知 USD 模型回落成 CNY；只有刷新成功且模型未知时才回落 CNY。
+func GetModelPriceAnchorForSnapshot(modelName string) (string, error) {
+	if err := refreshPricingIfStale(); err != nil {
+		return "", err
+	}
+	priceAnchorLock.RLock()
+	anchor := priceAnchorMap[modelName]
+	priceAnchorLock.RUnlock()
+	if anchor != "" {
+		return anchor, nil
+	}
+	return VendorPriceAnchorCNY, nil
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
@@ -242,19 +264,19 @@ func parsePricingEndpointTypes(endpoints []string) []constant.EndpointType {
 	return endpointTypes
 }
 
-func updatePricing() {
+func updatePricing() error {
 	//modelRatios := common.GetModelRatios()
 	enableAbilities, err := GetAllEnableAbilityWithChannels()
 	if err != nil {
 		common.SysLog(fmt.Sprintf("GetAllEnableAbilityWithChannels error: %v", err))
-		return
+		return fmt.Errorf("get all enable ability with channels: %w", err)
 	}
 	// 预加载模型元数据与供应商一次，避免循环查询。任一步读取失败都中止重建，
 	// 保留上一代缓存；否则瞬时 DB 错误会把全量锚定按 CNY 发布并刷新 TTL。
 	var allMeta []Model
 	if err := DB.Find(&allMeta).Error; err != nil {
 		common.SysLog(fmt.Sprintf("updatePricing preload model metadata error: %v", err))
-		return
+		return fmt.Errorf("preload model metadata: %w", err)
 	}
 	metaMap := make(map[string]*Model)
 	prefixList := make([]*Model, 0)
@@ -309,7 +331,7 @@ func updatePricing() {
 	var vendors []Vendor
 	if err := DB.Find(&vendors).Error; err != nil {
 		common.SysLog(fmt.Sprintf("updatePricing preload vendors error: %v", err))
-		return
+		return fmt.Errorf("preload vendors: %w", err)
 	}
 	vendorMap := make(map[int]*Vendor)
 	for i := range vendors {
@@ -649,6 +671,7 @@ func updatePricing() {
 	priceAnchorLock.Unlock()
 
 	lastGetPricingTime = time.Now()
+	return nil
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射

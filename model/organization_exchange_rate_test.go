@@ -97,6 +97,13 @@ func TestValidateOptionValueRejectsInvalidExchangeRates(t *testing.T) {
 	}
 }
 
+func TestValidateOptionValueRejectsInvalidQuotaPerUnit(t *testing.T) {
+	for _, value := range []string{"NaN", "Inf", "1e400", "0", "-1", "abc"} {
+		require.Error(t, validateOptionValue("QuotaPerUnit", value), "value=%s", value)
+	}
+	require.NoError(t, validateOptionValue("QuotaPerUnit", "500000"))
+}
+
 func TestFindOrganizationExchangeRateByEffectiveAt(t *testing.T) {
 	setupModelTestDB(t)
 	seedOrganizationExchangeRates(t)

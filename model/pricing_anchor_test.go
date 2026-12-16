@@ -102,6 +102,42 @@ func TestGetModelPriceAnchorObservesPricingTTL(t *testing.T) {
 	require.Equal(t, "CNY", GetModelPriceAnchor("usd-model"))
 }
 
+// TestGetModelPriceAnchorForSnapshotFailsWhenRefreshFails 锁定账本快照用的严格查询：
+// 价目表刷新失败时必须返回错误，不能沿用上一代缓存锚定（vendor 可能已改锚定）
+// 或回落到 CNY；只有刷新成功且模型未知时才回落 CNY。
+func TestGetModelPriceAnchorForSnapshotFailsWhenRefreshFails(t *testing.T) {
+	seedPricingAnchorFixture(t)
+	InvalidatePricingCache()
+	anchor, err := GetModelPriceAnchorForSnapshot("usd-model")
+	require.NoError(t, err)
+	require.Equal(t, "USD", anchor)
+
+	require.NoError(t, DB.Model(&Vendor{}).Where("id = ?", 1).Update("price_anchor", VendorPriceAnchorCNY).Error)
+	InvalidatePricingCache()
+	failPreload := true
+	callbackName := "test:fail_snapshot_anchor_refresh"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failPreload || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Vendor" {
+			return
+		}
+		_ = tx.AddError(errors.New("transient pricing preload failure"))
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+	_, err = GetModelPriceAnchorForSnapshot("usd-model")
+	require.Error(t, err, "刷新失败不能把上一代 USD 缓存当作当前锚定")
+	require.Equal(t, "USD", GetModelPriceAnchor("usd-model"), "展示查询仍沿用上一代缓存")
+
+	failPreload = false
+	anchor, err = GetModelPriceAnchorForSnapshot("usd-model")
+	require.NoError(t, err)
+	require.Equal(t, "CNY", anchor)
+
+	anchor, err = GetModelPriceAnchorForSnapshot("unknown-model")
+	require.NoError(t, err)
+	require.Equal(t, "CNY", anchor, "刷新成功的未知模型回落 CNY")
+}
+
 // TestGetPricingKeepsCachedAnchorsWhenPreloadFails 锁定价目表重建遇到预加载 DB 错误时
 // 不替换已有缓存：否则一次瞬时故障会把所有 USD 锚定当成 CNY 发布并刷新 TTL。
 func TestGetPricingKeepsCachedAnchorsWhenPreloadFails(t *testing.T) {

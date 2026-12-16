@@ -300,6 +300,14 @@ func validateOptionValue(key string, value string) error {
 			return errors.New("汇率必须为大于 0 的有限数字")
 		}
 	}
+	if key == "QuotaPerUnit" {
+		// 结算换算的除数：0/负数会让 decimal 除法 panic，NaN/Inf 会让金额
+		// 全部失真，非法值在写入边界直接拒绝。
+		quotaPerUnit, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(quotaPerUnit) || math.IsInf(quotaPerUnit, 0) || quotaPerUnit <= 0 {
+			return errors.New("QuotaPerUnit 必须为大于 0 的有限数字")
+		}
+	}
 	return nil
 }
 

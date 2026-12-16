@@ -26,7 +26,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -414,6 +413,10 @@ type organizationSettlementMemberAmount struct {
 // 每个汇率分段做一次账本聚合，再按 responsible_user_id 合并，最后统一取整到
 // 2 位小数（half-up）。返回的站点汇率与实际计算所用的一致，供响应展示。
 func organizationSettlementAmountsByMember(organizationId int, start, end int64) (map[int]organizationSettlementMemberAmount, float64, []OrganizationExchangeRatePoint, error) {
+	quotaPerUnit, err := organizationSettlementQuotaPerUnit()
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	siteRate := operation_setting.USDExchangeRate
 	resolver, err := newOrganizationExchangeRateResolver(organizationId, end, siteRate)
 	if err != nil {
@@ -430,7 +433,7 @@ func organizationSettlementAmountsByMember(organizationId int, start, end int64)
 			return nil, 0, nil, err
 		}
 		for _, row := range rows {
-			platform, settlement := organizationSettlementAmounts(row.USDQuota, row.CNYQuota, segment.Rate, siteRate)
+			platform, settlement := organizationSettlementAmounts(row.USDQuota, row.CNYQuota, segment.Rate, siteRate, quotaPerUnit)
 			amount := amountsByMember[row.ResponsibleUserId]
 			if amount == nil {
 				amount = &memberAmount{platform: decimal.Zero, settlement: decimal.Zero}
@@ -571,6 +574,10 @@ func hydrateOrganizationBillingRecordSettlement(records []*model.OrganizationBil
 	if len(records) == 0 {
 		return nil
 	}
+	quotaPerUnit, err := organizationSettlementQuotaPerUnit()
+	if err != nil {
+		return err
+	}
 	endAt := records[0].CreatedAt
 	for _, record := range records[1:] {
 		if record.CreatedAt > endAt {
@@ -596,7 +603,7 @@ func hydrateOrganizationBillingRecordSettlement(records []*model.OrganizationBil
 		}
 		record.SettlementRate = settleRate
 		amount := decimal.NewFromInt(int64(record.UsageQuota)).
-			Div(decimal.NewFromFloat(common.QuotaPerUnit)).
+			Div(quotaPerUnit).
 			Mul(decimal.NewFromFloat(settleRate))
 		record.SettlementAmount, _ = amount.Round(2).Float64()
 	}

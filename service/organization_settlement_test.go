@@ -20,8 +20,12 @@ For commercial licensing, please contact support@quantumnous.com
 package service
 
 import (
+	"math"
+	"strconv"
 	"testing"
+	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/shopspring/decimal"
@@ -215,21 +219,79 @@ func TestOrganizationSettlementQuotaSegments(t *testing.T) {
 // usd=1,000,000 cny=68,493 rate=8.0 site=7.3 → 平台 15.5999978 / 结算 16.9999978，
 // 两位小数取整后为 15.60 / 17.00；负数退款原样反向；只有 CNY 时两者相等。
 func TestOrganizationSettlementAmounts(t *testing.T) {
-	platform, settlement := organizationSettlementAmounts(1_000_000, 68_493, 8.0, 7.3)
+	quotaPerUnit := decimal.NewFromInt(500_000)
+	platform, settlement := organizationSettlementAmounts(1_000_000, 68_493, 8.0, 7.3, quotaPerUnit)
 	require.True(t, platform.Equal(decimal.RequireFromString("15.5999978")), "platform: %s", platform)
 	require.True(t, settlement.Equal(decimal.RequireFromString("16.9999978")), "settlement: %s", settlement)
 	require.Equal(t, "15.60", platform.StringFixed(2))
 	require.Equal(t, "17.00", settlement.StringFixed(2))
 
-	refundPlatform, refundSettlement := organizationSettlementAmounts(-1_000_000, -68_493, 8.0, 7.3)
+	refundPlatform, refundSettlement := organizationSettlementAmounts(-1_000_000, -68_493, 8.0, 7.3, quotaPerUnit)
 	require.True(t, refundPlatform.Equal(platform.Neg()), "refund platform: %s", refundPlatform)
 	require.True(t, refundSettlement.Equal(settlement.Neg()), "refund settlement: %s", refundSettlement)
 
-	cnyPlatform, cnySettlement := organizationSettlementAmounts(0, 500_000, 8.0, 7.3)
+	cnyPlatform, cnySettlement := organizationSettlementAmounts(0, 500_000, 8.0, 7.3, quotaPerUnit)
 	require.True(t, cnyPlatform.Equal(cnySettlement), "CNY 锚定部分恒按站点汇率，平台与结算相同: %s vs %s", cnyPlatform, cnySettlement)
 	require.True(t, cnySettlement.Equal(decimal.RequireFromString("7.3")))
 
-	zeroPlatform, zeroSettlement := organizationSettlementAmounts(0, 0, 8.0, 7.3)
+	zeroPlatform, zeroSettlement := organizationSettlementAmounts(0, 0, 8.0, 7.3, quotaPerUnit)
 	require.True(t, zeroPlatform.IsZero())
 	require.True(t, zeroSettlement.IsZero())
+}
+
+func TestOrganizationSettlementRejectsInvalidQuotaPerUnit(t *testing.T) {
+	previous := common.QuotaPerUnit
+	t.Cleanup(func() { common.QuotaPerUnit = previous })
+	_, _, _, organization := createExchangeRateTestOrg(t)
+
+	for _, quotaPerUnit := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+		common.QuotaPerUnit = quotaPerUnit
+		_, _, _, err := organizationSettlementForWindow(organization.Id, 0, 1000)
+		require.Error(t, err, "quotaPerUnit=%v", quotaPerUnit)
+		_, _, _, err = organizationSettlementAmountsByMember(organization.Id, 0, 1000)
+		require.Error(t, err, "quotaPerUnit=%v", quotaPerUnit)
+		records := []*model.OrganizationBillingRecord{{OrganizationId: organization.Id, RecordKey: "invalid-quota-per-unit", CreatedAt: 100, UsageQuota: 100}}
+		require.Error(t, hydrateOrganizationBillingRecordSettlement(records), "quotaPerUnit=%v", quotaPerUnit)
+	}
+}
+
+// TestOrganizationSettlementMemberRoundingReconcilesToOrganizationTotal 锁定成员合计 =
+// 组织总额的取整口径：先逐成员汇总取整到 2 位小数，再按成员加总得到组织总额；
+// 否则三名成员各 0.005 元时逐成员合计 0.03 与组织一次取整 0.02 会差一分钱。
+func TestOrganizationSettlementMemberRoundingReconcilesToOrganizationTotal(t *testing.T) {
+	pinOrganizationSettlementSiteRate(t, 7.3)
+	owner, member, _, organization := createExchangeRateTestOrg(t)
+	secondMember := createServiceTestUser(t, "settlement-rounding-member-2", common.RoleCommonUser)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{
+		OrganizationId: organization.Id,
+		UserId:         secondMember.Id,
+		Role:           model.OrganizationRoleMember,
+		Status:         model.OrganizationMemberStatusActive,
+	}).Error)
+	now := time.Now()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	monthEnd := monthStart.AddDate(0, 1, 0)
+	rateAt := monthStart.AddDate(0, 0, 10).Unix()
+	seedOrganizationExchangeRateRow(t, organization.Id, monthStart.Unix(), exchangeRatePtr(10.0))
+
+	for index, userId := range []int{owner.Id, member.Id, secondMember.Id} {
+		// 250 quota × 10 / 500000 = 0.005 → 每人 0.01，逐成员合计 0.03。
+		insertOrganizationSettlementRecord(t, organization.Id, userId, 900+index, "rounding-"+strconv.Itoa(index), model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 250, rateAt, rateAt)
+	}
+
+	platform, settlement, _, err := organizationSettlementForWindow(organization.Id, monthStart.Unix(), monthEnd.Unix())
+	require.NoError(t, err)
+	require.Equal(t, 0.0, platform)
+	require.Equal(t, 0.03, settlement)
+
+	amounts, _, _, err := organizationSettlementAmountsByMember(organization.Id, monthStart.Unix(), monthEnd.Unix())
+	require.NoError(t, err)
+	require.Len(t, amounts, 3)
+	var memberSettlementTotal float64
+	for _, amount := range amounts {
+		require.Equal(t, 0.0, amount.PlatformAmount)
+		require.Equal(t, 0.01, amount.SettlementAmount)
+		memberSettlementTotal += amount.SettlementAmount
+	}
+	require.InDelta(t, settlement, memberSettlementTotal, 1e-9)
 }

@@ -621,31 +621,79 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 	// 本列引入前的历史行价格锚定为空串、rate_at 为 0（按站点汇率 / CNY 处理）；
 	// 新行在 settle 时拿不到模型名会留下空锚定但 rate_at > 0。日志带回模型名后
 	// 只给新行补一次快照，历史行保持空锚定、已有锚定的记录保持原值，避免改写
-	// 历史口径。用 CASE 折进同一条 UPDATE，避免每次写日志都多发一条多半匹配
-	// 不到行的语句。
+	// 历史口径。
+	//
+	// 价目表刷新会查全局连接池，必须在开启账本事务之前解析锚定，避免单连接池下
+	// 事务持锁等待自身。刷新失败时不写锚定，留空让后续日志/人工补数，而不是写入
+	// 过期缓存或错误的 CNY 回落。
+	anchor := ""
+	anchorResolved := false
 	if params.ModelName != "" {
-		anchorExpr := gorm.Expr(
-			"CASE WHEN (price_anchor = '' OR price_anchor IS NULL) AND rate_at > 0 THEN ? ELSE price_anchor END",
-			GetModelPriceAnchor(params.ModelName),
-		)
-		updates["price_anchor"] = anchorExpr
-		if err := DB.Model(&OrganizationBillingRecord{}).
-			Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).
-			UpdateColumns(updates).Error; err != nil {
-			common.SysError("failed to sync organization billing record usage: " + err.Error())
+		resolved, err := GetModelPriceAnchorForSnapshot(params.ModelName)
+		if err != nil {
+			common.SysError("failed to resolve model price anchor for organization billing backfill: " + err.Error())
+		} else {
+			anchor = resolved
+			anchorResolved = true
 		}
-		// 退款记录同样继承 settle 的锚定快照；settle 尚未来得及回填时，
-		// 退款行也可能带着空锚定，这里用同一 CASE 补上，保证两者口径一致。
-		if err := DB.Model(&OrganizationBillingRecord{}).
-			Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeRefund).
-			UpdateColumns(map[string]any{"price_anchor": anchorExpr}).Error; err != nil {
-			common.SysError("failed to sync organization billing refund anchor: " + err.Error())
-		}
-		return
 	}
-	if err := DB.Model(&OrganizationBillingRecord{}).
-		Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).
-		UpdateColumns(updates).Error; err != nil {
+	var anchorExpr any
+	if anchorResolved {
+		anchorExpr = gorm.Expr(
+			"CASE WHEN (price_anchor = '' OR price_anchor IS NULL) AND rate_at > 0 THEN ? ELSE price_anchor END",
+			anchor,
+		)
+	}
+
+	// 回填与 settle/refund 事务先锁同一条会话行：settle/refund 的锚定必须原子
+	// 更新，也不能与退款事务「读 settle → 插 refund」交错（否则 settle 得 USD、
+	// refund 留空，结算口径不一致）。
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var session OrganizationBillingSession
+		if err := LockForUpdate(tx).Where("id = ?", params.OrganizationBillingSessionId).First(&session).Error; err != nil {
+			return err
+		}
+		settleUpdates := make(map[string]any, len(updates)+1)
+		for key, value := range updates {
+			settleUpdates[key] = value
+		}
+		if anchorExpr != nil {
+			settleUpdates["price_anchor"] = anchorExpr
+		}
+		if err := tx.Model(&OrganizationBillingRecord{}).
+			Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).
+			UpdateColumns(settleUpdates).Error; err != nil {
+			return fmt.Errorf("sync settle record: %w", err)
+		}
+		if params.ModelName == "" {
+			return nil
+		}
+		var settleRecord OrganizationBillingRecord
+		if err := tx.Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).First(&settleRecord).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("load settle record: %w", err)
+			}
+			// 没有 settle 记录（只预扣后退款）没有可继承的快照，按模型锚定补空退款行。
+			if anchorExpr == nil {
+				return nil
+			}
+			return tx.Model(&OrganizationBillingRecord{}).
+				Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeRefund).
+				UpdateColumns(map[string]any{"price_anchor": anchorExpr}).Error
+		}
+		if settleRecord.RateAt <= 0 {
+			return nil
+		}
+		if settleRecord.PriceAnchor != "" {
+			// 退款必须继承 settle 的锚定与汇率时间；settle 已有非空快照时不能用
+			// 当前模型锚定覆盖退款（vendor 改锚定后会让 settle/refund 失配）。
+			return tx.Model(&OrganizationBillingRecord{}).
+				Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeRefund).
+				UpdateColumns(map[string]any{"price_anchor": settleRecord.PriceAnchor, "rate_at": settleRecord.RateAt}).Error
+		}
+		return nil
+	})
+	if err != nil {
 		common.SysError("failed to sync organization billing record usage: " + err.Error())
 	}
 }

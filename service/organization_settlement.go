@@ -20,11 +20,12 @@ For commercial licensing, please contact support@quantumnous.com
 package service
 
 import (
+	"errors"
+	"math"
 	"sort"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/shopspring/decimal"
 )
@@ -146,11 +147,19 @@ func aggregateOrganizationSettlementQuota(organizationId int, windowStart, windo
 	return rows, nil
 }
 
+// organizationSettlementQuotaPerUnit 返回校验过的额度换算单位。QuotaPerUnit 为
+// 0/负数/NaN/Inf 时 decimal 除法会 panic 或产出非法金额，先转成错误向上返回。
+func organizationSettlementQuotaPerUnit() (decimal.Decimal, error) {
+	if math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) || common.QuotaPerUnit <= 0 {
+		return decimal.Zero, errors.New("quota per unit must be a positive finite number")
+	}
+	return decimal.NewFromFloat(common.QuotaPerUnit), nil
+}
+
 // organizationSettlementAmounts 把一段用量换算成金额（CNY，未取整）：
 // 平台金额按站点汇率，结算金额中 USD 锚定部分按组织汇率、CNY 锚定部分按站点汇率。
 // 取整由调用方在汇总后统一做。
-func organizationSettlementAmounts(usdQuota, cnyQuota int64, rate, siteRate float64) (platform, settlement decimal.Decimal) {
-	quotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
+func organizationSettlementAmounts(usdQuota, cnyQuota int64, rate, siteRate float64, quotaPerUnit decimal.Decimal) (platform, settlement decimal.Decimal) {
 	site := decimal.NewFromFloat(siteRate)
 	platform = decimal.NewFromInt(usdQuota).Add(decimal.NewFromInt(cnyQuota)).Div(quotaPerUnit).Mul(site)
 	settlement = decimal.NewFromInt(usdQuota).Div(quotaPerUnit).Mul(decimal.NewFromFloat(rate)).
@@ -166,33 +175,27 @@ func organizationSettlementForWindow(organizationId int, start, end int64) (plat
 }
 
 // organizationSettlementForMember 是 organizationSettlementForWindow 的成员过滤版本：
-// memberUserId > 0 时只汇总该成员名下的记录（成员本人结算视图）。
+// memberUserId > 0 时只取该成员名下的金额（成员本人结算视图）；memberUserId = 0
+// 时汇总全部成员。组织总额取逐成员 2 位小数金额之和，保证成员合计 = 组织总额。
 //
 // 注意：分段聚合是多条独立查询（每段一条，无事务）。只读报表容忍这个窗口——
 // 在两次查询之间提交的结算可能被归到已扫过的段；既有摘要查询同样不包事务。
 func organizationSettlementForMember(organizationId int, memberUserId int, start, end int64) (platform, settlement float64, timeline []OrganizationExchangeRatePoint, err error) {
-	siteRate := operation_setting.USDExchangeRate
-	resolver, err := newOrganizationExchangeRateResolver(organizationId, end, siteRate)
+	amounts, _, timeline, err := organizationSettlementAmountsByMember(organizationId, start, end)
 	if err != nil {
 		return 0, 0, nil, err
 	}
+	if memberUserId > 0 {
+		amount := amounts[memberUserId]
+		return amount.PlatformAmount, amount.SettlementAmount, timeline, nil
+	}
 	platformAmount := decimal.Zero
 	settlementAmount := decimal.Zero
-	for _, segment := range resolver.segmentsUntil(end) {
-		rows, err := aggregateOrganizationSettlementQuota(organizationId, start, end, segment)
-		if err != nil {
-			return 0, 0, nil, err
-		}
-		for _, row := range rows {
-			if memberUserId > 0 && row.ResponsibleUserId != memberUserId {
-				continue
-			}
-			rowPlatform, rowSettlement := organizationSettlementAmounts(row.USDQuota, row.CNYQuota, segment.Rate, siteRate)
-			platformAmount = platformAmount.Add(rowPlatform)
-			settlementAmount = settlementAmount.Add(rowSettlement)
-		}
+	for _, amount := range amounts {
+		platformAmount = platformAmount.Add(decimal.NewFromFloat(amount.PlatformAmount))
+		settlementAmount = settlementAmount.Add(decimal.NewFromFloat(amount.SettlementAmount))
 	}
 	platform, _ = platformAmount.Round(2).Float64()
 	settlement, _ = settlementAmount.Round(2).Float64()
-	return platform, settlement, resolver.timeline(start, end), nil
+	return platform, settlement, timeline, nil
 }

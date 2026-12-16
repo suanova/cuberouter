@@ -302,18 +302,27 @@ func createOrganizationBillingRecordTx(tx *gorm.DB, record *model.OrganizationBi
 	return tx.Create(record).Error
 }
 
-func buildOrganizationBillingRecordFromSession(session model.OrganizationBillingSession, recordKey string, recordType string, usedQuotaDelta int, usageQuota int, before model.Organization, after model.Organization, now int64) model.OrganizationBillingRecord {
+// resolveOrganizationBillingPriceAnchor 在计费事务外解析账本快照使用的锚定币种：
+// 价目表刷新会查询全局连接池，放进事务会在单连接池下自锁。刷新失败返回空串，
+// 让记录保留空锚定等待消费日志回填，而不是写入过期缓存或错误的 CNY 回落。
+func resolveOrganizationBillingPriceAnchor(modelName string) string {
+	if modelName == "" {
+		return ""
+	}
+	anchor, err := model.GetModelPriceAnchorForSnapshot(modelName)
+	if err != nil {
+		common.SysError("failed to resolve model price anchor: " + err.Error())
+		return ""
+	}
+	return anchor
+}
+
+func buildOrganizationBillingRecordFromSession(session model.OrganizationBillingSession, recordKey string, recordType string, usedQuotaDelta int, usageQuota int, before model.Organization, after model.Organization, now int64, priceAnchor string) model.OrganizationBillingRecord {
 	// 汇率解析时间取会话结算时刻，退款才能按原结算汇率冲销；
 	// 历史会话（结算时间缺失）回落到记录创建时间。
 	rateAt := session.SettledAt
 	if rateAt <= 0 {
 		rateAt = now
-	}
-	// 模型名缺失时无法判断锚定币种，留空让消费日志回填。
-	// 有模型名（哪怕未知）仍按供应商锚定回落 CNY。
-	priceAnchor := ""
-	if session.ModelName != "" {
-		priceAnchor = model.GetModelPriceAnchor(session.ModelName)
 	}
 	return model.OrganizationBillingRecord{
 		OrganizationId:    session.OrganizationId,
@@ -423,6 +432,7 @@ func (f *OrganizationFunding) PreConsumeWithToken(amount int) error {
 		return err
 	}
 	now := common.GetTimestamp()
+	priceAnchor := resolveOrganizationBillingPriceAnchor(f.relayInfo.OriginModelName)
 	err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		token, err := loadTokenForQuotaTx(tx, f.relayInfo)
 		if err != nil {
@@ -495,7 +505,7 @@ func (f *OrganizationFunding) PreConsumeWithToken(amount int) error {
 			session.TokenRemainDeductedQuota = deducted
 		}
 		if amount > 0 {
-			record := buildOrganizationBillingRecordFromSession(*session, "pre_consume:"+strconv.Itoa(session.Id), model.OrganizationBillingRecordTypePreConsume, amount, 0, before, after, now)
+			record := buildOrganizationBillingRecordFromSession(*session, "pre_consume:"+strconv.Itoa(session.Id), model.OrganizationBillingRecordTypePreConsume, amount, 0, before, after, now, priceAnchor)
 			if err := createOrganizationBillingRecordTx(tx, &record); err != nil {
 				return err
 			}
@@ -542,6 +552,7 @@ func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 		}
 	}
 	now := common.GetTimestamp()
+	priceAnchor := resolveOrganizationBillingPriceAnchor(f.session.ModelName)
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
@@ -582,7 +593,7 @@ func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 			return err
 		}
 		// RecordKey 要唯一：用加码后的累计预扣额做后缀，同一个会话的每次加码各留一条。
-		record := buildOrganizationBillingRecordFromSession(session, "reserve:"+strconv.Itoa(session.Id)+":"+strconv.Itoa(session.PreConsumedQuota), model.OrganizationBillingRecordTypePreConsume, delta, 0, before, after, now)
+		record := buildOrganizationBillingRecordFromSession(session, "reserve:"+strconv.Itoa(session.Id)+":"+strconv.Itoa(session.PreConsumedQuota), model.OrganizationBillingRecordTypePreConsume, delta, 0, before, after, now, priceAnchor)
 		if err := createOrganizationBillingRecordTx(tx, &record); err != nil {
 			return err
 		}
@@ -644,6 +655,7 @@ func (f *OrganizationFunding) SettleWithTokenActual(actualQuota int) error {
 
 func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 	now := common.GetTimestamp()
+	priceAnchor := resolveOrganizationBillingPriceAnchor(f.session.ModelName)
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
@@ -702,7 +714,7 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 		}).Error; err != nil {
 			return err
 		}
-		record := buildOrganizationBillingRecordFromSession(session, "settle:"+strconv.Itoa(session.Id), model.OrganizationBillingRecordTypeSettle, delta, actualQuota, before, after, now)
+		record := buildOrganizationBillingRecordFromSession(session, "settle:"+strconv.Itoa(session.Id), model.OrganizationBillingRecordTypeSettle, delta, actualQuota, before, after, now, priceAnchor)
 		if err := createOrganizationBillingRecordTx(tx, &record); err != nil {
 			return err
 		}
@@ -737,6 +749,7 @@ func (f *OrganizationFunding) RefundWithToken() error {
 		}
 	}
 	now := common.GetTimestamp()
+	priceAnchor := resolveOrganizationBillingPriceAnchor(f.session.ModelName)
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
@@ -799,13 +812,13 @@ func (f *OrganizationFunding) RefundWithToken() error {
 		if wasSettled {
 			usageQuota = -refundQuota
 		}
-		record := buildOrganizationBillingRecordFromSession(session, "refund:"+strconv.Itoa(session.Id), model.OrganizationBillingRecordTypeRefund, -refundQuota, usageQuota, before, after, now)
+		record := buildOrganizationBillingRecordFromSession(session, "refund:"+strconv.Itoa(session.Id), model.OrganizationBillingRecordTypeRefund, -refundQuota, usageQuota, before, after, now, priceAnchor)
 		// 退款必须继承 settle 记录的快照（锚定币种与汇率时间），不能按退款时刻
 		// 重新解析供应商锚定——供应商从 USD 切回 CNY 时按新锚定冲销会让
 		// settlement(settle)+settlement(refund) 不为零。找不到 settle 记录
 		// （未结算会话）时保留构造器的值。
 		var settleRecord model.OrganizationBillingRecord
-		err = tx.Where("organization_id = ? AND session_id = ? AND record_type = ?", session.OrganizationId, session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error
+		err = model.LockForUpdate(tx).Where("organization_id = ? AND session_id = ? AND record_type = ?", session.OrganizationId, session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error
 		if err == nil {
 			record.PriceAnchor = settleRecord.PriceAnchor
 			record.RateAt = settleRecord.RateAt
