@@ -98,7 +98,7 @@
 | 账单报表 / 报价单 CNY 快照 | `quota ÷ 500,000 × 7.3`；报价单另见 `service/pricesheet/local.go` |
 | 充值支付金额 | 按 `Price`（充值汇率）计算，与展示汇率同值但独立配置 |
 
-组织结算汇率（如 `2026-12-11-organization-settlement-exchange-rate-design.md`）是另一个**展示/结算乘数**：只对 USD 锚定模型把 `×7.3` 换成组织汇率，不进入上表的计费公式，也不改变 quota。
+组织结算汇率（**计划中**：由组织结算汇率栈的后续 PR 引入，合并后可用；设计见 `2026-12-11-organization-settlement-exchange-rate-design.md`）是另一个**展示/结算乘数**：只对 USD 锚定模型把 `×7.3` 换成组织汇率，不进入上表的计费公式，也不改变 quota。
 
 ## 6. 完整示例
 
@@ -170,7 +170,7 @@
 1. 落库值符合预期：`GET /api/option/` 看 `ModelRatio` / `ModelPrice` / `billing_setting.*` / `VideoPrice` / `ImagePrice`（或对应 REST 回读）。
 2. 发一笔真实请求，取消费日志的 `quota`，手算 `USD = quota ÷ 500,000` 与 `CNY = USD × 7.3`，与定价页/日志显示对照。
 3. 按 token 模型核对输入/输出/缓存 lane 的倍率；表达式模型核对 `matched_tier` 与系数；视频/图像模型核对秒数/张数/档位系数。
-4. 组织上下文：确认平台金额（站点汇率）与组织结算金额（若配置了组织汇率）分别符合预期。
+4. 组织上下文（组织结算汇率的后续栈 PR 合并后）：确认平台金额（站点汇率）与组织结算金额（若配置了组织汇率）分别符合预期。
 
 ## 10. 参考
 

@@ -135,6 +135,15 @@ func UpdateVendorMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// 省略 price_anchor 的旧客户端请求可能读到过并发写入前的旧锚定；保存成功后
+	// 重新读取一次，响应返回数据库里的真实值（写入本身已用 Omit 跳过该列）。
+	if len(omitColumns) > 0 {
+		if saved, reloadErr := model.GetVendorByID(v.Id); reloadErr == nil {
+			v = *saved
+		} else {
+			common.SysError("failed to reload vendor after update: " + reloadErr.Error())
+		}
+	}
 	// vendor 锚定变更要立即反映到价目表与结算快照，不等 1 分钟定价缓存 TTL。
 	model.InvalidatePricingCache()
 	common.ApiSuccess(c, &v)

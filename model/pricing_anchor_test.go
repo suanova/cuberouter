@@ -141,15 +141,14 @@ func TestInvalidatePricingCacheKeepsPreviousGeneration(t *testing.T) {
 			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
 			require.Contains(t, pricingByModel(GetPricing()), "usd-model")
 
-			// 模拟 vendor 写入后的失效，随后下一次预加载失败。
+			// 模拟 vendor 写入后的失效，随后预加载持续失败：所有读取都必须落在旧一代缓存上。
 			InvalidatePricingCache()
-			failNextQuery := true
+			failPreload := true
 			callbackName := "test:fail_after_invalidate_" + failingSchema
 			require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
-				if !failNextQuery || tx.Statement.Schema == nil || tx.Statement.Schema.Name != failingSchema {
+				if !failPreload || tx.Statement.Schema == nil || tx.Statement.Schema.Name != failingSchema {
 					return
 				}
-				failNextQuery = false
 				_ = tx.AddError(errors.New("transient pricing preload failure"))
 			}))
 			t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
@@ -162,6 +161,11 @@ func TestInvalidatePricingCacheKeepsPreviousGeneration(t *testing.T) {
 				vendorAnchors[vendor.Name] = vendor.PriceAnchor
 			}
 			require.Equal(t, "USD", vendorAnchors["usd-vendor"])
+
+			// 故障恢复后下一次读取成功重建，仍然是同一锚定。
+			failPreload = false
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+			require.Equal(t, "USD", pricingByModel(GetPricing())["usd-model"].PriceAnchor)
 		})
 	}
 }

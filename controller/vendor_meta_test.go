@@ -131,6 +131,7 @@ func TestUpdateVendorMetaOmittedAnchorDoesNotOverwriteStoredAnchor(t *testing.T)
 	UpdateVendorMeta(context)
 
 	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Contains(t, recorder.Body.String(), `"price_anchor":"USD"`, "response should return the persisted anchor, not the stale lookup")
 	var stored model.Vendor
 	require.NoError(t, db.First(&stored, vendor.Id).Error)
 	assert.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
