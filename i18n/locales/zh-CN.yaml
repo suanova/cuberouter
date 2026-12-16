@@ -359,6 +359,11 @@ custom_oauth.provider_id_field_invalid: "无法从提供商响应中提取用户
 
 # 组织相关消息
 organization.quota_data_time_span_too_long: "时间跨度不能超过 1 个月"
+organization.exchange_rate_required: "必须填写结算汇率；跟随站点汇率请传 null"
+organization.exchange_rate_out_of_range: "结算汇率必须大于 0 且不超过 1000"
+organization.exchange_rate_effective_at_past: "生效时间不能早于当前时间"
+organization.exchange_rate_effective_at_invalid: "生效时间无效"
+organization.exchange_rate_already_effective: "该生效时间已生效，不能修改；请设置新的生效时间"
 
 # Price sheet messages
 pricesheet.invalid_date: "报价日期无效（应为 YYYY-MM-DD）"

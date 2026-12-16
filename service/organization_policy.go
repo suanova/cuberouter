@@ -38,30 +38,31 @@ const (
 	OrganizationPolicyRolePlatformAdmin = "platform_admin"
 	OrganizationPolicyRolePlatformRoot  = "platform_root"
 
-	OrganizationCapabilityViewOrganization              = "view_organization"
-	OrganizationCapabilityUpdateOrganization            = "update_organization"
-	OrganizationCapabilityDisableOrganization           = "disable_organization"
-	OrganizationCapabilityEnableOrganization            = "enable_organization"
-	OrganizationCapabilityDissolveOrganization          = "dissolve_organization"
-	OrganizationCapabilityViewMembersFull               = "view_members_full"
-	OrganizationCapabilityManageMembers                 = "manage_members"
-	OrganizationCapabilityManageMemberDiscounts         = "manage_member_discounts"
-	OrganizationCapabilityManageMemberModels            = "manage_member_models"
-	OrganizationCapabilityManageMemberQuotas            = "manage_member_quotas"
-	OrganizationCapabilityTransferOwner                 = "transfer_owner"
-	OrganizationCapabilityViewInvitations               = "view_invitations"
-	OrganizationCapabilityManageInvitations             = "manage_invitations"
-	OrganizationCapabilityViewOrganizationTokens        = "view_organization_tokens"
-	OrganizationCapabilityManageOrganizationTokens      = "manage_organization_tokens"
-	OrganizationCapabilityCreatePublicOrganizationToken = "create_public_organization_token"
-	OrganizationCapabilityViewOrganizationLogs          = "view_organization_logs"
-	OrganizationCapabilityViewOrganizationUsage         = "view_organization_usage"
-	OrganizationCapabilityViewOrganizationAuditLogs     = "view_organization_audit_logs"
-	OrganizationCapabilityAdjustOrganizationQuota       = "adjust_organization_quota"
-	OrganizationCapabilityViewReadOnlyOrganization      = "view_read_only_organization"
-	OrganizationCapabilityExitOrganization              = "exit_organization"
-	OrganizationCapabilityViewResource                  = "view_resource"
-	OrganizationCapabilityManageResource                = "manage_resource"
+	OrganizationCapabilityViewOrganization               = "view_organization"
+	OrganizationCapabilityUpdateOrganization             = "update_organization"
+	OrganizationCapabilityDisableOrganization            = "disable_organization"
+	OrganizationCapabilityEnableOrganization             = "enable_organization"
+	OrganizationCapabilityDissolveOrganization           = "dissolve_organization"
+	OrganizationCapabilityViewMembersFull                = "view_members_full"
+	OrganizationCapabilityManageMembers                  = "manage_members"
+	OrganizationCapabilityManageMemberDiscounts          = "manage_member_discounts"
+	OrganizationCapabilityManageMemberModels             = "manage_member_models"
+	OrganizationCapabilityManageMemberQuotas             = "manage_member_quotas"
+	OrganizationCapabilityTransferOwner                  = "transfer_owner"
+	OrganizationCapabilityViewInvitations                = "view_invitations"
+	OrganizationCapabilityManageInvitations              = "manage_invitations"
+	OrganizationCapabilityViewOrganizationTokens         = "view_organization_tokens"
+	OrganizationCapabilityManageOrganizationTokens       = "manage_organization_tokens"
+	OrganizationCapabilityCreatePublicOrganizationToken  = "create_public_organization_token"
+	OrganizationCapabilityViewOrganizationLogs           = "view_organization_logs"
+	OrganizationCapabilityViewOrganizationUsage          = "view_organization_usage"
+	OrganizationCapabilityViewOrganizationAuditLogs      = "view_organization_audit_logs"
+	OrganizationCapabilityAdjustOrganizationQuota        = "adjust_organization_quota"
+	OrganizationCapabilityViewReadOnlyOrganization       = "view_read_only_organization"
+	OrganizationCapabilityExitOrganization               = "exit_organization"
+	OrganizationCapabilityManageOrganizationExchangeRate = "manage_organization_exchange_rate"
+	OrganizationCapabilityViewResource                   = "view_resource"
+	OrganizationCapabilityManageResource                 = "manage_resource"
 
 	OrganizationPolicyResourceToken = "token"
 )
@@ -353,6 +354,7 @@ func capabilitiesForOrganizationRole(role string, input OrganizationPolicyInput,
 			OrganizationCapabilityManageMemberDiscounts,
 			OrganizationCapabilityManageMemberModels,
 			OrganizationCapabilityManageMemberQuotas,
+			OrganizationCapabilityManageOrganizationExchangeRate,
 			OrganizationCapabilityTransferOwner,
 			OrganizationCapabilityViewInvitations,
 			OrganizationCapabilityManageInvitations,
@@ -370,6 +372,7 @@ func capabilitiesForOrganizationRole(role string, input OrganizationPolicyInput,
 			OrganizationCapabilityManageMemberDiscounts,
 			OrganizationCapabilityManageMemberModels,
 			OrganizationCapabilityManageMemberQuotas,
+			OrganizationCapabilityManageOrganizationExchangeRate,
 			OrganizationCapabilityViewInvitations,
 			OrganizationCapabilityManageInvitations,
 			OrganizationCapabilityManageOrganizationTokens,
@@ -399,6 +402,7 @@ func capabilitiesForPlatformRole(role string, input OrganizationPolicyInput, rea
 		OrganizationCapabilityDisableOrganization,
 		OrganizationCapabilityEnableOrganization,
 		OrganizationCapabilityManageMembers,
+		OrganizationCapabilityManageOrganizationExchangeRate,
 		OrganizationCapabilityViewInvitations,
 		OrganizationCapabilityManageInvitations,
 		OrganizationCapabilityManageOrganizationTokens,

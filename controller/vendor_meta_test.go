@@ -197,3 +197,42 @@ func TestVendorMutationsInvalidatePricingCache(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), `"success":true`)
 	assert.Empty(t, vendorAnchor("cache-vendor-two"))
 }
+
+// TestUpdateVendorMetaFailsResponseWhenReloadFails 锁定响应回读失败的语义：
+// 更新已经落库并失效缓存，但回读失败时不能把旧查找值当成已保存锚定返回 success。
+func TestUpdateVendorMetaFailsResponseWhenReloadFails(t *testing.T) {
+	db := newVendorControllerTestDB(t)
+	vendor := model.Vendor{Name: "anchor-reload-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, db.Create(&vendor).Error)
+
+	vendorQueries := 0
+	const callbackName = "test:fail_vendor_reload"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Vendor" {
+			return
+		}
+		if _, ok := tx.Statement.Dest.(*model.Vendor); !ok {
+			return
+		}
+		vendorQueries++
+		if vendorQueries == 2 {
+			_ = tx.AddError(errors.New("vendor reload failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(callbackName) })
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodPut, "/api/vendor", strings.NewReader(`{"id":`+strconv.Itoa(vendor.Id)+`,"name":"anchor-reload-vendor-updated","status":1}`))
+	context.Request.Header.Set("Content-Type", "application/json")
+	UpdateVendorMeta(context)
+
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	assert.Contains(t, recorder.Body.String(), "vendor reload failure")
+
+	var stored model.Vendor
+	require.NoError(t, db.First(&stored, vendor.Id).Error)
+	assert.Equal(t, "anchor-reload-vendor-updated", stored.Name)
+	assert.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
+}

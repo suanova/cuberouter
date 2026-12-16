@@ -96,7 +96,7 @@
 | 定价页按次价 | `ModelPrice × GroupRatio`（USD/次），再 ×7.3 |
 | 定价页视频/图像表 | 表内 USD 价 × 7.3 |
 | 账单报表 / 报价单 CNY 快照 | `quota ÷ 500,000 × 7.3`；报价单另见 `service/pricesheet/local.go` |
-| 充值支付金额 | 按 `Price`（充值汇率）计算，与展示汇率同值但独立配置 |
+| 充值支付金额 | 按 `Price`（充值汇率）计算；`Price` 与 `USDExchangeRate` 是同一汇率的联动配置（改任一都会同步写两份）。各支付网关可用 `EpayRate` / `AlipayRate` 单独覆盖（未配置/非法回退 `Price`）；CNY 展示模式下金额单位是元，支付金额不乘汇率（见 `controller/topup.go`） |
 
 组织结算汇率（**计划中**：由组织结算汇率栈的后续 PR 引入，合并后可用；设计见 `2026-12-11-organization-settlement-exchange-rate-design.md`）是另一个**展示/结算乘数**：只对 USD 锚定模型把 `×7.3` 换成组织汇率，不进入上表的计费公式，也不改变 quota。
 
@@ -145,7 +145,7 @@
 - 管理端录入/编辑的 CNY ↔ USD 边界（`model-pricing-core.ts` 等）
 - 用户侧展示（余额、消耗、定价、日志）`logger/logger.go`、`web/src/lib/currency.ts`
 - 账单报表、报价单 CNY 快照（`controller/billing_report.go`、`service/pricesheet/local.go`）
-- 充值支付：`Price`（与展示汇率同值，但独立配置）
+- 充值支付：`Price`（与 `USDExchangeRate` 联动同步的同一汇率；网关独享汇率是 `EpayRate` / `AlipayRate`）
 - `setting/ratio_setting/model_ratio.go` 的 `USD2RMB = 7.3` / `RMB`：只用于少量内置默认倍率的编译期常量，不参与运行时换算
 
 **不出现：**
@@ -161,7 +161,7 @@
 3. **表达式文本写成 CNY**：表达式系数必须是 USD；可视化 lane 输入的 CNY 换算只发生在 UI 边界。
 4. **分层条件用 `p`**：缓存/图像单独计价会扣小 `p`，阶梯判断要用 `len`。
 5. **视频/图像表当 CNY 用**：表内已是 USD，界面只是按展示汇率显示。
-6. **把 `Price` 当展示汇率**：两者同值但职责不同；支付金额走 `Price`，展示走 `USDExchangeRate`。
+6. **以为 `Price` 与 `USDExchangeRate` 可独立配置**：两者是同一汇率的两份联动配置，改任一都会同步落库并更新两份内存值；需要网关独立汇率时用 `EpayRate` / `AlipayRate`。CNY 展示模式下充值金额单位是元，支付金额不乘汇率（`controller/topup.go`）。
 7. **把 GroupRatio 当汇率**：它是分组倍率/折扣，不改 USD→CNY 的换算。
 8. **只看定价页核对扣费**：定价页有汇率换算；核对实扣看消费日志的 quota（`USD = quota ÷ 500,000`）。
 

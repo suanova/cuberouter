@@ -128,6 +128,26 @@ func TestPricingAccountGroupFallsBackToPersonalGroup(t *testing.T) {
 	require.Equal(t, "personal-group", pricingAccountGroup(user.Id), "a dissolved organization falls back to personal")
 }
 
+// TestResolvePricingAccountContextCarriesOrganizationId 组织上下文解析出分组的同时
+// 必须带出组织 id，价目表据此解析组织结算汇率；个人上下文的组织 id 恒为 0。
+func TestResolvePricingAccountContextCarriesOrganizationId(t *testing.T) {
+	db := setupPricingAccountGroupTestDB(t)
+	user := createPricingTestUser(t, db, "pricing-org-id", "personal-group")
+
+	personal := resolvePricingAccountContext(user.Id)
+	require.Equal(t, "personal-group", personal.Group)
+	require.Zero(t, personal.OrganizationId)
+
+	organization := createPricingTestOrganization(t, db, user.Id, "pricing-org-id", "org-group")
+	require.NoError(t, db.Create(&model.UserAccountContext{
+		UserId: user.Id, ContextType: model.AccountContextTypeOrganization, ContextId: organization.Id,
+	}).Error)
+
+	organizationContext := resolvePricingAccountContext(user.Id)
+	require.Equal(t, "org-group", organizationContext.Group)
+	require.Equal(t, organization.Id, organizationContext.OrganizationId)
+}
+
 // TestPricingAccountGroupNormalizesEmptyOrganizationGroup 组织分组为空时按默认分组算，
 // 与 NormalizeOrganizationGroup 一致：不能返回空串，那会让 GetAccountUsableGroups
 // 落到「没有任何可用分组」，价目表直接空掉。

@@ -412,6 +412,7 @@ func migrateDB() error {
 		&OrganizationAuditLog{},
 		&OrganizationQuotaAdjustment{},
 		&OrganizationJoinRule{},
+		&OrganizationExchangeRate{},
 	)
 	if err != nil {
 		return err
@@ -448,6 +449,9 @@ func migrateDB() error {
 		}
 	}
 	if err := ensureOrganizationBillingIndexes(); err != nil {
+		return err
+	}
+	if err := ensureOrganizationExchangeRateIndexes(DB); err != nil {
 		return err
 	}
 	return nil
@@ -527,6 +531,7 @@ func migrateDBFast() error {
 		{&OrganizationAuditLog{}, "OrganizationAuditLog"},
 		{&OrganizationQuotaAdjustment{}, "OrganizationQuotaAdjustment"},
 		{&OrganizationJoinRule{}, "OrganizationJoinRule"},
+		{&OrganizationExchangeRate{}, "OrganizationExchangeRate"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
@@ -582,6 +587,9 @@ func migrateDBFast() error {
 		return err
 	}
 	if err := ensureOrganizationBillingIndexes(); err != nil {
+		return err
+	}
+	if err := ensureOrganizationExchangeRateIndexes(DB); err != nil {
 		return err
 	}
 	common.SysLog("database migrated")

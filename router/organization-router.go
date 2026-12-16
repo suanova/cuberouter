@@ -76,6 +76,9 @@ func setOrganizationApiRoutes(apiRouter *gin.RouterGroup) {
 		organizationRoute.GET("/:id/billing/monthly-summaries", middleware.OrganizationReadAccessAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.ListOrganizationBillingMonthlySummaries)
 		organizationRoute.GET("/:id/billing/records", middleware.OrganizationReadAccessAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.ListOrganizationBillingDetails)
 		organizationRoute.GET("/:id/audit-logs", middleware.OrganizationReadAccessAuth(service.OrganizationCapabilityViewOrganizationAuditLogs), controller.ListOrganizationAuditLogs)
+		// 结算汇率：读沿用 view_organization，写是独立能力 manage_organization_exchange_rate（owner/admin）。
+		organizationRoute.GET("/:id/exchange-rate", middleware.OrganizationReadAccessAuth(service.OrganizationCapabilityViewOrganization), controller.GetOrganizationExchangeRate)
+		organizationRoute.PUT("/:id/exchange-rate", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageOrganizationExchangeRate), controller.UpdateOrganizationExchangeRate)
 	}
 
 	// 创建组织是平台管理动作，不是成员自助动作：只有 admin/root 能建，创建者即该组织的 owner。
@@ -137,6 +140,8 @@ func setOrganizationApiRoutes(apiRouter *gin.RouterGroup) {
 		adminOrganizationRoute.GET("/:id/billing/monthly-summaries", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.ListOrganizationBillingMonthlySummaries)
 		adminOrganizationRoute.GET("/:id/billing/records", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.ListOrganizationBillingDetails)
 		adminOrganizationRoute.GET("/:id/audit-logs", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationAuditLogs), controller.ListOrganizationAuditLogs)
+		adminOrganizationRoute.GET("/:id/exchange-rate", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganization), controller.GetOrganizationExchangeRate)
+		adminOrganizationRoute.PUT("/:id/exchange-rate", middleware.OrganizationAdminAuth(service.OrganizationCapabilityManageOrganizationExchangeRate), controller.UpdateOrganizationExchangeRate)
 	}
 
 	// 加入规则决定谁能进这个组织，而普通成员就能读到组织全部 API Key，所以配置权
