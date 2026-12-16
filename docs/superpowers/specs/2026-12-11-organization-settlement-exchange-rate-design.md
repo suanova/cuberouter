@@ -103,7 +103,7 @@
 
 - `buildOrganizationBillingRecordFromSession` 写入 **settle** 记录时按 `session.ModelName` 解析并快照 `price_anchor`，并写 `rate_at = session.SettledAt`（缺失回落记录创建时间）；**refund** 记录在同一会话的 settle 行存在时直接继承其 `price_anchor` / `rate_at`，不重新按模型名解析；只有找不到 settle 行时才回落构造器的结果，保证结算口径与现有 `organizationBillingRecordUsageQuery`（settle + 已结算会话的 refund）一致。会话缺 `session.ModelName` 时 settle/refund 留空 `price_anchor` 等待消费日志回填；模型名存在但未知/无 vendor → `CNY`。
 - `rate_at` 只用于组织汇率解析；月度归属仍按 `created_at`（现有报表口径）。
-- 消费日志回填 `model_name` 时仅对 `rate_at > 0` 的新记录补齐空锚定（settle 与 refund 使用同一 `CASE`，已有锚定不改写）；`rate_at = 0` 的历史行保持 `''`（按站点汇率 / CNY 处理），不会被追溯改成 USD 锚定。
+- 消费日志回填 `model_name` 时仅对 `rate_at > 0` 的新记录补齐空锚定（settle 与 refund 使用同一 `CASE`，已有锚定不改写）；`rate_at = 0` 的历史行保持 `''`（按站点汇率 / CNY 处理），不会被追溯改成 USD 锚定。回填使用回填时刻的供应商锚定；若 settle 时缺 `model_name` 且在此期间供应商锚定发生变化（如 USD → CNY），回填得到的是当前锚定而非结算时锚定——v1 接受该历史边界（未引入 vendor 锚定版本历史/请求侧结算时快照），需要严格历史稳定时应改为在请求侧留存结算时锚定或维护锚定历史。
 - 该列只用于结算报表，不参与任何计费。
 
 ### 5.4 缓存

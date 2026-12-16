@@ -96,17 +96,13 @@ func GetPricing() []Pricing {
 	return pricingMap
 }
 
+// InvalidatePricingCache 只把价目表缓存标记为过期，让下一次 GetPricing 重新构建；
+// 不清空已经发布的 pricingMap / vendorsList / priceAnchorMap：重建预加载失败时
+// 上一代缓存仍然可用，避免价目表瞬间变空或把已知 USD 锚定回落成 CNY。
 func InvalidatePricingCache() {
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
-
-	pricingMap = nil
-	vendorsList = nil
 	lastGetPricingTime = time.Time{}
-
-	priceAnchorLock.Lock()
-	priceAnchorMap = nil
-	priceAnchorLock.Unlock()
 }
 
 // GetModelPriceAnchor 返回模型继承自供应商的定价锚定币种，从不返回空串：

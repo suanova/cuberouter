@@ -129,3 +129,39 @@ func TestGetPricingKeepsCachedAnchorsWhenPreloadFails(t *testing.T) {
 		})
 	}
 }
+
+// TestInvalidatePricingCacheKeepsPreviousGeneration 锁定失效语义：InvalidatePricingCache
+// 只标记过期，不立即清空已发布缓存；重建预加载失败时上一代价目表/vendor/锚定仍然可用，
+// 避免瞬时 DB 故障期间价目表变空或把 USD 锚定回落成 CNY。
+func TestInvalidatePricingCacheKeepsPreviousGeneration(t *testing.T) {
+	for _, failingSchema := range []string{"Model", "Vendor"} {
+		t.Run(failingSchema, func(t *testing.T) {
+			seedPricingAnchorFixture(t)
+			InvalidatePricingCache()
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+			require.Contains(t, pricingByModel(GetPricing()), "usd-model")
+
+			// 模拟 vendor 写入后的失效，随后下一次预加载失败。
+			InvalidatePricingCache()
+			failNextQuery := true
+			callbackName := "test:fail_after_invalidate_" + failingSchema
+			require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+				if !failNextQuery || tx.Statement.Schema == nil || tx.Statement.Schema.Name != failingSchema {
+					return
+				}
+				failNextQuery = false
+				_ = tx.AddError(errors.New("transient pricing preload failure"))
+			}))
+			t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+			pricing := pricingByModel(GetPricing())
+			require.Equal(t, "USD", pricing["usd-model"].PriceAnchor)
+			require.Equal(t, "USD", GetModelPriceAnchor("usd-model"))
+			vendorAnchors := make(map[string]string)
+			for _, vendor := range GetVendors() {
+				vendorAnchors[vendor.Name] = vendor.PriceAnchor
+			}
+			require.Equal(t, "USD", vendorAnchors["usd-vendor"])
+		})
+	}
+}
