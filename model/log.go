@@ -628,20 +628,24 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 	// 事务持锁等待自身。查询失败时不写锚定，留空让后续日志/人工补数，而不是写入
 	// 过期缓存或错误的 CNY 回落。
 	sessionModelName := ""
+	sessionLookupFailed := false
 	var sessionMeta OrganizationBillingSession
 	if err := DB.Select("id", "model_name").Where("id = ? AND organization_id = ?", params.OrganizationBillingSessionId, params.OrganizationId).First(&sessionMeta).Error; err == nil {
 		sessionModelName = sessionMeta.ModelName
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		sessionLookupFailed = true
 		common.SysError("failed to load organization billing session for consume log sync: " + err.Error())
-	}
-	priorAnchor, err := FindOrganizationBillingPreConsumePriceAnchor(params.OrganizationId, params.OrganizationBillingSessionId)
-	if err != nil {
-		common.SysError("failed to load organization billing pre-consume price anchor: " + err.Error())
 	}
 	anchor := ""
 	anchorResolved := false
-	if strings.TrimSpace(priorAnchor) != "" || strings.TrimSpace(sessionModelName) != "" || strings.TrimSpace(params.ModelName) != "" {
-		anchor, anchorResolved = resolveOrganizationBillingBackfillAnchor(priorAnchor, sessionModelName, params.ModelName)
+	if !sessionLookupFailed {
+		priorAnchor, err := FindOrganizationBillingPreConsumePriceAnchor(params.OrganizationId, params.OrganizationBillingSessionId)
+		if err != nil {
+			common.SysError("failed to load organization billing pre-consume price anchor: " + err.Error())
+		}
+		if strings.TrimSpace(priorAnchor) != "" || strings.TrimSpace(sessionModelName) != "" || strings.TrimSpace(params.ModelName) != "" {
+			anchor, anchorResolved = resolveOrganizationBillingBackfillAnchor(priorAnchor, sessionModelName, params.ModelName)
+		}
 	}
 
 	// 用量回填先独立提交：即使后续快照修复失败，已接受的消费日志 token 用量也

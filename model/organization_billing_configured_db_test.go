@@ -364,6 +364,86 @@ func TestOrganizationBillingBackfillUsesSessionBilledModel(t *testing.T) {
 	require.Equal(t, VendorPriceAnchorUSD, repairStoredRefund.PriceAnchor)
 }
 
+func TestOrganizationBillingBackfillLeavesAnchorOnSessionLookupFailure(t *testing.T) {
+	setupModelTestDB(t)
+	require.NoError(t, DB.AutoMigrate(&Vendor{}, &Model{}, &Channel{}, &Ability{}))
+	InvalidatePricingCache()
+	t.Cleanup(InvalidatePricingCache)
+
+	vendor := Vendor{Name: "gizmo-lookup-fail-vendor", PriceAnchor: VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, DB.Create(&vendor).Error)
+	billedModel := "gpt-4o-gizmo-lookup-abc"
+	displayModel := "gpt-4o-gizmo-*"
+	require.NoError(t, DB.Create(&Model{
+		ModelName: billedModel, VendorID: vendor.Id, Status: 1, NameRule: NameRuleExact,
+	}).Error)
+
+	session := OrganizationBillingSession{
+		OrganizationId: 12,
+		IdempotencyKey: "gizmo-lookup-fail-session",
+		ModelName:      billedModel,
+		Status:         OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, DB.Create(&session).Error)
+	settle := OrganizationBillingRecord{
+		OrganizationId: 12,
+		SessionId:      session.Id,
+		RecordKey:      "settle:" + strconv.Itoa(session.Id),
+		RecordType:     OrganizationBillingRecordTypeSettle,
+		ModelName:      billedModel,
+		RateAt:         session.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, DB.Create(&settle).Error)
+	refund := OrganizationBillingRecord{
+		OrganizationId: 12,
+		SessionId:      session.Id,
+		RecordKey:      "refund:" + strconv.Itoa(session.Id),
+		RecordType:     OrganizationBillingRecordTypeRefund,
+		ModelName:      billedModel,
+		UsageQuota:     -100,
+		RateAt:         session.SettledAt,
+		CreatedAt:      601,
+	}
+	require.NoError(t, DB.Create(&refund).Error)
+
+	failSessionLookup := true
+	callbackName := "test:fail_backfill_session_lookup_once"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failSessionLookup || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "OrganizationBillingSession" {
+			return
+		}
+		failSessionLookup = false
+		_ = tx.AddError(errors.New("transient session lookup failure"))
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+	syncOrganizationBillingRecordUsageFromConsumeLog(&RecordConsumeLogParams{
+		PromptTokens:                 7,
+		CompletionTokens:             11,
+		ModelName:                    displayModel,
+		BillingAccountType:           AccountContextTypeOrganization,
+		OrganizationId:               12,
+		OrganizationBillingSessionId: session.Id,
+	})
+
+	var storedSettle, storedRefund OrganizationBillingRecord
+	require.NoError(t, DB.First(&storedSettle, settle.Id).Error)
+	require.Empty(t, storedSettle.PriceAnchor, "会话模型查询失败时不能按展示名写入 CNY")
+	require.Equal(t, 7, storedSettle.PromptTokens)
+	require.NoError(t, DB.First(&storedRefund, refund.Id).Error)
+	require.Empty(t, storedRefund.PriceAnchor)
+
+	repaired, err := RepairPendingOrganizationBillingRecordSnapshots(100)
+	require.NoError(t, err)
+	require.Equal(t, 1, repaired)
+	require.NoError(t, DB.First(&storedSettle, settle.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, storedSettle.PriceAnchor, "后续修复必须按会话精确模型补写 USD")
+	require.NoError(t, DB.First(&storedRefund, refund.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, storedRefund.PriceAnchor)
+}
+
 func TestOrganizationBillingSnapshotMigrationConfiguredDatabases(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
