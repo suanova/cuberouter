@@ -104,11 +104,12 @@ func TestGetModelPriceAnchorObservesPricingTTL(t *testing.T) {
 }
 
 // TestGetModelPriceAnchorForSnapshotFailsWhenRefreshFails 锁定账本快照用的严格查询：
-// 价目表刷新失败时必须返回错误，不能沿用上一代缓存锚定（vendor 可能已改锚定）
-// 或回落到 CNY；只有刷新成功且模型未知时才回落 CNY。
+// 元数据查询失败时必须返回错误，不能沿用上一代缓存锚定（vendor 可能已改锚定）
+// 或回落到 CNY；只有查询成功且模型未知时才回落 CNY。
 func TestGetModelPriceAnchorForSnapshotFailsWhenRefreshFails(t *testing.T) {
 	seedPricingAnchorFixture(t)
 	InvalidatePricingCache()
+	require.Equal(t, "USD", GetModelPriceAnchor("usd-model"), "预热展示缓存")
 	anchor, err := GetModelPriceAnchorForSnapshot("usd-model")
 	require.NoError(t, err)
 	require.Equal(t, "USD", anchor)
@@ -126,7 +127,7 @@ func TestGetModelPriceAnchorForSnapshotFailsWhenRefreshFails(t *testing.T) {
 	t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
 
 	_, err = GetModelPriceAnchorForSnapshot("usd-model")
-	require.Error(t, err, "刷新失败不能把上一代 USD 缓存当作当前锚定")
+	require.Error(t, err, "元数据查询失败不能把上一代 USD 缓存当作当前锚定")
 	require.Equal(t, "USD", GetModelPriceAnchor("usd-model"), "展示查询仍沿用上一代缓存")
 
 	failPreload = false
@@ -137,6 +138,43 @@ func TestGetModelPriceAnchorForSnapshotFailsWhenRefreshFails(t *testing.T) {
 	anchor, err = GetModelPriceAnchorForSnapshot("unknown-model")
 	require.NoError(t, err)
 	require.Equal(t, "CNY", anchor, "刷新成功的未知模型回落 CNY")
+}
+
+// TestGetModelPriceAnchorForSnapshotIgnoresStalePricingCache 锁定账本快照不依赖
+// 进程内展示缓存：另一节点改了 vendor 锚定后，本进程即使还在 1 分钟 TTL 内也必须
+// 按数据库元数据写入新锚定，不能把旧一代缓存冻结进账本。
+func TestGetModelPriceAnchorForSnapshotIgnoresStalePricingCache(t *testing.T) {
+	seedPricingAnchorFixture(t)
+	InvalidatePricingCache()
+	require.Equal(t, VendorPriceAnchorUSD, GetModelPriceAnchor("usd-model"), "预热本进程缓存为 USD")
+
+	require.NoError(t, DB.Model(&Vendor{}).Where("id = ?", 1).Update("price_anchor", VendorPriceAnchorCNY).Error)
+	require.Equal(t, VendorPriceAnchorUSD, GetModelPriceAnchor("usd-model"), "缓存 TTL 内展示查询保留旧值")
+
+	anchor, err := GetModelPriceAnchorForSnapshot("usd-model")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorCNY, anchor, "账本快照必须读当前元数据，不能沿用旧缓存")
+}
+
+// TestGetModelPriceAnchorForSnapshotResolvesDefaultVendorMetadata 锁定没有 models
+// 元数据、但命中默认供应商规则的启用模型仍能按当前 vendor 行解析锚定（与展示
+// 价目表的默认供应商映射一致），不依赖旧缓存。
+func TestGetModelPriceAnchorForSnapshotResolvesDefaultVendorMetadata(t *testing.T) {
+	seedPricingAnchorFixture(t)
+	require.NoError(t, DB.Create(&Vendor{
+		Id: 3, Name: "OpenAI", PriceAnchor: VendorPriceAnchorUSD, Status: 1,
+	}).Error)
+	insertPricingEndpointAbility(t, 802, "gpt-unlisted-model")
+	InvalidatePricingCache()
+
+	anchor, err := GetModelPriceAnchorForSnapshot("gpt-unlisted-model")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorUSD, anchor)
+
+	// 没有启用能力、也没有模型元数据的名字不走默认供应商映射，回落 CNY。
+	anchor, err = GetModelPriceAnchorForSnapshot("gpt-disabled-unlisted-model")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorCNY, anchor)
 }
 
 // TestGetModelPriceAnchorForSnapshotResolvesDisabledModelMetadata 锁定快照锚定
@@ -208,14 +246,13 @@ func TestGetModelPriceAnchorForSnapshotOrdersOverlappingRulesByID(t *testing.T) 
 	t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
 
 	InvalidatePricingCache()
-	cachedAnchor, err := GetModelPriceAnchorForSnapshot("overlap-cache-model")
-	require.NoError(t, err)
-	require.Equal(t, VendorPriceAnchorUSD, cachedAnchor, "缓存路径应选择 id 最小的匹配规则")
+	pricing := pricingByModel(GetPricing())
+	require.Equal(t, VendorPriceAnchorUSD, pricing["overlap-cache-model"].PriceAnchor, "缓存路径应选择 id 最小的匹配规则")
+	require.Equal(t, VendorPriceAnchorUSD, GetModelPriceAnchor("overlap-cache-model"))
 
 	fallbackAnchor, err := GetModelPriceAnchorForSnapshot("overlap-cache-fallback")
 	require.NoError(t, err)
 	require.Equal(t, VendorPriceAnchorUSD, fallbackAnchor, "元数据回查路径应选择 id 最小的匹配规则")
-	require.Equal(t, cachedAnchor, fallbackAnchor)
 }
 
 // TestGetModelPriceAnchorForSnapshotPropagatesMetadataLookupFailure 锁定快照查询在

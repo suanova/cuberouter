@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 // OrganizationExchangeRatePoint 是结算汇率时间轴上的一个生效点。
@@ -59,9 +60,9 @@ type organizationExchangeRateResolver struct {
 	siteRate float64
 }
 
-func newOrganizationExchangeRateResolver(organizationId int, endAt int64, siteRate float64) (*organizationExchangeRateResolver, error) {
+func newOrganizationExchangeRateResolver(db *gorm.DB, organizationId int, endAt int64, siteRate float64) (*organizationExchangeRateResolver, error) {
 	var rows []model.OrganizationExchangeRate
-	if err := model.DB.
+	if err := db.
 		Where("organization_id = ? AND effective_at <= ?", organizationId, endAt).
 		Order("effective_at ASC").
 		Find(&rows).Error; err != nil {
@@ -133,9 +134,9 @@ func (resolver *organizationExchangeRateResolver) rowRate(row model.Organization
 // aggregateOrganizationSettlementQuota 聚合组织在一个汇率分段内的账本用量，
 // 口径与 organizationBillingRecordUsageQuery 完全一致（settle + 已结算会话的
 // refund），再按 rate_at 归段：rate_at = 0 的历史行落到首段 [0, firstEffectiveAt)。
-func aggregateOrganizationSettlementQuota(organizationId int, windowStart, windowEnd int64, segment organizationExchangeRateSegment) ([]organizationSettlementQuotaRow, error) {
+func aggregateOrganizationSettlementQuota(db *gorm.DB, organizationId int, windowStart, windowEnd int64, segment organizationExchangeRateSegment) ([]organizationSettlementQuotaRow, error) {
 	var rows []organizationSettlementQuotaRow
-	err := organizationBillingRecordUsageQuery(model.DB.Model(&model.OrganizationBillingRecord{}), organizationId).
+	err := organizationBillingRecordUsageQuery(db.Model(&model.OrganizationBillingRecord{}), organizationId).
 		Where("created_at >= ? AND created_at < ?", windowStart, windowEnd).
 		Where("rate_at >= ? AND rate_at < ?", segment.Start, segment.End).
 		Select("responsible_user_id, SUM(CASE WHEN price_anchor = ? THEN usage_quota ELSE 0 END) AS usd_quota, SUM(CASE WHEN price_anchor <> ? THEN usage_quota ELSE 0 END) AS cny_quota", model.VendorPriceAnchorUSD, model.VendorPriceAnchorUSD).

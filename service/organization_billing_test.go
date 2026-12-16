@@ -1829,6 +1829,39 @@ func TestOrganizationBillingRefundCreatedAtCoversInheritedRateAt(t *testing.T) {
 	require.GreaterOrEqual(t, refundRecord.CreatedAt, refundRecord.RateAt, "refund 必须落在其继承的 rate_at 所在窗口")
 }
 
+// TestOrganizationBillingReplaySettledSessionRepairsMissingSnapshot 锁定已结算会话
+// 重放时的补写：之前因瞬时故障写成空锚定的 settle 记录，重放相同金额的结算不能
+// 在幂等早退分支直接返回，必须用当前元数据补齐快照。
+func TestOrganizationBillingReplaySettledSessionRepairsMissingSnapshot(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "replay-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 906, Type: constant.ChannelTypeOpenAI, Key: "replay-channel-key", Status: common.ChannelStatusEnabled, Name: "replay-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "replay-usd-model", ChannelId: 906, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "replay-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "replay-anchor-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "replay-anchor-session"
+	relayInfo.OriginModelName = "replay-usd-model"
+	funding := &OrganizationFunding{relayInfo: relayInfo}
+	require.NoError(t, funding.PreConsumeWithToken(100))
+	require.NoError(t, funding.SettleWithTokenActual(100))
+
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor)
+	require.NoError(t, model.DB.Model(&settleRecord).Update("price_anchor", "").Error)
+
+	require.NoError(t, funding.SettleWithTokenActual(100), "同金额重放应保持幂等")
+	require.NoError(t, model.DB.First(&settleRecord, settleRecord.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor, "重放必须补齐缺失的结算快照")
+}
+
 func TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))

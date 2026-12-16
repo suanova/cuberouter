@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // TestOrganizationBillingExternalDatabase 在真实 MySQL/PostgreSQL 上走一遍
@@ -151,4 +152,78 @@ func TestOrganizationBillingExternalDatabase(t *testing.T) {
 	require.NoError(t, hydrateOrganizationBillingRecordSettlement([]*model.OrganizationBillingRecord{&settleRecord, &refundRecord}))
 	require.Equal(t, 32.0, settleRecord.SettlementAmount)
 	require.Equal(t, -32.0, refundRecord.SettlementAmount)
+
+	// 报表分段查询必须读同一快照：若第一段查询后退款被原子修复到后面的汇率段，
+	// 后续段查询不能再把同一笔退款算一次。
+	reportBase := session.SettledAt + 10_000
+	reportEffectiveAt := reportBase + 100
+	reportRate := 8.0
+	require.NoError(t, db.Create(&model.OrganizationExchangeRate{
+		OrganizationId: organization.Id,
+		EffectiveAt:    reportEffectiveAt,
+		Rate:           &reportRate,
+		CreatedAt:      reportEffectiveAt,
+		UpdatedAt:      reportEffectiveAt,
+	}).Error)
+	reportSession := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		IdempotencyKey: "ext-report-session-" + suffix,
+		ModelName:      modelName,
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      reportBase + 150,
+	}
+	require.NoError(t, db.Create(&reportSession).Error)
+	reportSettle := model.OrganizationBillingRecord{
+		OrganizationId:    organization.Id,
+		SessionId:         reportSession.Id,
+		RecordKey:         "ext-report-settle-" + suffix,
+		RecordType:        model.OrganizationBillingRecordTypeSettle,
+		ModelName:         modelName,
+		PriceAnchor:       model.VendorPriceAnchorUSD,
+		RateAt:            reportBase + 150,
+		ResponsibleUserId: member.Id,
+		UsageQuota:        2_000_000,
+		CreatedAt:         reportBase + 150,
+	}
+	require.NoError(t, db.Create(&reportSettle).Error)
+	reportRefund := model.OrganizationBillingRecord{
+		OrganizationId:    organization.Id,
+		SessionId:         reportSession.Id,
+		RecordKey:         "ext-report-refund-" + suffix,
+		RecordType:        model.OrganizationBillingRecordTypeRefund,
+		ModelName:         modelName,
+		RateAt:            0,
+		ResponsibleUserId: member.Id,
+		UsageQuota:        -2_000_000,
+		CreatedAt:         reportBase + 60,
+	}
+	require.NoError(t, db.Create(&reportRefund).Error)
+
+	updateRefundOnce := true
+	updatedBetweenSegments := false
+	var betweenSegmentsErr error
+	callbackName := "test:update_report_refund_between_segments"
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !updateRefundOnce || tx.Statement.Table != "organization_billing_records" {
+			return
+		}
+		updateRefundOnce = false
+		updatedBetweenSegments = true
+		betweenSegmentsErr = db.Session(&gorm.Session{NewDB: true}).
+			Model(&model.OrganizationBillingRecord{}).
+			Where("id = ?", reportRefund.Id).
+			UpdateColumns(map[string]any{
+				"price_anchor": model.VendorPriceAnchorUSD,
+				"rate_at":      reportBase + 150,
+				"created_at":   reportBase + 150,
+			}).Error
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(callbackName) })
+
+	platform, settlement, _, err = organizationSettlementForWindow(organization.Id, reportBase, reportBase+200)
+	require.NoError(t, err)
+	require.True(t, updatedBetweenSegments, "test must update the refund between segment queries")
+	require.NoError(t, betweenSegmentsErr)
+	require.Equal(t, 0.0, platform, "同一笔退款不能因为分段间修复被重复计入")
+	require.Equal(t, 2.8, settlement, "快照应保持分段读取前的退款快照口径")
 }

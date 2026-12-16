@@ -28,6 +28,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 
 	"github.com/bytedance/gopkg/util/gopool"
 )
@@ -80,7 +81,7 @@ func runOrganizationBillingRepairOnce() {
 		repaired, err := RepairExpiredOrganizationBillingSessions(organizationBillingRepairBatchSize, common.GetTimestamp())
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("organization billing repair task failed: %v", err))
-			return
+			break
 		}
 		if repaired == 0 {
 			break
@@ -93,5 +94,12 @@ func runOrganizationBillingRepairOnce() {
 	}
 	if common.DebugEnabled && totalRepaired > 0 {
 		logger.LogDebug(ctx, "organization billing repair task: repaired_count=%d", totalRepaired)
+	}
+
+	repairedSnapshots, err := model.RepairPendingOrganizationBillingRecordSnapshots(organizationBillingRepairBatchSize)
+	if err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("organization billing snapshot repair task failed: %v", err))
+	} else if common.DebugEnabled && repairedSnapshots > 0 {
+		logger.LogDebug(ctx, "organization billing snapshot repair task: repaired_count=%d", repairedSnapshots)
 	}
 }

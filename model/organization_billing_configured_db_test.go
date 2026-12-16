@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"errors"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -88,6 +89,167 @@ func organizationBillingDeclaredIndexes(t *testing.T, db *gorm.DB, dst any) map[
 	}
 	require.NotEmpty(t, names)
 	return names
+}
+
+func TestRepairPendingOrganizationBillingRecordSnapshots(t *testing.T) {
+	setupModelTestDB(t)
+	require.NoError(t, DB.AutoMigrate(&Vendor{}, &Model{}, &Channel{}, &Ability{}))
+	InvalidatePricingCache()
+	t.Cleanup(InvalidatePricingCache)
+
+	vendor := Vendor{Name: "repair-usd-vendor", PriceAnchor: VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, DB.Create(&vendor).Error)
+	modelName := "repair-usd-model"
+	require.NoError(t, DB.Create(&Model{
+		ModelName: modelName, VendorID: vendor.Id, Status: 1, NameRule: NameRuleExact,
+	}).Error)
+
+	pendingSession := OrganizationBillingSession{
+		OrganizationId: 9,
+		IdempotencyKey: "repair-pending-session",
+		ModelName:      modelName,
+		Status:         OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, DB.Create(&pendingSession).Error)
+	pendingSettle := OrganizationBillingRecord{
+		OrganizationId: 9,
+		SessionId:      pendingSession.Id,
+		RecordKey:      "settle:" + strconv.Itoa(pendingSession.Id),
+		RecordType:     OrganizationBillingRecordTypeSettle,
+		ModelName:      modelName,
+		RateAt:         pendingSession.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, DB.Create(&pendingSettle).Error)
+	pendingRefund := OrganizationBillingRecord{
+		OrganizationId: 9,
+		SessionId:      pendingSession.Id,
+		RecordKey:      "refund:" + strconv.Itoa(pendingSession.Id),
+		RecordType:     OrganizationBillingRecordTypeRefund,
+		ModelName:      modelName,
+		UsageQuota:     -100,
+		RateAt:         0,
+		CreatedAt:      100,
+	}
+	require.NoError(t, DB.Create(&pendingRefund).Error)
+
+	refundOnlySession := OrganizationBillingSession{
+		OrganizationId: 9,
+		IdempotencyKey: "repair-refund-only-session",
+		ModelName:      modelName,
+		Status:         OrganizationBillingSessionStatusRefunded,
+		SettledAt:      555,
+	}
+	require.NoError(t, DB.Create(&refundOnlySession).Error)
+	refundOnly := OrganizationBillingRecord{
+		OrganizationId: 9,
+		SessionId:      refundOnlySession.Id,
+		RecordKey:      "refund:" + strconv.Itoa(refundOnlySession.Id),
+		RecordType:     OrganizationBillingRecordTypeRefund,
+		ModelName:      modelName,
+		UsageQuota:     -100,
+		RateAt:         555,
+		CreatedAt:      600,
+	}
+	require.NoError(t, DB.Create(&refundOnly).Error)
+
+	historicalSession := OrganizationBillingSession{
+		OrganizationId: 9,
+		IdempotencyKey: "repair-historical-session",
+		ModelName:      modelName,
+		Status:         OrganizationBillingSessionStatusSettled,
+		SettledAt:      700,
+	}
+	require.NoError(t, DB.Create(&historicalSession).Error)
+	historicalSettle := OrganizationBillingRecord{
+		OrganizationId: 9,
+		SessionId:      historicalSession.Id,
+		RecordKey:      "settle:" + strconv.Itoa(historicalSession.Id),
+		RecordType:     OrganizationBillingRecordTypeSettle,
+		ModelName:      modelName,
+		CreatedAt:      701,
+	}
+	require.NoError(t, DB.Create(&historicalSettle).Error)
+	historicalRefund := OrganizationBillingRecord{
+		OrganizationId: 9,
+		SessionId:      historicalSession.Id,
+		RecordKey:      "refund:" + strconv.Itoa(historicalSession.Id),
+		RecordType:     OrganizationBillingRecordTypeRefund,
+		ModelName:      modelName,
+		UsageQuota:     -100,
+		CreatedAt:      702,
+	}
+	require.NoError(t, DB.Create(&historicalRefund).Error)
+
+	repaired, err := RepairPendingOrganizationBillingRecordSnapshots(100)
+	require.NoError(t, err)
+	require.Equal(t, 2, repaired)
+
+	var storedSettle, storedRefund, storedRefundOnly OrganizationBillingRecord
+	require.NoError(t, DB.First(&storedSettle, pendingSettle.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, storedSettle.PriceAnchor)
+	require.NoError(t, DB.First(&storedRefund, pendingRefund.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, storedRefund.PriceAnchor)
+	require.Equal(t, int64(555), storedRefund.RateAt)
+	require.Equal(t, int64(555), storedRefund.CreatedAt)
+	require.NoError(t, DB.First(&storedRefundOnly, refundOnly.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, storedRefundOnly.PriceAnchor)
+
+	var storedHistoricalSettle, storedHistoricalRefund OrganizationBillingRecord
+	require.NoError(t, DB.First(&storedHistoricalSettle, historicalSettle.Id).Error)
+	require.Empty(t, storedHistoricalSettle.PriceAnchor)
+	require.Zero(t, storedHistoricalSettle.RateAt)
+	require.NoError(t, DB.First(&storedHistoricalRefund, historicalRefund.Id).Error)
+	require.Empty(t, storedHistoricalRefund.PriceAnchor)
+	require.Zero(t, storedHistoricalRefund.RateAt)
+
+	repaired, err = RepairPendingOrganizationBillingRecordSnapshots(100)
+	require.NoError(t, err)
+	require.Zero(t, repaired)
+
+	failedSession := OrganizationBillingSession{
+		OrganizationId: 9,
+		IdempotencyKey: "repair-failed-session",
+		ModelName:      modelName,
+		Status:         OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, DB.Create(&failedSession).Error)
+	failedSettle := OrganizationBillingRecord{
+		OrganizationId: 9,
+		SessionId:      failedSession.Id,
+		RecordKey:      "settle:" + strconv.Itoa(failedSession.Id),
+		RecordType:     OrganizationBillingRecordTypeSettle,
+		ModelName:      modelName,
+		RateAt:         failedSession.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, DB.Create(&failedSettle).Error)
+
+	failVendor := true
+	callbackName := "test:fail_repair_snapshot_vendor_lookup"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failVendor || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Vendor" {
+			return
+		}
+		_ = tx.AddError(errors.New("transient vendor lookup failure"))
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+	repaired, err = RepairPendingOrganizationBillingRecordSnapshots(100)
+	require.NoError(t, err)
+	require.Zero(t, repaired)
+	var storedFailedSettle OrganizationBillingRecord
+	require.NoError(t, DB.First(&storedFailedSettle, failedSettle.Id).Error)
+	require.Empty(t, storedFailedSettle.PriceAnchor)
+
+	failVendor = false
+	repaired, err = RepairPendingOrganizationBillingRecordSnapshots(100)
+	require.NoError(t, err)
+	require.Equal(t, 1, repaired)
+	require.NoError(t, DB.First(&storedFailedSettle, failedSettle.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, storedFailedSettle.PriceAnchor)
 }
 
 func TestOrganizationBillingSnapshotMigrationConfiguredDatabases(t *testing.T) {
@@ -331,6 +493,84 @@ func TestOrganizationBillingBackfillConfiguredDatabases(t *testing.T) {
 			require.NoError(t, db.First(&historicalStoredRefund, historicalRefund.Id).Error)
 			require.Empty(t, historicalStoredRefund.PriceAnchor)
 			require.Zero(t, historicalStoredRefund.RateAt)
+
+			// 补偿任务：缺少锚定的新 settle 与混合版本留下的空 refund 都在三库上修复。
+			repairSession := OrganizationBillingSession{
+				OrganizationId: 1,
+				IdempotencyKey: "repair-session-" + dialect,
+				ModelName:      modelName,
+				Status:         OrganizationBillingSessionStatusSettled,
+				SettledAt:      555,
+			}
+			require.NoError(t, db.Create(&repairSession).Error)
+			repairSettle := OrganizationBillingRecord{
+				OrganizationId: 1,
+				SessionId:      repairSession.Id,
+				RecordKey:      "settle:" + strconv.Itoa(repairSession.Id),
+				RecordType:     OrganizationBillingRecordTypeSettle,
+				ModelName:      repairSession.ModelName,
+				RateAt:         repairSession.SettledAt,
+				CreatedAt:      600,
+			}
+			require.NoError(t, db.Create(&repairSettle).Error)
+			repairRefund := OrganizationBillingRecord{
+				OrganizationId: 1,
+				SessionId:      repairSession.Id,
+				RecordKey:      "refund:" + strconv.Itoa(repairSession.Id),
+				RecordType:     OrganizationBillingRecordTypeRefund,
+				ModelName:      repairSession.ModelName,
+				UsageQuota:     -100,
+				RateAt:         0,
+				CreatedAt:      100,
+			}
+			require.NoError(t, db.Create(&repairRefund).Error)
+
+			reconcileSession := OrganizationBillingSession{
+				OrganizationId: 1,
+				IdempotencyKey: "reconcile-session-" + dialect,
+				ModelName:      modelName,
+				Status:         OrganizationBillingSessionStatusSettled,
+				SettledAt:      555,
+			}
+			require.NoError(t, db.Create(&reconcileSession).Error)
+			reconcileSettle := OrganizationBillingRecord{
+				OrganizationId: 1,
+				SessionId:      reconcileSession.Id,
+				RecordKey:      "settle:" + strconv.Itoa(reconcileSession.Id),
+				RecordType:     OrganizationBillingRecordTypeSettle,
+				ModelName:      reconcileSession.ModelName,
+				PriceAnchor:    VendorPriceAnchorUSD,
+				RateAt:         reconcileSession.SettledAt,
+				CreatedAt:      600,
+			}
+			require.NoError(t, db.Create(&reconcileSettle).Error)
+			reconcileRefund := OrganizationBillingRecord{
+				OrganizationId: 1,
+				SessionId:      reconcileSession.Id,
+				RecordKey:      "refund:" + strconv.Itoa(reconcileSession.Id),
+				RecordType:     OrganizationBillingRecordTypeRefund,
+				ModelName:      reconcileSession.ModelName,
+				UsageQuota:     -100,
+				RateAt:         0,
+				CreatedAt:      601,
+			}
+			require.NoError(t, db.Create(&reconcileRefund).Error)
+
+			repaired, err := RepairPendingOrganizationBillingRecordSnapshots(100)
+			require.NoError(t, err)
+			require.Equal(t, 2, repaired)
+
+			var repairStoredSettle, repairStoredRefund, reconcileStoredRefund OrganizationBillingRecord
+			require.NoError(t, db.First(&repairStoredSettle, repairSettle.Id).Error)
+			require.Equal(t, VendorPriceAnchorUSD, repairStoredSettle.PriceAnchor)
+			require.NoError(t, db.First(&repairStoredRefund, repairRefund.Id).Error)
+			require.Equal(t, VendorPriceAnchorUSD, repairStoredRefund.PriceAnchor)
+			require.Equal(t, int64(555), repairStoredRefund.RateAt)
+			require.Equal(t, int64(555), repairStoredRefund.CreatedAt)
+			require.NoError(t, db.First(&reconcileStoredRefund, reconcileRefund.Id).Error)
+			require.Equal(t, VendorPriceAnchorUSD, reconcileStoredRefund.PriceAnchor)
+			require.Equal(t, int64(555), reconcileStoredRefund.RateAt)
+			require.Equal(t, int64(601), reconcileStoredRefund.CreatedAt)
 		})
 	}
 }

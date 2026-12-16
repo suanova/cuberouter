@@ -20,12 +20,14 @@ For commercial licensing, please contact support@quantumnous.com
 package service
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
 	"sort"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -418,38 +420,51 @@ func organizationSettlementAmountsByMember(organizationId int, start, end int64)
 		return nil, 0, nil, err
 	}
 	siteRate := operation_setting.USDExchangeRate
-	resolver, err := newOrganizationExchangeRateResolver(organizationId, end, siteRate)
-	if err != nil {
-		return nil, 0, nil, err
+	txOptions := &sql.TxOptions{}
+	if mainType := common.MainDatabaseType(); mainType == common.DatabaseTypeMySQL || mainType == common.DatabaseTypePostgreSQL {
+		txOptions.Isolation = sql.LevelRepeatableRead
 	}
 	type memberAmount struct {
 		platform   decimal.Decimal
 		settlement decimal.Decimal
 	}
-	amountsByMember := make(map[int]*memberAmount)
-	for _, segment := range resolver.segmentsUntil(end) {
-		rows, err := aggregateOrganizationSettlementQuota(organizationId, start, end, segment)
+	var amounts map[int]organizationSettlementMemberAmount
+	var timeline []OrganizationExchangeRatePoint
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		resolver, err := newOrganizationExchangeRateResolver(tx, organizationId, end, siteRate)
 		if err != nil {
-			return nil, 0, nil, err
+			return err
 		}
-		for _, row := range rows {
-			platform, settlement := organizationSettlementAmounts(row.USDQuota, row.CNYQuota, segment.Rate, siteRate, quotaPerUnit)
-			amount := amountsByMember[row.ResponsibleUserId]
-			if amount == nil {
-				amount = &memberAmount{platform: decimal.Zero, settlement: decimal.Zero}
-				amountsByMember[row.ResponsibleUserId] = amount
+		amountsByMember := make(map[int]*memberAmount)
+		for _, segment := range resolver.segmentsUntil(end) {
+			rows, err := aggregateOrganizationSettlementQuota(tx, organizationId, start, end, segment)
+			if err != nil {
+				return err
 			}
-			amount.platform = amount.platform.Add(platform)
-			amount.settlement = amount.settlement.Add(settlement)
+			for _, row := range rows {
+				platform, settlement := organizationSettlementAmounts(row.USDQuota, row.CNYQuota, segment.Rate, siteRate, quotaPerUnit)
+				amount := amountsByMember[row.ResponsibleUserId]
+				if amount == nil {
+					amount = &memberAmount{platform: decimal.Zero, settlement: decimal.Zero}
+					amountsByMember[row.ResponsibleUserId] = amount
+				}
+				amount.platform = amount.platform.Add(platform)
+				amount.settlement = amount.settlement.Add(settlement)
+			}
 		}
+		amounts = make(map[int]organizationSettlementMemberAmount, len(amountsByMember))
+		for userId, amount := range amountsByMember {
+			platform, _ := amount.platform.Round(2).Float64()
+			settlement, _ := amount.settlement.Round(2).Float64()
+			amounts[userId] = organizationSettlementMemberAmount{PlatformAmount: platform, SettlementAmount: settlement}
+		}
+		timeline = resolver.timeline(start, end)
+		return nil
+	}, txOptions)
+	if err != nil {
+		return nil, 0, nil, err
 	}
-	amounts := make(map[int]organizationSettlementMemberAmount, len(amountsByMember))
-	for userId, amount := range amountsByMember {
-		platform, _ := amount.platform.Round(2).Float64()
-		settlement, _ := amount.settlement.Round(2).Float64()
-		amounts[userId] = organizationSettlementMemberAmount{PlatformAmount: platform, SettlementAmount: settlement}
-	}
-	return amounts, siteRate, resolver.timeline(start, end), nil
+	return amounts, siteRate, timeline, nil
 }
 
 func ListOrganizationBillingMonthlySummaries(operatorUserId, organizationId int, accessMode string, req OrganizationBillingMonthlySummaryRequest) (*OrganizationBillingMonthlySummaryResponse, error) {
@@ -588,7 +603,7 @@ func hydrateOrganizationBillingRecordSettlement(records []*model.OrganizationBil
 		endAt = time.Now().Unix()
 	}
 	siteRate := operation_setting.USDExchangeRate
-	resolver, err := newOrganizationExchangeRateResolver(records[0].OrganizationId, endAt, siteRate)
+	resolver, err := newOrganizationExchangeRateResolver(model.DB, records[0].OrganizationId, endAt, siteRate)
 	if err != nil {
 		return err
 	}
@@ -702,7 +717,8 @@ func organizationBillingMonthStart(timestamp int64, location *time.Location) tim
 }
 
 func organizationBillingRecordUsageQuery(tx *gorm.DB, organizationId int) *gorm.DB {
-	settledSessionIds := model.DB.Model(&model.OrganizationBillingRecord{}).
+	settledSessionIds := tx.Session(&gorm.Session{NewDB: true}).
+		Model(&model.OrganizationBillingRecord{}).
 		Select("session_id").
 		Where("organization_id = ? AND record_type = ? AND session_id > 0", organizationId, model.OrganizationBillingRecordTypeSettle)
 	return tx.Where("organization_id = ?", organizationId).

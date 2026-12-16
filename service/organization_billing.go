@@ -303,17 +303,22 @@ func createOrganizationBillingRecordTx(tx *gorm.DB, record *model.OrganizationBi
 }
 
 // resolveOrganizationBillingPriceAnchor 在计费事务外解析账本快照使用的锚定币种：
-// 价目表刷新会查询全局连接池，放进事务会在单连接池下自锁。刷新失败返回空串，
-// 让记录保留空锚定等待消费日志回填，而不是写入过期缓存或错误的 CNY 回落。
-func resolveOrganizationBillingPriceAnchor(modelName string) string {
+// 元数据查询会使用全局连接池，放进事务会在单连接池下自锁。查询失败返回空串，
+// 让记录保留空锚定等待消费日志/修复任务回填，而不是写入过期缓存或错误的 CNY 回落。
+func resolveOrganizationBillingPriceAnchorWithStatus(modelName string) (string, bool) {
 	if modelName == "" {
-		return ""
+		return "", false
 	}
 	anchor, err := model.GetModelPriceAnchorForSnapshot(modelName)
 	if err != nil {
 		common.SysError("failed to resolve model price anchor: " + err.Error())
-		return ""
+		return "", false
 	}
+	return anchor, true
+}
+
+func resolveOrganizationBillingPriceAnchor(modelName string) string {
+	anchor, _ := resolveOrganizationBillingPriceAnchorWithStatus(modelName)
 	return anchor
 }
 
@@ -655,7 +660,7 @@ func (f *OrganizationFunding) SettleWithTokenActual(actualQuota int) error {
 
 func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 	now := common.GetTimestamp()
-	priceAnchor := resolveOrganizationBillingPriceAnchor(f.session.ModelName)
+	priceAnchor, priceAnchorResolved := resolveOrganizationBillingPriceAnchorWithStatus(f.session.ModelName)
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
@@ -665,6 +670,9 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 			return err
 		}
 		if session.Status == model.OrganizationBillingSessionStatusSettled {
+			if _, err := model.BackfillOrganizationBillingRecordSnapshotTx(tx, session.OrganizationId, session.Id, priceAnchor, priceAnchorResolved); err != nil {
+				return err
+			}
 			f.session = &session
 			f.tokenConsumed = session.TokenRemainDeductedQuota
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)

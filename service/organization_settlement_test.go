@@ -30,6 +30,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func seedOrganizationExchangeRateRow(t *testing.T, organizationId int, effectiveAt int64, rate *float64) {
@@ -67,7 +68,7 @@ func TestOrganizationExchangeRateResolverRateAt(t *testing.T) {
 	seedOrganizationExchangeRateRow(t, organization.Id, 200, nil)
 	seedOrganizationExchangeRateRow(t, organization.Id, 300, exchangeRatePtr(8.2))
 
-	resolver, err := newOrganizationExchangeRateResolver(organization.Id, 1000, 7.3)
+	resolver, err := newOrganizationExchangeRateResolver(model.DB, organization.Id, 1000, 7.3)
 
 	require.NoError(t, err)
 	require.EqualValues(t, 7.3, resolver.rateAt(50), "首行之前必须回落站点汇率")
@@ -84,7 +85,7 @@ func TestOrganizationExchangeRateResolverRateAt(t *testing.T) {
 	require.Equal(t, 8.2, *resolver.configuredRateAt(300))
 
 	// endAt 之后的行不加载，解析结果停留在 endAt 之前最后一行。
-	trimmed, err := newOrganizationExchangeRateResolver(organization.Id, 150, 7.3)
+	trimmed, err := newOrganizationExchangeRateResolver(model.DB, organization.Id, 150, 7.3)
 	require.NoError(t, err)
 	require.EqualValues(t, 7.3, trimmed.rateAt(0))
 	require.EqualValues(t, 8.0, trimmed.rateAt(500))
@@ -98,7 +99,7 @@ func TestOrganizationExchangeRateSegmentsUntil(t *testing.T) {
 	seedOrganizationExchangeRateRow(t, organization.Id, 200, nil)
 	seedOrganizationExchangeRateRow(t, organization.Id, 300, exchangeRatePtr(8.2))
 
-	resolver, err := newOrganizationExchangeRateResolver(organization.Id, 1000, 7.3)
+	resolver, err := newOrganizationExchangeRateResolver(model.DB, organization.Id, 1000, 7.3)
 	require.NoError(t, err)
 
 	require.Equal(t, []organizationExchangeRateSegment{
@@ -121,7 +122,7 @@ func TestOrganizationExchangeRateSegmentsUntil(t *testing.T) {
 	}, resolver.segmentsUntil(100))
 
 	// 没有汇率行：整窗单段站点汇率。
-	emptyResolver, err := newOrganizationExchangeRateResolver(organization.Id+1, 1000, 7.3)
+	emptyResolver, err := newOrganizationExchangeRateResolver(model.DB, organization.Id+1, 1000, 7.3)
 	require.NoError(t, err)
 	require.Equal(t, []organizationExchangeRateSegment{
 		{Start: 0, End: 500, Rate: 7.3},
@@ -136,7 +137,7 @@ func TestOrganizationExchangeRateResolverTimeline(t *testing.T) {
 	seedOrganizationExchangeRateRow(t, organization.Id, 200, nil)
 	seedOrganizationExchangeRateRow(t, organization.Id, 300, exchangeRatePtr(8.2))
 
-	resolver, err := newOrganizationExchangeRateResolver(organization.Id, 1000, 7.3)
+	resolver, err := newOrganizationExchangeRateResolver(model.DB, organization.Id, 1000, 7.3)
 	require.NoError(t, err)
 
 	points := resolver.timeline(100, 400)
@@ -180,7 +181,7 @@ func TestOrganizationSettlementQuotaSegments(t *testing.T) {
 	insertOrganizationSettlementRecord(t, organization.Id, member.Id, 99, "refund-orphan", model.OrganizationBillingRecordTypeRefund, model.VendorPriceAnchorUSD, -1, 150, 160)
 	insertOrganizationSettlementRecord(t, organization.Id, owner.Id, 15, "settle-outside", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 700_000, 350, 1500)
 
-	resolver, err := newOrganizationExchangeRateResolver(organization.Id, 1000, 7.3)
+	resolver, err := newOrganizationExchangeRateResolver(model.DB, organization.Id, 1000, 7.3)
 	require.NoError(t, err)
 	segments := resolver.segmentsUntil(1000)
 	require.Len(t, segments, 4)
@@ -193,7 +194,7 @@ func TestOrganizationSettlementQuotaSegments(t *testing.T) {
 	}
 	totalsByUser := make(map[int]organizationSettlementQuotaRow, 2)
 	for _, segment := range segments {
-		rows, err := aggregateOrganizationSettlementQuota(organization.Id, 0, 1000, segment)
+		rows, err := aggregateOrganizationSettlementQuota(model.DB, organization.Id, 0, 1000, segment)
 		require.NoError(t, err)
 		require.ElementsMatch(t, expected[segment.Start], rows, "segment [%d,%d)", segment.Start, segment.End)
 		for _, row := range rows {
@@ -205,7 +206,7 @@ func TestOrganizationSettlementQuotaSegments(t *testing.T) {
 		}
 	}
 
-	whole, err := aggregateOrganizationSettlementQuota(organization.Id, 0, 1000, organizationExchangeRateSegment{Start: 0, End: 1000, Rate: 7.3})
+	whole, err := aggregateOrganizationSettlementQuota(model.DB, organization.Id, 0, 1000, organizationExchangeRateSegment{Start: 0, End: 1000, Rate: 7.3})
 	require.NoError(t, err)
 	require.Len(t, whole, 2)
 	for _, row := range whole {
@@ -213,6 +214,36 @@ func TestOrganizationSettlementQuotaSegments(t *testing.T) {
 	}
 	require.Equal(t, organizationSettlementQuotaRow{ResponsibleUserId: member.Id, USDQuota: 2_500_000, CNYQuota: 0}, totalsByUser[member.Id])
 	require.Equal(t, organizationSettlementQuotaRow{ResponsibleUserId: owner.Id, USDQuota: 300_000, CNYQuota: 500_000}, totalsByUser[owner.Id])
+}
+
+// TestOrganizationSettlementReportReadsSegmentsInOneTransaction 锁定分段报表的
+// 读取一致性：所有分段聚合必须复用同一个只读事务连接（MySQL/PostgreSQL 使用
+// REPEATABLE READ 快照），不能各查各的导致同一笔退款在段间修复时被重复/漏计。
+func TestOrganizationSettlementReportReadsSegmentsInOneTransaction(t *testing.T) {
+	_, _, _, organization := createExchangeRateTestOrg(t)
+	seedOrganizationExchangeRateRow(t, organization.Id, 100, exchangeRatePtr(8.0))
+	seedOrganizationExchangeRateRow(t, organization.Id, 200, exchangeRatePtr(8.2))
+
+	var segmentTxs []gorm.ConnPool
+	nonTransactionalQueries := 0
+	callbackName := "test:record_settlement_segment_transactions"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "OrganizationBillingRecord" {
+			return
+		}
+		if _, ok := tx.Statement.ConnPool.(gorm.TxCommitter); !ok {
+			nonTransactionalQueries++
+		}
+		segmentTxs = append(segmentTxs, tx.Statement.ConnPool)
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callbackName) })
+
+	_, _, _, err := organizationSettlementForWindow(organization.Id, 0, 300)
+	require.NoError(t, err)
+	require.Zero(t, nonTransactionalQueries, "分段查询不能在事务外执行")
+	require.Len(t, segmentTxs, 3)
+	require.Same(t, segmentTxs[0], segmentTxs[1])
+	require.Same(t, segmentTxs[0], segmentTxs[2])
 }
 
 // TestOrganizationSettlementAmounts 锁定额度换算金额的精确算术（不取整）：

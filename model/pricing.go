@@ -195,21 +195,49 @@ func resolveModelPriceAnchorFromMetadata(modelName string) (string, error) {
 	return VendorPriceAnchorCNY, nil
 }
 
-// GetModelPriceAnchorForSnapshot 返回不可变账本快照使用的定价锚定币种：
-// 与展示用的 GetModelPriceAnchor 不同，价目表刷新失败时返回错误，而不是沿用
-// 上一代缓存或把已知 USD 模型回落成 CNY；展示缓存未命中时回查模型元数据，
-// 只有刷新成功且确实没有元数据的未知模型才回落 CNY。
-func GetModelPriceAnchorForSnapshot(modelName string) (string, error) {
-	if err := refreshPricingIfStale(); err != nil {
+// resolveDefaultVendorPriceAnchorFromMetadata 解析没有 models 元数据、但命中默认
+// 供应商规则的启用模型。展示价目表会在重建时用默认规则补一条内存元数据，账本
+// 快照不能依赖各进程的旧缓存，因此直接按同样的规则查当前 vendor 行。
+func resolveDefaultVendorPriceAnchorFromMetadata(modelName string) (string, error) {
+	vendorName := defaultVendorNameForModel(modelName)
+	if vendorName == "" {
+		return "", nil
+	}
+	var enabledCount int64
+	if err := DB.Model(&Ability{}).Where("model = ? AND enabled = ?", modelName, true).Count(&enabledCount).Error; err != nil {
 		return "", err
 	}
-	priceAnchorLock.RLock()
-	anchor := priceAnchorMap[modelName]
-	priceAnchorLock.RUnlock()
+	if enabledCount == 0 {
+		return "", nil
+	}
+	var vendor Vendor
+	err := DB.Select("id", "price_anchor").Where("name = ?", vendorName).First(&vendor).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return VendorPriceAnchorCNY, nil
+		}
+		return "", err
+	}
+	if anchor, err := NormalizeVendorPriceAnchor(vendor.PriceAnchor); err == nil {
+		return anchor, nil
+	}
+	return VendorPriceAnchorCNY, nil
+}
+
+// GetModelPriceAnchorForSnapshot 返回不可变账本快照使用的定价锚定币种：
+// 直接读取当前 models / vendors 元数据，不读进程内展示缓存，避免其他节点改了
+// vendor 锚定后本进程在 TTL 内把旧锚定冻结进账本；元数据查询失败时返回错误，
+// 由调用方留空锚定并交给持久化补偿任务重试；只有查询成功且确实没有元数据
+// （也不属于默认供应商映射）的未知模型才回落 CNY。
+func GetModelPriceAnchorForSnapshot(modelName string) (string, error) {
+	anchor, err := resolveModelPriceAnchorFromMetadata(modelName)
+	if err != nil {
+		return "", err
+	}
 	if anchor != "" {
 		return anchor, nil
 	}
-	anchor, err := resolveModelPriceAnchorFromMetadata(modelName)
+	anchor, err = resolveDefaultVendorPriceAnchorFromMetadata(modelName)
 	if err != nil {
 		return "", err
 	}

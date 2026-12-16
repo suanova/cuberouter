@@ -336,6 +336,54 @@ func TestOrganizationTaskSettleCrashReplayFillsTaskQuotaOnly(t *testing.T) {
 	require.Equal(t, 140, storedToken.UsedQuota)
 }
 
+func TestOrganizationTaskSettlePersistsPriceAnchorWithoutConsumeLog(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "task-anchor-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 908, Type: constant.ChannelTypeOpenAI, Key: "task-anchor-channel-key", Status: common.ChannelStatusEnabled, Name: "task-anchor-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "task-anchor-usd-model", ChannelId: 908, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "task-anchor-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "task-anchor-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "task-anchor-session"
+	relayInfo.OriginModelName = "task-anchor-usd-model"
+	_, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+	require.Nil(t, apiErr)
+	task := &model.Task{
+		UserId:                        member.Id,
+		Quota:                         100,
+		TaskID:                        "task-anchor-session",
+		TokenId:                       token.Id,
+		TokenKey:                      token.Key,
+		Group:                         "default",
+		BillingAccountType:            model.AccountContextTypeOrganization,
+		BillingAccountId:              organization.Id,
+		OrganizationId:                organization.Id,
+		ScopeType:                     model.AccountContextTypeOrganization,
+		ScopeId:                       organization.Id,
+		CreatorUserId:                 token.CreatorUserId,
+		ResponsibleUserId:             member.Id,
+		RequestId:                     relayInfo.RequestId,
+		OrganizationBillingSessionId:  relayInfo.OrganizationBillingSessionId,
+		OrganizationBillingSessionKey: relayInfo.OrganizationBillingSessionKey,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	handled, err := SettleAsyncTaskOrganizationQuota(task, 120)
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", relayInfo.OrganizationBillingSessionId, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor)
+	require.Positive(t, settleRecord.RateAt)
+}
+
 func TestOrganizationMidjourneySettleCrashReplayFillsTaskQuotaOnly(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "midjourney-settle-crash-replay", ExpiredTime: -1, RemainQuota: 1000})
