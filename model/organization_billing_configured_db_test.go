@@ -78,6 +78,18 @@ func openConfiguredBillingTestDB(t *testing.T, dialect string) *gorm.DB {
 	return openOrganizationNameMigrationConfiguredDB(t, dialect)
 }
 
+func organizationBillingDeclaredIndexes(t *testing.T, db *gorm.DB, dst any) map[string]struct{} {
+	t.Helper()
+	stmt := &gorm.Statement{DB: db}
+	require.NoError(t, stmt.Parse(dst))
+	names := make(map[string]struct{})
+	for name := range stmt.Schema.ParseIndexes() {
+		names[name] = struct{}{}
+	}
+	require.NotEmpty(t, names)
+	return names
+}
+
 func TestOrganizationBillingSnapshotMigrationConfiguredDatabases(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
@@ -102,6 +114,16 @@ func TestOrganizationBillingSnapshotMigrationConfiguredDatabases(t *testing.T) {
 				require.NoError(t, db.Where("record_key = ?", fresh.RecordKey).First(&stored).Error)
 				require.Equal(t, VendorPriceAnchorUSD, stored.PriceAnchor)
 				require.Equal(t, int64(123), stored.RateAt)
+
+				duplicate := OrganizationBillingRecord{
+					OrganizationId: 2,
+					RecordKey:      fresh.RecordKey,
+					RecordType:     OrganizationBillingRecordTypeSettle,
+					CreatedAt:      457,
+				}
+				err := db.Create(&duplicate).Error
+				require.Error(t, err)
+				require.True(t, IsDuplicateKeyError(db, err), "fresh schema must enforce record_key uniqueness")
 			})
 
 			t.Run("representative_upgrade_and_repeated_migrations", func(t *testing.T) {
@@ -116,9 +138,17 @@ func TestOrganizationBillingSnapshotMigrationConfiguredDatabases(t *testing.T) {
 					CreatedAt:      789,
 				}
 				require.NoError(t, db.Create(&legacy).Error)
+				legacyIndexes := organizationBillingDeclaredIndexes(t, db, &legacyOrganizationBillingRecord{})
+				for name := range legacyIndexes {
+					require.True(t, db.Migrator().HasIndex(&legacyOrganizationBillingRecord{}, name), "legacy schema missing index %s", name)
+				}
 
 				require.NoError(t, db.AutoMigrate(&OrganizationBillingRecord{}))
 				require.NoError(t, db.AutoMigrate(&OrganizationBillingRecord{}))
+
+				for name := range legacyIndexes {
+					require.True(t, db.Migrator().HasIndex(&OrganizationBillingRecord{}, name), "migration dropped index %s", name)
+				}
 
 				var stored OrganizationBillingRecord
 				require.NoError(t, db.Where("record_key = ?", legacy.RecordKey).First(&stored).Error)
@@ -128,6 +158,16 @@ func TestOrganizationBillingSnapshotMigrationConfiguredDatabases(t *testing.T) {
 				require.Zero(t, stored.RateAt)
 				require.True(t, db.Migrator().HasColumn(&OrganizationBillingRecord{}, "price_anchor"))
 				require.True(t, db.Migrator().HasColumn(&OrganizationBillingRecord{}, "rate_at"))
+
+				duplicate := OrganizationBillingRecord{
+					OrganizationId: 7,
+					RecordKey:      legacy.RecordKey,
+					RecordType:     OrganizationBillingRecordTypeSettle,
+					CreatedAt:      790,
+				}
+				err := db.Create(&duplicate).Error
+				require.Error(t, err)
+				require.True(t, IsDuplicateKeyError(db, err), "upgraded schema must enforce record_key uniqueness")
 			})
 		})
 	}
@@ -183,6 +223,24 @@ func TestOrganizationBillingBackfillConfiguredDatabases(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, VendorPriceAnchorUSD, anchor)
 
+			// 停用模型/停用能力后，快照查询仍按元数据回退到 vendor 锚定；
+			// 后面的消费日志回填也会走这条 fallback 路径。
+			disabledModelName := "backfill-disabled-model-" + dialect
+			require.NoError(t, db.Create(&Model{
+				ModelName: disabledModelName, VendorID: vendor.Id, Status: 0, NameRule: NameRuleExact,
+			}).Error)
+			disabledPrefix := "backfill-disabled-prefix-" + dialect + "-"
+			require.NoError(t, db.Create(&Model{
+				ModelName: disabledPrefix, VendorID: vendor.Id, Status: 0, NameRule: NameRulePrefix,
+			}).Error)
+			require.NoError(t, db.Model(&Ability{}).Where("model = ?", modelName).Update("enabled", false).Error)
+			InvalidatePricingCache()
+			for _, fallbackModelName := range []string{modelName, disabledModelName, disabledPrefix + "model"} {
+				anchor, err := GetModelPriceAnchorForSnapshot(fallbackModelName)
+				require.NoError(t, err, fallbackModelName)
+				require.Equal(t, VendorPriceAnchorUSD, anchor, fallbackModelName)
+			}
+
 			session := OrganizationBillingSession{
 				OrganizationId: 1,
 				IdempotencyKey: "backfill-session-" + dialect,
@@ -209,7 +267,7 @@ func TestOrganizationBillingBackfillConfiguredDatabases(t *testing.T) {
 				ModelName:      session.ModelName,
 				UsageQuota:     -100,
 				RateAt:         session.SettledAt,
-				CreatedAt:      601,
+				CreatedAt:      100,
 			}
 			require.NoError(t, db.Create(&refund).Error)
 
@@ -230,6 +288,7 @@ func TestOrganizationBillingBackfillConfiguredDatabases(t *testing.T) {
 			require.NoError(t, db.First(&storedRefund, refund.Id).Error)
 			require.Equal(t, VendorPriceAnchorUSD, storedRefund.PriceAnchor)
 			require.Equal(t, int64(555), storedRefund.RateAt)
+			require.Equal(t, int64(555), storedRefund.CreatedAt, "refund created_at before inherited rate_at must be raised")
 
 			historicalSession := OrganizationBillingSession{
 				OrganizationId: 1,

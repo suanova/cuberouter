@@ -350,7 +350,7 @@ func updatePricing() error {
 	// 预加载模型元数据与供应商一次，避免循环查询。任一步读取失败都中止重建，
 	// 保留上一代缓存；否则瞬时 DB 错误会把全量锚定按 CNY 发布并刷新 TTL。
 	var allMeta []Model
-	if err := DB.Find(&allMeta).Error; err != nil {
+	if err := DB.Order("id ASC").Find(&allMeta).Error; err != nil {
 		common.SysLog(fmt.Sprintf("updatePricing preload model metadata error: %v", err))
 		return fmt.Errorf("preload model metadata: %w", err)
 	}

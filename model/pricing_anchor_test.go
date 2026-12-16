@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // TestPricingExposesVendorPriceAnchor 锁定供应商定价锚定币种经价目表下发的契约：
@@ -173,6 +174,48 @@ func TestGetModelPriceAnchorForSnapshotResolvesDisabledModelMetadata(t *testing.
 	anchor, err = GetModelPriceAnchorForSnapshot("truly-unknown-model")
 	require.NoError(t, err)
 	require.Equal(t, VendorPriceAnchorCNY, anchor)
+}
+
+// TestGetModelPriceAnchorForSnapshotOrdersOverlappingRulesByID 锁定重叠匹配规则
+// 在价目表缓存与元数据回查两条路径上选出同一锚定：都取 id 最小的规则。数据库
+// 无序返回时，缓存预加载不能因为结果顺序不同而选中另一条规则。
+func TestGetModelPriceAnchorForSnapshotOrdersOverlappingRulesByID(t *testing.T) {
+	seedPricingAnchorFixture(t)
+	require.NoError(t, DB.Create(&Vendor{
+		Id: 2, Name: "cny-vendor", PriceAnchor: VendorPriceAnchorCNY, Status: 1,
+	}).Error)
+	insertPricingEndpointAbility(t, 802, "overlap-cache-model")
+	require.NoError(t, DB.Create(&Model{
+		ModelName: "overlap-", VendorID: 1, Status: 1, NameRule: NameRulePrefix,
+	}).Error)
+	require.NoError(t, DB.Create(&Model{
+		ModelName: "overlap-cache-", VendorID: 2, Status: 1, NameRule: NameRulePrefix,
+	}).Error)
+
+	callbackName := "test:reverse_unordered_model_queries"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Model" {
+			return
+		}
+		if _, hasOrder := tx.Statement.Clauses["ORDER BY"]; hasOrder {
+			return
+		}
+		tx.Statement.AddClause(clause.OrderBy{Columns: []clause.OrderByColumn{{
+			Column: clause.Column{Name: "id"},
+			Desc:   true,
+		}}})
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Query().Remove(callbackName) })
+
+	InvalidatePricingCache()
+	cachedAnchor, err := GetModelPriceAnchorForSnapshot("overlap-cache-model")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorUSD, cachedAnchor, "缓存路径应选择 id 最小的匹配规则")
+
+	fallbackAnchor, err := GetModelPriceAnchorForSnapshot("overlap-cache-fallback")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorUSD, fallbackAnchor, "元数据回查路径应选择 id 最小的匹配规则")
+	require.Equal(t, cachedAnchor, fallbackAnchor)
 }
 
 // TestGetModelPriceAnchorForSnapshotPropagatesMetadataLookupFailure 锁定快照查询在
