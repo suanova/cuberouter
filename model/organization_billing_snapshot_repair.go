@@ -22,11 +22,66 @@ package model
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 
 	"gorm.io/gorm"
 )
+
+// FindOrganizationBillingPreConsumePriceAnchor 返回会话最初预扣时已经落库的
+// 锚定快照。settle 元数据查询瞬时失败后如果 vendor 锚定被改动，后续补偿优先
+// 使用这份请求期快照，避免把改动后的锚定永久写到原结算时间。
+func FindOrganizationBillingPreConsumePriceAnchor(organizationId, sessionId int) (string, error) {
+	if organizationId <= 0 || sessionId <= 0 {
+		return "", nil
+	}
+	var record OrganizationBillingRecord
+	err := DB.Select("id", "price_anchor").
+		Where("organization_id = ? AND session_id = ? AND record_type = ? AND price_anchor <> ''", organizationId, sessionId, OrganizationBillingRecordTypePreConsume).
+		Order("id ASC").
+		First(&record).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if anchor, err := NormalizeVendorPriceAnchor(record.PriceAnchor); err == nil {
+		return anchor, nil
+	}
+	return "", nil
+}
+
+// resolveOrganizationBillingBackfillAnchor 优先使用预扣快照，其次按会话保存的
+// 精确 billed model 解析，最后才退回日志/账本里的模型名；避免 Gizmo 等展示名
+// 覆盖真实模型的 USD 锚定，也避免延迟补偿读取供应商后续改动的锚定。
+func resolveOrganizationBillingBackfillAnchor(priorAnchor, sessionModelName, fallbackModelName string) (string, bool) {
+	if strings.TrimSpace(priorAnchor) != "" {
+		if anchor, err := NormalizeVendorPriceAnchor(priorAnchor); err == nil {
+			return anchor, true
+		}
+	}
+	sessionModelName = strings.TrimSpace(sessionModelName)
+	fallbackModelName = strings.TrimSpace(fallbackModelName)
+	for _, candidate := range []string{sessionModelName, fallbackModelName} {
+		if candidate == "" {
+			continue
+		}
+		anchor, found, err := resolveModelPriceAnchorForSnapshot(candidate)
+		if err != nil {
+			common.SysError("failed to resolve model price anchor for organization billing backfill: " + err.Error())
+			return "", false
+		}
+		if found {
+			return anchor, true
+		}
+	}
+	if sessionModelName != "" || fallbackModelName != "" {
+		return VendorPriceAnchorCNY, true
+	}
+	return "", false
+}
 
 // BackfillOrganizationBillingRecordSnapshotTx 在调用方已锁定会话行的事务里补齐
 // settle/refund 的定价锚定快照。refund 一律继承 settle 的锚定与 rate_at，并把
@@ -150,31 +205,23 @@ func RepairPendingOrganizationBillingRecordSnapshots(batchSize int) (int, error)
 		}
 		for _, item := range pending {
 			lastOrgId, lastSessionId = item.OrganizationId, item.SessionId
-			modelName := item.ModelName
-			if modelName == "" {
-				var session OrganizationBillingSession
-				err := DB.Select("id", "model_name").Where("id = ? AND organization_id = ?", item.SessionId, item.OrganizationId).First(&session).Error
-				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-					common.SysError("failed to load organization billing session for snapshot repair: " + err.Error())
-					continue
-				}
-				if err == nil {
-					modelName = session.ModelName
-				}
+			sessionModelName := ""
+			var session OrganizationBillingSession
+			err := DB.Select("id", "model_name").Where("id = ? AND organization_id = ?", item.SessionId, item.OrganizationId).First(&session).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				common.SysError("failed to load organization billing session for snapshot repair: " + err.Error())
+				continue
 			}
-			anchor := ""
-			anchorResolved := false
-			if modelName != "" {
-				resolved, err := GetModelPriceAnchorForSnapshot(modelName)
-				if err != nil {
-					common.SysError("failed to resolve model price anchor for snapshot repair: " + err.Error())
-				} else {
-					anchor = resolved
-					anchorResolved = true
-				}
+			if err == nil {
+				sessionModelName = session.ModelName
 			}
+			priorAnchor, err := FindOrganizationBillingPreConsumePriceAnchor(item.OrganizationId, item.SessionId)
+			if err != nil {
+				common.SysError("failed to load pre-consume price anchor for snapshot repair: " + err.Error())
+			}
+			anchor, anchorResolved := resolveOrganizationBillingBackfillAnchor(priorAnchor, sessionModelName, item.ModelName)
 			changed := false
-			err := DB.Transaction(func(tx *gorm.DB) error {
+			err = DB.Transaction(func(tx *gorm.DB) error {
 				var session OrganizationBillingSession
 				if err := LockForUpdate(tx).Where("id = ? AND organization_id = ?", item.SessionId, item.OrganizationId).First(&session).Error; err != nil {
 					if errors.Is(err, gorm.ErrRecordNotFound) {

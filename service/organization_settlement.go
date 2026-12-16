@@ -174,19 +174,13 @@ func organizationSettlementAmounts(usdQuota, cnyQuota int64, rate, siteRate floa
 
 // organizationSettlementForWindow 汇总组织在 [start, end) 窗口内的平台金额与
 // 结算金额（CNY，最终 2 位小数，四舍五入）以及窗口内的汇率时间轴。
-// 站点汇率取 operation_setting.USDExchangeRate；汇率只用于报表展示，不进入计费。
+// 站点汇率取 operation_setting.GetUSDExchangeRate()；汇率只用于报表展示，不进入计费。
 func organizationSettlementForWindow(organizationId int, start, end int64) (platform, settlement float64, timeline []OrganizationExchangeRatePoint, err error) {
 	return organizationSettlementForMember(organizationId, 0, start, end)
 }
 
-// organizationSettlementForMember 是 organizationSettlementForWindow 的成员过滤版本：
-// memberUserId > 0 时只取该成员名下的金额（成员本人结算视图）；memberUserId = 0
-// 时汇总全部成员。组织总额取逐成员 2 位小数金额之和，保证成员合计 = 组织总额。
-//
-// 注意：分段聚合是多条独立查询（每段一条，无事务）。只读报表容忍这个窗口——
-// 在两次查询之间提交的结算可能被归到已扫过的段；既有摘要查询同样不包事务。
-func organizationSettlementForMember(organizationId int, memberUserId int, start, end int64) (platform, settlement float64, timeline []OrganizationExchangeRatePoint, err error) {
-	amounts, _, timeline, err := organizationSettlementAmountsByMember(organizationId, start, end)
+func organizationSettlementForMemberWithDB(db *gorm.DB, organizationId int, memberUserId int, start, end int64) (platform, settlement float64, timeline []OrganizationExchangeRatePoint, err error) {
+	amounts, _, timeline, err := organizationSettlementAmountsByMemberWithDB(db, organizationId, start, end)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -202,5 +196,21 @@ func organizationSettlementForMember(organizationId int, memberUserId int, start
 	}
 	platform, _ = platformAmount.Round(2).Float64()
 	settlement, _ = settlementAmount.Round(2).Float64()
+	return platform, settlement, timeline, nil
+}
+
+// organizationSettlementForMember 是 organizationSettlementForWindow 的成员过滤版本：
+// memberUserId > 0 时只取该成员名下的金额（成员本人结算视图）；memberUserId = 0
+// 时汇总全部成员。组织总额取逐成员 2 位小数金额之和，保证成员合计 = 组织总额。
+// 分段查询共享同一个事务快照，避免并发回填/修复在段间提交造成重复或漏计。
+func organizationSettlementForMember(organizationId int, memberUserId int, start, end int64) (platform, settlement float64, timeline []OrganizationExchangeRatePoint, err error) {
+	readErr := organizationSettlementReadTransaction(func(tx *gorm.DB) error {
+		var innerErr error
+		platform, settlement, timeline, innerErr = organizationSettlementForMemberWithDB(tx, organizationId, memberUserId, start, end)
+		return innerErr
+	})
+	if readErr != nil {
+		return 0, 0, nil, readErr
+	}
 	return platform, settlement, timeline, nil
 }

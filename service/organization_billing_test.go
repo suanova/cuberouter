@@ -1862,6 +1862,48 @@ func TestOrganizationBillingReplaySettledSessionRepairsMissingSnapshot(t *testin
 	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor, "重放必须补齐缺失的结算快照")
 }
 
+// TestOrganizationBillingSettleFallsBackToPreConsumeAnchorWhenMetadataLookupFails
+// 锁定 settle 元数据查询瞬时失败时的锚定保底：使用预扣时已落库的锚定快照，
+// 避免之后供应商改锚定后补偿任务把新锚定写到原结算时间。
+func TestOrganizationBillingSettleFallsBackToPreConsumeAnchorWhenMetadataLookupFails(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "settle-fallback-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 910, Type: constant.ChannelTypeOpenAI, Key: "settle-fallback-channel-key", Status: common.ChannelStatusEnabled, Name: "settle-fallback-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "settle-fallback-usd-model", ChannelId: 910, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "settle-fallback-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "settle-fallback-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "settle-fallback-session"
+	relayInfo.OriginModelName = "settle-fallback-usd-model"
+	funding := &OrganizationFunding{relayInfo: relayInfo}
+	require.NoError(t, funding.PreConsumeWithToken(100))
+
+	// 预扣后 vendor 改成 CNY，并让 settle 的 Vendor 元数据查询瞬时失败。
+	require.NoError(t, model.DB.Model(&model.Vendor{}).Where("id = ?", usdVendor.Id).Update("price_anchor", model.VendorPriceAnchorCNY).Error)
+	failVendor := true
+	callbackName := "test:fail_settle_anchor_lookup"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failVendor || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Vendor" {
+			return
+		}
+		_ = tx.AddError(errors.New("transient settle vendor lookup failure"))
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callbackName) })
+
+	require.NoError(t, funding.SettleWithTokenActual(100))
+	failVendor = false
+
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor, "settle 元数据失败时使用预扣快照")
+}
+
 func TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
@@ -2232,7 +2274,10 @@ func TestOrganizationBillingBackfillSkipsAnchorWhenPricingRefreshFails(t *testin
 	require.Equal(t, model.VendorPriceAnchorUSD, storedRefund.PriceAnchor)
 }
 
-func TestOrganizationBillingBackfillRollsBackWhenRefundUpdateFails(t *testing.T) {
+// TestOrganizationBillingBackfillPreservesUsageWhenSnapshotRollsBack 锁定消费日志
+// 回填的两段提交：refund 快照更新失败时 settle/refund 快照事务回滚，但已提交的
+// token 用量不能被一起回滚。
+func TestOrganizationBillingBackfillPreservesUsageWhenSnapshotRollsBack(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
 	vendor := model.Vendor{Name: "backfill-rollback-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
@@ -2289,9 +2334,12 @@ func TestOrganizationBillingBackfillRollsBackWhenRefundUpdateFails(t *testing.T)
 
 	var storedSettle, storedRefund model.OrganizationBillingRecord
 	require.NoError(t, model.DB.First(&storedSettle, settle.Id).Error)
-	require.Empty(t, storedSettle.PriceAnchor, "refund 更新失败时整笔回填必须回滚")
-	require.Zero(t, storedSettle.PromptTokens)
-	require.Equal(t, "missing-at-settle", storedSettle.ModelName)
+	require.Empty(t, storedSettle.PriceAnchor, "refund 更新失败时快照事务必须回滚")
+	require.Equal(t, 7, storedSettle.PromptTokens, "快照失败不能回滚已提交的 token 用量")
+	require.Equal(t, 11, storedSettle.CompletionTokens)
+	require.Equal(t, 18, storedSettle.TokenCount)
+	require.Equal(t, "backfill-rollback-usd-model", storedSettle.ModelName)
+	require.Equal(t, "backfill-rollback-token", storedSettle.TokenName)
 	require.NoError(t, model.DB.First(&storedRefund, refund.Id).Error)
 	require.Empty(t, storedRefund.PriceAnchor)
 }

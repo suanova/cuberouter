@@ -157,8 +157,8 @@ func TestGetModelPriceAnchorForSnapshotIgnoresStalePricingCache(t *testing.T) {
 }
 
 // TestGetModelPriceAnchorForSnapshotResolvesDefaultVendorMetadata 锁定没有 models
-// 元数据、但命中默认供应商规则的启用模型仍能按当前 vendor 行解析锚定（与展示
-// 价目表的默认供应商映射一致），不依赖旧缓存。
+// 元数据、但命中默认供应商规则的模型仍能按当前 vendor 行解析锚定（与展示价目表
+// 的默认供应商映射一致），不依赖旧缓存；能力停用后仍按已配置的 Ability 解析。
 func TestGetModelPriceAnchorForSnapshotResolvesDefaultVendorMetadata(t *testing.T) {
 	seedPricingAnchorFixture(t)
 	require.NoError(t, DB.Create(&Vendor{
@@ -171,7 +171,13 @@ func TestGetModelPriceAnchorForSnapshotResolvesDefaultVendorMetadata(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, VendorPriceAnchorUSD, anchor)
 
-	// 没有启用能力、也没有模型元数据的名字不走默认供应商映射，回落 CNY。
+	require.NoError(t, DB.Model(&Ability{}).Where("model = ?", "gpt-unlisted-model").Update("enabled", false).Error)
+	InvalidatePricingCache()
+	anchor, err = GetModelPriceAnchorForSnapshot("gpt-unlisted-model")
+	require.NoError(t, err)
+	require.Equal(t, VendorPriceAnchorUSD, anchor, "能力停用不改变已配置模型的 vendor 锚定")
+
+	// 没有配置 Ability、也没有模型元数据的名字不走默认供应商映射，回落 CNY。
 	anchor, err = GetModelPriceAnchorForSnapshot("gpt-disabled-unlisted-model")
 	require.NoError(t, err)
 	require.Equal(t, VendorPriceAnchorCNY, anchor)

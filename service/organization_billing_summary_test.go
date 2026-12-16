@@ -29,6 +29,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // pinOrganizationSettlementSiteRate 固定站点汇率，避免用例依赖全局默认值。
@@ -371,6 +372,40 @@ func TestOrganizationBillingMonthlySummariesUseRecordMonthSemantics(t *testing.T
 	require.Equal(t, previousMonthStart.Format("2006-01"), response.Items[1].Month)
 	require.Equal(t, 100, response.Items[1].Quota)
 	require.Equal(t, 1, response.Items[1].RequestCount)
+}
+
+func TestOrganizationBillingMonthlySummariesUseOneTransactionSnapshot(t *testing.T) {
+	admin, _, organization, memberToken, _ := createOrganizationLogFixture(t)
+	now := time.Now()
+	currentMonthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	previousMonthStart := currentMonthStart.AddDate(0, -1, 0)
+	require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", organization.Id).Update("created_at", previousMonthStart.Add(time.Hour).Unix()).Error)
+	require.NoError(t, model.DB.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationBillingRecord{}).Error)
+	insertOrganizationBillingSummaryRecord(t, organization.Id, memberToken, model.OrganizationBillingRecordTypeSettle, 100, "snapshot-settle", currentMonthStart.Add(2*time.Hour).Unix(), 950)
+	insertOrganizationBillingSummaryRecord(t, organization.Id, memberToken, model.OrganizationBillingRecordTypePreConsume, 30, "snapshot-preconsume", previousMonthStart.Add(2*time.Hour).Unix(), 951)
+
+	var billingTxs []gorm.ConnPool
+	nonTxQueries := 0
+	callbackName := "test:record_monthly_summary_transactions"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "OrganizationBillingRecord" {
+			return
+		}
+		if _, ok := tx.Statement.ConnPool.(gorm.TxCommitter); !ok {
+			nonTxQueries++
+		}
+		billingTxs = append(billingTxs, tx.Statement.ConnPool)
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callbackName) })
+
+	response, err := ListOrganizationBillingMonthlySummaries(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationBillingMonthlySummaryRequest{Months: 2})
+	require.NoError(t, err)
+	require.Len(t, response.Items, 2)
+	require.Zero(t, nonTxQueries, "月度 quota 与金额查询必须在同一事务快照内")
+	require.GreaterOrEqual(t, len(billingTxs), 3)
+	for _, conn := range billingTxs[1:] {
+		require.Same(t, billingTxs[0], conn)
+	}
 }
 
 func TestOrganizationBillingSummariesIgnoreHistoricalRefundWithoutSettle(t *testing.T) {

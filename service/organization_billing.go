@@ -322,6 +322,23 @@ func resolveOrganizationBillingPriceAnchor(modelName string) string {
 	return anchor
 }
 
+// resolveOrganizationBillingPriceAnchorForSession 先查当前元数据；失败时退回
+// 会话最初预扣记录里的锚定快照，避免瞬时故障后供应商锚定变化影响原结算时间。
+func resolveOrganizationBillingPriceAnchorForSession(session model.OrganizationBillingSession) (string, bool) {
+	if anchor, resolved := resolveOrganizationBillingPriceAnchorWithStatus(session.ModelName); resolved {
+		return anchor, true
+	}
+	priorAnchor, err := model.FindOrganizationBillingPreConsumePriceAnchor(session.OrganizationId, session.Id)
+	if err != nil {
+		common.SysError("failed to load organization billing pre-consume price anchor: " + err.Error())
+		return "", false
+	}
+	if priorAnchor != "" {
+		return priorAnchor, true
+	}
+	return "", false
+}
+
 func buildOrganizationBillingRecordFromSession(session model.OrganizationBillingSession, recordKey string, recordType string, usedQuotaDelta int, usageQuota int, before model.Organization, after model.Organization, now int64, priceAnchor string) model.OrganizationBillingRecord {
 	// 汇率解析时间取会话结算时刻，退款才能按原结算汇率冲销；
 	// 历史会话（结算时间缺失）回落到记录创建时间。
@@ -557,7 +574,7 @@ func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 		}
 	}
 	now := common.GetTimestamp()
-	priceAnchor := resolveOrganizationBillingPriceAnchor(f.session.ModelName)
+	priceAnchor, _ := resolveOrganizationBillingPriceAnchorForSession(*f.session)
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
@@ -660,7 +677,8 @@ func (f *OrganizationFunding) SettleWithTokenActual(actualQuota int) error {
 
 func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 	now := common.GetTimestamp()
-	priceAnchor, priceAnchorResolved := resolveOrganizationBillingPriceAnchorWithStatus(f.session.ModelName)
+	priceAnchor, priceAnchorResolved := resolveOrganizationBillingPriceAnchorForSession(*f.session)
+	settledReplay := false
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
@@ -670,14 +688,13 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 			return err
 		}
 		if session.Status == model.OrganizationBillingSessionStatusSettled {
-			if _, err := model.BackfillOrganizationBillingRecordSnapshotTx(tx, session.OrganizationId, session.Id, priceAnchor, priceAnchorResolved); err != nil {
-				return err
-			}
+			settledReplay = true
 			f.session = &session
 			f.tokenConsumed = session.TokenRemainDeductedQuota
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)
 			return nil
 		}
+		settledReplay = false
 		if session.Status == model.OrganizationBillingSessionStatusRefunded {
 			return errors.New("organization billing session already refunded")
 		}
@@ -739,6 +756,19 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 	if err != nil {
 		return err
 	}
+	if settledReplay {
+		repairErr := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+			var session model.OrganizationBillingSession
+			if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
+				return err
+			}
+			_, err := model.BackfillOrganizationBillingRecordSnapshotTx(tx, session.OrganizationId, session.Id, priceAnchor, priceAnchorResolved)
+			return err
+		})
+		if repairErr != nil {
+			common.SysError("failed to repair organization billing record snapshot on settled replay: " + repairErr.Error())
+		}
+	}
 	invalidateOrganizationTokenCaches(f.relayInfo.TokenKey)
 	return nil
 }
@@ -756,7 +786,7 @@ func (f *OrganizationFunding) RefundWithToken() error {
 			return err
 		}
 	}
-	priceAnchor := resolveOrganizationBillingPriceAnchor(f.session.ModelName)
+	priceAnchor, _ := resolveOrganizationBillingPriceAnchorForSession(*f.session)
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {

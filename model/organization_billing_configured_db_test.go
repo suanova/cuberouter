@@ -252,6 +252,118 @@ func TestRepairPendingOrganizationBillingRecordSnapshots(t *testing.T) {
 	require.Equal(t, VendorPriceAnchorUSD, storedFailedSettle.PriceAnchor)
 }
 
+func TestOrganizationBillingBackfillUsesSessionBilledModel(t *testing.T) {
+	setupModelTestDB(t)
+	require.NoError(t, DB.AutoMigrate(&Vendor{}, &Model{}, &Channel{}, &Ability{}))
+	InvalidatePricingCache()
+	t.Cleanup(InvalidatePricingCache)
+
+	vendor := Vendor{Name: "gizmo-usd-vendor", PriceAnchor: VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, DB.Create(&vendor).Error)
+	billedModel := "gpt-4o-gizmo-abc"
+	displayModel := "gpt-4o-gizmo-*"
+	require.NoError(t, DB.Create(&Model{
+		ModelName: billedModel, VendorID: vendor.Id, Status: 1, NameRule: NameRuleExact,
+	}).Error)
+
+	backfillSession := OrganizationBillingSession{
+		OrganizationId: 11,
+		IdempotencyKey: "gizmo-backfill-session",
+		ModelName:      billedModel,
+		Status:         OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, DB.Create(&backfillSession).Error)
+	backfillSettle := OrganizationBillingRecord{
+		OrganizationId: 11,
+		SessionId:      backfillSession.Id,
+		RecordKey:      "settle:" + strconv.Itoa(backfillSession.Id),
+		RecordType:     OrganizationBillingRecordTypeSettle,
+		ModelName:      billedModel,
+		RateAt:         backfillSession.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, DB.Create(&backfillSettle).Error)
+	backfillRefund := OrganizationBillingRecord{
+		OrganizationId: 11,
+		SessionId:      backfillSession.Id,
+		RecordKey:      "refund:" + strconv.Itoa(backfillSession.Id),
+		RecordType:     OrganizationBillingRecordTypeRefund,
+		ModelName:      billedModel,
+		UsageQuota:     -100,
+		RateAt:         backfillSession.SettledAt,
+		CreatedAt:      601,
+	}
+	require.NoError(t, DB.Create(&backfillRefund).Error)
+
+	syncOrganizationBillingRecordUsageFromConsumeLog(&RecordConsumeLogParams{
+		PromptTokens:                 7,
+		CompletionTokens:             11,
+		ModelName:                    displayModel,
+		BillingAccountType:           AccountContextTypeOrganization,
+		OrganizationId:               11,
+		OrganizationBillingSessionId: backfillSession.Id,
+	})
+	var storedSettle, storedRefund OrganizationBillingRecord
+	require.NoError(t, DB.First(&storedSettle, backfillSettle.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, storedSettle.PriceAnchor, "必须按会话精确模型解析锚定")
+	require.Equal(t, displayModel, storedSettle.ModelName)
+	require.NoError(t, DB.First(&storedRefund, backfillRefund.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, storedRefund.PriceAnchor)
+
+	repairSession := OrganizationBillingSession{
+		OrganizationId: 11,
+		IdempotencyKey: "gizmo-repair-session",
+		ModelName:      billedModel,
+		Status:         OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, DB.Create(&repairSession).Error)
+	repairSettle := OrganizationBillingRecord{
+		OrganizationId: 11,
+		SessionId:      repairSession.Id,
+		RecordKey:      "settle:" + strconv.Itoa(repairSession.Id),
+		RecordType:     OrganizationBillingRecordTypeSettle,
+		ModelName:      displayModel,
+		RateAt:         repairSession.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, DB.Create(&repairSettle).Error)
+	repairRefund := OrganizationBillingRecord{
+		OrganizationId: 11,
+		SessionId:      repairSession.Id,
+		RecordKey:      "refund:" + strconv.Itoa(repairSession.Id),
+		RecordType:     OrganizationBillingRecordTypeRefund,
+		ModelName:      displayModel,
+		UsageQuota:     -100,
+		RateAt:         repairSession.SettledAt,
+		CreatedAt:      601,
+	}
+	require.NoError(t, DB.Create(&repairRefund).Error)
+	repairPreConsume := OrganizationBillingRecord{
+		OrganizationId: 11,
+		SessionId:      repairSession.Id,
+		RecordKey:      "pre_consume:" + strconv.Itoa(repairSession.Id),
+		RecordType:     OrganizationBillingRecordTypePreConsume,
+		ModelName:      billedModel,
+		PriceAnchor:    VendorPriceAnchorUSD,
+		UsageQuota:     0,
+		CreatedAt:      550,
+	}
+	require.NoError(t, DB.Create(&repairPreConsume).Error)
+	// 模拟预扣后供应商锚定被改成 CNY；延迟补偿必须保留预扣时的 USD 快照。
+	require.NoError(t, DB.Model(&Vendor{}).Where("id = ?", vendor.Id).Update("price_anchor", VendorPriceAnchorCNY).Error)
+
+	repaired, err := RepairPendingOrganizationBillingRecordSnapshots(100)
+	require.NoError(t, err)
+	require.Equal(t, 1, repaired)
+	var repairStoredSettle, repairStoredRefund OrganizationBillingRecord
+	require.NoError(t, DB.First(&repairStoredSettle, repairSettle.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, repairStoredSettle.PriceAnchor, "延迟补偿必须保留预扣时的 USD 锚定")
+	require.NoError(t, DB.First(&repairStoredRefund, repairRefund.Id).Error)
+	require.Equal(t, VendorPriceAnchorUSD, repairStoredRefund.PriceAnchor)
+}
+
 func TestOrganizationBillingSnapshotMigrationConfiguredDatabases(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {

@@ -131,15 +131,15 @@ func GetModelPriceAnchor(modelName string) string {
 }
 
 // resolveModelPriceAnchorFromMetadata 按 models / vendors 元数据解析模型锚定，
-// 不依赖价目表展示缓存（模型停用/隐藏或渠道能力禁用时仍然有效）。模型没有
-// 元数据时返回空串，由调用方按未知模型回落 CNY。
-func resolveModelPriceAnchorFromMetadata(modelName string) (string, error) {
+// 不依赖价目表展示缓存（模型停用/隐藏或渠道能力禁用时仍然有效）。found=false
+// 表示没有匹配到模型元数据，由调用方决定是否继续尝试默认供应商或回落 CNY。
+func resolveModelPriceAnchorFromMetadata(modelName string) (anchor string, found bool, err error) {
 	var meta Model
-	err := DB.Select("id", "model_name", "vendor_id", "name_rule").
+	err = DB.Select("id", "model_name", "vendor_id", "name_rule").
 		Where("model_name = ? AND name_rule = ?", modelName, NameRuleExact).
 		First(&meta).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", err
+		return "", false, err
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		var rules []Model
@@ -147,81 +147,92 @@ func resolveModelPriceAnchorFromMetadata(modelName string) (string, error) {
 			Where("name_rule <> ?", NameRuleExact).
 			Order("id ASC").
 			Find(&rules).Error; err != nil {
-			return "", err
+			return "", false, err
 		}
-		found := false
+		matched := false
 		for _, rule := range rules {
 			if rule.NameRule == NameRulePrefix && strings.HasPrefix(modelName, rule.ModelName) {
 				meta = rule
-				found = true
+				matched = true
 				break
 			}
 		}
-		if !found {
+		if !matched {
 			for _, rule := range rules {
 				if rule.NameRule == NameRuleSuffix && strings.HasSuffix(modelName, rule.ModelName) {
 					meta = rule
-					found = true
+					matched = true
 					break
 				}
 			}
 		}
-		if !found {
+		if !matched {
 			for _, rule := range rules {
 				if rule.NameRule == NameRuleContains && strings.Contains(modelName, rule.ModelName) {
 					meta = rule
-					found = true
+					matched = true
 					break
 				}
 			}
 		}
-		if !found {
-			return "", nil
+		if !matched {
+			return "", false, nil
 		}
 	}
 	if meta.VendorID == 0 {
-		return VendorPriceAnchorCNY, nil
+		return VendorPriceAnchorCNY, true, nil
 	}
 	var vendor Vendor
 	if err := DB.Select("id", "price_anchor").Where("id = ?", meta.VendorID).First(&vendor).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return VendorPriceAnchorCNY, nil
+			return VendorPriceAnchorCNY, true, nil
 		}
-		return "", err
+		return "", false, err
 	}
 	if anchor, err := NormalizeVendorPriceAnchor(vendor.PriceAnchor); err == nil {
-		return anchor, nil
+		return anchor, true, nil
 	}
-	return VendorPriceAnchorCNY, nil
+	return VendorPriceAnchorCNY, true, nil
 }
 
-// resolveDefaultVendorPriceAnchorFromMetadata 解析没有 models 元数据、但命中默认
-// 供应商规则的启用模型。展示价目表会在重建时用默认规则补一条内存元数据，账本
-// 快照不能依赖各进程的旧缓存，因此直接按同样的规则查当前 vendor 行。
-func resolveDefaultVendorPriceAnchorFromMetadata(modelName string) (string, error) {
+// resolveDefaultVendorPriceAnchorFromMetadata 解析没有 models 元数据、但配置了
+// Ability（即使能力已停用）且命中默认供应商规则的模型。展示价目表会在重建时用
+// 默认规则补一条内存元数据，账本快照不能依赖各进程的旧缓存，因此直接按同样的
+// 规则查当前 vendor 行。
+func resolveDefaultVendorPriceAnchorFromMetadata(modelName string) (string, bool, error) {
 	vendorName := defaultVendorNameForModel(modelName)
 	if vendorName == "" {
-		return "", nil
+		return "", false, nil
 	}
-	var enabledCount int64
-	if err := DB.Model(&Ability{}).Where("model = ? AND enabled = ?", modelName, true).Count(&enabledCount).Error; err != nil {
-		return "", err
+	var abilityCount int64
+	if err := DB.Model(&Ability{}).Where("model = ?", modelName).Count(&abilityCount).Error; err != nil {
+		return "", false, err
 	}
-	if enabledCount == 0 {
-		return "", nil
+	if abilityCount == 0 {
+		return "", false, nil
 	}
 	var vendor Vendor
 	err := DB.Select("id", "price_anchor").Where("name = ?", vendorName).First(&vendor).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return VendorPriceAnchorCNY, nil
+			return VendorPriceAnchorCNY, true, nil
 		}
-		return "", err
+		return "", false, err
 	}
 	if anchor, err := NormalizeVendorPriceAnchor(vendor.PriceAnchor); err == nil {
-		return anchor, nil
+		return anchor, true, nil
 	}
-	return VendorPriceAnchorCNY, nil
+	return VendorPriceAnchorCNY, true, nil
+}
+
+// resolveModelPriceAnchorForSnapshot 返回模型锚定及是否匹配到已知模型/默认供应商；
+// 查询失败时返回错误，调用方据此保留空快照等待补偿而不是写入错误的 CNY。
+func resolveModelPriceAnchorForSnapshot(modelName string) (string, bool, error) {
+	anchor, found, err := resolveModelPriceAnchorFromMetadata(modelName)
+	if err != nil || found {
+		return anchor, found, err
+	}
+	return resolveDefaultVendorPriceAnchorFromMetadata(modelName)
 }
 
 // GetModelPriceAnchorForSnapshot 返回不可变账本快照使用的定价锚定币种：
@@ -230,18 +241,11 @@ func resolveDefaultVendorPriceAnchorFromMetadata(modelName string) (string, erro
 // 由调用方留空锚定并交给持久化补偿任务重试；只有查询成功且确实没有元数据
 // （也不属于默认供应商映射）的未知模型才回落 CNY。
 func GetModelPriceAnchorForSnapshot(modelName string) (string, error) {
-	anchor, err := resolveModelPriceAnchorFromMetadata(modelName)
+	anchor, found, err := resolveModelPriceAnchorForSnapshot(modelName)
 	if err != nil {
 		return "", err
 	}
-	if anchor != "" {
-		return anchor, nil
-	}
-	anchor, err = resolveDefaultVendorPriceAnchorFromMetadata(modelName)
-	if err != nil {
-		return "", err
-	}
-	if anchor != "" {
+	if found {
 		return anchor, nil
 	}
 	return VendorPriceAnchorCNY, nil

@@ -384,6 +384,72 @@ func TestOrganizationTaskSettlePersistsPriceAnchorWithoutConsumeLog(t *testing.T
 	require.Positive(t, settleRecord.RateAt)
 }
 
+func TestOrganizationTaskSettleReplayIgnoresSnapshotRepairFailure(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "task-replay-fail-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 909, Type: constant.ChannelTypeOpenAI, Key: "task-replay-fail-channel-key", Status: common.ChannelStatusEnabled, Name: "task-replay-fail-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "task-replay-fail-usd-model", ChannelId: 909, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "task-replay-fail-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "task-replay-fail-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "task-replay-fail-session"
+	relayInfo.OriginModelName = "task-replay-fail-usd-model"
+	_, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+	require.Nil(t, apiErr)
+	task := &model.Task{
+		UserId:                        member.Id,
+		Quota:                         100,
+		TaskID:                        "task-replay-fail-session",
+		TokenId:                       token.Id,
+		TokenKey:                      token.Key,
+		Group:                         "default",
+		BillingAccountType:            model.AccountContextTypeOrganization,
+		BillingAccountId:              organization.Id,
+		OrganizationId:                organization.Id,
+		ScopeType:                     model.AccountContextTypeOrganization,
+		ScopeId:                       organization.Id,
+		CreatorUserId:                 token.CreatorUserId,
+		ResponsibleUserId:             member.Id,
+		RequestId:                     relayInfo.RequestId,
+		OrganizationBillingSessionId:  relayInfo.OrganizationBillingSessionId,
+		OrganizationBillingSessionKey: relayInfo.OrganizationBillingSessionKey,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	handled, err := SettleAsyncTaskOrganizationQuota(task, 120)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, 120, task.Quota)
+
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", relayInfo.OrganizationBillingSessionId, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.NoError(t, model.DB.Model(&settleRecord).Update("price_anchor", "").Error)
+	require.NoError(t, model.DB.Exec(`CREATE TRIGGER test_fail_settle_snapshot BEFORE UPDATE OF price_anchor ON organization_billing_records WHEN OLD.record_type = 'settle' BEGIN SELECT RAISE(ABORT, 'snapshot update failed'); END`).Error)
+	t.Cleanup(func() { _ = model.DB.Exec("DROP TRIGGER IF EXISTS test_fail_settle_snapshot").Error })
+
+	task.Quota = 100
+	handled, err = SettleAsyncTaskOrganizationQuota(task, 120)
+	require.NoError(t, err, "快照修复失败不能影响已结算会话的重放结果")
+	require.True(t, handled)
+	require.Equal(t, 120, task.Quota, "重放仍必须回写任务 quota")
+	var storedSettle model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&storedSettle, settleRecord.Id).Error)
+	require.Empty(t, storedSettle.PriceAnchor, "快照修复失败时事务已回滚")
+
+	require.NoError(t, model.DB.Exec("DROP TRIGGER IF EXISTS test_fail_settle_snapshot").Error)
+	handled, err = SettleAsyncTaskOrganizationQuota(task, 120)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.NoError(t, model.DB.First(&storedSettle, settleRecord.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, storedSettle.PriceAnchor)
+}
+
 func TestOrganizationMidjourneySettleCrashReplayFillsTaskQuotaOnly(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "midjourney-settle-crash-replay", ExpiredTime: -1, RemainQuota: 1000})

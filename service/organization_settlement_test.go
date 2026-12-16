@@ -27,6 +27,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
@@ -283,6 +284,36 @@ func TestOrganizationSettlementRejectsInvalidQuotaPerUnit(t *testing.T) {
 		require.Error(t, err, "quotaPerUnit=%v", quotaPerUnit)
 		records := []*model.OrganizationBillingRecord{{OrganizationId: organization.Id, RecordKey: "invalid-quota-per-unit", CreatedAt: 100, UsageQuota: 100}}
 		require.Error(t, hydrateOrganizationBillingRecordSettlement(records), "quotaPerUnit=%v", quotaPerUnit)
+	}
+}
+
+// TestOrganizationSettlementFallsBackToFiniteSiteRate 锁定站点汇率非法值（0/负/NaN/Inf）
+// 使用受保护的默认汇率而不是让 decimal 换算失败或 panic。
+func TestOrganizationSettlementFallsBackToFiniteSiteRate(t *testing.T) {
+	previous := operation_setting.USDExchangeRate
+	t.Cleanup(func() { operation_setting.USDExchangeRate = previous })
+	pinOrganizationSettlementSiteRate(t, 7.3)
+	_, _, _, organization := createExchangeRateTestOrg(t)
+	insertOrganizationSettlementRecord(t, organization.Id, 1, 1, "site-rate-usd", model.OrganizationBillingRecordTypeSettle, model.VendorPriceAnchorUSD, 500_000, 100, 100)
+
+	for _, invalidRate := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+		operation_setting.USDExchangeRate = invalidRate
+		platform, settlement, _, err := organizationSettlementForWindow(organization.Id, 0, 200)
+		require.NoError(t, err, "siteRate=%v", invalidRate)
+		require.InDelta(t, 7.3, platform, 1e-9, "siteRate=%v", invalidRate)
+		require.InDelta(t, 7.3, settlement, 1e-9, "siteRate=%v", invalidRate)
+
+		records := []*model.OrganizationBillingRecord{{
+			OrganizationId: organization.Id,
+			RecordKey:      "site-rate-hydrate",
+			RecordType:     model.OrganizationBillingRecordTypeSettle,
+			PriceAnchor:    model.VendorPriceAnchorUSD,
+			UsageQuota:     500_000,
+			RateAt:         100,
+			CreatedAt:      100,
+		}}
+		require.NoError(t, hydrateOrganizationBillingRecordSettlement(records), "siteRate=%v", invalidRate)
+		require.Equal(t, 7.3, records[0].SettlementRate, "siteRate=%v", invalidRate)
 	}
 }
 
