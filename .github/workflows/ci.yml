@@ -43,6 +43,21 @@ jobs:
           TEST_MYSQL_DSN: root:studio-ci-only@tcp(127.0.0.1:3306)/studio_ci?charset=utf8mb4&parseTime=true
           TEST_POSTGRES_DSN: postgres://postgres:studio-ci-only@127.0.0.1:5432/studio_ci?sslmode=disable
         run: go test ./model -run '^TestStudioImageDatabaseContracts$' -count=1 -v
+      - name: Organization billing migrations and backfill on SQLite, MySQL, and PostgreSQL
+        env:
+          TEST_MYSQL_DSN: root:studio-ci-only@tcp(127.0.0.1:3306)/studio_ci?charset=utf8mb4&parseTime=true
+          TEST_POSTGRES_DSN: postgres://postgres:studio-ci-only@127.0.0.1:5432/studio_ci?sslmode=disable
+        run: go test ./model -run '^(TestOrganizationBillingSnapshotMigrationConfiguredDatabases|TestOrganizationBillingBackfillConfiguredDatabases)$' -count=1 -v
+      - name: Organization billing snapshots on MySQL
+        env:
+          TEST_MYSQL_DSN: root:studio-ci-only@tcp(127.0.0.1:3306)/studio_ci?charset=utf8mb4&parseTime=true
+          ORGANIZATION_TEST_ALLOW_DESTRUCTIVE: '1'
+        run: go test ./service -run '^TestOrganizationBillingExternalDatabase$' -count=1 -v
+      - name: Organization billing snapshots on PostgreSQL
+        env:
+          TEST_POSTGRES_DSN: postgres://postgres:studio-ci-only@127.0.0.1:5432/studio_ci?sslmode=disable
+          ORGANIZATION_TEST_ALLOW_DESTRUCTIVE: '1'
+        run: go test ./service -run '^TestOrganizationBillingExternalDatabase$' -count=1 -v
   backend:
     name: Backend vet, build, and test
     if: github.event.action != 'closed' || github.event.pull_request.merged == true

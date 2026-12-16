@@ -42,11 +42,12 @@ dev-web:
 dev: dev-api dev-web
 
 # The main package embeds the ignored web/dist output and is covered after build-web.
+# The race-enabled service package sits close to Go's 10m per-package test timeout on CI.
 test:
 	@echo "Testing root Go module..."
 	@root_module=$$(GOWORK=off go list -m); \
 		root_packages=$$(GOWORK=off go list -e ./... | grep -vxF "$$root_module"); \
-		GOWORK=off go test -race -count=1 $$root_packages
+		GOWORK=off go test -race -count=1 -timeout 20m $$root_packages
 	@echo "Testing relaykit Go module..."
 	@cd relaykit && GOWORK=off go test -race -count=1 ./...
 
