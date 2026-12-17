@@ -32,6 +32,8 @@ type AssetGroup struct {
 	Name            string  `json:"name" gorm:"type:varchar(191)"`
 	GroupType       string  `json:"group_type" gorm:"type:varchar(32)"`
 	ProjectName     string  `json:"project_name" gorm:"type:varchar(191)"`
+	Endpoint        string  `json:"endpoint" gorm:"type:varchar(255)"`
+	Region          string  `json:"region" gorm:"type:varchar(64)"`
 	ChannelId       int     `json:"channel_id" gorm:"index"`
 	DeletedAt       int64   `json:"deleted_at" gorm:"index"`
 }
@@ -158,9 +160,9 @@ func ListAssetsByUser(userId int, filter AssetListFilter) ([]Asset, int64, error
 	return items, total, nil
 }
 
-func UpdateAssetState(id int64, status, failCode, failMessage string, lastSyncedAt, updatedAt int64) (bool, error) {
+func UpdateAssetState(id int64, expectedLastSyncedAt int64, status, failCode, failMessage string, lastSyncedAt, updatedAt int64) (bool, error) {
 	result := DB.Model(&Asset{}).
-		Where("id = ? AND deleted_at = 0 AND status NOT IN ?", id, []string{"active", "failed"}).
+		Where("id = ? AND deleted_at = 0 AND status NOT IN ? AND last_synced_at = ?", id, []string{"active", "failed"}, expectedLastSyncedAt).
 		Updates(map[string]any{
 			"status":         status,
 			"fail_code":      failCode,

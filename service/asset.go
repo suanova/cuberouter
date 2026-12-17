@@ -25,13 +25,11 @@ import (
 	"errors"
 	"fmt"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -127,6 +125,8 @@ type assetUpstream struct {
 	channelID   int
 	qps         int
 	projectName string
+	endpoint    string
+	region      string
 	client      *arkasset.Client
 }
 
@@ -147,7 +147,7 @@ func resolveAssetUpstream() (*assetUpstream, *AssetAPIError) {
 	if !ok || channelConfig.ChannelId <= 0 {
 		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
 	}
-	return resolveAssetUpstreamForTarget(channelConfig, channelConfig.ChannelId, channelConfig.ProjectName)
+	return resolveAssetUpstreamForTarget(channelConfig, channelConfig.ChannelId, channelConfig.ProjectName, channelConfig.Endpoint, channelConfig.Region)
 }
 
 func resolveAssetUpstreamForGroup(group *model.AssetGroup) (*assetUpstream, *AssetAPIError) {
@@ -163,10 +163,18 @@ func resolveAssetUpstreamForGroup(group *model.AssetGroup) (*assetUpstream, *Ass
 	if projectName == "" {
 		projectName = channelConfig.ProjectName
 	}
-	return resolveAssetUpstreamForTarget(channelConfig, channelID, projectName)
+	endpoint := group.Endpoint
+	if endpoint == "" {
+		endpoint = channelConfig.Endpoint
+	}
+	region := group.Region
+	if region == "" {
+		region = channelConfig.Region
+	}
+	return resolveAssetUpstreamForTarget(channelConfig, channelID, projectName, endpoint, region)
 }
 
-func resolveAssetUpstreamForTarget(channelConfig setting.AssetProviderChannel, channelID int, projectName string) (*assetUpstream, *AssetAPIError) {
+func resolveAssetUpstreamForTarget(channelConfig setting.AssetProviderChannel, channelID int, projectName, endpoint, region string) (*assetUpstream, *AssetAPIError) {
 	channel, err := model.CacheGetChannel(channelID)
 	if err != nil {
 		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider channel is unavailable")
@@ -179,8 +187,8 @@ func resolveAssetUpstreamForTarget(channelConfig setting.AssetProviderChannel, c
 		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "invalid ark channel credential")
 	}
 	client := arkasset.NewClient(
-		channelConfig.Endpoint,
-		channelConfig.Region,
+		endpoint,
+		region,
 		projectName,
 		accessKey,
 		secretKey,
@@ -191,6 +199,8 @@ func resolveAssetUpstreamForTarget(channelConfig setting.AssetProviderChannel, c
 		channelID:   channelID,
 		qps:         channelConfig.Qps,
 		projectName: projectName,
+		endpoint:    endpoint,
+		region:      region,
 		client:      client,
 	}, nil
 }
@@ -216,48 +226,12 @@ func callAssetUpstream(ctx context.Context, up *assetUpstream, call func(context
 }
 
 func newAssetHeadHTTPClient() *http.Client {
-	dialer := &net.Dialer{
-		Timeout: 5 * time.Second,
-		Control: func(network, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return err
-			}
-			ip := net.ParseIP(host)
-			if ip == nil || isBlockedAssetDialIP(ip) {
-				return errors.New("asset head preflight target address is not allowed")
-			}
-			return nil
-		},
+	client := newProtectedFetchHTTPClientWithProxy(nil, nil, nil, nil)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 5 * time.Second,
-	}
-	return &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
-func isBlockedAssetDialIP(ip net.IP) bool {
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
-			return true // 100.64.0.0/10 carrier-grade NAT
-		}
-		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
-			return true // 198.18.0.0/15 benchmarking
-		}
-	}
-	return false
+	client.Timeout = 5 * time.Second
+	return client
 }
 
 func preflightAssetURL(ctx context.Context, rawURL, assetType string) *AssetAPIError {
@@ -356,6 +330,8 @@ func CreateAssetGroup(ctx context.Context, userID int, name string) (*AssetGroup
 		Name:            name,
 		GroupType:       assetGroupTypeAIGC,
 		ProjectName:     up.projectName,
+		Endpoint:        up.endpoint,
+		Region:          up.region,
 		ChannelId:       up.channelID,
 	}
 	if err := model.CreateAssetGroup(group); err != nil {
@@ -365,24 +341,35 @@ func CreateAssetGroup(ctx context.Context, userID int, name string) (*AssetGroup
 	return &AssetGroupView{ID: group.ProviderGroupId, Name: group.Name, CreatedAt: group.CreatedAt}, nil
 }
 
-var assetDefaultGroupLocks sync.Map
+var assetDefaultGroupGates sync.Map
 
-func lockAssetDefaultGroup(key string) func() {
-	value, _ := assetDefaultGroupLocks.LoadOrStore(key, &sync.Mutex{})
-	mutex := value.(*sync.Mutex)
-	mutex.Lock()
-	return mutex.Unlock
+func lockAssetDefaultGroup(ctx context.Context, key string) (func(), error) {
+	value, _ := assetDefaultGroupGates.LoadOrStore(key, make(chan struct{}, 1))
+	gate := value.(chan struct{})
+	select {
+	case gate <- struct{}{}:
+		return func() { <-gate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
-func assetDefaultGroupKey(userID int, provider string, channelID int, projectName string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d|%s", userID, provider, channelID, projectName)))
+func assetDefaultGroupKey(userID int, provider string, channelID int, projectName, endpoint, region string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d|%s|%s|%s", userID, provider, channelID, projectName, endpoint, region)))
 	return fmt.Sprintf("%x", sum[:])
 }
 
 func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream) (*model.AssetGroup, *AssetAPIError) {
 	defaultName := fmt.Sprintf("user-%d", userID)
-	defaultKey := assetDefaultGroupKey(userID, up.provider, up.channelID, up.projectName)
-	unlock := lockAssetDefaultGroup(fmt.Sprintf("%d|%s|%d|%s", userID, up.provider, up.channelID, up.projectName))
+	defaultKey := assetDefaultGroupKey(userID, up.provider, up.channelID, up.projectName, up.endpoint, up.region)
+	lockKey := fmt.Sprintf("%d|%s|%d|%s|%s|%s", userID, up.provider, up.channelID, up.projectName, up.endpoint, up.region)
+	unlock, lockErr := lockAssetDefaultGroup(ctx, lockKey)
+	if lockErr != nil {
+		if errors.Is(lockErr, context.DeadlineExceeded) {
+			return nil, NewAssetAPIError(http.StatusTooManyRequests, AssetCodeRateLimitExceeded, "", "asset service is busy, please retry later")
+		}
+		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset request canceled")
+	}
 	defer unlock()
 
 	findMatching := func() (*model.AssetGroup, *AssetAPIError) {
@@ -392,7 +379,8 @@ func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream)
 			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
 		}
 		for i := range groups {
-			if groups[i].Name == defaultName && groups[i].ChannelId == up.channelID && groups[i].ProjectName == up.projectName {
+			if groups[i].Name == defaultName && groups[i].ChannelId == up.channelID && groups[i].ProjectName == up.projectName &&
+				groups[i].Endpoint == up.endpoint && groups[i].Region == up.region {
 				return &groups[i], nil
 			}
 		}
@@ -438,6 +426,8 @@ func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream)
 		Name:            defaultName,
 		GroupType:       assetGroupTypeAIGC,
 		ProjectName:     up.projectName,
+		Endpoint:        up.endpoint,
+		Region:          up.region,
 		ChannelId:       up.channelID,
 	}
 	if err := model.CreateAssetGroup(group); err != nil {
@@ -487,7 +477,8 @@ func SubmitAsset(ctx context.Context, userID, tokenID int, input SubmitAssetInpu
 			logger.LogError(ctx, "load asset group failed: "+err.Error())
 			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
 		}
-		if group.ChannelId != up.channelID || group.ProjectName != up.projectName {
+		if group.ChannelId != up.channelID || group.ProjectName != up.projectName ||
+			group.Endpoint != up.endpoint || group.Region != up.region {
 			return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeGroupNotFound, "", "asset group not found")
 		}
 	}
@@ -650,7 +641,7 @@ func GetAsset(ctx context.Context, userID int, providerAssetId string) (*AssetVi
 		if newStatus != asset.Status || failCode != asset.FailCode || failMessage != asset.FailMessage {
 			updatedAt = now
 		}
-		applied, err := model.UpdateAssetState(asset.ID, newStatus, failCode, failMessage, now, updatedAt)
+		applied, err := model.UpdateAssetState(asset.ID, asset.LastSyncedAt, newStatus, failCode, failMessage, now, updatedAt)
 		if err != nil {
 			logger.LogError(ctx, "update asset state failed: "+err.Error())
 			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")

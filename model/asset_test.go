@@ -145,12 +145,27 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 	_, err = GetAssetByProviderId("asset-7")
 	assert.True(t, errors.Is(err, gorm.ErrRecordNotFound), "soft-deleted asset must be hidden")
 
-	applied, err := UpdateAssetState(assets[2].ID, "failed", "FaceMismatch", "face mismatch", now+100, now+90)
+	applied, err := UpdateAssetState(assets[2].ID, 0, "failed", "FaceMismatch", "face mismatch", now+100, now+90)
 	require.NoError(t, err)
 	assert.True(t, applied)
-	applied, err = UpdateAssetState(assets[0].ID, "uploading", "", "", now+100, now+100)
+	applied, err = UpdateAssetState(assets[0].ID, 0, "uploading", "", "", now+100, now+100)
 	require.NoError(t, err)
 	assert.False(t, applied, "terminal asset state must not be overwritten")
+	syncAsset := &Asset{
+		CreatedAt: now + 6, UpdatedAt: now + 6, UserId: 8, Provider: "ark",
+		ProviderAssetId: "asset-8", GroupId: group2.ID, AssetType: "image", Status: "uploading",
+	}
+	require.NoError(t, CreateAsset(syncAsset))
+	applied, err = UpdateAssetState(syncAsset.ID, 0, "uploading", "", "", now+100, now+100)
+	require.NoError(t, err)
+	assert.True(t, applied)
+	applied, err = UpdateAssetState(syncAsset.ID, 0, "active", "", "", now+101, now+101)
+	require.NoError(t, err)
+	assert.False(t, applied, "stale refresh must not overwrite a newer sync")
+	staleSynced, err := GetAssetByProviderId("asset-8")
+	require.NoError(t, err)
+	assert.Equal(t, "uploading", staleSynced.Status)
+	assert.Equal(t, int64(now+100), staleSynced.LastSyncedAt)
 	updated, err := GetAssetByProviderId("asset-3")
 	require.NoError(t, err)
 	assert.Equal(t, "failed", updated.Status)

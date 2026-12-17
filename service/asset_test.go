@@ -23,7 +23,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,6 +35,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -209,7 +209,7 @@ func (f *assetServiceFixture) seedAssetGroup(t *testing.T, userID int, providerG
 	group := &model.AssetGroup{
 		CreatedAt: now, UpdatedAt: now, UserId: userID, Provider: "ark",
 		ProviderGroupId: providerGroupID, Name: name, GroupType: "AIGC",
-		ProjectName: "proj", ChannelId: 54,
+		ProjectName: "proj", Endpoint: f.ark.server.URL, Region: "cn-beijing", ChannelId: 54,
 	}
 	require.NoError(t, model.CreateAssetGroup(group))
 	return group
@@ -866,45 +866,50 @@ func TestLookupAssetAccessCacheLRUAndTTL(t *testing.T) {
 	})
 }
 
-func TestIsBlockedAssetDialIP(t *testing.T) {
-	cases := []struct {
-		ip      string
-		blocked bool
-	}{
-		{"127.0.0.1", true},
-		{"10.0.0.1", true},
-		{"172.16.5.4", true},
-		{"192.168.1.10", true},
-		{"169.254.169.254", true},
-		{"100.64.0.1", true},
-		{"198.18.0.1", true},
-		{"::1", true},
-		{"fe80::1", true},
-		{"8.8.8.8", false},
-		{"93.184.216.34", false},
-		{"2606:4700:4700::1111", false},
-	}
-	for _, tc := range cases {
-		assert.Equal(t, tc.blocked, isBlockedAssetDialIP(net.ParseIP(tc.ip)), tc.ip)
-	}
-}
-
-func TestPreflightAssetURLBlocksPrivateTargets(t *testing.T) {
-	var called atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		called.Store(true)
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(server.Close)
+func TestPreflightAssetURLFollowsFetchSetting(t *testing.T) {
 	previous := assetHeadHTTPClient
 	assetHeadHTTPClient = newAssetHeadHTTPClient()
 	t.Cleanup(func() { assetHeadHTTPClient = previous })
+	fetchSetting := system_setting.GetFetchSetting()
+	original := *fetchSetting
+	t.Cleanup(func() { *fetchSetting = original })
 
-	apiErr := preflightAssetURL(context.Background(), server.URL+"/a.png", "image")
-	assert.Nil(t, apiErr)
-	assert.False(t, called.Load(), "private/loopback target must not be dialed")
+	run := func(t *testing.T, configure func(), wantCalled bool) {
+		t.Helper()
+		var called atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(server.Close)
+		*fetchSetting = original
+		configure()
+		apiErr := preflightAssetURL(context.Background(), server.URL+"/a.png", "image")
+		assert.Nil(t, apiErr)
+		assert.Equal(t, wantCalled, called.Load())
+	}
 
-	redirectRequest, err := http.NewRequest(http.MethodHead, "http://93.184.216.34/a.png", nil)
+	t.Run("default policy blocks private loopback", func(t *testing.T) {
+		run(t, func() { *fetchSetting = original }, false)
+	})
+	t.Run("allow private and port permits request", func(t *testing.T) {
+		run(t, func() {
+			*fetchSetting = original
+			fetchSetting.EnableSSRFProtection = true
+			fetchSetting.AllowPrivateIp = true
+			fetchSetting.AllowedPorts = []string{"1-65535"}
+		}, true)
+	})
+	t.Run("allowed ports policy blocks disallowed port", func(t *testing.T) {
+		run(t, func() {
+			*fetchSetting = original
+			fetchSetting.EnableSSRFProtection = true
+			fetchSetting.AllowPrivateIp = true
+			fetchSetting.AllowedPorts = []string{"443"}
+		}, false)
+	})
+
+	redirectRequest, err := http.NewRequest(http.MethodHead, "https://93.184.216.34/a.png", nil)
 	require.NoError(t, err)
 	assert.ErrorIs(t, assetHeadHTTPClient.CheckRedirect(redirectRequest, nil), http.ErrUseLastResponse)
 }
@@ -997,13 +1002,28 @@ func TestDeleteAssetNotFoundRetiresLocalRow(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestDeleteAssetGateway404DoesNotRetireLocalRow(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
+	fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "active")
+	fixture.ark.on("DeleteAsset", func(body map[string]any) (int, string) {
+		return http.StatusNotFound, "404 page not found"
+	})
+	apiErr := DeleteAsset(context.Background(), testAssetUserA, "asset-1")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.Status)
+	assert.Equal(t, AssetCodeUpstreamUnavailable, apiErr.Code)
+	_, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err, "gateway 404 must not retire the local asset")
+}
+
 func TestSubmitAssetScopesDefaultGroupToActiveConfig(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
 	now := time.Now().Unix()
 	oldGroup := &model.AssetGroup{
 		CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
 		ProviderGroupId: "group-old", Name: "user-7", GroupType: "AIGC",
-		ProjectName: "proj-old", ChannelId: 54,
+		ProjectName: "proj-old", Endpoint: "https://old-endpoint.example", Region: "cn-old", ChannelId: 54,
 	}
 	require.NoError(t, model.CreateAssetGroup(oldGroup))
 	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
@@ -1031,6 +1051,8 @@ func TestSubmitAssetScopesDefaultGroupToActiveConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "group-new", newGroup.ProviderGroupId)
 	assert.Equal(t, "proj", newGroup.ProjectName)
+	assert.Equal(t, fixture.ark.server.URL, newGroup.Endpoint)
+	assert.Equal(t, "cn-beijing", newGroup.Region)
 
 	_, apiErr = SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
 		GroupID:   "group-old",
@@ -1044,6 +1066,7 @@ func TestSubmitAssetScopesDefaultGroupToActiveConfig(t *testing.T) {
 
 func TestGetAndDeleteUseStoredGroupProjectAndChannel(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
+	oldArk := newMockArkServer(t)
 	oldChannel := &model.Channel{
 		Id: 55, Type: constant.ChannelTypeVolcEngine, Key: "OLDKEY|OLDSK",
 		Status: common.ChannelStatusEnabled, Name: "ark-old", Models: "doubao-seedance-2-5-260628", Group: "default",
@@ -1053,33 +1076,37 @@ func TestGetAndDeleteUseStoredGroupProjectAndChannel(t *testing.T) {
 	group := &model.AssetGroup{
 		CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
 		ProviderGroupId: "group-old-proj", Name: "g", GroupType: "AIGC",
-		ProjectName: "proj-old", ChannelId: 55,
+		ProjectName: "proj-old", Endpoint: oldArk.server.URL, Region: "cn-old", ChannelId: 55,
 	}
 	require.NoError(t, model.CreateAssetGroup(group))
 	require.NoError(t, model.CreateAsset(&model.Asset{
 		CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
 		ProviderAssetId: "asset-old", GroupId: group.ID, AssetType: "image", Status: "submitted",
 	}))
-	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
+	oldArk.on("GetAsset", func(body map[string]any) (int, string) {
 		return http.StatusOK, arkGetAssetEnvelope("asset-old", "Processing", "", "")
 	})
-	fixture.ark.on("DeleteAsset", func(body map[string]any) (int, string) {
+	oldArk.on("DeleteAsset", func(body map[string]any) (int, string) {
 		return http.StatusOK, `{"ResponseMetadata":{},"Result":{}}`
 	})
 
 	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-old")
 	require.Nil(t, apiErr)
 	assert.Equal(t, "uploading", view.Status)
-	getCalls := fixture.ark.callsFor("GetAsset")
+	getCalls := oldArk.callsFor("GetAsset")
 	require.Len(t, getCalls, 1)
 	assert.Equal(t, "proj-old", getCalls[0].Body["ProjectName"])
 	assert.Contains(t, getCalls[0].Authorization, "Credential=OLDKEY/")
+	assert.Contains(t, getCalls[0].Authorization, "/cn-old/ark/request")
+	assert.Empty(t, fixture.ark.callsFor("GetAsset"))
 
 	require.Nil(t, DeleteAsset(context.Background(), testAssetUserA, "asset-old"))
-	deleteCalls := fixture.ark.callsFor("DeleteAsset")
+	deleteCalls := oldArk.callsFor("DeleteAsset")
 	require.Len(t, deleteCalls, 1)
 	assert.Equal(t, "proj-old", deleteCalls[0].Body["ProjectName"])
 	assert.Contains(t, deleteCalls[0].Authorization, "Credential=OLDKEY/")
+	assert.Contains(t, deleteCalls[0].Authorization, "/cn-old/ark/request")
+	assert.Empty(t, fixture.ark.callsFor("DeleteAsset"))
 }
 
 func TestSubmitAssetNameLimit(t *testing.T) {
@@ -1174,11 +1201,11 @@ func TestSubmitAssetReusesDefaultGroupCreatedByAnotherReplica(t *testing.T) {
 	now := time.Now().Unix()
 	var competitor *model.AssetGroup
 	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
-		key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj")
+		key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
 		competitor = &model.AssetGroup{
 			CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
 			ProviderGroupId: "group-winner", DefaultGroupKey: &key, Name: "user-7",
-			GroupType: "AIGC", ProjectName: "proj", ChannelId: 54,
+			GroupType: "AIGC", ProjectName: "proj", Endpoint: fixture.ark.server.URL, Region: "cn-beijing", ChannelId: 54,
 		}
 		if err := fixture.db.Create(competitor).Error; err != nil {
 			return http.StatusInternalServerError, `{"ResponseMetadata":{"Error":{"Code":"MockDbError","Message":"insert failed"}}}`
@@ -1202,6 +1229,81 @@ func TestSubmitAssetReusesDefaultGroupCreatedByAnotherReplica(t *testing.T) {
 	createCalls := fixture.ark.callsFor("CreateAsset")
 	require.Len(t, createCalls, 1)
 	assert.Equal(t, "group-winner", createCalls[0].Body["GroupId"])
+}
+
+func TestSubmitAssetRecoversFromDefaultGroupInsertConflict(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	now := time.Now().Unix()
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-loser"}}`
+	})
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`
+	})
+	key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
+	var injected atomic.Bool
+	callbackName := "test:insert_competing_default_group"
+	err := fixture.db.Callback().Create().Before("gorm:create").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement == nil || tx.Statement.Table != "asset_groups" || !injected.CompareAndSwap(false, true) {
+			return
+		}
+		insertErr := fixture.db.Exec(
+			"INSERT INTO asset_groups (created_at, updated_at, user_id, provider, provider_group_id, default_group_key, name, group_type, project_name, endpoint, region, channel_id, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			now, now, testAssetUserA, "ark", "group-winner", key, "user-7", "AIGC", "proj", fixture.ark.server.URL, "cn-beijing", 54, 0,
+		).Error
+		if insertErr != nil {
+			t.Logf("insert competing default group failed: %v", insertErr)
+		}
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fixture.db.Callback().Create().Remove(callbackName) })
+
+	result, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, result)
+	assert.True(t, injected.Load())
+	asset, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err)
+	winner, err := model.GetAssetGroupByProviderId(testAssetUserA, "ark", "group-winner")
+	require.NoError(t, err)
+	assert.Equal(t, winner.ID, asset.GroupId)
+	createCalls := fixture.ark.callsFor("CreateAsset")
+	require.Len(t, createCalls, 1)
+	assert.Equal(t, "group-winner", createCalls[0].Body["GroupId"])
+}
+
+func TestLockAssetDefaultGroupWaitIsCancelable(t *testing.T) {
+	unlock, err := lockAssetDefaultGroup(context.Background(), "cancelable-gate-key")
+	require.NoError(t, err)
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	_, err = lockAssetDefaultGroup(ctx, "cancelable-gate-key")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestGetAssetReloadsWhenRefreshWriteIsStale(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
+	asset := fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
+	newerSyncedAt := time.Now().Unix() - 1
+	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
+		if err := fixture.db.Model(&model.Asset{}).Where("id = ?", asset.ID).Updates(map[string]any{
+			"status": "uploading", "last_synced_at": newerSyncedAt,
+		}).Error; err != nil {
+			return http.StatusInternalServerError, `{"ResponseMetadata":{"Error":{"Code":"MockDbError","Message":"update failed"}}}`
+		}
+		return http.StatusOK, arkGetAssetEnvelope("asset-1", "Processing", "", "")
+	})
+	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
+	require.Nil(t, apiErr)
+	assert.Equal(t, "uploading", view.Status)
+	stored, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err)
+	assert.Equal(t, newerSyncedAt, stored.LastSyncedAt, "stale refresh must not move last_synced_at backwards")
 }
 
 func TestGetAssetDoesNotOverwriteNewerTerminalState(t *testing.T) {
