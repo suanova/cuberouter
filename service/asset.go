@@ -49,6 +49,9 @@ const (
 	assetOwnerScopeUser  = "user"
 )
 
+// AssetStatusActive is the only asset status that generation requests may reference.
+const AssetStatusActive = assetStatusActive
+
 var (
 	assetUpstreamHTTPClient = &http.Client{Timeout: 30 * time.Second}
 	assetHeadHTTPClient     = &http.Client{Timeout: 5 * time.Second}
