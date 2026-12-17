@@ -459,14 +459,14 @@ func sleepAssetDefaultGroupPoll(ctx context.Context, deadline time.Time) error {
 	}
 }
 
-func completeDefaultAssetGroupProvisioning(ctx context.Context, group *model.AssetGroup, placeholder, providerGroupID string) (bool, error) {
+func completeDefaultAssetGroupProvisioning(ctx context.Context, group *model.AssetGroup, placeholder, providerGroupID string) (bool, int64, error) {
 	var lastErr error
 	for {
 		now, nowErr := model.CurrentUnixTimestamp(ctx)
 		if nowErr == nil {
 			completed, completeErr := model.CompleteAssetGroupProvisioning(ctx, group.ID, placeholder, providerGroupID, now)
 			if completeErr == nil {
-				return completed, nil
+				return completed, now, nil
 			}
 			lastErr = completeErr
 		} else {
@@ -478,9 +478,9 @@ func completeDefaultAssetGroupProvisioning(ctx context.Context, group *model.Ass
 		case <-ctx.Done():
 			timer.Stop()
 			if lastErr != nil {
-				return false, lastErr
+				return false, 0, lastErr
 			}
-			return false, ctx.Err()
+			return false, 0, ctx.Err()
 		}
 	}
 }
@@ -544,7 +544,7 @@ func provisionDefaultAssetGroup(ctx context.Context, up *assetUpstream, group *m
 		return nil, apiErr
 	}
 	completeCtx, cancelComplete := context.WithTimeout(context.Background(), assetDefaultGroupCompleteTimeout)
-	completed, completeErr := completeDefaultAssetGroupProvisioning(completeCtx, group, placeholder, providerGroupID)
+	completed, completedAt, completeErr := completeDefaultAssetGroupProvisioning(completeCtx, group, placeholder, providerGroupID)
 	cancelComplete()
 	stopHeartbeatLoop()
 	if completeErr != nil {
@@ -555,13 +555,9 @@ func provisionDefaultAssetGroup(ctx context.Context, up *assetUpstream, group *m
 		logger.LogError(ctx, fmt.Sprintf("asset default group claim #%d was taken over before completion", group.ID))
 		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
 	}
-	now, nowErr := model.CurrentUnixTimestamp(context.Background())
-	if nowErr != nil {
-		now = time.Now().Unix()
-	}
 	group.ProviderGroupId = providerGroupID
 	group.Provisioning = false
-	group.UpdatedAt = now
+	group.UpdatedAt = completedAt
 	return group, nil
 }
 
