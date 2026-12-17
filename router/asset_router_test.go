@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package router
 
 import (
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,6 +36,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -168,11 +170,25 @@ func setupRouterAssetTest(t *testing.T) *routerAssetFixture {
 	}).Error)
 
 	ark := newRouterMockArk(t)
-	previousTransport := http.DefaultTransport
-	if clientTransport, ok := ark.server.Client().Transport.(*http.Transport); ok {
-		http.DefaultTransport = clientTransport.Clone()
-	}
-	t.Cleanup(func() { http.DefaultTransport = previousTransport })
+	fetchSetting := system_setting.GetFetchSetting()
+	originalFetchSetting := *fetchSetting
+	fetchSetting.EnableSSRFProtection = true
+	fetchSetting.AllowPrivateIp = true
+	fetchSetting.DomainFilterMode = false
+	fetchSetting.IpFilterMode = false
+	fetchSetting.DomainList = nil
+	fetchSetting.IpList = nil
+	fetchSetting.AllowedPorts = []string{"1-65535"}
+	fetchSetting.ApplyIPFilterForDomain = true
+	previousTLSInsecure := common.TLSInsecureSkipVerify
+	previousInsecureTLSConfig := common.InsecureTLSConfig
+	common.TLSInsecureSkipVerify = true
+	common.InsecureTLSConfig = &tls.Config{InsecureSkipVerify: true}
+	t.Cleanup(func() {
+		*fetchSetting = originalFetchSetting
+		common.TLSInsecureSkipVerify = previousTLSInsecure
+		common.InsecureTLSConfig = previousInsecureTLSConfig
+	})
 	common.OptionMapRWMutex.Lock()
 	previousOptions := common.OptionMap
 	common.OptionMap = map[string]string{
