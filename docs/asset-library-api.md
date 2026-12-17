@@ -42,7 +42,7 @@
 
 提交前校验：
 
-- `url` 必须是 `http/https`；`asset_type` 必须是 `image` / `video` / `audio`；`group_id` 必须属于本人（否则 404）。
+- `url` 必须是 `http/https`；`asset_type` 必须是 `image` / `video` / `audio`；`group_id` 必须属于本人且属于当前素材渠道/项目配置（否则 404）；`name` 可选，≤ 64 字符。
 - 网关对 `url` 发起 `HEAD` 预检：仅在 HEAD 成功且返回了明确的 `Content-Type` / `Content-Length` 时拦截不匹配的类型或超限大小；HEAD 失败或上游不返回长度时不拦截，交由火山判定。预检不会访问内网/回环/链路本地地址，也不跟随重定向（此类情况按 HEAD 失败处理）。
 - 宽高比、时长、帧率、编码等需要读取字节的规格不在网关校验，由火山在入库失败时通过 `fail_code` / `fail_reason` 回填。
 
@@ -172,6 +172,7 @@
 - `auth_material` 仅作为提交方授权声明存证留档，不参与审核流程；素材侵权/违规责任由提交方承担。
 - 提交失败（上游调用失败）不会落库；上游已建但网关响应超时的孤儿素材属于已知限制（后续版本通过对账清理）。
 - `project_name` 必须与推理 API Key 所属项目一致，否则会出现「上传成功但生成时报素材不存在」。网关启动时会对素材渠道配置做告警校验（不阻断启动）。
+- 管理员修改 `AssetProviderChannels` 的渠道或项目后，新提交只会复用当前配置下的素材组；已有素材与素材组仍按其创建时记录的渠道/项目继续查询与删除。
 
 ## 管理端配置
 
@@ -189,5 +190,6 @@
 }
 ```
 
-- `channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）。
+- `channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）；渠道需处于启用状态。
+- `endpoint` 非回环地址时必须使用 `https`，签名请求不跟随重定向。
 - `endpoint` / `region` / `project_name` / `qps` 均有默认值（如上所示），`project_name` 缺省为 `default`、`qps` 缺省为 8。
