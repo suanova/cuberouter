@@ -955,6 +955,18 @@ func TestResolveAssetUpstreamRejectsDisabledChannel(t *testing.T) {
 	assert.Equal(t, "asset provider channel is disabled", apiErr.Message)
 }
 
+func TestDeleteAssetNotFoundRetiresLocalRow(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
+	fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "active")
+	fixture.ark.on("DeleteAsset", func(body map[string]any) (int, string) {
+		return http.StatusNotFound, `{"ResponseMetadata":{"Error":{"Code":"NotFound.asset_id","Message":"asset missing"}}}`
+	})
+	require.Nil(t, DeleteAsset(context.Background(), testAssetUserA, "asset-1"))
+	_, err := model.GetAssetByProviderId("asset-1")
+	assert.Error(t, err)
+}
+
 func TestSubmitAssetScopesDefaultGroupToActiveConfig(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
 	now := time.Now().Unix()

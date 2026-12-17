@@ -766,7 +766,7 @@ func DeleteAsset(ctx context.Context, userID int, providerAssetId string) *Asset
 	}
 	if apiErr := callAssetUpstream(ctx, up, func(callCtx context.Context) error {
 		return up.client.DeleteAsset(callCtx, asset.ProviderAssetId)
-	}); apiErr != nil {
+	}); apiErr != nil && apiErr.Code != AssetCodeNotFound {
 		return apiErr
 	}
 	if err := model.MarkAssetDeleted(asset.ID, time.Now().Unix()); err != nil {
