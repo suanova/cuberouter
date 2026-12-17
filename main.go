@@ -447,6 +447,7 @@ func InitResources() error {
 		}
 	}
 	model.InitOptionMap()
+	service.ValidateAssetProviderConfig()
 
 	// 清理旧的磁盘缓存文件
 	common.CleanupOldCacheFiles()
