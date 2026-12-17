@@ -339,7 +339,8 @@ func TestAssetRouterCrossTenantIsolation(t *testing.T) {
 	now := time.Now().Unix()
 	group := &model.AssetGroup{
 		CreatedAt: now, UpdatedAt: now, UserId: routerAssetUserA, Provider: "ark",
-		ProviderGroupId: fixture.groupID, Name: "g", GroupType: "AIGC", ProjectName: "proj", ChannelId: 54,
+		ProviderGroupId: fixture.groupID, Name: "g", GroupType: "AIGC", ProjectName: "proj",
+		Endpoint: fixture.ark.server.URL, Region: "cn-beijing", ChannelId: 54,
 	}
 	require.NoError(t, fixture.db.Create(group).Error)
 	asset := &model.Asset{
@@ -392,7 +393,8 @@ func TestAssetRouterGuardBlocksCrossTenantVideoGeneration(t *testing.T) {
 	now := time.Now().Unix()
 	group := &model.AssetGroup{
 		CreatedAt: now, UpdatedAt: now, UserId: routerAssetUserA, Provider: "ark",
-		ProviderGroupId: fixture.groupID, Name: "g", GroupType: "AIGC", ProjectName: "proj", ChannelId: 54,
+		ProviderGroupId: fixture.groupID, Name: "g", GroupType: "AIGC", ProjectName: "proj",
+		Endpoint: fixture.ark.server.URL, Region: "cn-beijing", ChannelId: 54,
 	}
 	require.NoError(t, fixture.db.Create(group).Error)
 	require.NoError(t, fixture.db.Create(&model.Asset{
