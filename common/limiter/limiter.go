@@ -82,9 +82,9 @@ func (rl *RedisLimiter) Allow(ctx context.Context, key string, opts ...Option) (
 	if err != nil {
 		return false, fmt.Errorf("rate limit failed: %w", err)
 	}
-	var result int
+	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		result, err = rl.client.EvalSha(
+		result, evalErr := rl.client.EvalSha(
 			ctx,
 			sha,
 			[]string{key},
@@ -92,21 +92,21 @@ func (rl *RedisLimiter) Allow(ctx context.Context, key string, opts ...Option) (
 			config.Rate,
 			config.Capacity,
 		).Int()
-		if err == nil {
+		if evalErr == nil {
 			return result == 1, nil
 		}
-		if !strings.Contains(err.Error(), "NOSCRIPT") {
+		lastErr = evalErr
+		if !strings.Contains(evalErr.Error(), "NOSCRIPT") {
 			break
 		}
-		sha, err = rl.reloadScript(ctx, sha)
-		if err != nil {
+		reloadedSHA, reloadErr := rl.reloadScript(ctx, sha)
+		if reloadErr != nil {
+			lastErr = reloadErr
 			break
 		}
+		sha = reloadedSHA
 	}
-	if err != nil {
-		return false, fmt.Errorf("rate limit failed: %w", err)
-	}
-	return result == 1, nil
+	return false, fmt.Errorf("rate limit failed: %w", lastErr)
 }
 
 // Config 配置选项模式
