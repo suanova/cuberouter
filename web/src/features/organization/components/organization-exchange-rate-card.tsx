@@ -133,7 +133,12 @@ export function OrganizationExchangeRateCard(
       toast.success(t('Exchange rate updated'))
       setRateDraft('')
       setEffectiveAtDraft('')
-      await queryClient.invalidateQueries({ queryKey })
+      // Pricing displays the effective organization rate, so its cached
+      // snapshot is stale after any rate change.
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey }),
+        queryClient.invalidateQueries({ queryKey: ['pricing'] }),
+      ])
     } catch {
       // The API client's interceptor already surfaced the failure as a toast.
     } finally {

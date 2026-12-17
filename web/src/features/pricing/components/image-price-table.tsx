@@ -32,6 +32,11 @@ import type { ImagePriceTable } from '../types'
 
 export interface ImagePriceTableProps {
   table: ImagePriceTable
+  /**
+   * Organization settlement rate override (USD→CNY), resolved via
+   * `getPricingDisplayRate`. Non-CNY display currencies ignore it.
+   */
+  displayExchangeRate?: number
   className?: string
   tableClassName?: string
 }
@@ -80,7 +85,10 @@ export function ImagePriceTable(props: ImagePriceTableProps) {
           className: `${headerCellClass} text-right`,
           cellClassName: 'py-2 text-right font-mono tabular-nums',
           cell: (row) =>
-            formatVideoPriceMoney(row.price, { showSymbol: false }),
+            formatVideoPriceMoney(row.price, {
+              showSymbol: false,
+              displayExchangeRate: props.displayExchangeRate,
+            }),
         },
       ]}
     />

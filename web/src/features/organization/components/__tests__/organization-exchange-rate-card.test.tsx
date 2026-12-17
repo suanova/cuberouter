@@ -84,6 +84,7 @@ function renderCard(
     views?: OrganizationExchangeRateView[]
     canManage?: boolean
     canBackdate?: boolean
+    queryClient?: QueryClient
   } = {}
 ) {
   const views = props.views ?? [props.view ?? rateView()]
@@ -96,6 +97,7 @@ function renderCard(
   return render(
     <QueryClientProvider
       client={
+        props.queryClient ??
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
@@ -180,6 +182,23 @@ test('the follow-site action clears the custom rate', async () => {
 
   await waitFor(() =>
     expect(updateRateMock).toHaveBeenCalledWith('member', 7, { rate: null })
+  )
+})
+
+test('saving a rate invalidates the cached pricing snapshot', async () => {
+  const user = userEvent.setup()
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  queryClient.setQueryData(['pricing'], { success: true })
+  renderCard({ queryClient })
+
+  const rateInput = await screen.findByLabelText('Rate')
+  await user.type(rateInput, '8.5')
+  await user.click(screen.getByRole('button', { name: 'Save rate' }))
+
+  await waitFor(() =>
+    expect(queryClient.getQueryState(['pricing'])?.isInvalidated).toBe(true)
   )
 })
 

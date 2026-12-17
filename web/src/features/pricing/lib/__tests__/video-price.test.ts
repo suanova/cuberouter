@@ -126,6 +126,54 @@ describe('formatVideoPriceMoney(USD/s 随站点展示货币)', () => {
   })
 })
 
+describe('formatVideoPriceMoney(organization display rate)', () => {
+  test('CNY display converts at the organization rate instead of the site rate', () => {
+    seedDisplayCurrency('CNY', 7.3)
+    expect(formatVideoPriceMoney(0.75, { displayExchangeRate: 8 })).toBe('¥6')
+  })
+
+  test('group ratio and organization rate are each applied exactly once', () => {
+    seedDisplayCurrency('CNY', 7.3)
+    expect(
+      formatVideoPriceMoney(0.75, {
+        groupRatioMultiplier: 2,
+        displayExchangeRate: 8,
+      })
+    ).toBe('¥12')
+  })
+
+  test('USD and custom displays ignore the organization rate', () => {
+    expect(formatVideoPriceMoney(0.75, { displayExchangeRate: 8 })).toBe(
+      '$0.75'
+    )
+
+    useSystemConfigStore.setState((state) => ({
+      config: {
+        ...state.config,
+        currency: {
+          ...DEFAULT_CURRENCY_CONFIG,
+          quotaDisplayType: 'CUSTOM',
+          customCurrencySymbol: '₩',
+          customCurrencyExchangeRate: 1300,
+        },
+      },
+    }))
+    expect(formatVideoPriceMoney(0.75, { displayExchangeRate: 8 })).toBe(
+      '₩ 975'
+    )
+  })
+
+  test('showSymbol:false still converts at the organization rate', () => {
+    seedDisplayCurrency('CNY', 7.3)
+    expect(
+      formatVideoPriceMoney(0.75, {
+        showSymbol: false,
+        displayExchangeRate: 8,
+      })
+    ).toBe('6')
+  })
+})
+
 describe('formatOffPeakHour', () => {
   test('formats hours with zero padding', () => {
     expect(formatOffPeakHour(22)).toBe('22:00')
