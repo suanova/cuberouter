@@ -54,13 +54,16 @@ const (
 	assetPreflightConcurrencyLimit = 64
 )
 
-var assetPreflightSlots = make(chan struct{}, assetPreflightConcurrencyLimit)
+var (
+	assetPreflightSlots    = make(chan struct{}, assetPreflightConcurrencyLimit)
+	assetPreflightSlotWait = 2 * time.Second
+)
 
 // AssetStatusActive is the only asset status that generation requests may reference.
 const AssetStatusActive = assetStatusActive
 
 var (
-	assetUpstreamHTTPClient = &http.Client{Timeout: 30 * time.Second}
+	assetUpstreamHTTPClient = newAssetUpstreamHTTPClient()
 	assetHeadHTTPClient     = newAssetHeadHTTPClient()
 	assetGroupIDPattern     = regexp.MustCompile(`^group-[A-Za-z0-9-]+$`)
 	assetMediaSizeLimit     = map[string]int64{
@@ -255,10 +258,20 @@ func newAssetHeadHTTPClient() *http.Client {
 	return client
 }
 
+func newAssetUpstreamHTTPClient() *http.Client {
+	client := newProtectedFetchHTTPClientWithProxy(nil, nil, nil, nil)
+	client.Timeout = 30 * time.Second
+	return client
+}
+
 func preflightAssetURL(ctx context.Context, rawURL, assetType string) *AssetAPIError {
+	waitTimer := time.NewTimer(assetPreflightSlotWait)
+	defer waitTimer.Stop()
 	select {
 	case assetPreflightSlots <- struct{}{}:
 		defer func() { <-assetPreflightSlots }()
+	case <-waitTimer.C:
+		return nil
 	case <-ctx.Done():
 		return nil
 	}
@@ -298,6 +311,10 @@ func assetProviderConfigWarnings() []string {
 	channelConfig, ok := channels[setting.AssetProviderArk]
 	if !ok {
 		return append(warnings, "asset provider ark is not configured in AssetProviderChannels")
+	}
+	parsedEndpoint, parseEndpointErr := url.Parse(normalizeAssetEndpoint(channelConfig.Endpoint))
+	if parseEndpointErr != nil || parsedEndpoint.Scheme != "https" || parsedEndpoint.Host == "" {
+		warnings = append(warnings, fmt.Sprintf("asset provider endpoint %q must be a valid https URL", channelConfig.Endpoint))
 	}
 	channel, err := model.GetChannelById(channelConfig.ChannelId, true)
 	if err != nil {
@@ -429,6 +446,8 @@ func sleepAssetDefaultGroupPoll(ctx context.Context, deadline time.Time) error {
 }
 
 func provisionDefaultAssetGroup(ctx context.Context, up *assetUpstream, group *model.AssetGroup, placeholder string) (*model.AssetGroup, *AssetAPIError) {
+	provisionCtx, cancelProvision := context.WithCancel(ctx)
+	defer cancelProvision()
 	stopHeartbeat := make(chan struct{})
 	heartbeatDone := make(chan struct{})
 	go func() {
@@ -441,9 +460,11 @@ func provisionDefaultAssetGroup(ctx context.Context, up *assetUpstream, group *m
 				touched, err := model.TouchAssetGroupProvisioning(group.ID, placeholder, time.Now().Unix())
 				if err != nil {
 					logger.LogError(ctx, "refresh asset default group claim failed: "+err.Error())
+					cancelProvision()
 					return
 				}
 				if !touched {
+					cancelProvision()
 					return
 				}
 			case <-stopHeartbeat:
@@ -452,7 +473,7 @@ func provisionDefaultAssetGroup(ctx context.Context, up *assetUpstream, group *m
 		}
 	}()
 	var providerGroupID string
-	apiErr := callAssetUpstream(ctx, up, func(callCtx context.Context) error {
+	apiErr := callAssetUpstream(provisionCtx, up, func(callCtx context.Context) error {
 		id, createErr := up.client.CreateAssetGroup(callCtx, group.Name)
 		if createErr != nil {
 			return createErr
@@ -526,7 +547,7 @@ func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream)
 			lastCreateErr = nil
 			if time.Since(time.Unix(pending.UpdatedAt, 0)) >= assetDefaultGroupClaimLease {
 				placeholder := assetDefaultGroupClaimPrefix + uuid.NewString()
-				taken, takeoverErr := model.TakeoverAssetGroupProvisioning(pending.ID, pending.ProviderGroupId, placeholder, time.Now().Unix())
+				taken, takeoverErr := model.TakeoverAssetGroupProvisioning(pending.ID, pending.ProviderGroupId, pending.UpdatedAt, placeholder, time.Now().Unix())
 				if takeoverErr != nil {
 					logger.LogError(ctx, "takeover asset default group claim failed: "+takeoverErr.Error())
 					return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
@@ -736,6 +757,9 @@ func GetAsset(ctx context.Context, userID int, providerAssetId string) (*AssetVi
 		logger.LogError(ctx, "load asset group failed: "+err.Error())
 		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
 	}
+	if group.UserId != userID {
+		return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeNotFound, "", "asset not found")
+	}
 
 	now := time.Now().Unix()
 	terminal := asset.Status == assetStatusActive || asset.Status == assetStatusFailed
@@ -867,10 +891,16 @@ func ListAssets(ctx context.Context, userID int, query ListAssetsQuery) (*AssetL
 		providerGroupID, ok := groupProviderIDs[rows[i].GroupId]
 		if !ok {
 			group, groupErr := model.GetAssetGroupById(rows[i].GroupId)
-			if groupErr == nil {
-				providerGroupID = group.ProviderGroupId
-			} else {
+			switch {
+			case groupErr != nil:
 				logger.LogError(ctx, "load asset group failed: "+groupErr.Error())
+			case group.UserId != userID:
+				logger.LogWarn(ctx, fmt.Sprintf(
+					"asset group #%d does not belong to user %d; hiding group id for asset %s",
+					rows[i].GroupId, userID, rows[i].ProviderAssetId,
+				))
+			default:
+				providerGroupID = group.ProviderGroupId
 			}
 			groupProviderIDs[rows[i].GroupId] = providerGroupID
 		}
@@ -895,6 +925,9 @@ func DeleteAsset(ctx context.Context, userID int, providerAssetId string) *Asset
 	if err != nil {
 		logger.LogError(ctx, "load asset group failed: "+err.Error())
 		return NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	if group.UserId != userID {
+		return NewAssetAPIError(http.StatusNotFound, AssetCodeNotFound, "", "asset not found")
 	}
 	up, apiErr := resolveAssetUpstreamForGroup(group)
 	if apiErr != nil {

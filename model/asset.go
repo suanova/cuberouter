@@ -88,9 +88,9 @@ func TouchAssetGroupProvisioning(id int64, placeholder string, updatedAt int64) 
 	return result.RowsAffected > 0, result.Error
 }
 
-func TakeoverAssetGroupProvisioning(id int64, oldPlaceholder, newPlaceholder string, updatedAt int64) (bool, error) {
+func TakeoverAssetGroupProvisioning(id int64, oldPlaceholder string, expectedUpdatedAt int64, newPlaceholder string, updatedAt int64) (bool, error) {
 	result := DB.Model(&AssetGroup{}).
-		Where("id = ? AND provider_group_id = ? AND provisioning = ? AND deleted_at = 0", id, oldPlaceholder, true).
+		Where("id = ? AND provider_group_id = ? AND provisioning = ? AND updated_at = ? AND deleted_at = 0", id, oldPlaceholder, true, expectedUpdatedAt).
 		Updates(map[string]any{
 			"provider_group_id": newPlaceholder,
 			"updated_at":        updatedAt,

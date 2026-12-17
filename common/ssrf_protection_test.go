@@ -68,3 +68,10 @@ func TestValidateURLContextHonorsCanceledContext(t *testing.T) {
 	err = protection.ValidateURLContext(ctx, "https://example.com/a.png")
 	require.Error(t, err)
 }
+
+func TestValidateURLRejectsDomainResolvingToPrivateIP(t *testing.T) {
+	protection, err := NewSSRFProtectionFromFetchSetting(false, false, false, nil, nil, []string{"80", "443"}, true)
+	require.NoError(t, err)
+	err = protection.ValidateURLContext(context.Background(), "http://localhost/asset.png")
+	require.Error(t, err)
+}

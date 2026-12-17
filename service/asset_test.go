@@ -866,6 +866,31 @@ func TestLookupAssetAccessCacheLRUAndTTL(t *testing.T) {
 	})
 }
 
+func TestPreflightAssetURLSlotWaitIsBounded(t *testing.T) {
+	previousSlots := assetPreflightSlots
+	previousWait := assetPreflightSlotWait
+	previousClient := assetHeadHTTPClient
+	assetPreflightSlots = make(chan struct{}, 1)
+	assetPreflightSlots <- struct{}{}
+	assetPreflightSlotWait = 20 * time.Millisecond
+	var called atomic.Bool
+	assetHeadHTTPClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		called.Store(true)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: 0, Body: io.NopCloser(strings.NewReader("")), Request: request}, nil
+	})}
+	t.Cleanup(func() {
+		assetPreflightSlots = previousSlots
+		assetPreflightSlotWait = previousWait
+		assetHeadHTTPClient = previousClient
+	})
+
+	start := time.Now()
+	apiErr := preflightAssetURL(context.Background(), "https://files.example/a.png", "image")
+	assert.Nil(t, apiErr)
+	assert.Less(t, time.Since(start), time.Second)
+	assert.False(t, called.Load(), "saturated preflight slots must time out without sending HEAD")
+}
+
 func TestPreflightAssetURLFollowsFetchSetting(t *testing.T) {
 	previous := assetHeadHTTPClient
 	assetHeadHTTPClient = newAssetHeadHTTPClient()
@@ -1500,6 +1525,35 @@ func TestListAssetsCursorSurvivesDeletedCursor(t *testing.T) {
 	require.Nil(t, apiErr)
 	assert.Equal(t, int64(0), foreign.Total)
 	assert.Empty(t, foreign.Items)
+}
+
+func TestAssetUpstreamHTTPClientUsesProtectedTransport(t *testing.T) {
+	client := newAssetUpstreamHTTPClient()
+	_, ok := client.Transport.(*ssrfProtectedRoundTripper)
+	assert.True(t, ok)
+	assert.Equal(t, 30*time.Second, client.Timeout)
+}
+
+func TestAssetGroupOwnershipMismatchIsHidden(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	foreignGroup := fixture.seedAssetGroup(t, testAssetUserB, "group-foreign", "foreign")
+	fixture.seedAsset(t, testAssetUserA, "asset-1", foreignGroup.ID, "image", "active")
+
+	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
+	assert.Nil(t, view)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusNotFound, apiErr.Status)
+	assert.Equal(t, AssetCodeNotFound, apiErr.Code)
+
+	deleteErr := DeleteAsset(context.Background(), testAssetUserA, "asset-1")
+	require.NotNil(t, deleteErr)
+	assert.Equal(t, http.StatusNotFound, deleteErr.Status)
+	assert.Equal(t, AssetCodeNotFound, deleteErr.Code)
+
+	list, apiErr := ListAssets(context.Background(), testAssetUserA, ListAssetsQuery{})
+	require.Nil(t, apiErr)
+	require.Len(t, list.Items, 1)
+	assert.Equal(t, "", list.Items[0].GroupID, "group id from another owner must not leak")
 }
 
 func TestAssetAccessCacheSkipsFillAfterInvalidation(t *testing.T) {
