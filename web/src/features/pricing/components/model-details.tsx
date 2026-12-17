@@ -909,11 +909,11 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
   const { t } = useTranslation()
   const showRechargePrice = props.showRechargePrice ?? false
   // Resolve the org rate against this model's anchor before it reaches any
-  // formatter: CNY-anchored models always keep the site rate.
-  const displayExchangeRate = getPricingDisplayRate(
-    props.model,
-    props.organizationExchangeRate
-  )
+  // formatter: CNY-anchored models always keep the site rate, and the
+  // recharge view always keeps the site rate.
+  const displayExchangeRate = showRechargePrice
+    ? undefined
+    : getPricingDisplayRate(props.model, props.organizationExchangeRate)
 
   const isDynamic =
     props.model.billing_mode === 'tiered_expr' &&
