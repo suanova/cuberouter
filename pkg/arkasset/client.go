@@ -25,12 +25,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+)
+
+const (
+	maxArkResponseBytes     = 1 << 20
+	maxArkErrorMessageBytes = 512
 )
 
 type Client struct {
@@ -85,6 +91,14 @@ func (c *Client) clock() time.Time {
 	return time.Now()
 }
 
+func isLoopbackAssetHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (c *Client) doAction(ctx context.Context, action string, payload any, out any) error {
 	body, err := common.Marshal(payload)
 	if err != nil {
@@ -96,6 +110,9 @@ func (c *Client) doAction(ctx context.Context, action string, payload any, out a
 	}
 	if parsed.Path == "" {
 		parsed.Path = "/"
+	}
+	if parsed.Scheme != "https" && !isLoopbackAssetHost(parsed.Hostname()) {
+		return fmt.Errorf("ark asset endpoint must use https")
 	}
 	parsed.RawQuery = url.Values{"Action": {action}, "Version": {APIVersion}}.Encode()
 	fullURL := parsed.String()
@@ -120,14 +137,21 @@ func (c *Client) doAction(ctx context.Context, action string, payload any, out a
 	for name, value := range signed {
 		req.Header.Set(name, value)
 	}
-	resp, err := c.HTTP.Do(req)
+	httpClient := *c.HTTP
+	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxArkResponseBytes+1))
 	if err != nil {
 		return err
+	}
+	if len(raw) > maxArkResponseBytes {
+		return &APIError{HTTPStatus: resp.StatusCode, Code: "ResponseTooLarge", Message: "ark asset response exceeds size limit"}
 	}
 	var envelope responseEnvelope
 	envelopeErr := common.Unmarshal(raw, &envelope)
@@ -142,6 +166,9 @@ func (c *Client) doAction(ctx context.Context, action string, payload any, out a
 		}
 		if apiErr.Code == "HTTPError" {
 			if text := strings.TrimSpace(string(raw)); text != "" {
+				if len(text) > maxArkErrorMessageBytes {
+					text = text[:maxArkErrorMessageBytes]
+				}
 				apiErr.Message = text
 			}
 		}
@@ -222,6 +249,12 @@ func (c *Client) GetAsset(ctx context.Context, id string) (AssetState, error) {
 	if err := c.doAction(ctx, "GetAsset", payload, &state); err != nil {
 		return AssetState{}, err
 	}
+	if state.ID != id {
+		return AssetState{}, &APIError{HTTPStatus: http.StatusOK, Code: "InvalidResponse", Message: "asset response id does not match request"}
+	}
+	if strings.TrimSpace(state.Status) == "" {
+		return AssetState{}, &APIError{HTTPStatus: http.StatusOK, Code: "InvalidResponse", Message: "asset response is missing status"}
+	}
 	return state, nil
 }
 
@@ -241,11 +274,11 @@ func (c *Client) ListAssets(ctx context.Context, filter ListFilter) ([]AssetStat
 			Name      string   `json:"Name,omitempty"`
 			Statuses  []string `json:"Statuses,omitempty"`
 		} `json:"Filter"`
-		PageSize    int    `json:"PageSize,omitempty"`
+		MaxResults  int    `json:"MaxResults,omitempty"`
 		NextToken   string `json:"NextToken,omitempty"`
 		ProjectName string `json:"ProjectName"`
 	}{
-		PageSize:    filter.PageSize,
+		MaxResults:  filter.PageSize,
 		NextToken:   filter.NextToken,
 		ProjectName: c.ProjectName,
 	}

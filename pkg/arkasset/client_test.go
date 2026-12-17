@@ -194,9 +194,10 @@ func TestClientDeleteAssetConflict(t *testing.T) {
 }
 
 func TestClientListAssets(t *testing.T) {
-	var body []byte
+	var bodies [][]byte
 	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		body, _ = io.ReadAll(r.Body)
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, body)
 		writeEnvelope(t, w, http.StatusOK, `{"ResponseMetadata":{},"Result":{"Items":[{"Id":"asset-1"}],"NextToken":"asset-2"}}`)
 	})
 
@@ -209,16 +210,30 @@ func TestClientListAssets(t *testing.T) {
 	assert.Equal(t, "asset-1", items[0].ID)
 	assert.Equal(t, "asset-2", nextToken)
 
-	var payload map[string]any
-	require.NoError(t, common.Unmarshal(body, &payload))
-	assert.Equal(t, "proj", payload["ProjectName"])
-	assert.Equal(t, float64(25), payload["PageSize"])
-	filter, ok := payload["Filter"].(map[string]any)
-	require.True(t, ok)
-	groupIDs, ok := filter["GroupIds"].([]any)
-	require.True(t, ok)
-	require.Len(t, groupIDs, 1)
-	assert.Equal(t, "group-1", groupIDs[0])
+	_, _, err = client.ListAssets(t.Context(), ListFilter{
+		GroupIDs:  []string{"group-1"},
+		PageSize:  25,
+		NextToken: nextToken,
+	})
+	require.NoError(t, err)
+	require.Len(t, bodies, 2)
+	for _, body := range bodies {
+		var payload map[string]any
+		require.NoError(t, common.Unmarshal(body, &payload))
+		assert.Equal(t, "proj", payload["ProjectName"])
+		assert.Equal(t, float64(25), payload["MaxResults"])
+		_, hasPageSize := payload["PageSize"]
+		assert.False(t, hasPageSize)
+		filter, ok := payload["Filter"].(map[string]any)
+		require.True(t, ok)
+		groupIDs, ok := filter["GroupIds"].([]any)
+		require.True(t, ok)
+		require.Len(t, groupIDs, 1)
+		assert.Equal(t, "group-1", groupIDs[0])
+	}
+	var continuation map[string]any
+	require.NoError(t, common.Unmarshal(bodies[1], &continuation))
+	assert.Equal(t, "asset-2", continuation["NextToken"])
 }
 
 func TestClientReturnsAPIErrorForNonEnvelopeFailure(t *testing.T) {
@@ -230,8 +245,70 @@ func TestClientReturnsAPIErrorForNonEnvelopeFailure(t *testing.T) {
 	var apiErr *APIError
 	require.ErrorAs(t, err, &apiErr)
 	assert.Equal(t, http.StatusBadGateway, apiErr.HTTPStatus)
-	assert.NotEmpty(t, apiErr.Code)
-	assert.True(t, strings.Contains(apiErr.Message, "upstream down") || apiErr.Message != "")
+	assert.Equal(t, "HTTPError", apiErr.Code)
+	assert.Equal(t, "upstream down", apiErr.Message)
+}
+
+func TestClientGetAssetRejectsInvalidResult(t *testing.T) {
+	cases := map[string]string{
+		"null result":    `{"ResponseMetadata":{},"Result":null}`,
+		"empty object":   `{"ResponseMetadata":{},"Result":{}}`,
+		"mismatched id":  `{"ResponseMetadata":{},"Result":{"Id":"other","Status":"Active"}}`,
+		"missing status": `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`,
+	}
+	for name, envelope := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				writeEnvelope(t, w, http.StatusOK, envelope)
+			})
+			_, err := client.GetAsset(t.Context(), "asset-1")
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, "InvalidResponse", apiErr.Code)
+		})
+	}
+}
+
+func TestClientRejectsNonHTTPSNonLoopbackEndpoint(t *testing.T) {
+	client := NewClient("http://93.184.216.34", "cn-beijing", "proj", "AK", "SK", nil)
+	_, err := client.GetAsset(t.Context(), "asset-1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must use https")
+	assert.True(t, isLoopbackAssetHost("localhost"))
+	assert.True(t, isLoopbackAssetHost("127.0.0.1"))
+	assert.True(t, isLoopbackAssetHost("::1"))
+	assert.False(t, isLoopbackAssetHost("example.com"))
+}
+
+func TestClientDoesNotFollowRedirects(t *testing.T) {
+	targetCalls := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCalls++
+	}))
+	defer target.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/next", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+	client := NewClient(redirector.URL, "cn-beijing", "proj", "AKTEST", "SKTEST", redirector.Client())
+	client.now = func() time.Time { return time.Unix(1767225600, 0) }
+	_, err := client.GetAsset(t.Context(), "asset-1")
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusTemporaryRedirect, apiErr.HTTPStatus)
+	assert.Equal(t, 0, targetCalls)
+}
+
+func TestClientBoundsResponseBody(t *testing.T) {
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("x", maxArkResponseBytes+16)))
+	})
+	_, err := client.CreateAssetGroup(t.Context(), "g")
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, "ResponseTooLarge", apiErr.Code)
 }
 
 func TestNewClientDefaults(t *testing.T) {
