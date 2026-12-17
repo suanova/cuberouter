@@ -102,6 +102,43 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 		ProjectName: "default", DefaultGroupKey: &defaultKey,
 	}), "duplicate default group key must be rejected")
 
+	claimKey := "default-key-claim"
+	claim := &AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: 9, Provider: "ark",
+		ProviderGroupId: "pending-claim", DefaultGroupKey: &claimKey, Provisioning: true,
+		Name: "user-9", GroupType: "AIGC", ProjectName: "default",
+		Endpoint: "https://ark.example", Region: "cn-beijing",
+	}
+	require.NoError(t, CreateAssetGroup(claim))
+	touched, err := TouchAssetGroupProvisioning(claim.ID, "pending-claim", now+10)
+	require.NoError(t, err)
+	assert.True(t, touched)
+	taken, err := TakeoverAssetGroupProvisioning(claim.ID, "pending-claim", "pending-claim-2", now+11)
+	require.NoError(t, err)
+	assert.True(t, taken)
+	staleTakeover, err := TakeoverAssetGroupProvisioning(claim.ID, "pending-claim", "pending-claim-3", now+12)
+	require.NoError(t, err)
+	assert.False(t, staleTakeover)
+	completed, err := CompleteAssetGroupProvisioning(claim.ID, "pending-claim-2", "group-claimed", now+13)
+	require.NoError(t, err)
+	assert.True(t, completed)
+	storedClaim, err := GetAssetGroupById(claim.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "group-claimed", storedClaim.ProviderGroupId)
+	assert.False(t, storedClaim.Provisioning)
+	assert.Equal(t, int64(now+13), storedClaim.UpdatedAt)
+
+	claimKey2 := "default-key-claim-delete"
+	deletableClaim := &AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: 10, Provider: "ark",
+		ProviderGroupId: "pending-delete", DefaultGroupKey: &claimKey2, Provisioning: true,
+		Name: "user-10", GroupType: "AIGC", ProjectName: "default",
+	}
+	require.NoError(t, CreateAssetGroup(deletableClaim))
+	require.NoError(t, DeleteAssetGroupClaim(deletableClaim.ID, "pending-delete"))
+	_, err = GetAssetGroupById(deletableClaim.ID)
+	assert.True(t, errors.Is(err, gorm.ErrRecordNotFound))
+
 	fetched, err := GetAssetGroupByProviderId(7, "ark", "group-1")
 	require.NoError(t, err)
 	assert.Equal(t, group1.ID, fetched.ID)

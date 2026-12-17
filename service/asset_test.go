@@ -36,10 +36,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
-	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
-	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -1213,21 +1211,60 @@ func TestSubmitAssetConcurrentDefaultGroupCreation(t *testing.T) {
 	assert.Equal(t, assets[0].GroupId, assets[1].GroupId)
 }
 
-func TestSubmitAssetReusesDefaultGroupCreatedByAnotherReplica(t *testing.T) {
+func TestSubmitAssetWaitsForAnotherReplicaProvisioningDefaultGroup(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
 	now := time.Now().Unix()
-	var competitor *model.AssetGroup
+	key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
+	pending := &model.AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
+		ProviderGroupId: "pending-other", DefaultGroupKey: &key, Provisioning: true,
+		Name: "user-7", GroupType: "AIGC", ProjectName: "proj",
+		Endpoint: fixture.ark.server.URL, Region: "cn-beijing", ChannelId: 54,
+	}
+	require.NoError(t, fixture.db.Create(pending).Error)
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(120 * time.Millisecond)
+		_ = fixture.db.Model(&model.AssetGroup{}).Where("id = ?", pending.ID).Updates(map[string]any{
+			"provider_group_id": "group-winner",
+			"provisioning":      false,
+		}).Error
+	}()
+
+	result, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	<-done
+	require.Nil(t, apiErr)
+	require.NotNil(t, result)
+	asset, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err)
+	assert.Equal(t, pending.ID, asset.GroupId)
+	createCalls := fixture.ark.callsFor("CreateAsset")
+	require.Len(t, createCalls, 1)
+	assert.Equal(t, "group-winner", createCalls[0].Body["GroupId"])
+	assert.Empty(t, fixture.ark.callsFor("CreateAssetGroup"))
+}
+
+func TestSubmitAssetTakesOverExpiredDefaultGroupClaim(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	now := time.Now().Unix()
+	key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
+	expiredAt := time.Now().Add(-2 * assetDefaultGroupClaimLease).Unix()
+	stale := &model.AssetGroup{
+		CreatedAt: now, UpdatedAt: expiredAt, UserId: testAssetUserA, Provider: "ark",
+		ProviderGroupId: "pending-stale", DefaultGroupKey: &key, Provisioning: true,
+		Name: "user-7", GroupType: "AIGC", ProjectName: "proj",
+		Endpoint: fixture.ark.server.URL, Region: "cn-beijing", ChannelId: 54,
+	}
+	require.NoError(t, fixture.db.Create(stale).Error)
 	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
-		key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
-		competitor = &model.AssetGroup{
-			CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
-			ProviderGroupId: "group-winner", DefaultGroupKey: &key, Name: "user-7",
-			GroupType: "AIGC", ProjectName: "proj", Endpoint: fixture.ark.server.URL, Region: "cn-beijing", ChannelId: 54,
-		}
-		if err := fixture.db.Create(competitor).Error; err != nil {
-			return http.StatusInternalServerError, `{"ResponseMetadata":{"Error":{"Code":"MockDbError","Message":"insert failed"}}}`
-		}
-		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-loser"}}`
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-recovered"}}`
 	})
 	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
 		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`
@@ -1239,13 +1276,65 @@ func TestSubmitAssetReusesDefaultGroupCreatedByAnotherReplica(t *testing.T) {
 	})
 	require.Nil(t, apiErr)
 	require.NotNil(t, result)
-	require.NotNil(t, competitor)
+	assert.Len(t, fixture.ark.callsFor("CreateAssetGroup"), 1)
+	group, err := model.GetAssetGroupById(stale.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "group-recovered", group.ProviderGroupId)
+	assert.False(t, group.Provisioning)
 	asset, err := model.GetAssetByProviderId("asset-1")
 	require.NoError(t, err)
-	assert.Equal(t, competitor.ID, asset.GroupId)
-	createCalls := fixture.ark.callsFor("CreateAsset")
-	require.Len(t, createCalls, 1)
-	assert.Equal(t, "group-winner", createCalls[0].Body["GroupId"])
+	assert.Equal(t, stale.ID, asset.GroupId)
+	assert.Equal(t, "group-recovered", fixture.ark.callsFor("CreateAsset")[0].Body["GroupId"])
+}
+
+func TestSubmitAssetDefaultGroupFailureReleasesClaim(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		return http.StatusInternalServerError, `{"ResponseMetadata":{"Error":{"Code":"InternalServiceError","Message":"boom"}}}`
+	})
+	_, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.Status)
+	assert.Equal(t, AssetCodeUpstreamUnavailable, apiErr.Code)
+	groups, err := model.ListAssetGroupsByUser(testAssetUserA, "ark")
+	require.NoError(t, err)
+	assert.Empty(t, groups)
+}
+
+func TestSubmitAssetNormalizesEndpointTrailingSlash(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "user-7")
+	require.NoError(t, fixture.db.Model(&model.AssetGroup{}).Where("id = ?", group.ID).
+		Update("endpoint", fixture.ark.server.URL+"/").Error)
+	var assetSeq int32
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		next := atomic.AddInt32(&assetSeq, 1)
+		return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":"asset-%d"}}`, next)
+	})
+
+	_, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		GroupID:   "group-1",
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.Nil(t, apiErr)
+	asset, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err)
+	assert.Equal(t, group.ID, asset.GroupId)
+
+	result, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, result)
+	defaultAsset, err := model.GetAssetByProviderId("asset-2")
+	require.NoError(t, err)
+	assert.Equal(t, group.ID, defaultAsset.GroupId)
+	assert.Empty(t, fixture.ark.callsFor("CreateAssetGroup"))
 }
 
 func TestSubmitAssetRecoversFromDefaultGroupInsertConflict(t *testing.T) {
@@ -1265,8 +1354,8 @@ func TestSubmitAssetRecoversFromDefaultGroupInsertConflict(t *testing.T) {
 			return
 		}
 		insertErr := fixture.db.Exec(
-			"INSERT INTO asset_groups (created_at, updated_at, user_id, provider, provider_group_id, default_group_key, name, group_type, project_name, endpoint, region, channel_id, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-			now, now, testAssetUserA, "ark", "group-winner", key, "user-7", "AIGC", "proj", fixture.ark.server.URL, "cn-beijing", 54, 0,
+			"INSERT INTO asset_groups (created_at, updated_at, user_id, provider, provider_group_id, default_group_key, provisioning, name, group_type, project_name, endpoint, region, channel_id, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			now, now, testAssetUserA, "ark", "group-winner", key, false, "user-7", "AIGC", "proj", fixture.ark.server.URL, "cn-beijing", 54, 0,
 		).Error
 		if insertErr != nil {
 			t.Logf("insert competing default group failed: %v", insertErr)
@@ -1287,6 +1376,7 @@ func TestSubmitAssetRecoversFromDefaultGroupInsertConflict(t *testing.T) {
 	winner, err := model.GetAssetGroupByProviderId(testAssetUserA, "ark", "group-winner")
 	require.NoError(t, err)
 	assert.Equal(t, winner.ID, asset.GroupId)
+	assert.Empty(t, fixture.ark.callsFor("CreateAssetGroup"))
 	createCalls := fixture.ark.callsFor("CreateAsset")
 	require.Len(t, createCalls, 1)
 	assert.Equal(t, "group-winner", createCalls[0].Body["GroupId"])
@@ -1311,44 +1401,6 @@ func TestLockAssetDefaultGroupRejectsCanceledContextWhenAvailable(t *testing.T) 
 	unlock, err = lockAssetDefaultGroup(context.Background(), "already-canceled-gate-key")
 	require.NoError(t, err)
 	unlock()
-}
-
-func TestAssetDefaultGroupRedisLockSerializesInstances(t *testing.T) {
-	redisServer := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
-	t.Cleanup(func() { _ = client.Close() })
-	previousEnabled := common.RedisEnabled
-	previousClient := common.RDB
-	common.RedisEnabled = true
-	common.RDB = client
-	t.Cleanup(func() {
-		common.RedisEnabled = previousEnabled
-		common.RDB = previousClient
-	})
-
-	release, err := acquireAssetDefaultGroupRedisLock(context.Background(), "redis-lock-key")
-	require.NoError(t, err)
-	require.NotNil(t, release)
-	secondDone := make(chan error, 1)
-	go func() {
-		secondRelease, secondErr := acquireAssetDefaultGroupRedisLock(context.Background(), "redis-lock-key")
-		if secondRelease != nil {
-			secondRelease()
-		}
-		secondDone <- secondErr
-	}()
-	select {
-	case err := <-secondDone:
-		t.Fatalf("second instance acquired lock while first held it: %v", err)
-	case <-time.After(150 * time.Millisecond):
-	}
-	release()
-	select {
-	case err := <-secondDone:
-		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("second instance did not acquire lock after release")
-	}
 }
 
 func TestGetAssetReloadsWhenRefreshWriteIsStale(t *testing.T) {

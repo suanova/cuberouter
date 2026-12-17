@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"net"
 	"testing"
 
@@ -56,4 +57,14 @@ func TestNewSSRFProtectionFromFetchSettingParsesPortRanges(t *testing.T) {
 
 	require.NoError(t, protection.ValidateNetworkTarget("example.com", 8001))
 	require.Error(t, protection.ValidateNetworkTarget("example.com", 9000))
+}
+
+func TestValidateURLContextHonorsCanceledContext(t *testing.T) {
+	protection, err := NewSSRFProtectionFromFetchSetting(false, false, false, nil, nil, []string{"80", "443"}, true)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = protection.ValidateURLContext(ctx, "https://example.com/a.png")
+	require.Error(t, err)
 }

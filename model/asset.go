@@ -29,6 +29,7 @@ type AssetGroup struct {
 	Provider        string  `json:"provider" gorm:"type:varchar(32);index"`
 	ProviderGroupId string  `json:"provider_group_id" gorm:"type:varchar(191);uniqueIndex:uni_asset_group_provider_id"`
 	DefaultGroupKey *string `json:"-" gorm:"type:varchar(64);uniqueIndex:uni_asset_group_default_key"`
+	Provisioning    bool    `json:"-"`
 	Name            string  `json:"name" gorm:"type:varchar(191)"`
 	GroupType       string  `json:"group_type" gorm:"type:varchar(32)"`
 	ProjectName     string  `json:"project_name" gorm:"type:varchar(191)"`
@@ -78,6 +79,39 @@ func GetAssetGroupById(id int64) (*AssetGroup, error) {
 		return nil, err
 	}
 	return &group, nil
+}
+
+func TouchAssetGroupProvisioning(id int64, placeholder string, updatedAt int64) (bool, error) {
+	result := DB.Model(&AssetGroup{}).
+		Where("id = ? AND provider_group_id = ? AND provisioning = ? AND deleted_at = 0", id, placeholder, true).
+		Update("updated_at", updatedAt)
+	return result.RowsAffected > 0, result.Error
+}
+
+func TakeoverAssetGroupProvisioning(id int64, oldPlaceholder, newPlaceholder string, updatedAt int64) (bool, error) {
+	result := DB.Model(&AssetGroup{}).
+		Where("id = ? AND provider_group_id = ? AND provisioning = ? AND deleted_at = 0", id, oldPlaceholder, true).
+		Updates(map[string]any{
+			"provider_group_id": newPlaceholder,
+			"updated_at":        updatedAt,
+		})
+	return result.RowsAffected > 0, result.Error
+}
+
+func CompleteAssetGroupProvisioning(id int64, placeholder, providerGroupId string, updatedAt int64) (bool, error) {
+	result := DB.Model(&AssetGroup{}).
+		Where("id = ? AND provider_group_id = ? AND provisioning = ? AND deleted_at = 0", id, placeholder, true).
+		Updates(map[string]any{
+			"provider_group_id": providerGroupId,
+			"provisioning":      false,
+			"updated_at":        updatedAt,
+		})
+	return result.RowsAffected > 0, result.Error
+}
+
+func DeleteAssetGroupClaim(id int64, placeholder string) error {
+	return DB.Where("id = ? AND provider_group_id = ? AND provisioning = ?", id, placeholder, true).
+		Delete(&AssetGroup{}).Error
 }
 
 func GetAssetGroupByProviderId(userId int, provider, providerGroupId string) (*AssetGroup, error) {

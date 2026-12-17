@@ -39,6 +39,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/arkasset"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -49,7 +50,11 @@ const (
 	assetStatusFailed    = "failed"
 	assetGroupTypeAIGC   = "AIGC"
 	assetOwnerScopeUser  = "user"
+
+	assetPreflightConcurrencyLimit = 64
 )
+
+var assetPreflightSlots = make(chan struct{}, assetPreflightConcurrencyLimit)
 
 // AssetStatusActive is the only asset status that generation requests may reference.
 const AssetStatusActive = assetStatusActive
@@ -142,6 +147,19 @@ func parseArkCredential(raw string) (accessKey, secretKey string, err error) {
 	return "", "", errors.New("invalid ark credential, expected AK|SK")
 }
 
+func normalizeAssetEndpoint(endpoint string) string {
+	trimmed := strings.TrimSpace(endpoint)
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawPath = ""
+	return parsed.String()
+}
+
 func resolveAssetUpstream() (*assetUpstream, *AssetAPIError) {
 	channelConfig, ok := setting.GetAssetProviderChannel(setting.AssetProviderArk)
 	if !ok || channelConfig.ChannelId <= 0 {
@@ -167,14 +185,17 @@ func resolveAssetUpstreamForGroup(group *model.AssetGroup) (*assetUpstream, *Ass
 	if endpoint == "" {
 		endpoint = channelConfig.Endpoint
 	}
-	region := group.Region
+	endpoint = normalizeAssetEndpoint(endpoint)
+	region := strings.TrimSpace(group.Region)
 	if region == "" {
-		region = channelConfig.Region
+		region = strings.TrimSpace(channelConfig.Region)
 	}
 	return resolveAssetUpstreamForTarget(channelConfig, channelID, projectName, endpoint, region)
 }
 
 func resolveAssetUpstreamForTarget(channelConfig setting.AssetProviderChannel, channelID int, projectName, endpoint, region string) (*assetUpstream, *AssetAPIError) {
+	endpoint = normalizeAssetEndpoint(endpoint)
+	region = strings.TrimSpace(region)
 	channel, err := model.CacheGetChannel(channelID)
 	if err != nil {
 		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider channel is unavailable")
@@ -235,6 +256,12 @@ func newAssetHeadHTTPClient() *http.Client {
 }
 
 func preflightAssetURL(ctx context.Context, rawURL, assetType string) *AssetAPIError {
+	select {
+	case assetPreflightSlots <- struct{}{}:
+		defer func() { <-assetPreflightSlots }()
+	case <-ctx.Done():
+		return nil
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return nil
@@ -361,9 +388,100 @@ func lockAssetDefaultGroup(ctx context.Context, key string) (func(), error) {
 	}
 }
 
+const (
+	assetDefaultGroupClaimPrefix  = "pending-"
+	assetDefaultGroupClaimLease   = 30 * time.Second
+	assetDefaultGroupWaitTimeout  = 10 * time.Second
+	assetDefaultGroupPollInterval = 50 * time.Millisecond
+)
+
 func assetDefaultGroupKey(userID int, provider string, channelID int, projectName, endpoint, region string) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d|%s|%s|%s", userID, provider, channelID, projectName, endpoint, region)))
 	return fmt.Sprintf("%x", sum[:])
+}
+
+func assetDefaultGroupWaitError(err error) *AssetAPIError {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return NewAssetAPIError(http.StatusTooManyRequests, AssetCodeRateLimitExceeded, "", "asset service is busy, please retry later")
+	}
+	return NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset request canceled")
+}
+
+func sleepAssetDefaultGroupPoll(ctx context.Context, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	wait := time.Until(deadline)
+	if wait <= 0 {
+		return nil
+	}
+	if wait > assetDefaultGroupPollInterval {
+		wait = assetDefaultGroupPollInterval
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func provisionDefaultAssetGroup(ctx context.Context, up *assetUpstream, group *model.AssetGroup, placeholder string) (*model.AssetGroup, *AssetAPIError) {
+	stopHeartbeat := make(chan struct{})
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		ticker := time.NewTicker(assetDefaultGroupClaimLease / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				touched, err := model.TouchAssetGroupProvisioning(group.ID, placeholder, time.Now().Unix())
+				if err != nil {
+					logger.LogError(ctx, "refresh asset default group claim failed: "+err.Error())
+					return
+				}
+				if !touched {
+					return
+				}
+			case <-stopHeartbeat:
+				return
+			}
+		}
+	}()
+	var providerGroupID string
+	apiErr := callAssetUpstream(ctx, up, func(callCtx context.Context) error {
+		id, createErr := up.client.CreateAssetGroup(callCtx, group.Name)
+		if createErr != nil {
+			return createErr
+		}
+		providerGroupID = id
+		return nil
+	})
+	close(stopHeartbeat)
+	<-heartbeatDone
+	if apiErr != nil {
+		if deleteErr := model.DeleteAssetGroupClaim(group.ID, placeholder); deleteErr != nil {
+			logger.LogError(ctx, "delete asset default group claim failed: "+deleteErr.Error())
+		}
+		return nil, apiErr
+	}
+	now := time.Now().Unix()
+	completed, completeErr := model.CompleteAssetGroupProvisioning(group.ID, placeholder, providerGroupID, now)
+	if completeErr != nil {
+		logger.LogError(ctx, "complete asset default group provisioning failed: "+completeErr.Error())
+		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	if !completed {
+		logger.LogError(ctx, fmt.Sprintf("asset default group claim #%d was taken over before completion", group.ID))
+		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	group.ProviderGroupId = providerGroupID
+	group.Provisioning = false
+	group.UpdatedAt = now
+	return group, nil
 }
 
 func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream) (*model.AssetGroup, *AssetAPIError) {
@@ -372,97 +490,83 @@ func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream)
 	lockKey := fmt.Sprintf("%d|%s|%d|%s|%s|%s", userID, up.provider, up.channelID, up.projectName, up.endpoint, up.region)
 	unlock, lockErr := lockAssetDefaultGroup(ctx, lockKey)
 	if lockErr != nil {
-		if errors.Is(lockErr, context.DeadlineExceeded) {
-			return nil, NewAssetAPIError(http.StatusTooManyRequests, AssetCodeRateLimitExceeded, "", "asset service is busy, please retry later")
-		}
-		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset request canceled")
+		return nil, assetDefaultGroupWaitError(lockErr)
 	}
 	defer unlock()
-	redisUnlock, redisLockErr := acquireAssetDefaultGroupRedisLock(ctx, defaultKey)
-	if redisLockErr != nil {
-		if errors.Is(redisLockErr, context.DeadlineExceeded) {
+
+	deadline := time.Now().Add(assetDefaultGroupWaitTimeout)
+	var lastCreateErr error
+	for {
+		if time.Now().After(deadline) {
+			if lastCreateErr != nil {
+				logger.LogError(ctx, "create asset default group claim failed: "+lastCreateErr.Error())
+				return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+			}
 			return nil, NewAssetAPIError(http.StatusTooManyRequests, AssetCodeRateLimitExceeded, "", "asset service is busy, please retry later")
 		}
-		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset request canceled")
-	}
-	if redisUnlock != nil {
-		defer redisUnlock()
-	}
-
-	findMatching := func() (*model.AssetGroup, *AssetAPIError) {
 		groups, listErr := model.ListAssetGroupsByUser(userID, up.provider)
 		if listErr != nil {
 			logger.LogError(ctx, "list asset groups failed: "+listErr.Error())
 			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
 		}
+		var pending *model.AssetGroup
 		for i := range groups {
-			if groups[i].Name == defaultName && groups[i].ChannelId == up.channelID && groups[i].ProjectName == up.projectName &&
-				groups[i].Endpoint == up.endpoint && groups[i].Region == up.region {
-				return &groups[i], nil
+			group := &groups[i]
+			if group.Name != defaultName || group.ChannelId != up.channelID || group.ProjectName != up.projectName ||
+				normalizeAssetEndpoint(group.Endpoint) != up.endpoint || strings.TrimSpace(group.Region) != up.region {
+				continue
 			}
+			if !group.Provisioning {
+				return group, nil
+			}
+			pending = group
+			break
 		}
-		return nil, nil
-	}
-
-	group, apiErr := findMatching()
-	if apiErr != nil || group != nil {
-		return group, apiErr
-	}
-	var providerGroupID string
-	if apiErr := callAssetUpstream(ctx, up, func(callCtx context.Context) error {
-		id, createErr := up.client.CreateAssetGroup(callCtx, defaultName)
-		if createErr != nil {
-			return createErr
+		if pending != nil {
+			lastCreateErr = nil
+			if time.Since(time.Unix(pending.UpdatedAt, 0)) >= assetDefaultGroupClaimLease {
+				placeholder := assetDefaultGroupClaimPrefix + uuid.NewString()
+				taken, takeoverErr := model.TakeoverAssetGroupProvisioning(pending.ID, pending.ProviderGroupId, placeholder, time.Now().Unix())
+				if takeoverErr != nil {
+					logger.LogError(ctx, "takeover asset default group claim failed: "+takeoverErr.Error())
+					return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+				}
+				if taken {
+					return provisionDefaultAssetGroup(ctx, up, pending, placeholder)
+				}
+				continue
+			}
+			if waitErr := sleepAssetDefaultGroupPoll(ctx, deadline); waitErr != nil {
+				return nil, assetDefaultGroupWaitError(waitErr)
+			}
+			continue
 		}
-		providerGroupID = id
-		return nil
-	}); apiErr != nil {
-		return nil, apiErr
-	}
-	// Re-check after the upstream call so a group created concurrently by
-	// another replica is reused instead of duplicated.
-	group, apiErr = findMatching()
-	if apiErr != nil {
-		return nil, apiErr
-	}
-	if group != nil {
-		logger.LogWarn(ctx, fmt.Sprintf(
-			"asset default group already exists for user %d; reusing %s and leaving upstream group %s unused",
-			userID, group.ProviderGroupId, providerGroupID,
-		))
-		return group, nil
-	}
-	now := time.Now().Unix()
-	group = &model.AssetGroup{
-		CreatedAt:       now,
-		UpdatedAt:       now,
-		UserId:          userID,
-		Provider:        up.provider,
-		ProviderGroupId: providerGroupID,
-		DefaultGroupKey: &defaultKey,
-		Name:            defaultName,
-		GroupType:       assetGroupTypeAIGC,
-		ProjectName:     up.projectName,
-		Endpoint:        up.endpoint,
-		Region:          up.region,
-		ChannelId:       up.channelID,
-	}
-	if err := model.CreateAssetGroup(group); err != nil {
-		existing, recheckErr := findMatching()
-		if recheckErr != nil {
-			return nil, recheckErr
+		placeholder := assetDefaultGroupClaimPrefix + uuid.NewString()
+		now := time.Now().Unix()
+		claim := &model.AssetGroup{
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			UserId:          userID,
+			Provider:        up.provider,
+			ProviderGroupId: placeholder,
+			DefaultGroupKey: &defaultKey,
+			Provisioning:    true,
+			Name:            defaultName,
+			GroupType:       assetGroupTypeAIGC,
+			ProjectName:     up.projectName,
+			Endpoint:        up.endpoint,
+			Region:          up.region,
+			ChannelId:       up.channelID,
 		}
-		if existing != nil {
-			logger.LogWarn(ctx, fmt.Sprintf(
-				"asset default group already exists for user %d; reusing %s and leaving upstream group %s unused",
-				userID, existing.ProviderGroupId, providerGroupID,
-			))
-			return existing, nil
+		if createErr := model.CreateAssetGroup(claim); createErr == nil {
+			return provisionDefaultAssetGroup(ctx, up, claim, placeholder)
+		} else {
+			lastCreateErr = createErr
 		}
-		logger.LogError(ctx, "create local default asset group failed: "+err.Error())
-		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		if waitErr := sleepAssetDefaultGroupPoll(ctx, deadline); waitErr != nil {
+			return nil, assetDefaultGroupWaitError(waitErr)
+		}
 	}
-	return group, nil
 }
 
 func SubmitAsset(ctx context.Context, userID, tokenID int, input SubmitAssetInput) (*SubmitAssetResult, *AssetAPIError) {
@@ -495,7 +599,7 @@ func SubmitAsset(ctx context.Context, userID, tokenID int, input SubmitAssetInpu
 			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
 		}
 		if group.ChannelId != up.channelID || group.ProjectName != up.projectName ||
-			group.Endpoint != up.endpoint || group.Region != up.region {
+			normalizeAssetEndpoint(group.Endpoint) != up.endpoint || strings.TrimSpace(group.Region) != up.region {
 			return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeGroupNotFound, "", "asset group not found")
 		}
 	}
