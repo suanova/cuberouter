@@ -21,6 +21,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import {
   formatBillingCurrencyFromUSD,
+  formatCnyAmount,
   formatCurrencyFromUSD,
 } from '@/lib/currency'
 import {
@@ -120,5 +121,21 @@ describe('formatBillingCurrencyFromUSD displayExchangeRate override', () => {
     expect(formatBillingCurrencyFromUSD(2, { displayExchangeRate: 8 })).toBe(
       '$2'
     )
+  })
+})
+
+describe('formatCnyAmount', () => {
+  it('keeps CNY regardless of the display setting', () => {
+    for (const [type, rate] of [
+      ['USD', 1],
+      ['CNY', 7.3],
+      ['CUSTOM', 2.5],
+      ['TOKENS', 7.3],
+    ] as const) {
+      setDisplay(type, rate, '₩')
+      expect(formatCnyAmount(14.6)).toBe('¥14.6')
+      expect(formatCnyAmount(16)).toBe('¥16')
+      expect(formatCnyAmount(null)).toBe('-')
+    }
   })
 })

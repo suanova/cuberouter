@@ -17,7 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryCache,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
@@ -88,8 +92,14 @@ function billingUrl(organizationId: number): string {
   return `/api/organizations/${organizationId}/billing/members/me`
 }
 
-function renderCard(organizations: WalletOrganization[]) {
+function renderCard(
+  organizations: WalletOrganization[],
+  options?: { onError?: (error: unknown) => void }
+) {
   const queryClient = new QueryClient({
+    ...(options?.onError
+      ? { queryCache: new QueryCache({ onError: options.onError }) }
+      : {}),
     defaultOptions: { queries: { retry: false } },
   })
   render(
@@ -215,8 +225,9 @@ describe('wallet organization statistics', () => {
   })
 
   test('hides the settlement block when the member billing read fails', async () => {
+    const onError = vi.fn()
     apiGetMock.mockRejectedValue(new Error('unavailable'))
-    const queryClient = renderCard([research])
+    const queryClient = renderCard([research], { onError })
 
     expect(screen.getByText('Organization Quota')).toBeInTheDocument()
     expect(screen.getByText('$6')).toBeInTheDocument()
@@ -229,6 +240,26 @@ describe('wallet organization statistics', () => {
     expect(
       screen.queryByRole('region', { name: 'Current month settlement' })
     ).not.toBeInTheDocument()
+    // A failed supplementary read must not reach the global query error
+    // handler (which would toast and navigate away from the wallet).
+    expect(onError).not.toHaveBeenCalled()
+    expect(
+      queryClient.getQueryState([
+        'wallet-organization-member-billing',
+        research.id,
+      ])?.status
+    ).toBe('success')
+  })
+
+  test('shows settlement amounts in CNY when the display currency is USD', async () => {
+    renderCard([research])
+
+    const settlement = await screen.findByRole('region', {
+      name: 'Current month settlement',
+    })
+    expect(within(settlement).getByText('¥14.6')).toBeInTheDocument()
+    expect(within(settlement).getByText('¥16')).toBeInTheDocument()
+    expect(within(settlement).queryByText('$14.6')).not.toBeInTheDocument()
   })
 
   test('hides the settlement block when the member billing payload is empty', async () => {

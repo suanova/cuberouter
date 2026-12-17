@@ -703,6 +703,24 @@ export function formatLocalCurrencyAmount(
   return formatCurrencyValue(amount, merged, meta)
 }
 
+/**
+ * Format an amount that is already denominated in CNY, regardless of the
+ * site's display currency setting.
+ */
+export function formatCnyAmount(
+  amount: number | null | undefined,
+  options?: CurrencyFormatOptions
+): string {
+  if (amount == null || Number.isNaN(amount)) return '-'
+
+  return formatCurrencyValue(amount, mergeOptions(options), {
+    kind: 'currency',
+    symbol: '¥',
+    currencyCode: 'CNY',
+    exchangeRate: 1,
+  })
+}
+
 export type BillingCurrencyMeta = {
   kind: 'currency' | 'custom'
   symbol: string

@@ -18,7 +18,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { StatusVariant } from '@/components/status-badge'
-import { getCurrencyLabel } from '@/lib/currency'
 import { writeExcelSheet, type ExcelSheet } from '@/lib/excel'
 
 import { organizationMemberStatusMeta } from '../constants'
@@ -475,16 +474,14 @@ export function buildOrganizationSettlementExportSheet(
   data: OrganizationBillingUserSummaryResponse,
   translate: Translate
 ): ExcelSheet {
-  const currency = getCurrencyLabel()
-
   return {
     rows: [
       [
         settlementHeaderCell(translate('Member')),
         settlementHeaderCell(translate('Status')),
         settlementHeaderCell(translate('Quota')),
-        settlementHeaderCell(`${translate('Platform amount')} (${currency})`),
-        settlementHeaderCell(`${translate('Settlement amount')} (${currency})`),
+        settlementHeaderCell(`${translate('Platform amount')} (CNY)`),
+        settlementHeaderCell(`${translate('Settlement amount')} (CNY)`),
         settlementHeaderCell(translate('Requests')),
       ],
       ...data.items.map((row) => [

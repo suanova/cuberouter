@@ -23,14 +23,16 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
-import { getCurrencyLabel } from '@/lib/currency'
 import { writeExcelSheet } from '@/lib/excel'
 import {
   DEFAULT_CURRENCY_CONFIG,
   useSystemConfigStore,
 } from '@/stores/system-config-store'
 
-import { currentOrganizationBillingMonth } from '../../lib'
+import {
+  currentOrganizationBillingMonth,
+  recentOrganizationBillingMonths,
+} from '../../lib'
 import type { OrganizationBillingUserSummaryResponse } from '../../types'
 import { OrganizationUsageSection } from '../organization-usage-section'
 
@@ -121,19 +123,24 @@ function cellValue(cell: unknown): unknown {
   return cell
 }
 
-function renderSection(): void {
-  render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+function sectionElement(client: QueryClient) {
+  return (
+    <QueryClientProvider client={client}>
       <OrganizationUsageSection
         organizationId={ORGANIZATION_ID}
         canView
         onForbidden={() => undefined}
       />
     </QueryClientProvider>
+  )
+}
+
+function renderSection(client?: QueryClient) {
+  return render(
+    sectionElement(
+      client ??
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    )
   )
 }
 
@@ -282,13 +289,12 @@ describe('organization settlement view', () => {
 
     const sheet = writeExcelMock.mock.calls[0]?.[0]
     expect(sheet).toBeDefined()
-    const currency = getCurrencyLabel()
     expect(sheet?.rows[0].map(cellValue)).toEqual([
       'Member',
       'Status',
       'Quota',
-      `Platform amount (${currency})`,
-      `Settlement amount (${currency})`,
+      'Platform amount (CNY)',
+      'Settlement amount (CNY)',
       'Requests',
     ])
     expect(sheet?.rows[2].map(cellValue)).toEqual([
@@ -301,6 +307,141 @@ describe('organization settlement view', () => {
     ])
     expect(sheet?.filename).toContain('2026-12')
     expect(sheet?.filename.endsWith('.xlsx')).toBe(true)
+  })
+
+  test('shows settlement amounts and export headers as CNY when display currency is USD', async () => {
+    useSystemConfigStore.setState((state) => ({
+      config: {
+        ...state.config,
+        currency: {
+          ...DEFAULT_CURRENCY_CONFIG,
+          quotaDisplayType: 'USD',
+          usdExchangeRate: 1,
+        },
+      },
+    }))
+    pageRoute.search = { usageView: 'settlement' }
+    renderSection()
+
+    await screen.findByText('Alice')
+    const aliceRow = screen.getByText('Alice').closest('tr')
+    expect(aliceRow).not.toBeNull()
+    expect(
+      within(aliceRow as HTMLElement).getByText('¥14.6')
+    ).toBeInTheDocument()
+    expect(within(aliceRow as HTMLElement).getByText('¥16')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Export' }))
+    await waitFor(() => expect(writeExcelMock).toHaveBeenCalled())
+    const sheet = writeExcelMock.mock.calls[0]?.[0]
+    expect(sheet?.rows[0].map(cellValue)).toContain('Platform amount (CNY)')
+    expect(sheet?.rows[0].map(cellValue)).toContain('Settlement amount (CNY)')
+  })
+
+  test('normalizes both endpoints when narrowing a reordered range from the start selector', async () => {
+    const months = recentOrganizationBillingMonths()
+    pageRoute.search = {
+      usageView: 'settlement',
+      usageSettlementStart: months[0],
+      usageSettlementEnd: months[3],
+    }
+    renderSection()
+
+    await screen.findByText('Alice')
+    await userEvent.click(screen.getByRole('combobox', { name: 'From month' }))
+    await userEvent.click(
+      await screen.findByRole('option', { name: months[2] })
+    )
+
+    await waitFor(() => expect(pageRoute.navigate).toHaveBeenCalled())
+    const options = pageRoute.navigate.mock.calls.at(-1)?.[0] as {
+      search: (previous: Record<string, unknown>) => Record<string, unknown>
+    }
+    expect(options.search({})).toMatchObject({
+      usageSettlementStart: months[2],
+      usageSettlementEnd: months[0],
+    })
+  })
+
+  test('normalizes both endpoints when narrowing a reordered range from the end selector', async () => {
+    const months = recentOrganizationBillingMonths()
+    pageRoute.search = {
+      usageView: 'settlement',
+      usageSettlementStart: months[0],
+      usageSettlementEnd: months[3],
+    }
+    renderSection()
+
+    await screen.findByText('Alice')
+    await userEvent.click(screen.getByRole('combobox', { name: 'To month' }))
+    await userEvent.click(
+      await screen.findByRole('option', { name: months[2] })
+    )
+
+    await waitFor(() => expect(pageRoute.navigate).toHaveBeenCalled())
+    const options = pageRoute.navigate.mock.calls.at(-1)?.[0] as {
+      search: (previous: Record<string, unknown>) => Record<string, unknown>
+    }
+    expect(options.search({})).toMatchObject({
+      usageSettlementStart: months[3],
+      usageSettlementEnd: months[2],
+    })
+  })
+
+  test('disables export and marks the table pending while placeholder rows show another period', async () => {
+    const months = recentOrganizationBillingMonths()
+    const firstMonth = months[1]
+    const nextMonth = months[0]
+    pageRoute.search = {
+      usageView: 'settlement',
+      usageSettlementStart: firstMonth,
+      usageSettlementEnd: firstMonth,
+    }
+    let resolveNext: ((value: unknown) => void) | undefined
+    let calls = 0
+    apiGetMock.mockImplementation((url: string) => {
+      if (String(url).endsWith('/billing/user-summaries')) {
+        calls += 1
+        if (calls === 1) {
+          return Promise.resolve({
+            data: {
+              success: true,
+              data: summaryData({ month: firstMonth }),
+            },
+          }) as never
+        }
+        return new Promise((resolve) => {
+          resolveNext = resolve
+        }) as never
+      }
+      return Promise.resolve({ data: { success: false } } as never)
+    })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const view = renderSection(queryClient)
+    expect(await screen.findByText('Alice')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Export' })).toBeEnabled()
+
+    pageRoute.search = {
+      usageView: 'settlement',
+      usageSettlementStart: nextMonth,
+      usageSettlementEnd: nextMonth,
+    }
+    view.rerender(sectionElement(queryClient))
+
+    const exportButton = screen.getByRole('button', { name: 'Export' })
+    await waitFor(() => expect(exportButton).toBeDisabled())
+    expect(screen.getByRole('status')).toHaveTextContent('Loading...')
+    expect(screen.getByText('Alice')).toBeInTheDocument()
+
+    resolveNext?.({
+      data: { success: true, data: summaryData({ month: nextMonth }) },
+    })
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Export' })).toBeEnabled()
+    )
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
   test('shows an empty state when no member was charged in the range', async () => {

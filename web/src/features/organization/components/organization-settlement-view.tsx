@@ -39,7 +39,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { formatLocalCurrencyAmount } from '@/lib/currency'
+import { formatCnyAmount } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
 
 import { listOrganizationBillingUserSummaries } from '../api'
@@ -123,13 +123,31 @@ export function OrganizationSettlementView(
 
   const [exporting, setExporting] = useState(false)
   const items = summaries.data?.items ?? []
+  const expectedMonth =
+    range.start === range.end ? range.start : `${range.start}~${range.end}`
+  // Placeholder rows from the previous period stay visible while the new range
+  // loads, but they must not be exported as the selected period.
+  const pending =
+    summaries.isPlaceholderData ||
+    (summaries.data !== undefined && summaries.data.month !== expectedMonth)
   // The section hook turns a failed read into `undefined`; without an explicit
   // state that would leave the loading placeholder on screen forever.
   const failed =
     !summaries.data && !summaries.isLoading && !summaries.isFetching
 
+  const updateRange = (nextStart: string, nextEnd: string) => {
+    const normalized = organizationBillingMonthRange(nextStart, nextEnd)
+    navigate({
+      search: (previous) => ({
+        ...previous,
+        usageSettlementStart: normalized.start,
+        usageSettlementEnd: normalized.end,
+      }),
+    })
+  }
+
   const handleExport = async () => {
-    if (!summaries.data) return
+    if (!summaries.data || pending) return
     setExporting(true)
     try {
       await writeOrganizationSettlementExportFile(
@@ -150,12 +168,7 @@ export function OrganizationSettlementView(
           value={range.start}
           onValueChange={(value) => {
             if (typeof value !== 'string') return
-            navigate({
-              search: (previous) => ({
-                ...previous,
-                usageSettlementStart: value,
-              }),
-            })
+            updateRange(value, range.end)
           }}
         >
           <SelectTrigger size='sm' aria-label={t('From month')}>
@@ -174,12 +187,7 @@ export function OrganizationSettlementView(
           value={range.end}
           onValueChange={(value) => {
             if (typeof value !== 'string') return
-            navigate({
-              search: (previous) => ({
-                ...previous,
-                usageSettlementEnd: value,
-              }),
-            })
+            updateRange(range.start, value)
           }}
         >
           <SelectTrigger size='sm' aria-label={t('To month')}>
@@ -198,7 +206,7 @@ export function OrganizationSettlementView(
           variant='outline'
           size='sm'
           onClick={handleExport}
-          disabled={items.length === 0 || exporting}
+          disabled={items.length === 0 || exporting || pending}
         >
           <Download className='size-4' />
           {t('Export')}
@@ -221,10 +229,21 @@ export function OrganizationSettlementView(
           </Button>
         </div>
       ) : (
-        <div className='min-h-[320px] flex-1 overflow-auto rounded-lg border'>
+        <div
+          className='min-h-[320px] flex-1 overflow-auto rounded-lg border'
+          aria-busy={pending}
+        >
+          {pending && items.length > 0 ? (
+            <div
+              role='status'
+              className='text-muted-foreground border-b px-3 py-2 text-xs'
+            >
+              {t('Loading...')}
+            </div>
+          ) : null}
           {items.length === 0 ? (
             <div className='text-muted-foreground flex h-48 items-center justify-center px-4 text-sm'>
-              {summaries.isLoading
+              {pending || summaries.isLoading
                 ? t('Loading...')
                 : t('No member was charged in this range.')}
             </div>
@@ -261,10 +280,10 @@ export function OrganizationSettlementView(
                         {formatNumber(row.quota ?? 0)}
                       </TableCell>
                       <TableCell className='text-right'>
-                        {formatLocalCurrencyAmount(row.platform_amount)}
+                        {formatCnyAmount(row.platform_amount)}
                       </TableCell>
                       <TableCell className='text-right font-medium'>
-                        {formatLocalCurrencyAmount(row.settlement_amount)}
+                        {formatCnyAmount(row.settlement_amount)}
                       </TableCell>
                       <TableCell className='text-right'>
                         {formatNumber(row.request_count ?? 0)}

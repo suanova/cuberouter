@@ -43,11 +43,15 @@ export function useWalletOrganizationMemberBilling(organizationId?: number) {
     ] as const,
     queryFn: async (): Promise<OrganizationMemberBillingSummary | null> => {
       if (!organizationId) return null
-      const result = await getMyOrganizationMemberBilling(organizationId, {
-        silent: true,
-      })
-      if (!result.success || !result.data) return null
-      return result.data
+      try {
+        const result = await getMyOrganizationMemberBilling(organizationId, {
+          silent: true,
+        })
+        if (!result.success || !result.data) return null
+        return result.data
+      } catch {
+        return null
+      }
     },
     enabled: Boolean(organizationId),
   })
