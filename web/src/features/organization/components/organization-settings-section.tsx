@@ -248,6 +248,7 @@ export function OrganizationSettingsSection(
 
       <div className='mt-4'>
         <OrganizationExchangeRateCard
+          key={props.organization.id}
           organizationId={props.organization.id}
           canManage={props.canManageExchangeRate && !props.readOnly}
           canBackdate={props.canBackdate}

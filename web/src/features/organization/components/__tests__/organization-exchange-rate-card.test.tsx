@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -26,7 +27,7 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import dayjs from '@/lib/dayjs'
 
@@ -80,16 +81,19 @@ function rateView(
 function renderCard(
   props: {
     view?: OrganizationExchangeRateView
+    views?: OrganizationExchangeRateView[]
     canManage?: boolean
     canBackdate?: boolean
   } = {}
 ) {
-  getRateMock.mockResolvedValue({
-    success: true,
-    message: '',
-    data: props.view ?? rateView(),
+  const views = props.views ?? [props.view ?? rateView()]
+  let call = 0
+  getRateMock.mockImplementation(async () => {
+    const data = views[Math.min(call, views.length - 1)]
+    call += 1
+    return { success: true, message: '', data }
   })
-  render(
+  return render(
     <QueryClientProvider
       client={
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -114,6 +118,10 @@ beforeEach(() => {
   getRateMock.mockReset()
   updateRateMock.mockReset()
   updateRateMock.mockResolvedValue({ success: true })
+})
+
+afterEach(() => {
+  vi.useRealTimers()
 })
 
 test('shows the site rate, the configured rate and the effective rate', async () => {
@@ -276,4 +284,91 @@ test('history rows mark scheduled entries', async () => {
     history.getByText(scheduledAt.format('YYYY-MM-DD HH:mm'))
   ).toBeInTheDocument()
   expect(history.getByText('8.1')).toBeInTheDocument()
+})
+
+test('small positive rates stay visible instead of rounding to zero', async () => {
+  renderCard({
+    view: rateView({
+      configured_rate: 0.00001,
+      effective_rate: 0.00001,
+      history: [
+        {
+          effective_at: EFFECTIVE_AT,
+          rate: 0.00001,
+          created_by: 1,
+          created_at: EFFECTIVE_AT - 500,
+          scheduled: false,
+        },
+      ],
+    }),
+  })
+
+  expect(await screen.findByText('Site rate')).toBeInTheDocument()
+  expect(screen.getAllByText('0.00001')).toHaveLength(3)
+  expect(screen.queryByText('0')).not.toBeInTheDocument()
+})
+
+test('refreshes the snapshot once a scheduled rate takes effect', async () => {
+  vi.useFakeTimers()
+  const nowMs = (EFFECTIVE_AT + 5) * 1000
+  vi.setSystemTime(nowMs)
+  const activationAt = Math.floor(nowMs / 1000) + 60
+  const view = renderCard({
+    views: [
+      rateView({
+        effective_rate: 8.1,
+        history: [
+          {
+            effective_at: EFFECTIVE_AT,
+            rate: 8.1,
+            created_by: 1,
+            created_at: EFFECTIVE_AT - 500,
+            scheduled: false,
+          },
+          {
+            effective_at: activationAt,
+            rate: 9.2,
+            created_by: 1,
+            created_at: EFFECTIVE_AT,
+            scheduled: true,
+          },
+        ],
+      }),
+      rateView({
+        configured_rate: 9.2,
+        effective_rate: 9.2,
+        effective_at: activationAt,
+        history: [
+          {
+            effective_at: EFFECTIVE_AT,
+            rate: 8.1,
+            created_by: 1,
+            created_at: EFFECTIVE_AT - 500,
+            scheduled: false,
+          },
+          {
+            effective_at: activationAt,
+            rate: 9.2,
+            created_by: 1,
+            created_at: EFFECTIVE_AT,
+            scheduled: false,
+          },
+        ],
+      }),
+    ],
+  })
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0)
+  })
+  expect(screen.getByText('Scheduled')).toBeInTheDocument()
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(62_000)
+  })
+
+  expect(getRateMock).toHaveBeenCalledTimes(2)
+  expect(screen.queryByText('Scheduled')).not.toBeInTheDocument()
+  expect(within(screen.getByRole('list')).getByText('9.2')).toBeInTheDocument()
+  view.unmount()
 })

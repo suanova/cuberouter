@@ -46,8 +46,16 @@ import { useOrganizationSurface } from './organization-page-provider'
 /** Mirrors the backend's range (service/organization_exchange_rate.go). */
 const RATE_MAX = 1000
 
+/** Refetch at the next scheduled activation, but never wait longer than this. */
+const MAX_SCHEDULED_REFRESH_MS = 60 * 60 * 1000
+/** Buffer past the activation instant so the server's clock has crossed it. */
+const SCHEDULED_REFRESH_BUFFER_MS = 1000
+
 /** A rate is a small decimal; four places is more than the API compares on. */
 function formatExchangeRate(rate: number): string {
+  // Four places reads well for normal rates, but never collapse a small
+  // positive rate to "0".
+  if (rate > 0 && rate < 0.0001) return String(rate)
   return rate.toFixed(4).replace(/\.?0+$/, '')
 }
 
@@ -87,6 +95,21 @@ export function OrganizationExchangeRateCard(
   const rateQuery = useQuery({
     queryKey,
     queryFn: () => getOrganizationExchangeRate(surface, props.organizationId),
+    refetchInterval: (query) => {
+      const history = query.state.data?.data?.history
+      if (!history) return false
+      let nextEffectiveAt = Number.POSITIVE_INFINITY
+      for (const item of history) {
+        if (!item.scheduled) continue
+        nextEffectiveAt = Math.min(nextEffectiveAt, item.effective_at * 1000)
+      }
+      if (!Number.isFinite(nextEffectiveAt)) return false
+      const delay = nextEffectiveAt - Date.now() + SCHEDULED_REFRESH_BUFFER_MS
+      return Math.min(
+        Math.max(delay, SCHEDULED_REFRESH_BUFFER_MS),
+        MAX_SCHEDULED_REFRESH_MS
+      )
+    },
   })
   const view: OrganizationExchangeRateView | undefined = rateQuery.data?.data
   const loadFailed =

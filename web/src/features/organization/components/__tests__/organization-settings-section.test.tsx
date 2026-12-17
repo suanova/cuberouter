@@ -54,23 +54,20 @@ const ORGANIZATION: Organization = {
   default_member_token_quota: 0,
 }
 
-function renderSection(organization: Organization = ORGANIZATION) {
-  getExchangeRateMock.mockResolvedValue({
-    success: true,
-    data: {
-      site_exchange_rate: 7.3,
-      configured_rate: null,
-      effective_rate: 7.3,
-      effective_at: 0,
-      history: [],
-    },
-  })
-  return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+const EXCHANGE_RATE_RESPONSE = {
+  success: true,
+  data: {
+    site_exchange_rate: 7.3,
+    configured_rate: null,
+    effective_rate: 7.3,
+    effective_at: 0,
+    history: [],
+  },
+}
+
+function sectionElement(organization: Organization, client: QueryClient) {
+  return (
+    <QueryClientProvider client={client}>
       <OrganizationPageProvider
         surface='member'
         search={{}}
@@ -86,6 +83,16 @@ function renderSection(organization: Organization = ORGANIZATION) {
         />
       </OrganizationPageProvider>
     </QueryClientProvider>
+  )
+}
+
+function renderSection(organization: Organization = ORGANIZATION) {
+  getExchangeRateMock.mockResolvedValue(EXCHANGE_RATE_RESPONSE)
+  return render(
+    sectionElement(
+      organization,
+      new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    )
   )
 }
 
@@ -177,4 +184,23 @@ test('rejects a negative default key quota', async () => {
 
   expect(await screen.findByText('Enter a non-negative amount.')).toBeTruthy()
   expect(updateMock).not.toHaveBeenCalled()
+})
+
+test('switching organizations clears the exchange-rate draft', async () => {
+  const user = userEvent.setup()
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  getExchangeRateMock.mockResolvedValue(EXCHANGE_RATE_RESPONSE)
+  const view = render(sectionElement(ORGANIZATION, client))
+  await user.type(await screen.findByLabelText('Rate'), '9.5')
+
+  view.rerender(
+    sectionElement(
+      { ...ORGANIZATION, id: 8, name: 'Growth', slug: 'growth' },
+      client
+    )
+  )
+
+  expect(await screen.findByLabelText('Rate')).toHaveValue('')
 })
