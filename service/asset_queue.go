@@ -38,16 +38,23 @@ const (
 	defaultAssetChannelQPS = 8
 )
 
+const (
+	assetQueueItemPending int32 = iota
+	assetQueueItemDispatched
+	assetQueueItemExpired
+)
+
 var ErrAssetQueueTimeout = errors.New("asset queue wait timed out")
 
 type assetQueueItem struct {
 	ctx      context.Context
+	deadline time.Time
 	fn       func(context.Context) error
 	qps      int
+	state    atomic.Int32
 	started  chan struct{}
 	done     chan struct{}
 	err      error
-	canceled atomic.Bool
 }
 
 type assetTokenBucket struct {
@@ -95,14 +102,15 @@ func (q *assetQueueRunner) Run(ctx context.Context, channelID, qps int, fn func(
 		ctx = context.Background()
 	}
 	state := q.channelState(channelID)
-	item := &assetQueueItem{
-		ctx:     ctx,
-		fn:      fn,
-		qps:     qps,
-		started: make(chan struct{}),
-		done:    make(chan struct{}),
-	}
 	deadline := time.Now().Add(q.waitTimeout)
+	item := &assetQueueItem{
+		ctx:      ctx,
+		deadline: deadline,
+		fn:       fn,
+		qps:      qps,
+		started:  make(chan struct{}),
+		done:     make(chan struct{}),
+	}
 	remaining := func() time.Duration {
 		d := time.Until(deadline)
 		if d < 0 {
@@ -110,23 +118,24 @@ func (q *assetQueueRunner) Run(ctx context.Context, channelID, qps int, fn func(
 		}
 		return d
 	}
-	timer := time.NewTimer(remaining())
-	defer timer.Stop()
+	enqueueTimer := time.NewTimer(remaining())
+	defer enqueueTimer.Stop()
 
 	select {
 	case state.items <- item:
-	case <-timer.C:
+	case <-enqueueTimer.C:
 		return ErrAssetQueueTimeout
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if !timer.Stop() {
+	if !enqueueTimer.Stop() {
 		select {
-		case <-timer.C:
+		case <-enqueueTimer.C:
 		default:
 		}
 	}
-	timer.Reset(remaining())
+	waitTimer := time.NewTimer(remaining())
+	defer waitTimer.Stop()
 	select {
 	case <-item.started:
 		select {
@@ -135,30 +144,47 @@ func (q *assetQueueRunner) Run(ctx context.Context, channelID, qps int, fn func(
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-	case <-timer.C:
-		item.canceled.Store(true)
-		return ErrAssetQueueTimeout
+	case <-waitTimer.C:
+		if item.state.CompareAndSwap(assetQueueItemPending, assetQueueItemExpired) {
+			return ErrAssetQueueTimeout
+		}
+		// Dispatch won the race; wait for the in-flight callback instead of
+		// reporting a timeout for upstream work that already started.
+		select {
+		case <-item.done:
+			return item.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	case <-ctx.Done():
-		item.canceled.Store(true)
+		if item.state.CompareAndSwap(assetQueueItemPending, assetQueueItemExpired) {
+			return ctx.Err()
+		}
 		return ctx.Err()
 	}
 }
 
 func (q *assetQueueRunner) worker(channelID int, state *assetChannelQueue) {
 	for item := range state.items {
-		if item.canceled.Load() {
+		if item.state.Load() != assetQueueItemPending {
 			close(item.done)
 			continue
 		}
-		if err := q.acquire(item.ctx, channelID, state, item.qps); err != nil {
+		acquireCtx, cancel := context.WithDeadline(item.ctx, item.deadline)
+		err := q.acquire(acquireCtx, channelID, state, item.qps)
+		cancel()
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				err = ErrAssetQueueTimeout
+			}
 			item.err = err
-			close(item.started)
+			if item.state.CompareAndSwap(assetQueueItemPending, assetQueueItemExpired) {
+				close(item.started)
+			}
 			close(item.done)
 			continue
 		}
-		if item.canceled.Load() {
-			item.err = ErrAssetQueueTimeout
-			close(item.started)
+		if !item.state.CompareAndSwap(assetQueueItemPending, assetQueueItemDispatched) {
 			close(item.done)
 			continue
 		}
@@ -196,6 +222,9 @@ func (q *assetQueueRunner) acquire(ctx context.Context, channelID int, state *as
 				return ctx.Err()
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	q.warnInProcessOnce(channelID, state)
 	return q.acquireInProcess(ctx, state, qps)

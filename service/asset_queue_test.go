@@ -30,6 +30,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func waitForQueueJobStart(t *testing.T, started <-chan struct{}, done <-chan error) {
+	t.Helper()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("queue job ended before starting: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("queue job did not start in time")
+	}
+}
+
 func TestAssetQueueTimeoutWhenWorkerBusy(t *testing.T) {
 	queue := newAssetQueue(4, 30*time.Millisecond)
 	started := make(chan struct{})
@@ -42,14 +53,17 @@ func TestAssetQueueTimeoutWhenWorkerBusy(t *testing.T) {
 			return nil
 		})
 	}()
-	<-started
+	waitForQueueJobStart(t, started, firstErr)
 
+	secondRan := false
 	start := time.Now()
 	err := queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+		secondRan = true
 		return nil
 	})
 	assert.ErrorIs(t, err, ErrAssetQueueTimeout)
 	assert.Less(t, time.Since(start), time.Second)
+	assert.False(t, secondRan, "expired queue item must not run its callback")
 
 	close(release)
 	require.NoError(t, <-firstErr)
@@ -67,7 +81,7 @@ func TestAssetQueueTimeoutWhenFull(t *testing.T) {
 			return nil
 		})
 	}()
-	<-started
+	waitForQueueJobStart(t, started, firstErr)
 
 	state := queue.channelState(1)
 	secondErr := make(chan error, 1)
@@ -110,7 +124,7 @@ func TestAssetQueueFIFO(t *testing.T) {
 			return nil
 		})
 	}()
-	<-started
+	waitForQueueJobStart(t, started, firstErr)
 
 	state := queue.channelState(1)
 	var wg sync.WaitGroup
