@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -91,14 +90,6 @@ func (c *Client) clock() time.Time {
 	return time.Now()
 }
 
-func isLoopbackAssetHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 func (c *Client) doAction(ctx context.Context, action string, payload any, out any) error {
 	body, err := common.Marshal(payload)
 	if err != nil {
@@ -111,7 +102,7 @@ func (c *Client) doAction(ctx context.Context, action string, payload any, out a
 	if parsed.Path == "" {
 		parsed.Path = "/"
 	}
-	if parsed.Scheme != "https" && !isLoopbackAssetHost(parsed.Hostname()) {
+	if parsed.Scheme != "https" {
 		return fmt.Errorf("ark asset endpoint must use https")
 	}
 	parsed.RawQuery = url.Values{"Action": {action}, "Version": {APIVersion}}.Encode()

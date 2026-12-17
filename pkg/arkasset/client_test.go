@@ -35,7 +35,7 @@ import (
 
 func newTestClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
-	server := httptest.NewServer(handler)
+	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
 	client := NewClient(server.URL, "cn-beijing", "proj", "AKTEST", "SKTEST", server.Client())
 	client.now = func() time.Time { return time.Unix(1767225600, 0) }
@@ -270,24 +270,22 @@ func TestClientGetAssetRejectsInvalidResult(t *testing.T) {
 	}
 }
 
-func TestClientRejectsNonHTTPSNonLoopbackEndpoint(t *testing.T) {
-	client := NewClient("http://93.184.216.34", "cn-beijing", "proj", "AK", "SK", nil)
-	_, err := client.GetAsset(t.Context(), "asset-1")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "must use https")
-	assert.True(t, isLoopbackAssetHost("localhost"))
-	assert.True(t, isLoopbackAssetHost("127.0.0.1"))
-	assert.True(t, isLoopbackAssetHost("::1"))
-	assert.False(t, isLoopbackAssetHost("example.com"))
+func TestClientRejectsHTTPEndpoint(t *testing.T) {
+	for _, endpoint := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://93.184.216.34"} {
+		client := NewClient(endpoint, "cn-beijing", "proj", "AK", "SK", nil)
+		_, err := client.GetAsset(t.Context(), "asset-1")
+		require.Error(t, err, endpoint)
+		assert.Contains(t, err.Error(), "must use https", endpoint)
+	}
 }
 
 func TestClientDoesNotFollowRedirects(t *testing.T) {
 	targetCalls := 0
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetCalls++
 	}))
 	defer target.Close()
-	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	redirector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.URL+"/next", http.StatusTemporaryRedirect)
 	}))
 	defer redirector.Close()
