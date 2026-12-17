@@ -411,3 +411,222 @@ func SubmitAsset(ctx context.Context, userID, tokenID int, input SubmitAssetInpu
 		AssetURI: "asset://" + asset.ProviderAssetId,
 	}, nil
 }
+
+type AssetView struct {
+	ID         string `json:"id"`
+	Status     string `json:"status"`
+	AssetURI   string `json:"asset_uri"`
+	AssetType  string `json:"asset_type"`
+	GroupID    string `json:"group_id"`
+	FailCode   string `json:"fail_code"`
+	FailReason string `json:"fail_reason"`
+	CreatedAt  int64  `json:"created_at"`
+	UpdatedAt  int64  `json:"updated_at"`
+}
+
+type AssetListView struct {
+	Total     int64       `json:"total"`
+	Items     []AssetView `json:"items"`
+	NextToken string      `json:"next_token"`
+}
+
+type ListAssetsQuery struct {
+	Status     string
+	GroupID    string
+	AssetType  string
+	NextToken  string
+	MaxResults int
+}
+
+func mapArkAssetStatus(status string) string {
+	switch status {
+	case "Active":
+		return assetStatusActive
+	case "Failed":
+		return assetStatusFailed
+	case "Processing":
+		return assetStatusUploading
+	default:
+		return assetStatusUploading
+	}
+}
+
+func assetViewFromModel(asset *model.Asset, groupProviderID string) AssetView {
+	return AssetView{
+		ID:         asset.ProviderAssetId,
+		Status:     asset.Status,
+		AssetURI:   "asset://" + asset.ProviderAssetId,
+		AssetType:  asset.AssetType,
+		GroupID:    groupProviderID,
+		FailCode:   asset.FailCode,
+		FailReason: asset.FailMessage,
+		CreatedAt:  asset.CreatedAt,
+		UpdatedAt:  asset.UpdatedAt,
+	}
+}
+
+func GetAsset(ctx context.Context, userID int, providerAssetId string) (*AssetView, *AssetAPIError) {
+	asset, err := model.GetAssetByProviderId(providerAssetId)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeNotFound, "", "asset not found")
+		}
+		logger.LogError(ctx, "load asset failed: "+err.Error())
+		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	if asset.UserId != userID {
+		return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeNotFound, "", "asset not found")
+	}
+
+	now := time.Now().Unix()
+	terminal := asset.Status == assetStatusActive || asset.Status == assetStatusFailed
+	if !terminal && (asset.LastSyncedAt == 0 || now-asset.LastSyncedAt >= 2) {
+		up, apiErr := resolveAssetUpstream()
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		var state arkasset.AssetState
+		if apiErr := callAssetUpstream(ctx, up, func(callCtx context.Context) error {
+			var fetchErr error
+			state, fetchErr = up.client.GetAsset(callCtx, asset.ProviderAssetId)
+			return fetchErr
+		}); apiErr != nil {
+			return nil, apiErr
+		}
+		newStatus := mapArkAssetStatus(state.Status)
+		failCode, failMessage := "", ""
+		if newStatus == assetStatusFailed && state.Error != nil {
+			failCode = state.Error.Code
+			failMessage = state.Error.Message
+		}
+		updatedAt := asset.UpdatedAt
+		if newStatus != asset.Status || failCode != asset.FailCode || failMessage != asset.FailMessage {
+			updatedAt = now
+		}
+		if err := model.UpdateAssetState(asset.ID, newStatus, failCode, failMessage, now, updatedAt); err != nil {
+			logger.LogError(ctx, "update asset state failed: "+err.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		asset.Status = newStatus
+		asset.FailCode = failCode
+		asset.FailMessage = failMessage
+		asset.LastSyncedAt = now
+		asset.UpdatedAt = updatedAt
+		InvalidateAssetAccess(asset.ProviderAssetId)
+	}
+
+	groupProviderID := ""
+	if group, err := model.GetAssetGroupById(asset.GroupId); err == nil {
+		groupProviderID = group.ProviderGroupId
+	} else {
+		logger.LogError(ctx, "load asset group failed: "+err.Error())
+	}
+	view := assetViewFromModel(asset, groupProviderID)
+	return &view, nil
+}
+
+func ListAssets(ctx context.Context, userID int, query ListAssetsQuery) (*AssetListView, *AssetAPIError) {
+	maxResults := query.MaxResults
+	if maxResults <= 0 {
+		maxResults = 20
+	}
+	if maxResults > 100 {
+		maxResults = 100
+	}
+	emptyList := func() *AssetListView {
+		return &AssetListView{Total: 0, Items: []AssetView{}, NextToken: ""}
+	}
+	provider := setting.AssetProviderArk
+
+	var groupID int64
+	if query.GroupID != "" {
+		group, err := model.GetAssetGroupByProviderId(userID, provider, query.GroupID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return emptyList(), nil
+			}
+			logger.LogError(ctx, "load asset group failed: "+err.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		groupID = group.ID
+	}
+
+	var cursorID int64
+	if query.NextToken != "" {
+		cursorAsset, err := model.GetAssetByProviderId(query.NextToken)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return emptyList(), nil
+			}
+			logger.LogError(ctx, "load asset cursor failed: "+err.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		if cursorAsset.UserId != userID || cursorAsset.Provider != provider {
+			return emptyList(), nil
+		}
+		cursorID = cursorAsset.ID
+	}
+
+	rows, total, err := model.ListAssetsByUser(userID, model.AssetListFilter{
+		Provider:  provider,
+		Status:    query.Status,
+		AssetType: query.AssetType,
+		GroupId:   groupID,
+		CursorId:  cursorID,
+		Limit:     maxResults + 1,
+	})
+	if err != nil {
+		logger.LogError(ctx, "list assets failed: "+err.Error())
+		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	nextToken := ""
+	if len(rows) > maxResults {
+		nextToken = rows[maxResults-1].ProviderAssetId
+		rows = rows[:maxResults]
+	}
+	views := make([]AssetView, 0, len(rows))
+	groupProviderIDs := make(map[int64]string)
+	for i := range rows {
+		providerGroupID, ok := groupProviderIDs[rows[i].GroupId]
+		if !ok {
+			group, groupErr := model.GetAssetGroupById(rows[i].GroupId)
+			if groupErr == nil {
+				providerGroupID = group.ProviderGroupId
+			} else {
+				logger.LogError(ctx, "load asset group failed: "+groupErr.Error())
+			}
+			groupProviderIDs[rows[i].GroupId] = providerGroupID
+		}
+		views = append(views, assetViewFromModel(&rows[i], providerGroupID))
+	}
+	return &AssetListView{Total: total, Items: views, NextToken: nextToken}, nil
+}
+
+func DeleteAsset(ctx context.Context, userID int, providerAssetId string) *AssetAPIError {
+	asset, err := model.GetAssetByProviderId(providerAssetId)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return NewAssetAPIError(http.StatusNotFound, AssetCodeNotFound, "", "asset not found")
+		}
+		logger.LogError(ctx, "load asset failed: "+err.Error())
+		return NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	if asset.UserId != userID {
+		return NewAssetAPIError(http.StatusNotFound, AssetCodeNotFound, "", "asset not found")
+	}
+	up, apiErr := resolveAssetUpstream()
+	if apiErr != nil {
+		return apiErr
+	}
+	if apiErr := callAssetUpstream(ctx, up, func(callCtx context.Context) error {
+		return up.client.DeleteAsset(callCtx, asset.ProviderAssetId)
+	}); apiErr != nil {
+		return apiErr
+	}
+	if err := model.MarkAssetDeleted(asset.ID, time.Now().Unix()); err != nil {
+		logger.LogError(ctx, "mark asset deleted failed: "+err.Error())
+		return NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	InvalidateAssetAccess(asset.ProviderAssetId)
+	return nil
+}
