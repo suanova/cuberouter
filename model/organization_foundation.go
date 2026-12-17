@@ -172,15 +172,19 @@ type OrganizationBillingRecord struct {
 	ResponsibleUserId int    `json:"responsible_user_id" gorm:"index;default:0"`
 	CreatorUserId     int    `json:"creator_user_id" gorm:"index;default:0"`
 	ModelName         string `json:"model_name" gorm:"type:varchar(255);index;default:''"`
+	PriceAnchor       string `json:"price_anchor" gorm:"type:varchar(8);not null;default:''"`
+	RateAt            int64  `json:"rate_at" gorm:"bigint;not null;default:0"`
 	Group             string `json:"group" gorm:"column:group_name;type:varchar(64);index;default:''"`
 	PromptTokens      int    `json:"prompt_tokens" gorm:"not null;default:0"`
 	CompletionTokens  int    `json:"completion_tokens" gorm:"not null;default:0"`
 	TokenCount        int    `json:"token_count" gorm:"not null;default:0"`
 	CreatedAt         int64  `json:"created_at" gorm:"bigint;index"`
 
-	ResponsibleUsername    string `json:"responsible_username,omitempty" gorm:"-"`
-	ResponsibleDisplayName string `json:"responsible_display_name,omitempty" gorm:"-"`
-	LedgerQuotaDelta       int    `json:"ledger_quota_delta" gorm:"-"`
+	ResponsibleUsername    string  `json:"responsible_username,omitempty" gorm:"-"`
+	ResponsibleDisplayName string  `json:"responsible_display_name,omitempty" gorm:"-"`
+	LedgerQuotaDelta       int     `json:"ledger_quota_delta" gorm:"-"`
+	SettlementRate         float64 `json:"settlement_rate" gorm:"-"`
+	SettlementAmount       float64 `json:"settlement_amount" gorm:"-"`
 }
 
 func (record *OrganizationBillingRecord) BeforeSave(tx *gorm.DB) error {

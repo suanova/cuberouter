@@ -618,10 +618,71 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 	if params.Group != "" {
 		updates["group_name"] = params.Group
 	}
-	if err := DB.Model(&OrganizationBillingRecord{}).
-		Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).
-		UpdateColumns(updates).Error; err != nil {
-		common.SysError("failed to sync organization billing record usage: " + err.Error())
+	// 本列引入前的历史行价格锚定为空串、rate_at 为 0（按站点汇率 / CNY 处理）；
+	// 新行在 settle 时拿不到模型名会留下空锚定但 rate_at > 0。日志带回模型名后
+	// 只给新行补一次快照，历史行保持空锚定、已有锚定的记录保持原值，避免改写
+	// 历史口径。解析优先使用会话上保存的精确 billed model；日志里的展示模型名
+	//（如 Gizmo 的 gpt-4o-gizmo-*）只作为会话模型名缺失/未知时的回退。
+	//
+	// 元数据查询会访问全局连接池，必须在开启账本事务之前解析锚定，避免单连接池下
+	// 事务持锁等待自身。查询失败时不写锚定，留空让后续日志/人工补数，而不是写入
+	// 过期缓存或错误的 CNY 回落。
+	sessionModelName := ""
+	sessionLookupFailed := false
+	var sessionMeta OrganizationBillingSession
+	if err := DB.Select("id", "model_name").Where("id = ? AND organization_id = ?", params.OrganizationBillingSessionId, params.OrganizationId).First(&sessionMeta).Error; err == nil {
+		sessionModelName = sessionMeta.ModelName
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		sessionLookupFailed = true
+		common.SysError("failed to load organization billing session for consume log sync: " + err.Error())
+	}
+	anchor := ""
+	anchorResolved := false
+	if !sessionLookupFailed {
+		priorAnchor, err := FindOrganizationBillingPreConsumePriceAnchor(params.OrganizationId, params.OrganizationBillingSessionId)
+		if err != nil {
+			common.SysError("failed to load organization billing pre-consume price anchor: " + err.Error())
+		}
+		if strings.TrimSpace(priorAnchor) != "" || strings.TrimSpace(sessionModelName) != "" || strings.TrimSpace(params.ModelName) != "" {
+			anchor, anchorResolved = resolveOrganizationBillingBackfillAnchor(priorAnchor, sessionModelName, params.ModelName)
+		}
+	}
+
+	// 用量回填先独立提交：即使后续快照修复失败，已接受的消费日志 token 用量也
+	// 不能随之丢失。
+	usageErr := DB.Transaction(func(tx *gorm.DB) error {
+		var session OrganizationBillingSession
+		if err := LockForUpdate(tx).Where("id = ?", params.OrganizationBillingSessionId).First(&session).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&OrganizationBillingRecord{}).
+			Where("organization_id = ? AND session_id = ? AND record_type = ?", params.OrganizationId, params.OrganizationBillingSessionId, OrganizationBillingRecordTypeSettle).
+			UpdateColumns(updates).Error; err != nil {
+			return fmt.Errorf("sync settle record: %w", err)
+		}
+		return nil
+	})
+	if usageErr != nil {
+		common.SysError("failed to sync organization billing record usage: " + usageErr.Error())
+		return
+	}
+	if strings.TrimSpace(params.ModelName) == "" {
+		return
+	}
+
+	// 回填与 settle/refund 事务先锁同一条会话行：settle/refund 的锚定必须原子
+	// 更新，也不能与退款事务「读 settle → 插 refund」交错（否则 settle 得 USD、
+	// refund 留空，结算口径不一致）。
+	snapshotErr := DB.Transaction(func(tx *gorm.DB) error {
+		var session OrganizationBillingSession
+		if err := LockForUpdate(tx).Where("id = ?", params.OrganizationBillingSessionId).First(&session).Error; err != nil {
+			return err
+		}
+		_, err := BackfillOrganizationBillingRecordSnapshotTx(tx, params.OrganizationId, params.OrganizationBillingSessionId, anchor, anchorResolved)
+		return err
+	})
+	if snapshotErr != nil {
+		common.SysError("failed to sync organization billing record snapshot: " + snapshotErr.Error())
 	}
 }
 

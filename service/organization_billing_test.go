@@ -1727,6 +1727,657 @@ func TestOrganizationBillingConcurrentConsumeStopsAtQuota(t *testing.T) {
 	require.Equal(t, successCount, stored.RequestCount)
 }
 
+// TestOrganizationBillingRecordSnapshotsAnchorAndRateAt 锁定账本记录的结算快照：
+// 锚定币种按会话模型快照，汇率解析时间取会话结算时间（SettledAt），
+// 退款记录继承同一会话的 SettledAt——否则退款会按「退款时刻」解析汇率，
+// 跨越汇率变更时冲销金额对不上。
+func TestOrganizationBillingRecordSnapshotsAnchorAndRateAt(t *testing.T) {
+	_, _, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "snapshot-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 902, Type: constant.ChannelTypeOpenAI, Key: "snapshot-channel-key", Status: common.ChannelStatusEnabled, Name: "snapshot-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "usd-model", ChannelId: 902, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+	require.Equal(t, model.VendorPriceAnchorUSD, model.GetModelPriceAnchor("usd-model"))
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		ModelName:      "usd-model",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      12345,
+	}
+	before, after := *organization, *organization
+	anchor := resolveOrganizationBillingPriceAnchor(session.ModelName)
+	require.Equal(t, model.VendorPriceAnchorUSD, anchor)
+	builder := buildOrganizationBillingRecordFromSession(session, "settle:1", model.OrganizationBillingRecordTypeSettle, 10, 20, before, after, 99999, anchor)
+	require.Equal(t, model.VendorPriceAnchorUSD, builder.PriceAnchor)
+	require.Equal(t, int64(12345), builder.RateAt)
+
+	refund := buildOrganizationBillingRecordFromSession(session, "refund:1", model.OrganizationBillingRecordTypeRefund, -10, -20, before, after, 99999, anchor)
+	require.Equal(t, model.VendorPriceAnchorUSD, refund.PriceAnchor)
+	require.Equal(t, int64(12345), refund.RateAt)
+}
+
+// TestOrganizationBillingRecordRateAtFallsBackToNow 锁定历史会话（SettledAt=0）的回落：
+// 没有结算时间时用记录创建时间，rate_at 不能停在 0 以外的地方。
+func TestOrganizationBillingRecordRateAtFallsBackToNow(t *testing.T) {
+	_, _, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		ModelName:      "unknown-model",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+	}
+	before, after := *organization, *organization
+	anchor := resolveOrganizationBillingPriceAnchor(session.ModelName)
+	record := buildOrganizationBillingRecordFromSession(session, "settle:1", model.OrganizationBillingRecordTypeSettle, 0, 0, before, after, 777, anchor)
+	require.Equal(t, model.VendorPriceAnchorCNY, record.PriceAnchor)
+	require.Equal(t, int64(777), record.RateAt)
+}
+
+// TestOrganizationBillingRecordEmptyModelNameLeavesAnchorEmpty 锁定缺失模型名的场景：
+// 会话没带模型名时无法判断锚定，留空让消费日志回填；不能猜测成 CNY，
+// 否则回填的 CASE 永远不会改写这行（它只补空串）。
+func TestOrganizationBillingRecordEmptyModelNameLeavesAnchorEmpty(t *testing.T) {
+	_, _, organization := createOrganizationTokenTestOrg(t)
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      321,
+	}
+	before, after := *organization, *organization
+	anchor := resolveOrganizationBillingPriceAnchor(session.ModelName)
+	record := buildOrganizationBillingRecordFromSession(session, "settle:1", model.OrganizationBillingRecordTypeSettle, 0, 0, before, after, 999, anchor)
+	require.Empty(t, record.PriceAnchor)
+	require.Equal(t, int64(321), record.RateAt)
+}
+
+// TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip 锁定跨供应商锚定变更的冲销：
+// 结算后供应商从 USD 切回 CNY，退款仍必须按 settle 记录的锚定与汇率时间冲销，
+// 否则 settlement(settle)+settlement(refund) 不为零。
+func TestOrganizationBillingRefundCreatedAtCoversInheritedRateAt(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "refund-rate-month-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "org-refund-rate-month"
+	relayInfo.OriginModelName = "unknown-model"
+	session, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+	require.Nil(t, apiErr)
+	require.NoError(t, session.Settle(100))
+
+	funding := session.funding.(*OrganizationFunding)
+	require.NotNil(t, funding.session)
+	future := common.GetTimestamp() + 3600
+	var storedSession model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&storedSession, funding.session.Id).Error)
+	require.NoError(t, model.DB.Model(&storedSession).Update("settled_at", future).Error)
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.NoError(t, model.DB.Model(&settleRecord).Updates(map[string]any{"price_anchor": model.VendorPriceAnchorUSD, "rate_at": future}).Error)
+
+	require.NoError(t, funding.RefundWithToken())
+
+	var refundRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeRefund).First(&refundRecord).Error)
+	require.Equal(t, future, refundRecord.RateAt)
+	require.GreaterOrEqual(t, refundRecord.CreatedAt, refundRecord.RateAt, "refund 必须落在其继承的 rate_at 所在窗口")
+}
+
+// TestOrganizationBillingReplaySettledSessionRepairsMissingSnapshot 锁定已结算会话
+// 重放时的补写：之前因瞬时故障写成空锚定的 settle 记录，重放相同金额的结算不能
+// 在幂等早退分支直接返回，必须用当前元数据补齐快照。
+func TestOrganizationBillingReplaySettledSessionRepairsMissingSnapshot(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "replay-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 906, Type: constant.ChannelTypeOpenAI, Key: "replay-channel-key", Status: common.ChannelStatusEnabled, Name: "replay-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "replay-usd-model", ChannelId: 906, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "replay-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "replay-anchor-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "replay-anchor-session"
+	relayInfo.OriginModelName = "replay-usd-model"
+	funding := &OrganizationFunding{relayInfo: relayInfo}
+	require.NoError(t, funding.PreConsumeWithToken(100))
+	require.NoError(t, funding.SettleWithTokenActual(100))
+
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor)
+	require.NoError(t, model.DB.Model(&settleRecord).Update("price_anchor", "").Error)
+
+	require.NoError(t, funding.SettleWithTokenActual(100), "同金额重放应保持幂等")
+	require.NoError(t, model.DB.First(&settleRecord, settleRecord.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor, "重放必须补齐缺失的结算快照")
+}
+
+// TestOrganizationBillingSettleFallsBackToPreConsumeAnchorWhenMetadataLookupFails
+// 锁定 settle 元数据查询瞬时失败时的锚定保底：使用预扣时已落库的锚定快照，
+// 避免之后供应商改锚定后补偿任务把新锚定写到原结算时间。
+func TestOrganizationBillingSettleFallsBackToPreConsumeAnchorWhenMetadataLookupFails(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "settle-fallback-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 910, Type: constant.ChannelTypeOpenAI, Key: "settle-fallback-channel-key", Status: common.ChannelStatusEnabled, Name: "settle-fallback-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "settle-fallback-usd-model", ChannelId: 910, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "settle-fallback-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "settle-fallback-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "settle-fallback-session"
+	relayInfo.OriginModelName = "settle-fallback-usd-model"
+	funding := &OrganizationFunding{relayInfo: relayInfo}
+	require.NoError(t, funding.PreConsumeWithToken(100))
+
+	// 预扣后 vendor 改成 CNY，并让 settle 的 Vendor 元数据查询瞬时失败。
+	require.NoError(t, model.DB.Model(&model.Vendor{}).Where("id = ?", usdVendor.Id).Update("price_anchor", model.VendorPriceAnchorCNY).Error)
+	failVendor := true
+	callbackName := "test:fail_settle_anchor_lookup"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failVendor || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Vendor" {
+			return
+		}
+		_ = tx.AddError(errors.New("transient settle vendor lookup failure"))
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callbackName) })
+
+	require.NoError(t, funding.SettleWithTokenActual(100))
+	failVendor = false
+
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor, "settle 元数据失败时使用预扣快照")
+}
+
+// TestOrganizationBillingSettleKeepsDefaultVendorAnchorAfterAbilityDisabled 锁定
+// 没有 models 元数据、只靠默认供应商规则解析的模型：请求开始后 Ability 被停用，
+// 结算仍必须按默认供应商的 USD 锚定写入，而不是回落 CNY。
+func TestOrganizationBillingSettleKeepsDefaultVendorAnchorAfterAbilityDisabled(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "OpenAI", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 911, Type: constant.ChannelTypeOpenAI, Key: "default-vendor-disabled-channel-key", Status: common.ChannelStatusEnabled, Name: "default-vendor-disabled-channel"}).Error)
+	modelName := "gpt-4o-unlisted-disabled-ability"
+	ability := model.Ability{Group: "default", Model: modelName, ChannelId: 911, Enabled: true}
+	require.NoError(t, model.DB.Create(&ability).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "default-vendor-disabled-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "default-vendor-disabled-session"
+	relayInfo.OriginModelName = modelName
+	funding := &OrganizationFunding{relayInfo: relayInfo}
+	require.NoError(t, funding.PreConsumeWithToken(0))
+
+	require.NoError(t, model.DB.Model(&model.Ability{}).
+		Where("model = ? AND channel_id = ?", ability.Model, ability.ChannelId).
+		Update("enabled", false).Error)
+	model.InvalidatePricingCache()
+
+	require.NoError(t, funding.SettleWithTokenActual(100))
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", funding.session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor, "停用 Ability 后默认供应商 USD 锚定仍须保留")
+}
+
+func TestOrganizationBillingRefundInheritsSettleAnchorAfterVendorFlip(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "flip-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 904, Type: constant.ChannelTypeOpenAI, Key: "flip-channel-key", Status: common.ChannelStatusEnabled, Name: "flip-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "flip-usd-model", ChannelId: 904, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "flip-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+	require.Equal(t, model.VendorPriceAnchorUSD, model.GetModelPriceAnchor("flip-usd-model"))
+
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "flip-anchor-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "flip-anchor-session"
+	relayInfo.OriginModelName = "flip-usd-model"
+	funding := &OrganizationFunding{relayInfo: relayInfo}
+
+	require.NoError(t, funding.PreConsumeWithToken(80))
+	require.NoError(t, funding.SettleWithTokenActual(100))
+
+	var session model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&session, funding.session.Id).Error)
+	var settleRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", session.Id, model.OrganizationBillingRecordTypeSettle).First(&settleRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, settleRecord.PriceAnchor)
+	require.Equal(t, session.SettledAt, settleRecord.RateAt)
+	require.Equal(t, 100, settleRecord.UsageQuota)
+
+	// 供应商改锚：退款不能再按退款时刻重新解析供应商锚定。
+	require.NoError(t, model.DB.Model(&model.Vendor{}).Where("id = ?", usdVendor.Id).Update("price_anchor", model.VendorPriceAnchorCNY).Error)
+	model.InvalidatePricingCache()
+	require.Equal(t, model.VendorPriceAnchorCNY, model.GetModelPriceAnchor("flip-usd-model"))
+
+	require.NoError(t, funding.RefundWithToken())
+
+	var refundRecord model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ? AND record_type = ?", session.Id, model.OrganizationBillingRecordTypeRefund).First(&refundRecord).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, refundRecord.PriceAnchor)
+	require.Equal(t, settleRecord.RateAt, refundRecord.RateAt)
+	require.Equal(t, -100, refundRecord.UsageQuota)
+
+	// 同一锚定 + 同一 rate_at：settle 与 refund 的结算金额互相抵消。
+	var records []model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ?", session.Id).Find(&records).Error)
+	var usdQuota, cnyQuota int64
+	for _, record := range records {
+		if record.PriceAnchor == model.VendorPriceAnchorUSD {
+			usdQuota += int64(record.UsageQuota)
+		} else {
+			cnyQuota += int64(record.UsageQuota)
+		}
+	}
+	quotaPerUnit, err := organizationSettlementQuotaPerUnit()
+	require.NoError(t, err)
+	_, settlement := organizationSettlementAmounts(usdQuota, cnyQuota, 7.2, 7.1, quotaPerUnit)
+	require.True(t, settlement.IsZero(), "settlement(settle)+settlement(refund) must be zero, got %s", settlement)
+}
+
+// TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog 锁定日志回填：
+// 上线前的历史账本行没有锚定（空串，等同 CNY），消费日志带回模型名后补一次快照；
+// 已有锚定的记录保持不动，避免改写历史口径。
+func TestOrganizationBillingRecordBackfillsPriceAnchorFromConsumeLog(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "backfill-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 903, Type: constant.ChannelTypeOpenAI, Key: "backfill-channel-key", Status: common.ChannelStatusEnabled, Name: "backfill-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "backfill-usd-model", ChannelId: 903, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "backfill-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		IdempotencyKey: "backfill-anchor-session",
+		ModelName:      "unknown-at-settle",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, model.DB.Create(&session).Error)
+	// 直接落一条锚定为空的记录，模拟 settle 时模型名缺失（rate_at 已有值）的新行。
+	legacyRecord := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "settle:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeSettle,
+		ModelName:      session.ModelName,
+		RateAt:         session.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, model.DB.Create(&legacyRecord).Error)
+	// 同一会话的历史退款行同样可能锚定为空；回填要与 settle 口径一致。
+	legacyRefund := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "refund:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeRefund,
+		ModelName:      session.ModelName,
+		UsageQuota:     -100,
+		RateAt:         session.SettledAt,
+		CreatedAt:      601,
+	}
+	require.NoError(t, model.DB.Create(&legacyRefund).Error)
+
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		ModelName:                    "backfill-usd-model",
+		TokenName:                    "backfill-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+
+	var stored model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&stored, legacyRecord.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
+	require.Equal(t, "backfill-usd-model", stored.ModelName)
+	require.Equal(t, int64(555), stored.RateAt)
+	var storedRefund model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&storedRefund, legacyRefund.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, storedRefund.PriceAnchor)
+	require.Equal(t, -100, storedRefund.UsageQuota)
+
+	// 已快照过的记录不再被回填改写：换个模型名再写日志，锚定保持首次快照的值。
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		ModelName:                    "unknown-at-settle",
+		TokenName:                    "backfill-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+	require.NoError(t, model.DB.First(&stored, legacyRecord.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, stored.PriceAnchor)
+}
+
+// TestOrganizationBillingRecordDoesNotBackfillHistoricalAnchor 锁定历史行边界：
+// price_anchor=” 且 rate_at=0 的历史行必须保持空锚定（站点汇率），
+// 即使消费日志后来带回了 USD 锚定模型的模型名也不能被追溯改成 USD。
+func TestOrganizationBillingRecordDoesNotBackfillHistoricalAnchor(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	usdVendor := model.Vendor{Name: "historical-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&usdVendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 906, Type: constant.ChannelTypeOpenAI, Key: "historical-channel-key", Status: common.ChannelStatusEnabled, Name: "historical-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "historical-usd-model", ChannelId: 906, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "historical-usd-model", VendorID: usdVendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		IdempotencyKey: "historical-anchor-session",
+		ModelName:      "unknown-at-settle",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      700,
+	}
+	require.NoError(t, model.DB.Create(&session).Error)
+	historicalSettle := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "settle:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeSettle,
+		ModelName:      session.ModelName,
+		CreatedAt:      701,
+	}
+	require.NoError(t, model.DB.Create(&historicalSettle).Error)
+	historicalRefund := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "refund:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeRefund,
+		ModelName:      session.ModelName,
+		UsageQuota:     -100,
+		CreatedAt:      702,
+	}
+	require.NoError(t, model.DB.Create(&historicalRefund).Error)
+
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		ModelName:                    "historical-usd-model",
+		TokenName:                    "historical-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+
+	var storedSettle, storedRefund model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&storedSettle, historicalSettle.Id).Error)
+	require.Empty(t, storedSettle.PriceAnchor, "历史 settle 行不能被回填成 USD")
+	require.Equal(t, "historical-usd-model", storedSettle.ModelName)
+	require.Zero(t, storedSettle.RateAt)
+	require.NoError(t, model.DB.First(&storedRefund, historicalRefund.Id).Error)
+	require.Empty(t, storedRefund.PriceAnchor, "历史 refund 行不能被回填成 USD")
+	require.Zero(t, storedRefund.RateAt)
+}
+
+func TestResolveOrganizationBillingPriceAnchorLeavesBlankOnPricingFailure(t *testing.T) {
+	createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	vendor := model.Vendor{Name: "anchor-resolve-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&vendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 905, Type: constant.ChannelTypeOpenAI, Key: "anchor-resolve-channel-key", Status: common.ChannelStatusEnabled, Name: "anchor-resolve-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "anchor-resolve-usd-model", ChannelId: 905, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "anchor-resolve-usd-model", VendorID: vendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	require.Equal(t, model.VendorPriceAnchorUSD, resolveOrganizationBillingPriceAnchor("anchor-resolve-usd-model"))
+
+	model.InvalidatePricingCache()
+	failPreload := true
+	callbackName := "test:fail_resolve_anchor_refresh"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failPreload || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Vendor" {
+			return
+		}
+		_ = tx.AddError(errors.New("transient pricing preload failure"))
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callbackName) })
+
+	require.Empty(t, resolveOrganizationBillingPriceAnchor("anchor-resolve-usd-model"), "刷新失败不能把旧锚定写入快照")
+	failPreload = false
+	require.Equal(t, model.VendorPriceAnchorUSD, resolveOrganizationBillingPriceAnchor("anchor-resolve-usd-model"))
+}
+
+func TestOrganizationBillingBackfillRefundInheritsSettleAnchor(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		IdempotencyKey: "backfill-inherit-anchor-session",
+		ModelName:      "settled-usd-model",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, model.DB.Create(&session).Error)
+	settle := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "settle:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeSettle,
+		ModelName:      session.ModelName,
+		PriceAnchor:    model.VendorPriceAnchorUSD,
+		RateAt:         session.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, model.DB.Create(&settle).Error)
+	refund := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "refund:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeRefund,
+		ModelName:      session.ModelName,
+		UsageQuota:     -100,
+		RateAt:         session.SettledAt,
+		CreatedAt:      100,
+	}
+	require.NoError(t, model.DB.Create(&refund).Error)
+
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		ModelName:                    "unknown-current-model",
+		TokenName:                    "backfill-inherit-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+
+	var storedSettle, storedRefund model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&storedSettle, settle.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, storedSettle.PriceAnchor)
+	require.NoError(t, model.DB.First(&storedRefund, refund.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, storedRefund.PriceAnchor, "refund 必须继承 settle 的锚定，不能按当前模型锚定改写")
+	require.Equal(t, storedSettle.RateAt, storedRefund.RateAt)
+	require.Equal(t, storedSettle.RateAt, storedRefund.CreatedAt, "refund 的 created_at 必须覆盖继承的 rate_at 所在窗口")
+}
+
+func TestOrganizationBillingBackfillSkipsAnchorWhenPricingRefreshFails(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	vendor := model.Vendor{Name: "backfill-failure-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&vendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 907, Type: constant.ChannelTypeOpenAI, Key: "backfill-failure-channel-key", Status: common.ChannelStatusEnabled, Name: "backfill-failure-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "backfill-failure-usd-model", ChannelId: 907, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "backfill-failure-usd-model", VendorID: vendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		IdempotencyKey: "backfill-failure-anchor-session",
+		ModelName:      "missing-at-settle",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, model.DB.Create(&session).Error)
+	settle := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "settle:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeSettle,
+		ModelName:      session.ModelName,
+		RateAt:         session.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, model.DB.Create(&settle).Error)
+	refund := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "refund:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeRefund,
+		ModelName:      session.ModelName,
+		UsageQuota:     -100,
+		RateAt:         session.SettledAt,
+		CreatedAt:      601,
+	}
+	require.NoError(t, model.DB.Create(&refund).Error)
+
+	failPreload := true
+	callbackName := "test:fail_backfill_anchor_refresh"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failPreload || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "Vendor" {
+			return
+		}
+		_ = tx.AddError(errors.New("transient pricing preload failure"))
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callbackName) })
+
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		PromptTokens:                 7,
+		CompletionTokens:             11,
+		ModelName:                    "backfill-failure-usd-model",
+		TokenName:                    "backfill-failure-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+
+	var storedSettle, storedRefund model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&storedSettle, settle.Id).Error)
+	require.Empty(t, storedSettle.PriceAnchor, "刷新失败时不能写入错误/过期锚定")
+	require.Equal(t, 7, storedSettle.PromptTokens)
+	require.Equal(t, "backfill-failure-usd-model", storedSettle.ModelName)
+	require.NoError(t, model.DB.First(&storedRefund, refund.Id).Error)
+	require.Empty(t, storedRefund.PriceAnchor)
+
+	failPreload = false
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		PromptTokens:                 7,
+		CompletionTokens:             11,
+		ModelName:                    "backfill-failure-usd-model",
+		TokenName:                    "backfill-failure-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+	require.NoError(t, model.DB.First(&storedSettle, settle.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, storedSettle.PriceAnchor)
+	require.NoError(t, model.DB.First(&storedRefund, refund.Id).Error)
+	require.Equal(t, model.VendorPriceAnchorUSD, storedRefund.PriceAnchor)
+}
+
+// TestOrganizationBillingBackfillPreservesUsageWhenSnapshotRollsBack 锁定消费日志
+// 回填的两段提交：refund 快照更新失败时 settle/refund 快照事务回滚，但已提交的
+// token 用量不能被一起回滚。
+func TestOrganizationBillingBackfillPreservesUsageWhenSnapshotRollsBack(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Vendor{}, &model.Model{}, &model.Channel{}, &model.Ability{}))
+	vendor := model.Vendor{Name: "backfill-rollback-usd-vendor", PriceAnchor: model.VendorPriceAnchorUSD, Status: 1}
+	require.NoError(t, model.DB.Create(&vendor).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 908, Type: constant.ChannelTypeOpenAI, Key: "backfill-rollback-channel-key", Status: common.ChannelStatusEnabled, Name: "backfill-rollback-channel"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "backfill-rollback-usd-model", ChannelId: 908, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "backfill-rollback-usd-model", VendorID: vendor.Id, Status: 1, NameRule: model.NameRuleExact}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id,
+		IdempotencyKey: "backfill-rollback-anchor-session",
+		ModelName:      "missing-at-settle",
+		Status:         model.OrganizationBillingSessionStatusSettled,
+		SettledAt:      555,
+	}
+	require.NoError(t, model.DB.Create(&session).Error)
+	settle := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "settle:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeSettle,
+		ModelName:      session.ModelName,
+		RateAt:         session.SettledAt,
+		CreatedAt:      600,
+	}
+	require.NoError(t, model.DB.Create(&settle).Error)
+	refund := model.OrganizationBillingRecord{
+		OrganizationId: organization.Id,
+		SessionId:      session.Id,
+		RecordKey:      "refund:" + strconv.Itoa(session.Id),
+		RecordType:     model.OrganizationBillingRecordTypeRefund,
+		ModelName:      session.ModelName,
+		UsageQuota:     -100,
+		RateAt:         session.SettledAt,
+		CreatedAt:      601,
+	}
+	require.NoError(t, model.DB.Create(&refund).Error)
+
+	require.NoError(t, model.DB.Exec(`CREATE TRIGGER test_fail_refund_backfill BEFORE UPDATE ON organization_billing_records WHEN OLD.record_type = 'refund' BEGIN SELECT RAISE(ABORT, 'refund update failed'); END`).Error)
+	t.Cleanup(func() { _ = model.DB.Exec("DROP TRIGGER IF EXISTS test_fail_refund_backfill").Error })
+
+	model.RecordConsumeLog(&gin.Context{}, member.Id, model.RecordConsumeLogParams{
+		PromptTokens:                 7,
+		CompletionTokens:             11,
+		ModelName:                    "backfill-rollback-usd-model",
+		TokenName:                    "backfill-rollback-token",
+		Group:                        "default",
+		BillingAccountType:           model.AccountContextTypeOrganization,
+		OrganizationId:               organization.Id,
+		OrganizationBillingSessionId: session.Id,
+	})
+
+	var storedSettle, storedRefund model.OrganizationBillingRecord
+	require.NoError(t, model.DB.First(&storedSettle, settle.Id).Error)
+	require.Empty(t, storedSettle.PriceAnchor, "refund 更新失败时快照事务必须回滚")
+	require.Equal(t, 7, storedSettle.PromptTokens, "快照失败不能回滚已提交的 token 用量")
+	require.Equal(t, 11, storedSettle.CompletionTokens)
+	require.Equal(t, 18, storedSettle.TokenCount)
+	require.Equal(t, "backfill-rollback-usd-model", storedSettle.ModelName)
+	require.Equal(t, "backfill-rollback-token", storedSettle.TokenName)
+	require.NoError(t, model.DB.First(&storedRefund, refund.Id).Error)
+	require.Empty(t, storedRefund.PriceAnchor)
+}
+
 func TestOrganizationRelayLogFieldsComplete(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "log-key", ExpiredTime: -1, RemainQuota: 1000})

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -17,6 +18,8 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
+
+	"gorm.io/gorm"
 )
 
 type Pricing struct {
@@ -82,17 +85,23 @@ var (
 	modelSupportEndpointsLock      = sync.RWMutex{}
 )
 
-func GetPricing() []Pricing {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		updatePricingLock.Lock()
-		defer updatePricingLock.Unlock()
-		// Double check after acquiring the lock
-		if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-			modelSupportEndpointsLock.Lock()
-			defer modelSupportEndpointsLock.Unlock()
-			updatePricing()
-		}
+func refreshPricingIfStale() error {
+	if time.Since(lastGetPricingTime) <= time.Minute*1 && len(pricingMap) > 0 {
+		return nil
 	}
+	updatePricingLock.Lock()
+	defer updatePricingLock.Unlock()
+	// Double check after acquiring the lock
+	if time.Since(lastGetPricingTime) <= time.Minute*1 && len(pricingMap) > 0 {
+		return nil
+	}
+	modelSupportEndpointsLock.Lock()
+	defer modelSupportEndpointsLock.Unlock()
+	return updatePricing()
+}
+
+func GetPricing() []Pricing {
+	_ = refreshPricingIfStale()
 	return pricingMap
 }
 
@@ -119,6 +128,127 @@ func GetModelPriceAnchor(modelName string) string {
 		return anchor
 	}
 	return VendorPriceAnchorCNY
+}
+
+// resolveModelPriceAnchorFromMetadata 按 models / vendors 元数据解析模型锚定，
+// 不依赖价目表展示缓存（模型停用/隐藏或渠道能力禁用时仍然有效）。found=false
+// 表示没有匹配到模型元数据，由调用方决定是否继续尝试默认供应商或回落 CNY。
+func resolveModelPriceAnchorFromMetadata(modelName string) (anchor string, found bool, err error) {
+	var meta Model
+	err = DB.Select("id", "model_name", "vendor_id", "name_rule").
+		Where("model_name = ? AND name_rule = ?", modelName, NameRuleExact).
+		First(&meta).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", false, err
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		var rules []Model
+		if err := DB.Select("id", "model_name", "vendor_id", "name_rule").
+			Where("name_rule <> ?", NameRuleExact).
+			Order("id ASC").
+			Find(&rules).Error; err != nil {
+			return "", false, err
+		}
+		matched := false
+		for _, rule := range rules {
+			if rule.NameRule == NameRulePrefix && strings.HasPrefix(modelName, rule.ModelName) {
+				meta = rule
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for _, rule := range rules {
+				if rule.NameRule == NameRuleSuffix && strings.HasSuffix(modelName, rule.ModelName) {
+					meta = rule
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for _, rule := range rules {
+				if rule.NameRule == NameRuleContains && strings.Contains(modelName, rule.ModelName) {
+					meta = rule
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return "", false, nil
+		}
+	}
+	if meta.VendorID == 0 {
+		return VendorPriceAnchorCNY, true, nil
+	}
+	var vendor Vendor
+	if err := DB.Select("id", "price_anchor").Where("id = ?", meta.VendorID).First(&vendor).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return VendorPriceAnchorCNY, true, nil
+		}
+		return "", false, err
+	}
+	if anchor, err := NormalizeVendorPriceAnchor(vendor.PriceAnchor); err == nil {
+		return anchor, true, nil
+	}
+	return VendorPriceAnchorCNY, true, nil
+}
+
+// resolveDefaultVendorPriceAnchorFromMetadata 解析没有 models 元数据、但配置了
+// Ability（即使能力已停用）且命中默认供应商规则的模型。展示价目表会在重建时用
+// 默认规则补一条内存元数据，账本快照不能依赖各进程的旧缓存，因此直接按同样的
+// 规则查当前 vendor 行。
+func resolveDefaultVendorPriceAnchorFromMetadata(modelName string) (string, bool, error) {
+	vendorName := defaultVendorNameForModel(modelName)
+	if vendorName == "" {
+		return "", false, nil
+	}
+	var abilityCount int64
+	if err := DB.Model(&Ability{}).Where("model = ?", modelName).Count(&abilityCount).Error; err != nil {
+		return "", false, err
+	}
+	if abilityCount == 0 {
+		return "", false, nil
+	}
+	var vendor Vendor
+	err := DB.Select("id", "price_anchor").Where("name = ?", vendorName).First(&vendor).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return VendorPriceAnchorCNY, true, nil
+		}
+		return "", false, err
+	}
+	if anchor, err := NormalizeVendorPriceAnchor(vendor.PriceAnchor); err == nil {
+		return anchor, true, nil
+	}
+	return VendorPriceAnchorCNY, true, nil
+}
+
+// resolveModelPriceAnchorForSnapshot 返回模型锚定及是否匹配到已知模型/默认供应商；
+// 查询失败时返回错误，调用方据此保留空快照等待补偿而不是写入错误的 CNY。
+func resolveModelPriceAnchorForSnapshot(modelName string) (string, bool, error) {
+	anchor, found, err := resolveModelPriceAnchorFromMetadata(modelName)
+	if err != nil || found {
+		return anchor, found, err
+	}
+	return resolveDefaultVendorPriceAnchorFromMetadata(modelName)
+}
+
+// GetModelPriceAnchorForSnapshot 返回不可变账本快照使用的定价锚定币种：
+// 直接读取当前 models / vendors 元数据，不读进程内展示缓存，避免其他节点改了
+// vendor 锚定后本进程在 TTL 内把旧锚定冻结进账本；元数据查询失败时返回错误，
+// 由调用方留空锚定并交给持久化补偿任务重试；只有查询成功且确实没有元数据
+// （也不属于默认供应商映射）的未知模型才回落 CNY。
+func GetModelPriceAnchorForSnapshot(modelName string) (string, error) {
+	anchor, found, err := resolveModelPriceAnchorForSnapshot(modelName)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		return anchor, nil
+	}
+	return VendorPriceAnchorCNY, nil
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
@@ -242,19 +372,19 @@ func parsePricingEndpointTypes(endpoints []string) []constant.EndpointType {
 	return endpointTypes
 }
 
-func updatePricing() {
+func updatePricing() error {
 	//modelRatios := common.GetModelRatios()
 	enableAbilities, err := GetAllEnableAbilityWithChannels()
 	if err != nil {
 		common.SysLog(fmt.Sprintf("GetAllEnableAbilityWithChannels error: %v", err))
-		return
+		return fmt.Errorf("get all enable ability with channels: %w", err)
 	}
 	// 预加载模型元数据与供应商一次，避免循环查询。任一步读取失败都中止重建，
 	// 保留上一代缓存；否则瞬时 DB 错误会把全量锚定按 CNY 发布并刷新 TTL。
 	var allMeta []Model
-	if err := DB.Find(&allMeta).Error; err != nil {
+	if err := DB.Order("id ASC").Find(&allMeta).Error; err != nil {
 		common.SysLog(fmt.Sprintf("updatePricing preload model metadata error: %v", err))
-		return
+		return fmt.Errorf("preload model metadata: %w", err)
 	}
 	metaMap := make(map[string]*Model)
 	prefixList := make([]*Model, 0)
@@ -309,7 +439,7 @@ func updatePricing() {
 	var vendors []Vendor
 	if err := DB.Find(&vendors).Error; err != nil {
 		common.SysLog(fmt.Sprintf("updatePricing preload vendors error: %v", err))
-		return
+		return fmt.Errorf("preload vendors: %w", err)
 	}
 	vendorMap := make(map[int]*Vendor)
 	for i := range vendors {
@@ -649,6 +779,7 @@ func updatePricing() {
 	priceAnchorLock.Unlock()
 
 	lastGetPricingTime = time.Now()
+	return nil
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射

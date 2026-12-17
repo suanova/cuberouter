@@ -20,13 +20,18 @@ For commercial licensing, please contact support@quantumnous.com
 package service
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -42,41 +47,54 @@ type OrganizationBillingSummary struct {
 	UsedQuota         int                             `json:"used_quota"`
 	AvailableQuota    int                             `json:"available_quota"`
 	CurrentMonthQuota int                             `json:"current_month_quota"`
+	SiteExchangeRate  float64                         `json:"site_exchange_rate"`
+	ExchangeRates     []OrganizationExchangeRatePoint `json:"exchange_rates"`
+	PlatformAmount    float64                         `json:"platform_amount"`
+	SettlementAmount  float64                         `json:"settlement_amount"`
 	OrganizationKeys  int64                           `json:"organization_keys"`
 	Members           []OrganizationMemberBillingItem `json:"members"`
 }
 
 type OrganizationMemberBillingSummary struct {
-	ResponsibleUserId   int `json:"responsible_user_id"`
-	ResponsibleKeyCount int `json:"responsible_key_count"`
-	CurrentMonthQuota   int `json:"current_month_quota"`
-	RequestCount        int `json:"request_count"`
+	ResponsibleUserId   int                             `json:"responsible_user_id"`
+	ResponsibleKeyCount int                             `json:"responsible_key_count"`
+	CurrentMonthQuota   int                             `json:"current_month_quota"`
+	SiteExchangeRate    float64                         `json:"site_exchange_rate"`
+	ExchangeRates       []OrganizationExchangeRatePoint `json:"exchange_rates"`
+	PlatformAmount      float64                         `json:"platform_amount"`
+	SettlementAmount    float64                         `json:"settlement_amount"`
+	RequestCount        int                             `json:"request_count"`
 }
 
 type OrganizationBillingUserSummaryRequest struct {
-	Month      string
-	StartMonth string
-	EndMonth   string
+	Month           string
+	StartMonth      string
+	EndMonth        string
+	IncludeInactive bool
 }
 
 type OrganizationBillingUserSummaryItem struct {
-	ResponsibleUserId      int    `json:"responsible_user_id"`
-	ResponsibleUsername    string `json:"responsible_username"`
-	ResponsibleDisplayName string `json:"responsible_display_name"`
-	Role                   string `json:"role"`
-	Status                 string `json:"status"`
-	Quota                  int    `json:"quota"`
-	RequestCount           int    `json:"request_count"`
-	PromptTokens           int    `json:"prompt_tokens"`
-	CompletionTokens       int    `json:"completion_tokens"`
-	TokenCount             int    `json:"token_count"`
+	ResponsibleUserId      int     `json:"responsible_user_id"`
+	ResponsibleUsername    string  `json:"responsible_username"`
+	ResponsibleDisplayName string  `json:"responsible_display_name"`
+	Role                   string  `json:"role"`
+	Status                 string  `json:"status"`
+	Quota                  int     `json:"quota"`
+	RequestCount           int     `json:"request_count"`
+	PromptTokens           int     `json:"prompt_tokens"`
+	CompletionTokens       int     `json:"completion_tokens"`
+	TokenCount             int     `json:"token_count"`
+	PlatformAmount         float64 `json:"platform_amount"`
+	SettlementAmount       float64 `json:"settlement_amount"`
 }
 
 type OrganizationBillingUserSummaryResponse struct {
-	Month      string                               `json:"month"`
-	MonthStart int64                                `json:"month_start"`
-	MonthEnd   int64                                `json:"month_end"`
-	Items      []OrganizationBillingUserSummaryItem `json:"items"`
+	Month            string                               `json:"month"`
+	MonthStart       int64                                `json:"month_start"`
+	MonthEnd         int64                                `json:"month_end"`
+	SiteExchangeRate float64                              `json:"site_exchange_rate"`
+	ExchangeRates    []OrganizationExchangeRatePoint      `json:"exchange_rates"`
+	Items            []OrganizationBillingUserSummaryItem `json:"items"`
 }
 
 type OrganizationBillingMonthlySummaryRequest struct {
@@ -84,15 +102,18 @@ type OrganizationBillingMonthlySummaryRequest struct {
 }
 
 type OrganizationBillingMonthlySummaryItem struct {
-	Month                string `json:"month"`
-	MonthStart           int64  `json:"month_start"`
-	MonthEnd             int64  `json:"month_end"`
-	Quota                int    `json:"quota"`
-	RequestCount         int    `json:"request_count"`
-	PromptTokens         int    `json:"prompt_tokens"`
-	CompletionTokens     int    `json:"completion_tokens"`
-	TokenCount           int    `json:"token_count"`
-	ResponsibleUserCount int    `json:"responsible_user_count"`
+	Month                string                          `json:"month"`
+	MonthStart           int64                           `json:"month_start"`
+	MonthEnd             int64                           `json:"month_end"`
+	Quota                int                             `json:"quota"`
+	PlatformAmount       float64                         `json:"platform_amount"`
+	SettlementAmount     float64                         `json:"settlement_amount"`
+	ExchangeRates        []OrganizationExchangeRatePoint `json:"exchange_rates"`
+	RequestCount         int                             `json:"request_count"`
+	PromptTokens         int                             `json:"prompt_tokens"`
+	CompletionTokens     int                             `json:"completion_tokens"`
+	TokenCount           int                             `json:"token_count"`
+	ResponsibleUserCount int                             `json:"responsible_user_count"`
 }
 
 type OrganizationBillingMonthlySummaryResponse struct {
@@ -121,12 +142,22 @@ func GetOrganizationBillingSummary(operatorUserId, organizationId int, accessMod
 		return nil, errors.New("permission denied")
 	}
 	organization := actor.Organization
-	monthStart := currentMonthStartTimestamp()
+	monthStart, monthEnd := currentMonthRangeTimestamps()
 	var monthQuota int
-	if err := organizationBillingRecordUsageQuery(model.DB.Model(&model.OrganizationBillingRecord{}), organizationId).
-		Where("created_at >= ?", monthStart).
-		Select("COALESCE(SUM(usage_quota), 0)").
-		Scan(&monthQuota).Error; err != nil {
+	var platformAmount, settlementAmount float64
+	var exchangeRates []OrganizationExchangeRatePoint
+	err = organizationSettlementReadTransaction(func(tx *gorm.DB) error {
+		if err := organizationBillingRecordUsageQuery(tx.Model(&model.OrganizationBillingRecord{}), organizationId).
+			Where("created_at >= ?", monthStart).
+			Select("COALESCE(SUM(usage_quota), 0)").
+			Scan(&monthQuota).Error; err != nil {
+			return err
+		}
+		var settlementErr error
+		platformAmount, settlementAmount, exchangeRates, settlementErr = organizationSettlementForMemberWithDB(tx, organizationId, 0, monthStart, monthEnd)
+		return settlementErr
+	})
+	if err != nil {
 		return nil, err
 	}
 	var keyCount int64
@@ -137,7 +168,18 @@ func GetOrganizationBillingSummary(operatorUserId, organizationId int, accessMod
 	if err != nil {
 		return nil, err
 	}
-	return &OrganizationBillingSummary{Quota: organization.Quota, UsedQuota: organization.UsedQuota, AvailableQuota: organization.Quota - organization.UsedQuota, CurrentMonthQuota: monthQuota, OrganizationKeys: keyCount, Members: members}, nil
+	return &OrganizationBillingSummary{
+		Quota:             organization.Quota,
+		UsedQuota:         organization.UsedQuota,
+		AvailableQuota:    organization.Quota - organization.UsedQuota,
+		CurrentMonthQuota: monthQuota,
+		SiteExchangeRate:  operation_setting.GetUSDExchangeRate(),
+		ExchangeRates:     exchangeRates,
+		PlatformAmount:    platformAmount,
+		SettlementAmount:  settlementAmount,
+		OrganizationKeys:  keyCount,
+		Members:           members,
+	}, nil
 }
 
 func GetMyOrganizationMemberBilling(operatorUserId, organizationId int, accessMode string) (*OrganizationMemberBillingSummary, error) {
@@ -148,7 +190,7 @@ func GetMyOrganizationMemberBilling(operatorUserId, organizationId int, accessMo
 	if !actor.Capabilities.CanViewOrganization || !actor.Capabilities.CanViewOrganizationUsage {
 		return nil, errors.New("permission denied")
 	}
-	monthStart := currentMonthStartTimestamp()
+	monthStart, monthEnd := currentMonthRangeTimestamps()
 	var keyCount int64
 	if err := model.DB.Model(&model.Token{}).Where("scope_type = ? AND organization_id = ? AND responsible_user_id = ?", model.TokenScopeOrganization, organizationId, operatorUserId).Count(&keyCount).Error; err != nil {
 		return nil, err
@@ -157,18 +199,40 @@ func GetMyOrganizationMemberBilling(operatorUserId, organizationId int, accessMo
 		Quota        int
 		RequestCount int
 	}
-	if err := organizationBillingRecordUsageQuery(model.DB.Model(&model.OrganizationBillingRecord{}), organizationId).
-		Where("responsible_user_id = ? AND created_at >= ?", operatorUserId, monthStart).
-		Select("COALESCE(SUM(usage_quota), 0) AS quota, COALESCE(SUM(CASE WHEN record_type = ? AND usage_quota > 0 THEN 1 ELSE 0 END), 0) AS request_count", model.OrganizationBillingRecordTypeSettle).
-		Scan(&row).Error; err != nil {
+	var platformAmount, settlementAmount float64
+	var exchangeRates []OrganizationExchangeRatePoint
+	err = organizationSettlementReadTransaction(func(tx *gorm.DB) error {
+		if err := organizationBillingRecordUsageQuery(tx.Model(&model.OrganizationBillingRecord{}), organizationId).
+			Where("responsible_user_id = ? AND created_at >= ?", operatorUserId, monthStart).
+			Select("COALESCE(SUM(usage_quota), 0) AS quota, COALESCE(SUM(CASE WHEN record_type = ? AND usage_quota > 0 THEN 1 ELSE 0 END), 0) AS request_count", model.OrganizationBillingRecordTypeSettle).
+			Scan(&row).Error; err != nil {
+			return err
+		}
+		var settlementErr error
+		platformAmount, settlementAmount, exchangeRates, settlementErr = organizationSettlementForMemberWithDB(tx, organizationId, operatorUserId, monthStart, monthEnd)
+		return settlementErr
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &OrganizationMemberBillingSummary{ResponsibleUserId: operatorUserId, ResponsibleKeyCount: int(keyCount), CurrentMonthQuota: row.Quota, RequestCount: row.RequestCount}, nil
+	return &OrganizationMemberBillingSummary{
+		ResponsibleUserId:   operatorUserId,
+		ResponsibleKeyCount: int(keyCount),
+		CurrentMonthQuota:   row.Quota,
+		SiteExchangeRate:    operation_setting.GetUSDExchangeRate(),
+		ExchangeRates:       exchangeRates,
+		PlatformAmount:      platformAmount,
+		SettlementAmount:    settlementAmount,
+		RequestCount:        row.RequestCount,
+	}, nil
 }
 
-func currentMonthStartTimestamp() int64 {
+// currentMonthRangeTimestamps 返回当月窗口 [start, end)：两个时间戳都落在
+// 应用时区的月初零点，end 为下月月初。
+func currentMonthRangeTimestamps() (int64, int64) {
 	now := time.Now()
-	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).Unix()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	return monthStart.Unix(), monthStart.AddDate(0, 1, 0).Unix()
 }
 
 func organizationMemberBillingItems(organizationId int, monthStart int64) ([]OrganizationMemberBillingItem, error) {
@@ -225,8 +289,12 @@ func ListOrganizationBillingUserSummaries(operatorUserId, organizationId int, ac
 	if err := query.Order("organization_members.id asc").Scan(&items).Error; err != nil {
 		return nil, err
 	}
-	if len(items) == 0 {
-		return &OrganizationBillingUserSummaryResponse{Month: month, MonthStart: monthStart, MonthEnd: monthEnd - 1, Items: items}, nil
+	memberAmounts, siteRate, exchangeRates, err := organizationSettlementAmountsByMember(organizationId, monthStart, monthEnd)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 && !req.IncludeInactive {
+		return &OrganizationBillingUserSummaryResponse{Month: month, MonthStart: monthStart, MonthEnd: monthEnd - 1, SiteExchangeRate: siteRate, ExchangeRates: exchangeRates, Items: items}, nil
 	}
 
 	// 批量查询所有成员的聚合统计（单次 SQL，替代 N+1 循环）
@@ -277,8 +345,148 @@ func ListOrganizationBillingUserSummaries(operatorUserId, organizationId int, ac
 			items[i].CompletionTokens = a.CompletionTokens
 		}
 		items[i].TokenCount = int(tokenCountMap[items[i].ResponsibleUserId])
+		if amount, ok := memberAmounts[items[i].ResponsibleUserId]; ok {
+			items[i].PlatformAmount = amount.PlatformAmount
+			items[i].SettlementAmount = amount.SettlementAmount
+		}
 	}
-	return &OrganizationBillingUserSummaryResponse{Month: month, MonthStart: monthStart, MonthEnd: monthEnd - 1, Items: items}, nil
+	if req.IncludeInactive {
+		present := make(map[int]struct{}, len(items))
+		for _, item := range items {
+			present[item.ResponsibleUserId] = struct{}{}
+		}
+		// 默认成员查询只取在册成员；结算视图要补上区间账本里出现过的其他责任人。
+		missingUserIds := make([]int, 0, len(aggMap))
+		for userId := range aggMap {
+			if _, ok := present[userId]; !ok {
+				missingUserIds = append(missingUserIds, userId)
+			}
+		}
+		sort.Ints(missingUserIds)
+		if len(missingUserIds) > 0 {
+			var memberRows []model.OrganizationMember
+			if err := model.DB.Select("user_id", "role", "status").
+				Where("organization_id = ? AND user_id IN ?", organizationId, missingUserIds).
+				Find(&memberRows).Error; err != nil {
+				return nil, err
+			}
+			memberByUser := make(map[int]model.OrganizationMember, len(memberRows))
+			for _, member := range memberRows {
+				memberByUser[member.UserId] = member
+			}
+			var users []model.User
+			if err := model.DB.Select("id", "username", "display_name").
+				Where("id IN ?", missingUserIds).Find(&users).Error; err != nil {
+				return nil, err
+			}
+			userById := make(map[int]model.User, len(users))
+			for _, user := range users {
+				userById[user.Id] = user
+			}
+			for _, userId := range missingUserIds {
+				aggregate := aggMap[userId]
+				item := OrganizationBillingUserSummaryItem{
+					ResponsibleUserId: userId,
+					Status:            model.OrganizationMemberStatusRemoved,
+					Quota:             aggregate.Quota,
+					RequestCount:      aggregate.RequestCount,
+					PromptTokens:      aggregate.PromptTokens,
+					CompletionTokens:  aggregate.CompletionTokens,
+					TokenCount:        int(tokenCountMap[userId]),
+				}
+				if member, ok := memberByUser[userId]; ok {
+					item.Role = member.Role
+					item.Status = member.Status
+				}
+				if user, ok := userById[userId]; ok {
+					item.ResponsibleUsername = user.Username
+					item.ResponsibleDisplayName = user.DisplayName
+				} else {
+					// 成员行的用户已被软删/硬删：没有可展示的名字，用 id 兜底。
+					item.ResponsibleUsername = fmt.Sprintf("用户#%d", userId)
+					item.ResponsibleDisplayName = item.ResponsibleUsername
+				}
+				if amount, ok := memberAmounts[userId]; ok {
+					item.PlatformAmount = amount.PlatformAmount
+					item.SettlementAmount = amount.SettlementAmount
+				}
+				items = append(items, item)
+			}
+		}
+	}
+	return &OrganizationBillingUserSummaryResponse{Month: month, MonthStart: monthStart, MonthEnd: monthEnd - 1, SiteExchangeRate: siteRate, ExchangeRates: exchangeRates, Items: items}, nil
+}
+
+// organizationSettlementMemberAmount 是一个成员在结算窗口内的金额（CNY，2 位小数）。
+type organizationSettlementMemberAmount struct {
+	PlatformAmount   float64
+	SettlementAmount float64
+}
+
+func organizationSettlementReadTransaction(fn func(tx *gorm.DB) error) error {
+	txOptions := &sql.TxOptions{}
+	if mainType := common.MainDatabaseType(); mainType == common.DatabaseTypeMySQL || mainType == common.DatabaseTypePostgreSQL {
+		txOptions.Isolation = sql.LevelRepeatableRead
+	}
+	return model.DB.Transaction(fn, txOptions)
+}
+
+func organizationSettlementAmountsByMemberWithDB(db *gorm.DB, organizationId int, start, end int64) (map[int]organizationSettlementMemberAmount, float64, []OrganizationExchangeRatePoint, error) {
+	quotaPerUnit, err := organizationSettlementQuotaPerUnit()
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	siteRate := operation_setting.GetUSDExchangeRate()
+	resolver, err := newOrganizationExchangeRateResolver(db, organizationId, end, siteRate)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	type memberAmount struct {
+		platform   decimal.Decimal
+		settlement decimal.Decimal
+	}
+	amountsByMember := make(map[int]*memberAmount)
+	for _, segment := range resolver.segmentsUntil(end) {
+		rows, err := aggregateOrganizationSettlementQuota(db, organizationId, start, end, segment)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		for _, row := range rows {
+			platform, settlement := organizationSettlementAmounts(row.USDQuota, row.CNYQuota, segment.Rate, siteRate, quotaPerUnit)
+			amount := amountsByMember[row.ResponsibleUserId]
+			if amount == nil {
+				amount = &memberAmount{platform: decimal.Zero, settlement: decimal.Zero}
+				amountsByMember[row.ResponsibleUserId] = amount
+			}
+			amount.platform = amount.platform.Add(platform)
+			amount.settlement = amount.settlement.Add(settlement)
+		}
+	}
+	amounts := make(map[int]organizationSettlementMemberAmount, len(amountsByMember))
+	for userId, amount := range amountsByMember {
+		platform, _ := amount.platform.Round(2).Float64()
+		settlement, _ := amount.settlement.Round(2).Float64()
+		amounts[userId] = organizationSettlementMemberAmount{PlatformAmount: platform, SettlementAmount: settlement}
+	}
+	return amounts, siteRate, resolver.timeline(start, end), nil
+}
+
+// organizationSettlementAmountsByMember 逐成员汇总结算窗口内的平台金额与结算金额：
+// 每个汇率分段做一次账本聚合，再按 responsible_user_id 合并，最后统一取整到
+// 2 位小数（half-up）。返回的站点汇率与实际计算所用的一致，供响应展示。
+func organizationSettlementAmountsByMember(organizationId int, start, end int64) (map[int]organizationSettlementMemberAmount, float64, []OrganizationExchangeRatePoint, error) {
+	var amounts map[int]organizationSettlementMemberAmount
+	var siteRate float64
+	var timeline []OrganizationExchangeRatePoint
+	err := organizationSettlementReadTransaction(func(tx *gorm.DB) error {
+		var err error
+		amounts, siteRate, timeline, err = organizationSettlementAmountsByMemberWithDB(tx, organizationId, start, end)
+		return err
+	})
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return amounts, siteRate, timeline, nil
 }
 
 func ListOrganizationBillingMonthlySummaries(operatorUserId, organizationId int, accessMode string, req OrganizationBillingMonthlySummaryRequest) (*OrganizationBillingMonthlySummaryResponse, error) {
@@ -324,25 +532,43 @@ func ListOrganizationBillingMonthlySummaries(operatorUserId, organizationId int,
 		ResponsibleUserCount int
 	}
 	items := make([]OrganizationBillingMonthlySummaryItem, 0, len(buckets))
-	for _, b := range buckets {
-		var aggregate monthAggregate
-		query := organizationBillingRecordUsageQuery(organizationBillingRecordBaseQuery(model.DB.Model(&model.OrganizationBillingRecord{}), actor, organizationId, operatorUserId), organizationId).
-			Where("created_at >= ? AND created_at < ?", b.startUnix, b.endUnix).
-			Select("COALESCE(SUM(usage_quota), 0) AS quota, COALESCE(SUM(CASE WHEN record_type = ? AND usage_quota > 0 THEN 1 ELSE 0 END), 0) AS request_count, COALESCE(SUM(CASE WHEN record_type = ? THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens, COALESCE(SUM(CASE WHEN record_type = ? THEN completion_tokens ELSE 0 END), 0) AS completion_tokens, COUNT(DISTINCT CASE WHEN record_type = ? AND token_id > 0 THEN token_id END) AS token_count, COUNT(DISTINCT CASE WHEN record_type = ? AND usage_quota > 0 AND responsible_user_id > 0 THEN responsible_user_id END) AS responsible_user_count", model.OrganizationBillingRecordTypeSettle, model.OrganizationBillingRecordTypeSettle, model.OrganizationBillingRecordTypeSettle, model.OrganizationBillingRecordTypeSettle, model.OrganizationBillingRecordTypeSettle)
-		if err := query.Scan(&aggregate).Error; err != nil {
-			return nil, err
+	// 金额与既有聚合同口径：无组织级查看权限的成员只结算自己名下的记录。
+	settlementUserId := 0
+	if !actor.Capabilities.CanViewOrganizationWideData {
+		settlementUserId = operatorUserId
+	}
+	err = organizationSettlementReadTransaction(func(tx *gorm.DB) error {
+		for _, b := range buckets {
+			var aggregate monthAggregate
+			query := organizationBillingRecordUsageQuery(organizationBillingRecordBaseQuery(tx.Model(&model.OrganizationBillingRecord{}), actor, organizationId, operatorUserId), organizationId).
+				Where("created_at >= ? AND created_at < ?", b.startUnix, b.endUnix).
+				Select("COALESCE(SUM(usage_quota), 0) AS quota, COALESCE(SUM(CASE WHEN record_type = ? AND usage_quota > 0 THEN 1 ELSE 0 END), 0) AS request_count, COALESCE(SUM(CASE WHEN record_type = ? THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens, COALESCE(SUM(CASE WHEN record_type = ? THEN completion_tokens ELSE 0 END), 0) AS completion_tokens, COUNT(DISTINCT CASE WHEN record_type = ? AND token_id > 0 THEN token_id END) AS token_count, COUNT(DISTINCT CASE WHEN record_type = ? AND usage_quota > 0 AND responsible_user_id > 0 THEN responsible_user_id END) AS responsible_user_count", model.OrganizationBillingRecordTypeSettle, model.OrganizationBillingRecordTypeSettle, model.OrganizationBillingRecordTypeSettle, model.OrganizationBillingRecordTypeSettle, model.OrganizationBillingRecordTypeSettle)
+			if err := query.Scan(&aggregate).Error; err != nil {
+				return err
+			}
+			platformAmount, settlementAmount, exchangeRates, settlementErr := organizationSettlementForMemberWithDB(tx, organizationId, settlementUserId, b.startUnix, b.endUnix)
+			if settlementErr != nil {
+				return settlementErr
+			}
+			items = append(items, OrganizationBillingMonthlySummaryItem{
+				Month:                b.month,
+				MonthStart:           b.startUnix,
+				MonthEnd:             b.endUnix - 1,
+				Quota:                aggregate.Quota,
+				PlatformAmount:       platformAmount,
+				SettlementAmount:     settlementAmount,
+				ExchangeRates:        exchangeRates,
+				RequestCount:         aggregate.RequestCount,
+				PromptTokens:         aggregate.PromptTokens,
+				CompletionTokens:     aggregate.CompletionTokens,
+				TokenCount:           aggregate.TokenCount,
+				ResponsibleUserCount: aggregate.ResponsibleUserCount,
+			})
 		}
-		items = append(items, OrganizationBillingMonthlySummaryItem{
-			Month:                b.month,
-			MonthStart:           b.startUnix,
-			MonthEnd:             b.endUnix - 1,
-			Quota:                aggregate.Quota,
-			RequestCount:         aggregate.RequestCount,
-			PromptTokens:         aggregate.PromptTokens,
-			CompletionTokens:     aggregate.CompletionTokens,
-			TokenCount:           aggregate.TokenCount,
-			ResponsibleUserCount: aggregate.ResponsibleUserCount,
-		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return &OrganizationBillingMonthlySummaryResponse{Items: items}, nil
 }
@@ -376,7 +602,55 @@ func ListOrganizationBillingDetails(operatorUserId, organizationId int, accessMo
 	if err := hydrateOrganizationBillingRecordLedgerQuotaDeltas(records); err != nil {
 		return nil, 0, err
 	}
+	if err := hydrateOrganizationBillingRecordSettlement(records); err != nil {
+		return nil, 0, err
+	}
 	return records, total, nil
+}
+
+// hydrateOrganizationBillingRecordSettlement 为每条账本明细计算只读的结算回显字段：
+// settlement_rate 是实际作用于该记录的汇率——USD 锚定取记录时点（rate_at，缺失回落
+// created_at）的组织汇率，CNY/空锚定取站点汇率；settlement_amount 按同一汇率换算的
+// CNY 金额，最终 2 位小数四舍五入。汇率只用于报表展示，不进入计费。逐条 2 位取整
+// 意味着明细金额之和可能与汇总金额相差每条记录至多 0.005。
+func hydrateOrganizationBillingRecordSettlement(records []*model.OrganizationBillingRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	quotaPerUnit, err := organizationSettlementQuotaPerUnit()
+	if err != nil {
+		return err
+	}
+	endAt := records[0].CreatedAt
+	for _, record := range records[1:] {
+		if record.CreatedAt > endAt {
+			endAt = record.CreatedAt
+		}
+	}
+	if endAt <= 0 {
+		endAt = time.Now().Unix()
+	}
+	siteRate := operation_setting.GetUSDExchangeRate()
+	resolver, err := newOrganizationExchangeRateResolver(model.DB, records[0].OrganizationId, endAt, siteRate)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		at := record.RateAt
+		if at <= 0 {
+			at = record.CreatedAt
+		}
+		settleRate := siteRate
+		if record.PriceAnchor == model.VendorPriceAnchorUSD {
+			settleRate = resolver.rateAt(at)
+		}
+		record.SettlementRate = settleRate
+		amount := decimal.NewFromInt(int64(record.UsageQuota)).
+			Div(quotaPerUnit).
+			Mul(decimal.NewFromFloat(settleRate))
+		record.SettlementAmount, _ = amount.Round(2).Float64()
+	}
+	return nil
 }
 
 func hydrateOrganizationBillingRecordLedgerQuotaDeltas(records []*model.OrganizationBillingRecord) error {
@@ -471,7 +745,8 @@ func organizationBillingMonthStart(timestamp int64, location *time.Location) tim
 }
 
 func organizationBillingRecordUsageQuery(tx *gorm.DB, organizationId int) *gorm.DB {
-	settledSessionIds := model.DB.Model(&model.OrganizationBillingRecord{}).
+	settledSessionIds := tx.Session(&gorm.Session{NewDB: true}).
+		Model(&model.OrganizationBillingRecord{}).
 		Select("session_id").
 		Where("organization_id = ? AND record_type = ? AND session_id > 0", organizationId, model.OrganizationBillingRecordTypeSettle)
 	return tx.Where("organization_id = ?", organizationId).
