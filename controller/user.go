@@ -261,13 +261,23 @@ func Register(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgUserInputInvalid, map[string]any{"Error": err.Error()})
 		return
 	}
-	if common.EmailVerificationEnabled {
+	// 注册只验证一个标识。验证码属于哪个通道由请求显式声明；未声明时，
+	// 「只填了手机号」推断为短信，其余沿用邮箱，保持旧客户端行为不变。
+	verificationChannel := strings.ToLower(strings.TrimSpace(user.VerificationChannel))
+	if verificationChannel == "" {
+		switch {
+		case common.SmsVerificationEnabled && user.Phone != "" && user.Email == "":
+			verificationChannel = "sms"
+		case common.EmailVerificationEnabled:
+			verificationChannel = "email"
+		}
+	}
+
+	if verificationChannel == "email" {
 		if err := service.ValidateEmailRestrictions(user.Email); err != nil {
 			common.ApiErrorI18n(c, emailRestrictionI18nKey(err))
 			return
 		}
-	}
-	if common.EmailVerificationEnabled {
 		if user.Email == "" || user.VerificationCode == "" {
 			common.ApiErrorI18n(c, i18n.MsgUserEmailVerificationRequired)
 			return
@@ -284,9 +294,38 @@ func Register(c *gin.Context) {
 			common.ApiErrorI18n(c, i18n.MsgDatabaseError)
 			return
 		}
+	} else if verificationChannel == "sms" {
+		if !common.SmsVerificationEnabled {
+			common.ApiError(c, errors.New("短信验证未开启"))
+			return
+		}
+		user.Phone = model.NormalizePhone(user.Phone)
+		if !common.IsValidPhone(user.Phone) {
+			common.ApiError(c, errors.New("请输入正确的手机号"))
+			return
+		}
+		if user.VerificationCode == "" {
+			common.ApiError(c, errors.New("请输入短信验证码"))
+			return
+		}
+		if !common.VerifyCodeWithKey(user.Phone, user.VerificationCode, common.SmsVerificationPurpose) {
+			common.ApiError(c, errors.New("短信验证码错误或已失效"))
+			return
+		}
+		if err := model.EnsurePhoneAvailable(user.Phone, 0); err != nil {
+			if errors.Is(err, model.ErrPhoneAlreadyTaken) {
+				common.ApiError(c, errors.New("该手机号已被注册"))
+				return
+			}
+			common.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			return
+		}
+	} else if common.EmailVerificationEnabled || common.SmsVerificationEnabled {
+		common.ApiError(c, errors.New("请提供邮箱或手机号并完成验证"))
+		return
 	}
 	emailForExistCheck := ""
-	if common.EmailVerificationEnabled {
+	if verificationChannel == "email" {
 		emailForExistCheck = user.Email
 	}
 	exist, err := model.CheckUserExistOrDeleted(user.Username, emailForExistCheck)
@@ -305,17 +344,26 @@ func Register(c *gin.Context) {
 		Username:    user.Username,
 		Password:    user.Password,
 		DisplayName: user.Username,
-		Phone:       user.Phone,
 		InviterId:   inviterId,
 		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
 	}
-	if common.EmailVerificationEnabled {
+	// 只落库经过验证的标识：未验证的手机号会占住别人没打算注册的号码，
+	// 未验证的邮箱则会让「已注册」判断失真。
+	switch verificationChannel {
+	case "sms":
+		cleanUser.Phone = user.Phone
+		cleanUser.PhoneVerifiedAt = common.GetTimestamp()
+	case "email":
 		cleanUser.Email = user.Email
+	default:
+		// 两个通道都没开时无法证明号码归属，保留旧行为：号码只作资料保存。
+		// PhoneVerifiedAt 留 0，奖励类规则据此排除未经核实的号码。
+		cleanUser.Phone = model.NormalizePhone(user.Phone)
 	}
 	// verifiedEmail 是本请求里唯一可以拿来做权限判断的邮箱：它刚刚过了
 	// VerifyCodeWithKey。OAuth 等路径的邮箱没有这层证明，不能走自动加入。
 	verifiedEmail := ""
-	if common.EmailVerificationEnabled {
+	if verificationChannel == "email" {
 		verifiedEmail = cleanUser.Email
 	}
 	// 通过邀请码注册时，新用户的分组继承邀请人所属分组。继承与插入在同一
@@ -351,7 +399,7 @@ func Register(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgUserRegisterFailed)
 		return
 	}
-	if insertedUser.Phone != "" {
+	if insertedUser.Phone != "" && insertedUser.PhoneVerifiedAt > 0 {
 		phoneUser := insertedUser
 		service.CampaignEngineInstance.OnPhoneFilled(&phoneUser)
 	}
@@ -839,6 +887,10 @@ func UpdateUser(c *gin.Context) {
 		return
 	}
 	updatedUser.Role = originUser.Role
+	// 管理员换号后，原来的验证就不再对应该号码，清掉标记避免奖励规则被绕过。
+	if model.NormalizePhone(updatedUser.Phone) != model.NormalizePhone(originUser.Phone) {
+		updatedUser.PhoneVerifiedAt = 0
+	}
 	myRole := c.GetInt("role")
 	if !canManageTargetRole(myRole, originUser.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
@@ -896,7 +948,7 @@ func UpdateUser(c *gin.Context) {
 		"username": originUser.Username,
 		"id":       updatedUser.Id,
 	})
-	if originUser.Phone == "" && updatedUser.Phone != "" {
+	if originUser.Phone == "" && updatedUser.Phone != "" && updatedUser.PhoneVerifiedAt > 0 {
 		service.CampaignEngineInstance.OnPhoneFilled(&updatedUser)
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -1128,12 +1180,18 @@ func UpdateSelf(c *gin.Context) {
 		}
 	}
 
+	// 短信验证开启后，手机号只能通过 /oauth/phone/bind 凭验证码绑定：个人资料
+	// 里直接写号码会让任何人占住别人的号码，并绕过「已验证」的判断。
+	phone := ""
+	if !common.SmsVerificationEnabled {
+		phone = user.Phone
+	}
 	cleanUser := model.User{
 		Id:          c.GetInt("id"),
 		Username:    user.Username,
 		Password:    user.Password,
 		DisplayName: user.DisplayName,
-		Phone:       user.Phone,
+		Phone:       phone,
 	}
 	updatePassword, err := checkUpdatePassword(user.OriginalPassword, user.Password, cleanUser.Id)
 	if err != nil {
@@ -1190,7 +1248,7 @@ func UpdateSelf(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if originUser.Phone == "" && cleanUser.Phone != "" {
+	if originUser.Phone == "" && cleanUser.Phone != "" && cleanUser.PhoneVerifiedAt > 0 {
 		service.CampaignEngineInstance.OnPhoneFilled(&cleanUser)
 	}
 
@@ -1333,7 +1391,7 @@ func CreateUser(c *gin.Context) {
 	}
 	cleanUser.FinishInsert(0)
 
-	if cleanUser.Phone != "" {
+	if cleanUser.Phone != "" && cleanUser.PhoneVerifiedAt > 0 {
 		phoneUser := cleanUser
 		service.CampaignEngineInstance.OnPhoneFilled(&phoneUser)
 	}
@@ -1634,6 +1692,60 @@ func ManageUser(c *gin.Context) {
 type emailBindRequest struct {
 	Email string `json:"email"`
 	Code  string `json:"code"`
+}
+
+type phoneBindRequest struct {
+	Phone string `json:"phone"`
+	Code  string `json:"code"`
+}
+
+// PhoneBind attaches a verified number to the signed-in account. The number
+// is only written after the code sent to it is redeemed, which is what makes
+// PhoneVerifiedAt meaningful for reward rules.
+func PhoneBind(c *gin.Context) {
+	var req phoneBindRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiError(c, errors.New("invalid request body"))
+		return
+	}
+	phone := model.NormalizePhone(req.Phone)
+	if !common.IsValidPhone(phone) {
+		common.ApiError(c, errors.New("请输入正确的手机号"))
+		return
+	}
+	if !common.SmsVerificationEnabled {
+		common.ApiError(c, errors.New("短信验证未开启"))
+		return
+	}
+	if !common.VerifyCodeWithKey(phone, req.Code, common.SmsVerificationPurpose) {
+		common.ApiError(c, errors.New("短信验证码错误或已失效"))
+		return
+	}
+
+	user := model.User{Id: c.GetInt("id")}
+	if user.Id == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "not authenticated"})
+		return
+	}
+	if err := user.FillUserById(); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.BindPhoneToUser(&user, phone); err != nil {
+		if errors.Is(err, model.ErrPhoneAlreadyTaken) {
+			common.ApiError(c, errors.New("该手机号已被其他账号绑定"))
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	if user.PhoneVerifiedAt > 0 {
+		service.CampaignEngineInstance.OnPhoneFilled(&user)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
 }
 
 func EmailBind(c *gin.Context) {

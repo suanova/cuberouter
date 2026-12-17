@@ -19,11 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
+import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
+import { Turnstile } from '@/components/turnstile'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -34,6 +36,10 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { bindPhone } from '@/features/auth/api'
+import { useSmsVerification } from '@/features/auth/hooks/use-sms-verification'
+import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
+import { useStatus } from '@/hooks/use-status'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { updateUserProfile } from '../../api'
@@ -58,17 +64,40 @@ export function PhoneBindDialog({
 }: PhoneBindDialogProps) {
   const { t } = useTranslation()
 
+  const { status } = useStatus()
+  const smsVerificationEnabled = Boolean(status?.sms_verification)
+  const {
+    isTurnstileEnabled,
+    turnstileSiteKey,
+    turnstileToken,
+    setTurnstileToken,
+    validateTurnstile,
+  } = useTurnstile()
+  const {
+    isSending,
+    secondsLeft,
+    isActive,
+    sendCode,
+  } = useSmsVerification({ turnstileToken, validateTurnstile })
+  const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
+
   const form = useForm<PhoneBindFormData>({
     resolver: zodResolver(phoneBindFormSchema),
-    defaultValues: { phone: '' },
+    defaultValues: { phone: '', code: '' },
   })
+
+  const phoneValue = form.watch('phone')
 
   const saveMutation = useMutation({
     mutationFn: (values: PhoneBindFormData) =>
-      updateUserProfile({ phone: values.phone }),
+      smsVerificationEnabled
+        ? bindPhone(values.phone, values.code ?? '')
+        : updateUserProfile({ phone: values.phone }),
     onSuccess: (response) => {
       if (response.success) {
-        toast.success(t('Phone updated'))
+        toast.success(
+          smsVerificationEnabled ? t('Phone bound') : t('Phone updated')
+        )
         onOpenChange(false)
         onSuccess()
         form.reset()
@@ -82,7 +111,19 @@ export function PhoneBindDialog({
   // Empty submission is rejected by the schema: self-service unbind is not
   // supported (UpdateWithTx skips zero values, so it would be a backend no-op).
   const onSubmit = (values: PhoneBindFormData) => {
+    if (smsVerificationEnabled && !values.code?.trim()) {
+      toast.error(t('Please enter the verification code'))
+      return
+    }
+    if (smsVerificationEnabled && !validateTurnstile()) return
     saveMutation.mutate(values)
+  }
+
+  async function handleSendCode() {
+    if (await sendCode(phoneValue || '')) {
+      setTurnstileToken('')
+      setTurnstileWidgetKey((current) => current + 1)
+    }
   }
 
   const handleOpenChange = (open: boolean) => {
@@ -93,6 +134,13 @@ export function PhoneBindDialog({
         form.reset()
       }
     }
+  }
+
+  let sendCodeAction: React.ReactNode = t('Send code')
+  if (isActive) {
+    sendCodeAction = t('Resend ({{seconds}}s)', { seconds: secondsLeft })
+  } else if (isSending) {
+    sendCodeAction = <Loader2 className='h-4 w-4 animate-spin' />
   }
 
   return (
@@ -164,6 +212,47 @@ export function PhoneBindDialog({
               </FormItem>
             )}
           />
+
+          {smsVerificationEnabled && (
+            <>
+              <div className='flex items-end gap-2'>
+                <FormField
+                  control={form.control}
+                  name='code'
+                  render={({ field }) => (
+                    <FormItem className='flex-1'>
+                      <FormLabel>{t('Verification code')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          inputMode='numeric'
+                          maxLength={6}
+                          placeholder={t('6-digit code')}
+                          disabled={saveMutation.isPending}
+                          {...field}
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <Button
+                  variant='outline'
+                  type='button'
+                  disabled={isSending || isActive || !phoneValue}
+                  onClick={handleSendCode}
+                >
+                  {sendCodeAction}
+                </Button>
+              </div>
+              {isTurnstileEnabled && (
+                <Turnstile
+                  key={turnstileWidgetKey}
+                  siteKey={turnstileSiteKey}
+                  onVerify={setTurnstileToken}
+                />
+              )}
+            </>
+          )}
         </form>
       </Form>
     </Dialog>

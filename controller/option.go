@@ -177,6 +177,19 @@ func UpdateOption(c *gin.Context) {
 			})
 			return
 		}
+	case "SmsVerificationEnabled":
+		// Opening the channel without credentials produces a code nobody
+		// receives; the user sees "failed to send" and has no idea why.
+		if option.Value == "true" && !common.SmsDebugMode &&
+			(strings.TrimSpace(common.UsmsPublicKey) == "" ||
+				strings.TrimSpace(common.UsmsPrivateKey) == "" ||
+				strings.TrimSpace(common.UsmsTemplateId) == "") {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "无法启用短信验证：请先填写 USMS 公钥、私钥与模板 ID，或开启调试模式",
+			})
+			return
+		}
 	case "GitHubOAuthEnabled":
 		if option.Value == "true" && common.GitHubClientId == "" {
 			c.JSON(http.StatusOK, gin.H{

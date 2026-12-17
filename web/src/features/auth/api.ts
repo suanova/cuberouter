@@ -214,6 +214,26 @@ export async function register(payload: RegisterPayload): Promise<ApiResponse> {
   return res.data
 }
 
+// Send sms verification code
+export async function sendSmsVerification(
+  phone: string,
+  turnstile?: string
+): Promise<ApiResponse> {
+  const res = await api.get('/api/verification/sms', {
+    params: { phone, turnstile },
+  })
+  return res.data
+}
+
+// Bind a verified phone number to the signed-in account
+export async function bindPhone(
+  phone: string,
+  code: string
+): Promise<ApiResponse> {
+  const res = await api.post('/api/oauth/phone/bind', { phone, code })
+  return res.data
+}
+
 // Send email verification code
 export async function sendEmailVerification(
   email: string,

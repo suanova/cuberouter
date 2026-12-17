@@ -44,7 +44,9 @@ import { OAuthProviders } from '@/features/auth/components/oauth-providers'
 import { registerFormSchema } from '@/features/auth/constants'
 import { useAuthRedirect } from '@/features/auth/hooks/use-auth-redirect'
 import { useEmailVerification } from '@/features/auth/hooks/use-email-verification'
+import { useSmsVerification } from '@/features/auth/hooks/use-sms-verification'
 import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
+import { isValidMainlandMobile } from '@/features/auth/lib/phone'
 import {
   getAffiliateCode,
   saveAffiliateCode,
@@ -77,12 +79,11 @@ export function SignUpForm({
     validateTurnstile,
   } = useTurnstile()
   const { redirectToLogin, handleLoginSuccess } = useAuthRedirect()
-  const {
-    isSending: isSendingCode,
-    secondsLeft,
-    isActive,
-    sendCode,
-  } = useEmailVerification({
+  const emailVerification = useEmailVerification({
+    turnstileToken,
+    validateTurnstile,
+  })
+  const smsVerification = useSmsVerification({
     turnstileToken,
     validateTurnstile,
   })
@@ -99,7 +100,22 @@ export function SignUpForm({
   })
 
   const emailValue = form.watch('email')
+  const phoneValue = form.watch('phone')
   const emailVerificationRequired = !!status?.email_verification
+  const smsVerificationRequired = !!status?.sms_verification
+  // 只有两个通道都开启时用户才需要选；只开一个时就锁定那个通道。
+  const channelSelectable =
+    emailVerificationRequired && smsVerificationRequired
+  const [channel, setChannel] = useState<'email' | 'sms'>(
+    // 手机号是默认通道：只有短信没开时才退回邮箱。
+    smsVerificationRequired ? 'sms' : 'email'
+  )
+  const activeVerification = channel === 'sms' ? smsVerification : emailVerification
+  const {
+    isSending: isSendingCode,
+    secondsLeft,
+    isActive,
+  } = activeVerification
   const hasUserAgreement = Boolean(status?.user_agreement_enabled)
   const hasPrivacyPolicy = Boolean(status?.privacy_policy_enabled)
   const requiresLegalConsent = hasUserAgreement || hasPrivacyPolicy
@@ -145,9 +161,20 @@ export function SignUpForm({
       return
     }
 
-    // Validate email verification if required
-    if (emailVerificationRequired) {
-      if (!data.email) {
+    // 注册只验证一个标识，校验哪个取决于用户选的通道。
+    const verificationRequired =
+      channel === 'sms' ? smsVerificationRequired : emailVerificationRequired
+    if (verificationRequired) {
+      if (channel === 'sms') {
+        if (!data.phone) {
+          toast.error(t('Please enter your phone number'))
+          return
+        }
+        if (!isValidMainlandMobile(data.phone)) {
+          toast.error(t('Please enter a valid phone number'))
+          return
+        }
+      } else if (!data.email) {
         toast.error(t('Please enter your email'))
         return
       }
@@ -164,8 +191,16 @@ export function SignUpForm({
       const res = await register({
         username: data.username,
         password: data.password,
-        email: data.email || undefined,
-        phone: data.phone || undefined,
+        // 只提交被验证的那个标识：另一项留在表单里但不会被当作账号身份。
+        email:
+          verificationRequired && channel === 'sms'
+            ? undefined
+            : data.email || undefined,
+        phone:
+          verificationRequired && channel === 'email'
+            ? undefined
+            : data.phone || undefined,
+        verification_channel: verificationRequired ? channel : undefined,
         verification_code: verificationCode || undefined,
         aff_code: getAffiliateCode(),
         turnstile: turnstileToken,
@@ -185,7 +220,11 @@ export function SignUpForm({
   }
 
   async function handleSendVerificationCode() {
-    if (await sendCode(emailValue || '')) {
+    const sent =
+      channel === 'sms'
+        ? await smsVerification.sendCode(phoneValue || '')
+        : await emailVerification.sendCode(emailValue || '')
+    if (sent) {
       setTurnstileToken('')
       setTurnstileWidgetKey((current) => current + 1)
     }
@@ -317,30 +356,70 @@ export function SignUpForm({
           )}
         />
 
-        {/* Email Verification Section */}
-        {emailVerificationRequired && (
+        {/* Verification Section */}
+        {emailVerificationRequired || smsVerificationRequired ? (
           <>
-            {/* Email Field */}
-            <FormField
-              control={form.control}
-              name='email'
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>
-                    {t('Email (required for verification)')}
-                  </FormLabel>
-                  <FormControl>
-                    <Input
-                      placeholder={t('name@example.com')}
-                      type='email'
-                      maxLength={50}
-                      {...field}
-                    />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
+            {channelSelectable && (
+              <div className='grid grid-cols-2 gap-2'>
+                {(['email', 'sms'] as const).map((value) => (
+                  <Button
+                    key={value}
+                    type='button'
+                    variant={channel === value ? 'default' : 'outline'}
+                    aria-selected={channel === value}
+                    onClick={() => {
+                      setChannel(value)
+                      setVerificationCode('')
+                    }}
+                  >
+                    {value === 'email' ? t('Email') : t('Phone')}
+                  </Button>
+                ))}
+              </div>
+            )}
+
+            {channel === 'sms' && smsVerificationRequired ? (
+              <FormField
+                control={form.control}
+                name='phone'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Phone (required for verification)')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        type='tel'
+                        autoComplete='tel'
+                        placeholder={t('Phone number')}
+                        maxLength={32}
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            ) : (
+              <FormField
+                control={form.control}
+                name='email'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>
+                      {t('Email (required for verification)')}
+                    </FormLabel>
+                    <FormControl>
+                      <Input
+                        placeholder={t('name@example.com')}
+                        type='email'
+                        maxLength={50}
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            )}
 
             {/* Verification Code Field */}
             <div className='flex items-end gap-2'>
@@ -350,7 +429,7 @@ export function SignUpForm({
                   value={verificationCode}
                   onChange={(e) => setVerificationCode(e.target.value)}
                 />
-              </div>
+                </div>
               <Button
                 variant='outline'
                 type='button'
@@ -358,7 +437,7 @@ export function SignUpForm({
                   isLoading ||
                   isSendingCode ||
                   isActive ||
-                  !emailValue ||
+                  (channel === 'sms' ? !phoneValue : !emailValue) ||
                   !turnstileReady
                 }
                 onClick={handleSendVerificationCode}
@@ -367,7 +446,7 @@ export function SignUpForm({
               </Button>
             </div>
           </>
-        )}
+        ) : null}
 
         {/* Turnstile */}
         {isTurnstileEnabled && (

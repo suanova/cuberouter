@@ -57,6 +57,7 @@ func GetStatus(c *gin.Context) {
 		"version":                     common.Version,
 		"start_time":                  common.StartTime,
 		"email_verification":          common.EmailVerificationEnabled,
+		"sms_verification":            common.SmsVerificationEnabled,
 		"github_oauth":                common.GitHubOAuthEnabled,
 		"github_client_id":            common.GitHubClientId,
 		"discord_oauth":               system_setting.GetDiscordSettings().Enabled,
@@ -264,6 +265,45 @@ func SendEmailVerification(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
+	return
+}
+
+// SendSmsVerification issues a registration code over SMS.
+//
+// It mirrors the email endpoint: an already-registered number is reported
+// (the registration form needs that answer), and a code that could not be
+// delivered is deleted immediately instead of remaining redeemable.
+func SendSmsVerification(c *gin.Context) {
+	phone := common.NormalizePhone(c.Query("phone"))
+	if !common.IsValidPhone(phone) {
+		common.ApiError(c, errors.New("请输入正确的手机号"))
+		return
+	}
+	if !common.SmsVerificationEnabled {
+		common.ApiError(c, errors.New("短信验证未开启"))
+		return
+	}
+	if model.IsPhoneAlreadyTaken(phone) {
+		common.ApiError(c, errors.New("该手机号已被注册"))
+		return
+	}
+
+	code := common.GenerateVerificationCode(6)
+	if err := common.RegisterVerificationCodeWithKey(phone, code, common.SmsVerificationPurpose); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := common.SendSmsVerificationCode(phone, code); err != nil {
+		common.DeleteKey(phone, common.SmsVerificationPurpose)
+		logger.LogError(c.Request.Context(), "failed to send verification sms to "+common.MaskPhone(phone)+": "+err.Error())
+		common.ApiError(c, errors.New("短信发送失败，请稍后重试"))
+		return
+	}
+	common.SysLog("verification sms submitted to " + common.MaskPhone(phone))
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
