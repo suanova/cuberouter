@@ -230,6 +230,7 @@ func TestClientListAssets(t *testing.T) {
 		require.True(t, ok)
 		require.Len(t, groupIDs, 1)
 		assert.Equal(t, "group-1", groupIDs[0])
+		assert.Equal(t, "AIGC", filter["GroupType"])
 	}
 	var continuation map[string]any
 	require.NoError(t, common.Unmarshal(bodies[1], &continuation))

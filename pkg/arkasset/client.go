@@ -267,6 +267,9 @@ func (c *Client) DeleteAsset(ctx context.Context, id string) error {
 }
 
 func (c *Client) ListAssets(ctx context.Context, filter ListFilter) ([]AssetState, string, error) {
+	if filter.GroupType == "" {
+		filter.GroupType = "AIGC"
+	}
 	payload := struct {
 		Filter struct {
 			GroupIDs  []string `json:"GroupIds,omitempty"`

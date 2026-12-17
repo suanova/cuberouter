@@ -22,7 +22,7 @@ package model
 import "gorm.io/gorm"
 
 type AssetGroup struct {
-	ID              int64  `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
+	ID              int64  `json:"id" gorm:"primary_key"`
 	CreatedAt       int64  `json:"created_at" gorm:"index"`
 	UpdatedAt       int64  `json:"updated_at"`
 	UserId          int    `json:"user_id" gorm:"index"`
@@ -36,7 +36,7 @@ type AssetGroup struct {
 }
 
 type Asset struct {
-	ID              int64  `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
+	ID              int64  `json:"id" gorm:"primary_key"`
 	CreatedAt       int64  `json:"created_at" gorm:"index"`
 	UpdatedAt       int64  `json:"updated_at"`
 	UserId          int    `json:"user_id" gorm:"index"`
