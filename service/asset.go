@@ -344,10 +344,17 @@ func CreateAssetGroup(ctx context.Context, userID int, name string) (*AssetGroup
 var assetDefaultGroupGates sync.Map
 
 func lockAssetDefaultGroup(ctx context.Context, key string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	value, _ := assetDefaultGroupGates.LoadOrStore(key, make(chan struct{}, 1))
 	gate := value.(chan struct{})
 	select {
 	case gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-gate
+			return nil, err
+		}
 		return func() { <-gate }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -371,6 +378,16 @@ func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream)
 		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset request canceled")
 	}
 	defer unlock()
+	redisUnlock, redisLockErr := acquireAssetDefaultGroupRedisLock(ctx, defaultKey)
+	if redisLockErr != nil {
+		if errors.Is(redisLockErr, context.DeadlineExceeded) {
+			return nil, NewAssetAPIError(http.StatusTooManyRequests, AssetCodeRateLimitExceeded, "", "asset service is busy, please retry later")
+		}
+		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset request canceled")
+	}
+	if redisUnlock != nil {
+		defer redisUnlock()
+	}
 
 	findMatching := func() (*model.AssetGroup, *AssetAPIError) {
 		groups, listErr := model.ListAssetGroupsByUser(userID, up.provider)

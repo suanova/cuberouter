@@ -114,6 +114,13 @@ func TestMapUpstreamAssetError(t *testing.T) {
 			wantMsg:    "404 page not found",
 		},
 		{
+			name:       "other ark not-found code",
+			err:        &arkasset.APIError{HTTPStatus: 404, Code: "NotFound.group_id", Message: "group missing"},
+			wantStatus: http.StatusBadGateway,
+			wantCode:   AssetCodeUpstreamUnavailable,
+			wantMsg:    "group missing",
+		},
+		{
 			name:       "upstream 400",
 			err:        &arkasset.APIError{HTTPStatus: 400, Code: "InvalidParameter", Message: "bad url"},
 			wantStatus: http.StatusBadRequest,

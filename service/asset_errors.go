@@ -22,7 +22,6 @@ package service
 import (
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/arkasset"
@@ -112,7 +111,7 @@ func mapUpstreamAssetError(err error) *AssetAPIError {
 			}
 			return NewAssetAPIError(http.StatusConflict, AssetCodeRunningTaskDeletion, "", message)
 		}
-		if strings.Contains(apiErr.Code, "NotFound") {
+		if apiErr.Code == "NotFound.asset_id" {
 			message := apiErr.Message
 			if message == "" {
 				message = "asset not found"

@@ -36,8 +36,10 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -1017,6 +1019,21 @@ func TestDeleteAssetGateway404DoesNotRetireLocalRow(t *testing.T) {
 	require.NoError(t, err, "gateway 404 must not retire the local asset")
 }
 
+func TestDeleteAssetOtherNotFoundCodeDoesNotRetireLocalRow(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
+	fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "active")
+	fixture.ark.on("DeleteAsset", func(body map[string]any) (int, string) {
+		return http.StatusNotFound, `{"ResponseMetadata":{"Error":{"Code":"NotFound.group_id","Message":"group missing"}}}`
+	})
+	apiErr := DeleteAsset(context.Background(), testAssetUserA, "asset-1")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.Status)
+	assert.Equal(t, AssetCodeUpstreamUnavailable, apiErr.Code)
+	_, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err, "only NotFound.asset_id may retire the local asset")
+}
+
 func TestSubmitAssetScopesDefaultGroupToActiveConfig(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
 	now := time.Now().Unix()
@@ -1283,6 +1300,55 @@ func TestLockAssetDefaultGroupWaitIsCancelable(t *testing.T) {
 	defer cancel()
 	_, err = lockAssetDefaultGroup(ctx, "cancelable-gate-key")
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestLockAssetDefaultGroupRejectsCanceledContextWhenAvailable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	unlock, err := lockAssetDefaultGroup(ctx, "already-canceled-gate-key")
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, unlock)
+	unlock, err = lockAssetDefaultGroup(context.Background(), "already-canceled-gate-key")
+	require.NoError(t, err)
+	unlock()
+}
+
+func TestAssetDefaultGroupRedisLockSerializesInstances(t *testing.T) {
+	redisServer := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	previousEnabled := common.RedisEnabled
+	previousClient := common.RDB
+	common.RedisEnabled = true
+	common.RDB = client
+	t.Cleanup(func() {
+		common.RedisEnabled = previousEnabled
+		common.RDB = previousClient
+	})
+
+	release, err := acquireAssetDefaultGroupRedisLock(context.Background(), "redis-lock-key")
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	secondDone := make(chan error, 1)
+	go func() {
+		secondRelease, secondErr := acquireAssetDefaultGroupRedisLock(context.Background(), "redis-lock-key")
+		if secondRelease != nil {
+			secondRelease()
+		}
+		secondDone <- secondErr
+	}()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second instance acquired lock while first held it: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-secondDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("second instance did not acquire lock after release")
+	}
 }
 
 func TestGetAssetReloadsWhenRefreshWriteIsStale(t *testing.T) {
