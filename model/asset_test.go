@@ -122,7 +122,12 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 	_, err = GetAssetByProviderId("asset-7")
 	assert.True(t, errors.Is(err, gorm.ErrRecordNotFound), "soft-deleted asset must be hidden")
 
-	require.NoError(t, UpdateAssetState(assets[2].ID, "failed", "FaceMismatch", "face mismatch", now+100, now+90))
+	applied, err := UpdateAssetState(assets[2].ID, "failed", "FaceMismatch", "face mismatch", now+100, now+90)
+	require.NoError(t, err)
+	assert.True(t, applied)
+	applied, err = UpdateAssetState(assets[0].ID, "uploading", "", "", now+100, now+100)
+	require.NoError(t, err)
+	assert.False(t, applied, "terminal asset state must not be overwritten")
 	updated, err := GetAssetByProviderId("asset-3")
 	require.NoError(t, err)
 	assert.Equal(t, "failed", updated.Status)

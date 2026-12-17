@@ -57,9 +57,10 @@ func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) 
 }
 
 type mockArkCall struct {
-	Action string
-	Body   map[string]any
-	Raw    []byte
+	Action        string
+	Body          map[string]any
+	Raw           []byte
+	Authorization string
 }
 
 type mockArkServer struct {
@@ -78,7 +79,7 @@ func newMockArkServer(t *testing.T) *mockArkServer {
 		_ = common.Unmarshal(raw, &body)
 		action := r.URL.Query().Get("Action")
 		mock.mu.Lock()
-		mock.calls = append(mock.calls, mockArkCall{Action: action, Body: body, Raw: raw})
+		mock.calls = append(mock.calls, mockArkCall{Action: action, Body: body, Raw: raw, Authorization: r.Header.Get("Authorization")})
 		responder := mock.responder[action]
 		mock.mu.Unlock()
 		if responder == nil {
@@ -141,7 +142,7 @@ func configureAssetProvider(t *testing.T, endpoint string, channelID int) {
 func setupAssetServiceTest(t *testing.T) *assetServiceFixture {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/asset-service.db"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/asset-service.db?_pragma=busy_timeout(30000)"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
@@ -533,11 +534,11 @@ func TestParseArkCredential(t *testing.T) {
 	}
 }
 
-func arkGetAssetEnvelope(status, failCode, failMessage string) string {
+func arkGetAssetEnvelope(id, status, failCode, failMessage string) string {
 	if failCode != "" {
-		return fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Status":%q,"Error":{"Code":%q,"Message":%q}}}`, status, failCode, failMessage)
+		return fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q,"Status":%q,"Error":{"Code":%q,"Message":%q}}}`, id, status, failCode, failMessage)
 	}
-	return fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Status":%q}}`, status)
+	return fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q,"Status":%q}}`, id, status)
 }
 
 func TestGetAssetFailedStatusMapping(t *testing.T) {
@@ -545,7 +546,7 @@ func TestGetAssetFailedStatusMapping(t *testing.T) {
 	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
 	asset := fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
 	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
-		return http.StatusOK, arkGetAssetEnvelope("Failed", "FaceMismatch", "face mismatch")
+		return http.StatusOK, arkGetAssetEnvelope(asset.ProviderAssetId, "Failed", "FaceMismatch", "face mismatch")
 	})
 
 	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
@@ -573,7 +574,7 @@ func TestGetAssetStatusTransitionsAndTerminalShortCircuit(t *testing.T) {
 	asset := fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
 	upstreamStatus := "Processing"
 	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
-		return http.StatusOK, arkGetAssetEnvelope(upstreamStatus, "", "")
+		return http.StatusOK, arkGetAssetEnvelope(asset.ProviderAssetId, upstreamStatus, "", "")
 	})
 
 	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
@@ -603,7 +604,7 @@ func TestGetAssetThrottleWithinWindow(t *testing.T) {
 	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
 	asset := fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
 	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
-		return http.StatusOK, arkGetAssetEnvelope("Processing", "", "")
+		return http.StatusOK, arkGetAssetEnvelope(asset.ProviderAssetId, "Processing", "", "")
 	})
 
 	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
@@ -908,9 +909,9 @@ func TestPreflightAssetURLBlocksPrivateTargets(t *testing.T) {
 func TestQueueTimeoutMapsToRateLimited(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
 	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
-	fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
+	asset := fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
 	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
-		return http.StatusOK, arkGetAssetEnvelope("Active", "", "")
+		return http.StatusOK, arkGetAssetEnvelope(asset.ProviderAssetId, "Active", "", "")
 	})
 	assetQueue = newAssetQueue(4, 30*time.Millisecond)
 	blockStarted := make(chan struct{})
@@ -923,7 +924,13 @@ func TestQueueTimeoutMapsToRateLimited(t *testing.T) {
 			return nil
 		})
 	}()
-	<-blockStarted
+	select {
+	case <-blockStarted:
+	case err := <-blockDone:
+		t.Fatalf("blocking queue job ended before starting: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking queue job did not start in time")
+	}
 	defer func() {
 		close(release)
 		<-blockDone
@@ -936,4 +943,280 @@ func TestQueueTimeoutMapsToRateLimited(t *testing.T) {
 	assert.Equal(t, AssetCodeRateLimitExceeded, apiErr.Code)
 	assert.Equal(t, "asset service is busy, please retry later", apiErr.Message)
 	assert.Empty(t, fixture.ark.callsFor("GetAsset"))
+}
+
+func TestResolveAssetUpstreamRejectsDisabledChannel(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	require.NoError(t, fixture.db.Model(&model.Channel{}).Where("id = ?", 54).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	_, apiErr := resolveAssetUpstream()
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.Status)
+	assert.Equal(t, AssetCodeUpstreamUnavailable, apiErr.Code)
+	assert.Equal(t, "asset provider channel is disabled", apiErr.Message)
+}
+
+func TestSubmitAssetScopesDefaultGroupToActiveConfig(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	now := time.Now().Unix()
+	oldGroup := &model.AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
+		ProviderGroupId: "group-old", Name: "user-7", GroupType: "AIGC",
+		ProjectName: "proj-old", ChannelId: 54,
+	}
+	require.NoError(t, model.CreateAssetGroup(oldGroup))
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-new"}}`
+	})
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-new"}}`
+	})
+
+	result, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, result)
+	groupCalls := fixture.ark.callsFor("CreateAssetGroup")
+	require.Len(t, groupCalls, 1)
+	assert.Equal(t, "user-7", groupCalls[0].Body["Name"])
+	assert.Equal(t, "proj", groupCalls[0].Body["ProjectName"])
+
+	asset, err := model.GetAssetByProviderId("asset-new")
+	require.NoError(t, err)
+	assert.NotEqual(t, oldGroup.ID, asset.GroupId)
+	newGroup, err := model.GetAssetGroupById(asset.GroupId)
+	require.NoError(t, err)
+	assert.Equal(t, "group-new", newGroup.ProviderGroupId)
+	assert.Equal(t, "proj", newGroup.ProjectName)
+
+	_, apiErr = SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		GroupID:   "group-old",
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusNotFound, apiErr.Status)
+	assert.Equal(t, AssetCodeGroupNotFound, apiErr.Code)
+}
+
+func TestGetAndDeleteUseStoredGroupProjectAndChannel(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	oldChannel := &model.Channel{
+		Id: 55, Type: constant.ChannelTypeVolcEngine, Key: "OLDKEY|OLDSK",
+		Status: common.ChannelStatusEnabled, Name: "ark-old", Models: "doubao-seedance-2-5-260628", Group: "default",
+	}
+	require.NoError(t, fixture.db.Create(oldChannel).Error)
+	now := time.Now().Unix()
+	group := &model.AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
+		ProviderGroupId: "group-old-proj", Name: "g", GroupType: "AIGC",
+		ProjectName: "proj-old", ChannelId: 55,
+	}
+	require.NoError(t, model.CreateAssetGroup(group))
+	require.NoError(t, model.CreateAsset(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
+		ProviderAssetId: "asset-old", GroupId: group.ID, AssetType: "image", Status: "submitted",
+	}))
+	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, arkGetAssetEnvelope("asset-old", "Processing", "", "")
+	})
+	fixture.ark.on("DeleteAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{}}`
+	})
+
+	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-old")
+	require.Nil(t, apiErr)
+	assert.Equal(t, "uploading", view.Status)
+	getCalls := fixture.ark.callsFor("GetAsset")
+	require.Len(t, getCalls, 1)
+	assert.Equal(t, "proj-old", getCalls[0].Body["ProjectName"])
+	assert.Contains(t, getCalls[0].Authorization, "Credential=OLDKEY/")
+
+	require.Nil(t, DeleteAsset(context.Background(), testAssetUserA, "asset-old"))
+	deleteCalls := fixture.ark.callsFor("DeleteAsset")
+	require.Len(t, deleteCalls, 1)
+	assert.Equal(t, "proj-old", deleteCalls[0].Body["ProjectName"])
+	assert.Contains(t, deleteCalls[0].Authorization, "Credential=OLDKEY/")
+}
+
+func TestSubmitAssetNameLimit(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	fixture.seedAssetGroup(t, testAssetUserA, "group-1", "my_figures")
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`
+	})
+	_, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		GroupID:   "group-1",
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+		Name:      strings.Repeat("a", 64),
+	})
+	require.Nil(t, apiErr)
+
+	_, apiErr = SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		GroupID:   "group-1",
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+		Name:      strings.Repeat("b", 65),
+	})
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+	assert.Equal(t, AssetCodeInvalidParameter, apiErr.Code)
+	assert.Equal(t, "name", apiErr.Param)
+	assert.Equal(t, "name must be at most 64 characters", apiErr.Message)
+}
+
+func TestSubmitAssetPreflightBeforeDefaultGroupCreation(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	assetHeadHTTPClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"text/html"}},
+			ContentLength: 10,
+			Body:          io.NopCloser(strings.NewReader("")),
+			Request:       request,
+		}, nil
+	})}
+	_, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+	assert.Equal(t, AssetCodeUnsupportedMedia, apiErr.Code)
+	assert.Empty(t, fixture.ark.callsFor("CreateAssetGroup"))
+	assert.Empty(t, fixture.ark.callsFor("CreateAsset"))
+}
+
+func TestSubmitAssetConcurrentDefaultGroupCreation(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	var groupCalls int32
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		atomic.AddInt32(&groupCalls, 1)
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-default"}}`
+	})
+	var assetSeq int32
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		next := atomic.AddInt32(&assetSeq, 1)
+		return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":"asset-c%d"}}`, next)
+	})
+	var wg sync.WaitGroup
+	results := make([]*SubmitAssetResult, 2)
+	errs := make([]*AssetAPIError, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			results[index], errs[index] = SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+				URL:       "https://files.example/a.png",
+				AssetType: "image",
+			})
+		}(i)
+	}
+	wg.Wait()
+	for i := range results {
+		require.Nil(t, errs[i])
+		require.NotNil(t, results[i])
+	}
+	assert.Equal(t, int32(1), atomic.LoadInt32(&groupCalls), "default group must be created once")
+	assets, total, err := model.ListAssetsByUser(testAssetUserA, model.AssetListFilter{Provider: "ark", Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total)
+	require.Len(t, assets, 2)
+	assert.Equal(t, assets[0].GroupId, assets[1].GroupId)
+}
+
+func TestGetAssetDoesNotOverwriteNewerTerminalState(t *testing.T) {
+	t.Run("terminal state wins", func(t *testing.T) {
+		fixture := setupAssetServiceTest(t)
+		group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
+		asset := fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
+		fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
+			require.NoError(t, fixture.db.Model(&model.Asset{}).Where("id = ?", asset.ID).Update("status", "active").Error)
+			return http.StatusOK, arkGetAssetEnvelope("asset-1", "Processing", "", "")
+		})
+		view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
+		require.Nil(t, apiErr)
+		assert.Equal(t, "active", view.Status)
+		stored, err := model.GetAssetByProviderId("asset-1")
+		require.NoError(t, err)
+		assert.Equal(t, "active", stored.Status)
+	})
+
+	t.Run("delete wins", func(t *testing.T) {
+		fixture := setupAssetServiceTest(t)
+		group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
+		asset := fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
+		fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
+			require.NoError(t, model.MarkAssetDeleted(asset.ID, time.Now().Unix()))
+			return http.StatusOK, arkGetAssetEnvelope("asset-1", "Processing", "", "")
+		})
+		view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
+		assert.Nil(t, view)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusNotFound, apiErr.Status)
+		assert.Equal(t, AssetCodeNotFound, apiErr.Code)
+	})
+}
+
+func TestGetAssetInvalidUpstreamResultLeavesStateUnchanged(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
+	fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "submitted")
+	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{}}`
+	})
+	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
+	assert.Nil(t, view)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.Status)
+	assert.Equal(t, AssetCodeUpstreamUnavailable, apiErr.Code)
+	stored, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err)
+	assert.Equal(t, "submitted", stored.Status)
+	assert.Equal(t, int64(0), stored.LastSyncedAt)
+}
+
+func TestListAssetsCursorSurvivesDeletedCursor(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	group := fixture.seedAssetGroup(t, testAssetUserA, "group-1", "g")
+	fixture.seedAsset(t, testAssetUserA, "asset-1", group.ID, "image", "active")
+	fixture.seedAsset(t, testAssetUserA, "asset-2", group.ID, "image", "active")
+	newest := fixture.seedAsset(t, testAssetUserA, "asset-3", group.ID, "image", "active")
+
+	first, apiErr := ListAssets(context.Background(), testAssetUserA, ListAssetsQuery{MaxResults: 1})
+	require.Nil(t, apiErr)
+	assert.Equal(t, int64(3), first.Total)
+	require.Len(t, first.Items, 1)
+	assert.Equal(t, "asset-3", first.NextToken)
+
+	require.NoError(t, model.MarkAssetDeleted(newest.ID, time.Now().Unix()))
+	second, apiErr := ListAssets(context.Background(), testAssetUserA, ListAssetsQuery{MaxResults: 1, NextToken: "asset-3"})
+	require.Nil(t, apiErr)
+	assert.Equal(t, int64(2), second.Total)
+	require.Len(t, second.Items, 1)
+	assert.Equal(t, "asset-2", second.Items[0].ID)
+	assert.Equal(t, "asset-2", second.NextToken)
+
+	foreign, apiErr := ListAssets(context.Background(), testAssetUserB, ListAssetsQuery{MaxResults: 1, NextToken: "asset-3"})
+	require.Nil(t, apiErr)
+	assert.Equal(t, int64(0), foreign.Total)
+	assert.Empty(t, foreign.Items)
+}
+
+func TestAssetAccessCacheSkipsFillAfterInvalidation(t *testing.T) {
+	store := newAssetAccessCacheStore(4, time.Minute, time.Now)
+	staleGeneration := store.generationSnapshot()
+	store.delete("unrelated-key")
+	store.putIfUnchanged("asset-stale", assetAccessEntry{userID: 7, status: "active"}, staleGeneration)
+	_, ok := store.get("asset-stale")
+	assert.False(t, ok, "fill started before invalidation must be dropped")
+
+	freshGeneration := store.generationSnapshot()
+	store.putIfUnchanged("asset-fresh", assetAccessEntry{userID: 7, status: "active"}, freshGeneration)
+	entry, ok := store.get("asset-fresh")
+	require.True(t, ok)
+	assert.Equal(t, 7, entry.userID)
+	assert.Equal(t, "active", entry.status)
 }

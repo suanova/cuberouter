@@ -114,6 +114,16 @@ func GetAssetByProviderId(providerAssetId string) (*Asset, error) {
 	return &asset, nil
 }
 
+// GetAssetRecordByProviderId returns the asset row regardless of soft-delete
+// state so list pagination cursors stay usable after the cursor row is deleted.
+func GetAssetRecordByProviderId(providerAssetId string) (*Asset, error) {
+	var asset Asset
+	if err := DB.Where("provider_asset_id = ?", providerAssetId).First(&asset).Error; err != nil {
+		return nil, err
+	}
+	return &asset, nil
+}
+
 func ListAssetsByUser(userId int, filter AssetListFilter) ([]Asset, int64, error) {
 	applyFilters := func(query *gorm.DB) *gorm.DB {
 		query = query.Where("user_id = ? AND provider = ? AND deleted_at = 0", userId, filter.Provider)
@@ -147,14 +157,17 @@ func ListAssetsByUser(userId int, filter AssetListFilter) ([]Asset, int64, error
 	return items, total, nil
 }
 
-func UpdateAssetState(id int64, status, failCode, failMessage string, lastSyncedAt, updatedAt int64) error {
-	return DB.Model(&Asset{}).Where("id = ? AND deleted_at = 0", id).Updates(map[string]any{
-		"status":         status,
-		"fail_code":      failCode,
-		"fail_message":   failMessage,
-		"last_synced_at": lastSyncedAt,
-		"updated_at":     updatedAt,
-	}).Error
+func UpdateAssetState(id int64, status, failCode, failMessage string, lastSyncedAt, updatedAt int64) (bool, error) {
+	result := DB.Model(&Asset{}).
+		Where("id = ? AND deleted_at = 0 AND status NOT IN ?", id, []string{"active", "failed"}).
+		Updates(map[string]any{
+			"status":         status,
+			"fail_code":      failCode,
+			"fail_message":   failMessage,
+			"last_synced_at": lastSyncedAt,
+			"updated_at":     updatedAt,
+		})
+	return result.RowsAffected > 0, result.Error
 }
 
 func MarkAssetDeleted(id int64, deletedAt int64) error {

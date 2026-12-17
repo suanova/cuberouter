@@ -47,12 +47,13 @@ type assetAccessCacheNode struct {
 }
 
 type assetAccessCacheStore struct {
-	capacity int
-	ttl      time.Duration
-	now      func() time.Time
-	mu       sync.Mutex
-	entries  map[string]*list.Element
-	order    *list.List
+	capacity   int
+	ttl        time.Duration
+	now        func() time.Time
+	mu         sync.Mutex
+	entries    map[string]*list.Element
+	order      *list.List
+	generation uint64
 }
 
 func newAssetAccessCacheStore(capacity int, ttl time.Duration, now func() time.Time) *assetAccessCacheStore {
@@ -87,9 +88,12 @@ func (s *assetAccessCacheStore) get(key string) (assetAccessEntry, bool) {
 	return node.value, true
 }
 
-func (s *assetAccessCacheStore) put(key string, value assetAccessEntry) {
+func (s *assetAccessCacheStore) putIfUnchanged(key string, value assetAccessEntry, generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.generation != generation {
+		return
+	}
 	expiresAt := s.now().Add(s.ttl)
 	if element, ok := s.entries[key]; ok {
 		node := element.Value.(*assetAccessCacheNode)
@@ -111,9 +115,16 @@ func (s *assetAccessCacheStore) put(key string, value assetAccessEntry) {
 	}
 }
 
+func (s *assetAccessCacheStore) generationSnapshot() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.generation
+}
+
 func (s *assetAccessCacheStore) delete(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.generation++
 	element, ok := s.entries[key]
 	if !ok {
 		return
@@ -126,6 +137,7 @@ func LookupAssetAccess(ctx context.Context, providerAssetId string) (userID int,
 	if entry, ok := assetAccessCache.get(providerAssetId); ok {
 		return entry.userID, entry.status, true, nil
 	}
+	generation := assetAccessCache.generationSnapshot()
 	asset, err := model.GetAssetByProviderId(providerAssetId)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -134,7 +146,7 @@ func LookupAssetAccess(ctx context.Context, providerAssetId string) (userID int,
 		return 0, "", false, err
 	}
 	entry := assetAccessEntry{userID: asset.UserId, status: asset.Status}
-	assetAccessCache.put(providerAssetId, entry)
+	assetAccessCache.putIfUnchanged(providerAssetId, entry, generation)
 	return entry.userID, entry.status, true, nil
 }
 
