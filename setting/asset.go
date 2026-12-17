@@ -1,0 +1,95 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package setting
+
+import (
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+)
+
+const (
+	AssetProviderChannelsKey = "AssetProviderChannels"
+	AssetProviderArk         = "ark"
+	DefaultAssetEndpoint     = "https://ark.cn-beijing.volcengineapi.com"
+	DefaultAssetRegion       = "cn-beijing"
+	DefaultAssetProjectName  = "default"
+	DefaultAssetQPS          = 8
+)
+
+type AssetProviderChannel struct {
+	ChannelId   int    `json:"channel_id"`
+	ProjectName string `json:"project_name"`
+	Endpoint    string `json:"endpoint"`
+	Region      string `json:"region"`
+	Qps         int    `json:"qps"`
+}
+
+func normalizeAssetProviderChannel(channel AssetProviderChannel) AssetProviderChannel {
+	if strings.TrimSpace(channel.Endpoint) == "" {
+		channel.Endpoint = DefaultAssetEndpoint
+	}
+	if strings.TrimSpace(channel.Region) == "" {
+		channel.Region = DefaultAssetRegion
+	}
+	if strings.TrimSpace(channel.ProjectName) == "" {
+		channel.ProjectName = DefaultAssetProjectName
+	}
+	if channel.Qps <= 0 {
+		channel.Qps = DefaultAssetQPS
+	}
+	return channel
+}
+
+func GetAssetProviderChannels() map[string]AssetProviderChannel {
+	common.OptionMapRWMutex.RLock()
+	raw := ""
+	if common.OptionMap != nil {
+		raw = common.OptionMap[AssetProviderChannelsKey]
+	}
+	common.OptionMapRWMutex.RUnlock()
+
+	channels := make(map[string]AssetProviderChannel)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return channels
+	}
+	var parsed map[string]AssetProviderChannel
+	if err := common.UnmarshalJsonStr(raw, &parsed); err != nil {
+		return channels
+	}
+	for provider, channel := range parsed {
+		channels[provider] = normalizeAssetProviderChannel(channel)
+	}
+	return channels
+}
+
+func GetAssetProviderChannel(provider string) (AssetProviderChannel, bool) {
+	channel, ok := GetAssetProviderChannels()[provider]
+	return channel, ok
+}
+
+func AssetProviderChannels2JsonString() string {
+	encoded, err := common.Marshal(map[string]AssetProviderChannel{})
+	if err != nil {
+		return "{}"
+	}
+	return string(encoded)
+}
