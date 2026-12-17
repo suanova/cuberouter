@@ -43,7 +43,7 @@
 提交前校验：
 
 - `url` 必须是 `http/https`；`asset_type` 必须是 `image` / `video` / `audio`；`group_id` 必须属于本人且属于当前素材渠道/项目配置（否则 404）；`name` 可选，≤ 64 字符。
-- 网关对 `url` 发起 `HEAD` 预检：仅在 HEAD 成功且返回了明确的 `Content-Type` / `Content-Length` 时拦截不匹配的类型或超限大小；HEAD 失败或上游不返回长度时不拦截，交由火山判定。预检不会访问内网/回环/链路本地地址，也不跟随重定向（此类情况按 HEAD 失败处理）。
+- 网关对 `url` 发起 `HEAD` 预检：仅在 HEAD 成功且返回了明确的 `Content-Type` / `Content-Length` 时拦截不匹配的类型或超限大小；HEAD 失败或上游不返回长度时不拦截，交由火山判定。预检遵循系统 Fetch 设置（默认禁止内网/回环/链路本地地址与未允许端口，管理员可调整），不跟随重定向；被策略拒绝时按 HEAD 失败处理。
 - 宽高比、时长、帧率、编码等需要读取字节的规格不在网关校验，由火山在入库失败时通过 `fail_code` / `fail_reason` 回填。
 
 媒体限制（HEAD 预检）：
@@ -191,5 +191,5 @@
 ```
 
 - `channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）；渠道需处于启用状态。
-- `endpoint` 必须使用 `https`，签名请求不跟随重定向。
+- `endpoint` 必须使用 `https`，签名请求不跟随重定向；素材上游调用与 HEAD 预检都遵循系统 Fetch 设置，请确保 Ark endpoint 在 Fetch 策略允许范围内（默认允许公网 https）。
 - `endpoint` / `region` / `project_name` / `qps` 均有默认值（如上所示），`project_name` 缺省为 `default`、`qps` 缺省为 8。
