@@ -21,6 +21,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"mime"
@@ -287,33 +288,38 @@ func preflightAssetURL(ctx context.Context, rawURL, assetType string) *AssetAPIE
 	return nil
 }
 
-func ValidateAssetProviderConfig() {
+func assetProviderConfigWarnings() []string {
+	warnings := make([]string, 0)
 	channels := setting.GetAssetProviderChannels()
 	if len(channels) == 0 {
-		common.SysError("asset provider channels are not configured; asset library API is disabled until AssetProviderChannels is set")
-		return
+		return append(warnings, "asset provider channels are not configured; asset library API is disabled until AssetProviderChannels is set")
 	}
 	channelConfig, ok := channels[setting.AssetProviderArk]
 	if !ok {
-		common.SysError("asset provider ark is not configured in AssetProviderChannels")
-		return
+		return append(warnings, "asset provider ark is not configured in AssetProviderChannels")
 	}
 	channel, err := model.GetChannelById(channelConfig.ChannelId, true)
 	if err != nil {
-		common.SysError(fmt.Sprintf("asset provider channel #%d is unavailable: %v", channelConfig.ChannelId, err))
-		return
+		return append(warnings, fmt.Sprintf("asset provider channel #%d is unavailable: %v", channelConfig.ChannelId, err))
 	}
 	if channel.Status != common.ChannelStatusEnabled {
-		common.SysError(fmt.Sprintf("asset provider channel #%d is disabled (status=%d)", channelConfig.ChannelId, channel.Status))
+		warnings = append(warnings, fmt.Sprintf("asset provider channel #%d is disabled (status=%d)", channelConfig.ChannelId, channel.Status))
 	}
 	if channel.Type != constant.ChannelTypeVolcEngine && channel.Type != constant.ChannelTypeDoubaoVideo {
-		common.SysError(fmt.Sprintf(
+		warnings = append(warnings, fmt.Sprintf(
 			"asset provider channel #%d has unexpected type %d; expected VolcEngine or DoubaoVideo and the same project as the inference key",
 			channelConfig.ChannelId, channel.Type,
 		))
 	}
 	if _, _, err := parseArkCredential(channel.Key); err != nil {
-		common.SysError(fmt.Sprintf("asset provider channel #%d credential is invalid: %v", channelConfig.ChannelId, err))
+		warnings = append(warnings, fmt.Sprintf("asset provider channel #%d credential is invalid: %v", channelConfig.ChannelId, err))
+	}
+	return warnings
+}
+
+func ValidateAssetProviderConfig() {
+	for _, warning := range assetProviderConfigWarnings() {
+		common.SysError(warning)
 	}
 }
 
@@ -368,8 +374,14 @@ func lockAssetDefaultGroup(key string) func() {
 	return mutex.Unlock
 }
 
+func assetDefaultGroupKey(userID int, provider string, channelID int, projectName string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d|%s", userID, provider, channelID, projectName)))
+	return fmt.Sprintf("%x", sum[:])
+}
+
 func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream) (*model.AssetGroup, *AssetAPIError) {
 	defaultName := fmt.Sprintf("user-%d", userID)
+	defaultKey := assetDefaultGroupKey(userID, up.provider, up.channelID, up.projectName)
 	unlock := lockAssetDefaultGroup(fmt.Sprintf("%d|%s|%d|%s", userID, up.provider, up.channelID, up.projectName))
 	defer unlock()
 
@@ -422,12 +434,24 @@ func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream)
 		UserId:          userID,
 		Provider:        up.provider,
 		ProviderGroupId: providerGroupID,
+		DefaultGroupKey: &defaultKey,
 		Name:            defaultName,
 		GroupType:       assetGroupTypeAIGC,
 		ProjectName:     up.projectName,
 		ChannelId:       up.channelID,
 	}
 	if err := model.CreateAssetGroup(group); err != nil {
+		existing, recheckErr := findMatching()
+		if recheckErr != nil {
+			return nil, recheckErr
+		}
+		if existing != nil {
+			logger.LogWarn(ctx, fmt.Sprintf(
+				"asset default group already exists for user %d; reusing %s and leaving upstream group %s unused",
+				userID, existing.ProviderGroupId, providerGroupID,
+			))
+			return existing, nil
+		}
 		logger.LogError(ctx, "create local default asset group failed: "+err.Error())
 		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
 	}

@@ -73,7 +73,7 @@ type mockArkServer struct {
 func newMockArkServer(t *testing.T) *mockArkServer {
 	t.Helper()
 	mock := &mockArkServer{responder: make(map[string]func(body map[string]any) (int, string))}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mock.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
 		_ = common.Unmarshal(raw, &body)
@@ -153,6 +153,7 @@ func setupAssetServiceTest(t *testing.T) *assetServiceFixture {
 	previousRedisEnabled := common.RedisEnabled
 	previousRedisClient := common.RDB
 	previousHeadClient := assetHeadHTTPClient
+	previousUpstreamClient := assetUpstreamHTTPClient
 	previousQueue := assetQueue
 	previousCache := assetAccessCache
 	model.DB = db
@@ -176,6 +177,7 @@ func setupAssetServiceTest(t *testing.T) *assetServiceFixture {
 		common.RedisEnabled = previousRedisEnabled
 		common.RDB = previousRedisClient
 		assetHeadHTTPClient = previousHeadClient
+		assetUpstreamHTTPClient = previousUpstreamClient
 		assetQueue = previousQueue
 		assetAccessCache = previousCache
 		_ = sqlDB.Close()
@@ -196,6 +198,7 @@ func setupAssetServiceTest(t *testing.T) *assetServiceFixture {
 	require.NoError(t, db.Create(channel).Error)
 
 	ark := newMockArkServer(t)
+	assetUpstreamHTTPClient = ark.server.Client()
 	configureAssetProvider(t, ark.server.URL, channel.Id)
 	return &assetServiceFixture{db: db, ark: ark, channel: channel}
 }
@@ -917,6 +920,14 @@ func TestQueueTimeoutMapsToRateLimited(t *testing.T) {
 	blockStarted := make(chan struct{})
 	release := make(chan struct{})
 	blockDone := make(chan error, 1)
+	released := false
+	releaseWorker := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	defer releaseWorker()
 	go func() {
 		blockDone <- assetQueue.Run(context.Background(), 54, 10000, func(ctx context.Context) error {
 			close(blockStarted)
@@ -927,14 +938,13 @@ func TestQueueTimeoutMapsToRateLimited(t *testing.T) {
 	select {
 	case <-blockStarted:
 	case err := <-blockDone:
-		t.Fatalf("blocking queue job ended before starting: %v", err)
+		if err != nil {
+			t.Fatalf("blocking queue job failed before starting: %v", err)
+		}
+		t.Fatal("blocking queue job ended before starting")
 	case <-time.After(2 * time.Second):
 		t.Fatal("blocking queue job did not start in time")
 	}
-	defer func() {
-		close(release)
-		<-blockDone
-	}()
 
 	view, apiErr := GetAsset(context.Background(), testAssetUserA, "asset-1")
 	assert.Nil(t, view)
@@ -943,6 +953,13 @@ func TestQueueTimeoutMapsToRateLimited(t *testing.T) {
 	assert.Equal(t, AssetCodeRateLimitExceeded, apiErr.Code)
 	assert.Equal(t, "asset service is busy, please retry later", apiErr.Message)
 	assert.Empty(t, fixture.ark.callsFor("GetAsset"))
+
+	releaseWorker()
+	select {
+	case <-blockDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking queue job did not finish in time")
+	}
 }
 
 func TestResolveAssetUpstreamRejectsDisabledChannel(t *testing.T) {
@@ -953,6 +970,19 @@ func TestResolveAssetUpstreamRejectsDisabledChannel(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, apiErr.Status)
 	assert.Equal(t, AssetCodeUpstreamUnavailable, apiErr.Code)
 	assert.Equal(t, "asset provider channel is disabled", apiErr.Message)
+}
+
+func TestValidateAssetProviderConfigUsesDatabaseWithMemoryCacheEnabled(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	previous := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() { common.MemoryCacheEnabled = previous })
+
+	assert.Empty(t, assetProviderConfigWarnings())
+	require.NoError(t, fixture.db.Model(&model.Channel{}).Where("id = ?", 54).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	warnings := assetProviderConfigWarnings()
+	require.NotEmpty(t, warnings)
+	assert.Contains(t, strings.Join(warnings, "\n"), "is disabled")
 }
 
 func TestDeleteAssetNotFoundRetiresLocalRow(t *testing.T) {
@@ -1137,6 +1167,41 @@ func TestSubmitAssetConcurrentDefaultGroupCreation(t *testing.T) {
 	assert.Equal(t, int64(2), total)
 	require.Len(t, assets, 2)
 	assert.Equal(t, assets[0].GroupId, assets[1].GroupId)
+}
+
+func TestSubmitAssetReusesDefaultGroupCreatedByAnotherReplica(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	now := time.Now().Unix()
+	var competitor *model.AssetGroup
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj")
+		competitor = &model.AssetGroup{
+			CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
+			ProviderGroupId: "group-winner", DefaultGroupKey: &key, Name: "user-7",
+			GroupType: "AIGC", ProjectName: "proj", ChannelId: 54,
+		}
+		if err := fixture.db.Create(competitor).Error; err != nil {
+			return http.StatusInternalServerError, `{"ResponseMetadata":{"Error":{"Code":"MockDbError","Message":"insert failed"}}}`
+		}
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-loser"}}`
+	})
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`
+	})
+
+	result, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, result)
+	require.NotNil(t, competitor)
+	asset, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err)
+	assert.Equal(t, competitor.ID, asset.GroupId)
+	createCalls := fixture.ark.callsFor("CreateAsset")
+	require.Len(t, createCalls, 1)
+	assert.Equal(t, "group-winner", createCalls[0].Body["GroupId"])
 }
 
 func TestGetAssetDoesNotOverwriteNewerTerminalState(t *testing.T) {

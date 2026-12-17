@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +46,9 @@ func TestAssetQueueTimeoutWhenWorkerBusy(t *testing.T) {
 	queue := newAssetQueue(4, 30*time.Millisecond)
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseWorker()
 	firstErr := make(chan error, 1)
 	go func() {
 		firstErr <- queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
@@ -55,24 +59,31 @@ func TestAssetQueueTimeoutWhenWorkerBusy(t *testing.T) {
 	}()
 	waitForQueueJobStart(t, started, firstErr)
 
-	secondRan := false
+	var secondRan atomic.Bool
 	start := time.Now()
 	err := queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
-		secondRan = true
+		secondRan.Store(true)
 		return nil
 	})
 	assert.ErrorIs(t, err, ErrAssetQueueTimeout)
 	assert.Less(t, time.Since(start), time.Second)
-	assert.False(t, secondRan, "expired queue item must not run its callback")
+	assert.False(t, secondRan.Load(), "expired queue item must not run its callback")
 
-	close(release)
+	releaseWorker()
 	require.NoError(t, <-firstErr)
+	require.NoError(t, queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+		return nil
+	}))
+	assert.False(t, secondRan.Load(), "expired queue item must not run after worker release")
 }
 
 func TestAssetQueueTimeoutWhenFull(t *testing.T) {
 	queue := newAssetQueue(1, 60*time.Millisecond)
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseWorker()
 	firstErr := make(chan error, 1)
 	go func() {
 		firstErr <- queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
@@ -97,7 +108,7 @@ func TestAssetQueueTimeoutWhenFull(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, ErrAssetQueueTimeout)
 
-	close(release)
+	releaseWorker()
 	require.NoError(t, <-firstErr)
 	select {
 	case err := <-secondErr:
@@ -111,6 +122,9 @@ func TestAssetQueueFIFO(t *testing.T) {
 	queue := newAssetQueue(8, time.Second)
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseWorker()
 	var mu sync.Mutex
 	var order []int
 	firstErr := make(chan error, 1)
@@ -143,7 +157,7 @@ func TestAssetQueueFIFO(t *testing.T) {
 		}()
 		require.Eventually(t, func() bool { return len(state.items) == current-1 }, time.Second, time.Millisecond)
 	}
-	close(release)
+	releaseWorker()
 	require.NoError(t, <-firstErr)
 	wg.Wait()
 
