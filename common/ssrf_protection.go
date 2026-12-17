@@ -9,6 +9,8 @@ import (
 	"strings"
 )
 
+var lookupIPAddr = net.DefaultResolver.LookupIPAddr
+
 // SSRFProtection SSRF防护配置
 type SSRFProtection struct {
 	AllowPrivateIp         bool
@@ -373,7 +375,7 @@ func (p *SSRFProtection) ValidateURLContext(ctx context.Context, urlStr string) 
 	}
 
 	// 解析域名对应IP并检查
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	addrs, err := lookupIPAddr(ctx, host)
 	if err != nil {
 		return fmt.Errorf("DNS resolution failed for %s: %v", host, err)
 	}

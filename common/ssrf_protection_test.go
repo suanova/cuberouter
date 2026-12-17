@@ -4,7 +4,9 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,16 +64,40 @@ func TestNewSSRFProtectionFromFetchSettingParsesPortRanges(t *testing.T) {
 func TestValidateURLContextHonorsCanceledContext(t *testing.T) {
 	protection, err := NewSSRFProtectionFromFetchSetting(false, false, false, nil, nil, []string{"80", "443"}, true)
 	require.NoError(t, err)
+	previousLookup := lookupIPAddr
+	t.Cleanup(func() { lookupIPAddr = previousLookup })
+	lookupStarted := make(chan struct{})
+	lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		close(lookupStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
 	err = protection.ValidateURLContext(ctx, "https://example.com/a.png")
+	<-lookupStarted
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "context deadline exceeded")
 }
 
-func TestValidateURLRejectsDomainResolvingToPrivateIP(t *testing.T) {
+func TestValidateURLAppliesIPPolicyToResolvedDomain(t *testing.T) {
 	protection, err := NewSSRFProtectionFromFetchSetting(false, false, false, nil, nil, []string{"80", "443"}, true)
 	require.NoError(t, err)
-	err = protection.ValidateURLContext(context.Background(), "http://localhost/asset.png")
+	previousLookup := lookupIPAddr
+	t.Cleanup(func() { lookupIPAddr = previousLookup })
+
+	var resolvedHost string
+	lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		resolvedHost = host
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+	err = protection.ValidateURLContext(context.Background(), "http://example.test/asset.png")
 	require.Error(t, err)
+	assert.Equal(t, "example.test", resolvedHost)
+
+	lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+	}
+	require.NoError(t, protection.ValidateURLContext(context.Background(), "https://example.test/asset.png"))
 }

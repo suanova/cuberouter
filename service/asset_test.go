@@ -21,6 +21,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1250,23 +1251,46 @@ func TestSubmitAssetWaitsForAnotherReplicaProvisioningDefaultGroup(t *testing.T)
 	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
 		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`
 	})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		time.Sleep(120 * time.Millisecond)
-		_ = fixture.db.Model(&model.AssetGroup{}).Where("id = ?", pending.ID).Updates(map[string]any{
-			"provider_group_id": "group-winner",
-			"provisioning":      false,
-		}).Error
-	}()
 
-	result, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
-		URL:       "https://files.example/a.png",
-		AssetType: "image",
-	})
-	<-done
-	require.Nil(t, apiErr)
-	require.NotNil(t, result)
+	observed := make(chan struct{})
+	var observedOnce sync.Once
+	callbackName := "test:observe_pending_group_read"
+	require.NoError(t, fixture.db.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "asset_groups" {
+			observedOnce.Do(func() { close(observed) })
+		}
+	}))
+	t.Cleanup(func() { _ = fixture.db.Callback().Query().Remove(callbackName) })
+
+	type submitOutcome struct {
+		result *SubmitAssetResult
+		err    *AssetAPIError
+	}
+	resultCh := make(chan submitOutcome, 1)
+	go func() {
+		result, err := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+			URL:       "https://files.example/a.png",
+			AssetType: "image",
+		})
+		resultCh <- submitOutcome{result: result, err: err}
+	}()
+	select {
+	case <-observed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submission did not read the pending default group claim")
+	}
+	require.NoError(t, fixture.db.Model(&model.AssetGroup{}).Where("id = ?", pending.ID).Updates(map[string]any{
+		"provider_group_id": "group-winner",
+		"provisioning":      false,
+	}).Error)
+	var outcome submitOutcome
+	select {
+	case outcome = <-resultCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("submission did not finish after the claim completed")
+	}
+	require.Nil(t, outcome.err)
+	require.NotNil(t, outcome.result)
 	asset, err := model.GetAssetByProviderId("asset-1")
 	require.NoError(t, err)
 	assert.Equal(t, pending.ID, asset.GroupId)
@@ -1274,6 +1298,74 @@ func TestSubmitAssetWaitsForAnotherReplicaProvisioningDefaultGroup(t *testing.T)
 	require.Len(t, createCalls, 1)
 	assert.Equal(t, "group-winner", createCalls[0].Body["GroupId"])
 	assert.Empty(t, fixture.ark.callsFor("CreateAssetGroup"))
+}
+
+func TestNormalizeAssetEndpointPreservesEscapedPath(t *testing.T) {
+	assert.Equal(t, "https://ark.example", normalizeAssetEndpoint("https://ark.example/"))
+	assert.Equal(t, "https://ark.example/team%2Fblue", normalizeAssetEndpoint("https://ark.example/team%2Fblue/"))
+	assert.NotEqual(t, normalizeAssetEndpoint("https://ark.example/team%2Fblue"), normalizeAssetEndpoint("https://ark.example/team/blue"))
+}
+
+func TestSubmitAssetNonDuplicateClaimInsertErrorFailsFast(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	callbackName := "test:fail_claim_insert"
+	require.NoError(t, fixture.db.Callback().Create().Before("gorm:create").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "asset_groups" {
+			_ = tx.AddError(errors.New("disk full"))
+		}
+	}))
+	t.Cleanup(func() { _ = fixture.db.Callback().Create().Remove(callbackName) })
+	start := time.Now()
+	_, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusInternalServerError, apiErr.Status)
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+func TestSubmitAssetRetriesCompletionWithReturnedGroupID(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-1"}}`
+	})
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`
+	})
+	var failed atomic.Bool
+	callbackName := "test:fail_first_complete"
+	require.NoError(t, fixture.db.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement == nil || tx.Statement.Table != "asset_groups" {
+			return
+		}
+		updates, ok := tx.Statement.Dest.(map[string]any)
+		if !ok {
+			return
+		}
+		if _, hasProvisioning := updates["provisioning"]; !hasProvisioning {
+			return
+		}
+		if failed.CompareAndSwap(false, true) {
+			_ = tx.AddError(errors.New("transient completion failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = fixture.db.Callback().Update().Remove(callbackName) })
+
+	result, apiErr := SubmitAsset(context.Background(), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+		URL:       "https://files.example/a.png",
+		AssetType: "image",
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, result)
+	assert.True(t, failed.Load(), "completion failure must be injected")
+	assert.Len(t, fixture.ark.callsFor("CreateAssetGroup"), 1)
+	asset, err := model.GetAssetByProviderId("asset-1")
+	require.NoError(t, err)
+	group, err := model.GetAssetGroupById(asset.GroupId)
+	require.NoError(t, err)
+	assert.Equal(t, "group-1", group.ProviderGroupId)
+	assert.False(t, group.Provisioning)
 }
 
 func TestSubmitAssetTakesOverExpiredDefaultGroupClaim(t *testing.T) {

@@ -19,7 +19,36 @@ For commercial licensing, please contact support@quantumnous.com
 */
 package model
 
-import "gorm.io/gorm"
+import (
+	"context"
+	"fmt"
+
+	"gorm.io/gorm"
+)
+
+// CurrentUnixTimestamp returns the database server's current unix time so
+// lease checks use a single clock across replicas.
+func CurrentUnixTimestamp(ctx context.Context) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var now int64
+	var query string
+	switch DB.Dialector.Name() {
+	case "sqlite":
+		query = "SELECT CAST(strftime('%s','now') AS INTEGER)"
+	case "mysql":
+		query = "SELECT UNIX_TIMESTAMP()"
+	case "postgres":
+		query = "SELECT EXTRACT(EPOCH FROM NOW())::bigint"
+	default:
+		return 0, fmt.Errorf("unsupported database dialect for current timestamp: %s", DB.Dialector.Name())
+	}
+	if err := DB.WithContext(ctx).Raw(query).Scan(&now).Error; err != nil {
+		return 0, err
+	}
+	return now, nil
+}
 
 type AssetGroup struct {
 	ID              int64   `json:"id" gorm:"primary_key"`
@@ -81,15 +110,21 @@ func GetAssetGroupById(id int64) (*AssetGroup, error) {
 	return &group, nil
 }
 
-func TouchAssetGroupProvisioning(id int64, placeholder string, updatedAt int64) (bool, error) {
-	result := DB.Model(&AssetGroup{}).
+func TouchAssetGroupProvisioning(ctx context.Context, id int64, placeholder string, updatedAt int64) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result := DB.WithContext(ctx).Model(&AssetGroup{}).
 		Where("id = ? AND provider_group_id = ? AND provisioning = ? AND deleted_at = 0", id, placeholder, true).
 		Update("updated_at", updatedAt)
 	return result.RowsAffected > 0, result.Error
 }
 
-func TakeoverAssetGroupProvisioning(id int64, oldPlaceholder string, expectedUpdatedAt int64, newPlaceholder string, updatedAt int64) (bool, error) {
-	result := DB.Model(&AssetGroup{}).
+func TakeoverAssetGroupProvisioning(ctx context.Context, id int64, oldPlaceholder string, expectedUpdatedAt int64, newPlaceholder string, updatedAt int64) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result := DB.WithContext(ctx).Model(&AssetGroup{}).
 		Where("id = ? AND provider_group_id = ? AND provisioning = ? AND updated_at = ? AND deleted_at = 0", id, oldPlaceholder, true, expectedUpdatedAt).
 		Updates(map[string]any{
 			"provider_group_id": newPlaceholder,
@@ -98,8 +133,11 @@ func TakeoverAssetGroupProvisioning(id int64, oldPlaceholder string, expectedUpd
 	return result.RowsAffected > 0, result.Error
 }
 
-func CompleteAssetGroupProvisioning(id int64, placeholder, providerGroupId string, updatedAt int64) (bool, error) {
-	result := DB.Model(&AssetGroup{}).
+func CompleteAssetGroupProvisioning(ctx context.Context, id int64, placeholder, providerGroupId string, updatedAt int64) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result := DB.WithContext(ctx).Model(&AssetGroup{}).
 		Where("id = ? AND provider_group_id = ? AND provisioning = ? AND deleted_at = 0", id, placeholder, true).
 		Updates(map[string]any{
 			"provider_group_id": providerGroupId,
@@ -109,8 +147,11 @@ func CompleteAssetGroupProvisioning(id int64, placeholder, providerGroupId strin
 	return result.RowsAffected > 0, result.Error
 }
 
-func DeleteAssetGroupClaim(id int64, placeholder string) error {
-	return DB.Where("id = ? AND provider_group_id = ? AND provisioning = ?", id, placeholder, true).
+func DeleteAssetGroupClaim(ctx context.Context, id int64, placeholder string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return DB.WithContext(ctx).Where("id = ? AND provider_group_id = ? AND provisioning = ?", id, placeholder, true).
 		Delete(&AssetGroup{}).Error
 }
 

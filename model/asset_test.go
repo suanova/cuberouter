@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
@@ -110,19 +111,22 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 		Endpoint: "https://ark.example", Region: "cn-beijing",
 	}
 	require.NoError(t, CreateAssetGroup(claim))
-	touched, err := TouchAssetGroupProvisioning(claim.ID, "pending-claim", now+10)
+	dbNow, clockErr := CurrentUnixTimestamp(context.Background())
+	require.NoError(t, clockErr)
+	assert.Greater(t, dbNow, int64(0))
+	touched, err := TouchAssetGroupProvisioning(context.Background(), claim.ID, "pending-claim", now+10)
 	require.NoError(t, err)
 	assert.True(t, touched)
-	staleTimestampTakeover, err := TakeoverAssetGroupProvisioning(claim.ID, "pending-claim", now, "pending-claim-2", now+11)
+	staleTimestampTakeover, err := TakeoverAssetGroupProvisioning(context.Background(), claim.ID, "pending-claim", now, "pending-claim-2", now+11)
 	require.NoError(t, err)
 	assert.False(t, staleTimestampTakeover, "takeover must compare the observed heartbeat timestamp")
-	taken, err := TakeoverAssetGroupProvisioning(claim.ID, "pending-claim", now+10, "pending-claim-2", now+11)
+	taken, err := TakeoverAssetGroupProvisioning(context.Background(), claim.ID, "pending-claim", now+10, "pending-claim-2", now+11)
 	require.NoError(t, err)
 	assert.True(t, taken)
-	staleTakeover, err := TakeoverAssetGroupProvisioning(claim.ID, "pending-claim", now+10, "pending-claim-3", now+12)
+	staleTakeover, err := TakeoverAssetGroupProvisioning(context.Background(), claim.ID, "pending-claim", now+10, "pending-claim-3", now+12)
 	require.NoError(t, err)
 	assert.False(t, staleTakeover)
-	completed, err := CompleteAssetGroupProvisioning(claim.ID, "pending-claim-2", "group-claimed", now+13)
+	completed, err := CompleteAssetGroupProvisioning(context.Background(), claim.ID, "pending-claim-2", "group-claimed", now+13)
 	require.NoError(t, err)
 	assert.True(t, completed)
 	storedClaim, err := GetAssetGroupById(claim.ID)
@@ -138,7 +142,7 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 		Name: "user-10", GroupType: "AIGC", ProjectName: "default",
 	}
 	require.NoError(t, CreateAssetGroup(deletableClaim))
-	require.NoError(t, DeleteAssetGroupClaim(deletableClaim.ID, "pending-delete"))
+	require.NoError(t, DeleteAssetGroupClaim(context.Background(), deletableClaim.ID, "pending-delete"))
 	_, err = GetAssetGroupById(deletableClaim.ID)
 	assert.True(t, errors.Is(err, gorm.ErrRecordNotFound))
 
