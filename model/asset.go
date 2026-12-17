@@ -22,17 +22,18 @@ package model
 import "gorm.io/gorm"
 
 type AssetGroup struct {
-	ID              int64  `json:"id" gorm:"primary_key"`
-	CreatedAt       int64  `json:"created_at" gorm:"index"`
-	UpdatedAt       int64  `json:"updated_at"`
-	UserId          int    `json:"user_id" gorm:"index"`
-	Provider        string `json:"provider" gorm:"type:varchar(32);index"`
-	ProviderGroupId string `json:"provider_group_id" gorm:"type:varchar(191);uniqueIndex:uni_asset_group_provider_id"`
-	Name            string `json:"name" gorm:"type:varchar(191)"`
-	GroupType       string `json:"group_type" gorm:"type:varchar(32)"`
-	ProjectName     string `json:"project_name" gorm:"type:varchar(191)"`
-	ChannelId       int    `json:"channel_id" gorm:"index"`
-	DeletedAt       int64  `json:"deleted_at" gorm:"index"`
+	ID              int64   `json:"id" gorm:"primary_key"`
+	CreatedAt       int64   `json:"created_at" gorm:"index"`
+	UpdatedAt       int64   `json:"updated_at"`
+	UserId          int     `json:"user_id" gorm:"index"`
+	Provider        string  `json:"provider" gorm:"type:varchar(32);index"`
+	ProviderGroupId string  `json:"provider_group_id" gorm:"type:varchar(191);uniqueIndex:uni_asset_group_provider_id"`
+	DefaultGroupKey *string `json:"-" gorm:"type:varchar(64);uniqueIndex:uni_asset_group_default_key"`
+	Name            string  `json:"name" gorm:"type:varchar(191)"`
+	GroupType       string  `json:"group_type" gorm:"type:varchar(32)"`
+	ProjectName     string  `json:"project_name" gorm:"type:varchar(191)"`
+	ChannelId       int     `json:"channel_id" gorm:"index"`
+	DeletedAt       int64   `json:"deleted_at" gorm:"index"`
 }
 
 type Asset struct {

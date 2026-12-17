@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,9 +47,19 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 	require.NoError(t, db.AutoMigrate(&AssetGroup{}, &Asset{}), "AutoMigrate must be idempotent")
 	assert.True(t, db.Migrator().HasIndex(&Asset{}, "uni_asset_provider_id"))
 	assert.True(t, db.Migrator().HasIndex(&AssetGroup{}, "uni_asset_group_provider_id"))
+	assert.True(t, db.Migrator().HasIndex(&AssetGroup{}, "uni_asset_group_default_key"))
 	var markerCount int64
 	require.NoError(t, db.Raw("SELECT COUNT(*) FROM asset_upgrade_marker WHERE marker = ?", "keep").Scan(&markerCount).Error)
 	assert.Equal(t, int64(1), markerCount, "pre-existing tables must survive the asset migration")
+
+	require.NoError(t, db.AutoMigrate(&Channel{}))
+	require.NoError(t, db.Create(&Channel{
+		Id: 54, Type: constant.ChannelTypeVolcEngine, Key: "AK|SK",
+		Status: common.ChannelStatusEnabled, Name: "asset-channel", Models: "m", Group: "default",
+	}).Error)
+	channel, err := GetChannelById(54, true)
+	require.NoError(t, err)
+	assert.Equal(t, "AK|SK", channel.Key)
 
 	now := int64(1765689600)
 	group1 := &AssetGroup{
@@ -78,6 +90,17 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 		ProviderGroupId: "group-4", Name: "extra", GroupType: "AIGC", ProjectName: "default",
 	}
 	require.NoError(t, CreateAssetGroup(group4))
+	defaultKey := "default-key-1"
+	require.NoError(t, CreateAssetGroup(&AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: 9, Provider: "ark",
+		ProviderGroupId: "group-default-1", Name: "user-9", GroupType: "AIGC",
+		ProjectName: "default", DefaultGroupKey: &defaultKey,
+	}))
+	require.Error(t, CreateAssetGroup(&AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: 10, Provider: "ark",
+		ProviderGroupId: "group-default-2", Name: "user-10", GroupType: "AIGC",
+		ProjectName: "default", DefaultGroupKey: &defaultKey,
+	}), "duplicate default group key must be rejected")
 
 	fetched, err := GetAssetGroupByProviderId(7, "ark", "group-1")
 	require.NoError(t, err)
@@ -173,6 +196,9 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 	require.NoError(t, MarkAssetDeleted(assets[0].ID, now+200))
 	_, err = GetAssetByProviderId("asset-1")
 	assert.True(t, errors.Is(err, gorm.ErrRecordNotFound))
+	tombstone, err := GetAssetRecordByProviderId("asset-1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(now+200), tombstone.DeletedAt)
 	var deleted Asset
 	require.NoError(t, db.First(&deleted, assets[0].ID).Error)
 	assert.Equal(t, int64(now+200), deleted.DeletedAt)
