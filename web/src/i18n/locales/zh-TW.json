@@ -6580,6 +6580,12 @@
     "Rate history": "匯率歷史",
     "No rate history yet.": "暫無匯率歷史。",
     "Scheduled": "已預約",
-    "Exchange rate updated": "匯率已更新"
+    "Exchange rate updated": "匯率已更新",
+    "Usage view": "用量檢視",
+    "Usage detail": "用量明細",
+    "Member settlement": "成員結算",
+    "Platform amount": "平台金額",
+    "Settlement amount": "結算金額",
+    "Current month settlement": "本月結算"
   }
 }

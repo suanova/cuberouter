@@ -21,7 +21,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
-import { getOrganizations } from '@/features/organization/api'
+import {
+  getOrganizations,
+  getMyOrganizationMemberBilling,
+} from '@/features/organization/api'
 import type { UserOrganization } from '@/features/organization/types'
 import { getSelf, getStatus } from '@/lib/api'
 import { useAccountContextStore } from '@/stores/account-context-store'
@@ -48,6 +51,7 @@ vi.mock('@/features/organization/api', async (importOriginal) => {
   return {
     ...actual,
     getOrganizations: vi.fn(),
+    getMyOrganizationMemberBilling: vi.fn(),
   }
 })
 
@@ -177,6 +181,11 @@ beforeEach(() => {
   vi.mocked(getOrganizations).mockResolvedValue({
     success: true,
     data: [],
+  })
+  // The organization card's supplementary settlement read; the visibility
+  // tests only cover the card itself, so it answers as unavailable.
+  vi.mocked(getMyOrganizationMemberBilling).mockResolvedValue({
+    success: false,
   })
 })
 

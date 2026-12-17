@@ -1252,24 +1252,63 @@ export async function getOrganizationBillingSummary(
   return res.data
 }
 
-/** The caller's own numbers inside the organization. */
+/**
+ * The caller's own numbers inside the organization.
+ *
+ * The read is pinned to the organization in the path: the wallet can be viewed
+ * from the personal account context and may have another organization selected
+ * globally, while the organization routes reject a request whose context does
+ * not match the path. The figures are the caller's own, so naming the
+ * organization here is enough to authorize them.
+ *
+ * `silent` keeps the API interceptors from toasting: the wallet's organization
+ * card shows this as a supplementary block and omits it when the read is
+ * unavailable, so a failure here must not surface as an error beside the
+ * quota figures.
+ */
 export async function getMyOrganizationMemberBilling(
-  organizationId: number
+  organizationId: number,
+  options: { silent?: boolean } = {}
 ): Promise<OrganizationApiResponse<OrganizationMemberBillingSummary>> {
   const res = await api.get(
-    `/api/organizations/${organizationId}/billing/members/me`
+    `/api/organizations/${organizationId}/billing/members/me`,
+    {
+      skipErrorHandler: options.silent,
+      skipBusinessError: options.silent,
+      ...organizationAccountContextRequest(organizationId),
+    }
   )
   return res.data
 }
 
+/**
+ * The member settlement report: one row per responsible member for a month or
+ * month range.
+ *
+ * `include_inactive` widens the member set to everyone who was charged in the
+ * window, including members who have since exited or been removed — the
+ * settlement view must account for their consumption. The backend expects the
+ * flag as `1`, so the boolean is translated here.
+ */
 export async function listOrganizationBillingUserSummaries(
   surface: OrganizationSurface,
   organizationId: number,
-  params: { month?: string; start_month?: string; end_month?: string } = {}
+  params: {
+    month?: string
+    start_month?: string
+    end_month?: string
+    include_inactive?: boolean
+  } = {}
 ): Promise<OrganizationApiResponse<OrganizationBillingUserSummaryResponse>> {
+  const { include_inactive: includeInactive, ...monthParams } = params
   const res = await api.get(
     `${organizationResourceBase(surface, organizationId)}/billing/user-summaries`,
-    { params }
+    {
+      params: {
+        ...monthParams,
+        ...(includeInactive ? { include_inactive: 1 } : {}),
+      },
+    }
   )
   return res.data
 }

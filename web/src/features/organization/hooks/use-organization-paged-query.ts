@@ -65,6 +65,7 @@ type SectionQueryResult<T> = {
   data: T | undefined
   isLoading: boolean
   isFetching: boolean
+  isPlaceholderData: boolean
   refetch: () => void
 }
 
@@ -80,7 +81,7 @@ type SectionQueryResult<T> = {
 function useOrganizationSectionQuery<T>(
   options: SectionQueryOptions<T>
 ): SectionQueryResult<T> {
-  const { data, isLoading, isFetching, refetch } = useQuery({
+  const { data, isLoading, isFetching, isPlaceholderData, refetch } = useQuery({
     // The payload is resolved against the account context, and React Query
     // cannot tell one context from another, so the context is part of the key.
     queryKey: [
@@ -113,6 +114,7 @@ function useOrganizationSectionQuery<T>(
     data,
     isLoading,
     isFetching,
+    isPlaceholderData,
     refetch: () => {
       void refetch()
     },

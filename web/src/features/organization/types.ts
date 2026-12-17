@@ -715,6 +715,12 @@ export interface OrganizationMemberBillingSummary {
   responsible_key_count: number
   current_month_quota: number
   request_count: number
+  site_exchange_rate: number
+  exchange_rates: OrganizationBillingExchangeRatePoint[]
+  /** Platform-view amount in CNY: quota × site rate. Already CNY. */
+  platform_amount: number
+  /** Settlement amount in CNY, resolved per record at its own rate. Already CNY. */
+  settlement_amount: number
 }
 
 export interface OrganizationBillingUserSummaryItem {
@@ -728,12 +734,30 @@ export interface OrganizationBillingUserSummaryItem {
   prompt_tokens: number
   completion_tokens: number
   token_count: number
+  /** Platform-view amount in CNY: quota × site rate. Already CNY. */
+  platform_amount: number
+  /** Settlement amount in CNY, resolved per record at its own rate. Already CNY. */
+  settlement_amount: number
+}
+
+/**
+ * One point on the settlement-rate timeline the summary responses carry.
+ *
+ * `rate` is `null` when the organization followed the site rate from
+ * `effective_at` onward; it is not the same as no point at all.
+ */
+export interface OrganizationBillingExchangeRatePoint {
+  effective_at: number
+  rate: number | null
 }
 
 export interface OrganizationBillingUserSummaryResponse {
+  /** `YYYY-MM`, or `YYYY-MM~YYYY-MM` for a range. */
   month: string
   month_start: number
   month_end: number
+  site_exchange_rate: number
+  exchange_rates: OrganizationBillingExchangeRatePoint[]
   items: OrganizationBillingUserSummaryItem[]
 }
 

@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { UsageDateRangePicker } from '@/features/usage/components/usage-date-range-picker'
 import type { UsageFilterValues } from '@/features/usage/components/usage-filter-bar'
 import { UsageTable } from '@/features/usage/components/usage-table'
@@ -48,6 +49,7 @@ import {
   OrganizationSection,
   OrganizationSectionEmpty,
 } from './organization-section'
+import { OrganizationSettlementView } from './organization-settlement-view'
 
 type OrganizationUsageSectionProps = {
   organizationId: number
@@ -69,6 +71,12 @@ export function OrganizationUsageSection(props: OrganizationUsageSectionProps) {
   const { t } = useTranslation()
   const { search, navigate } = useOrganizationSectionRoute()
   const surface = useOrganizationSurface()
+
+  // The page's second view: the request-level detail table, or the member
+  // settlement report from the billing ledger. The default is the detail the
+  // page has always shown; the view lives in the URL so a link can point at
+  // either one.
+  const view = search.usageView === 'settlement' ? 'settlement' : 'detail'
 
   const window = usageWindowFromSearch({
     start: search.usageStart || legacyTimeParam(search.startTime),
@@ -99,7 +107,9 @@ export function OrganizationUsageSection(props: OrganizationUsageSectionProps) {
     params: listParams,
     query: () =>
       getOrganizationUsage(surface, props.organizationId, listParams),
-    enabled: props.canView,
+    // The settlement view reads the billing ledger instead; fetching the
+    // request-level table behind it would only add a load nobody sees.
+    enabled: props.canView && view === 'detail',
     onForbidden: props.onForbidden,
   })
 
@@ -109,8 +119,10 @@ export function OrganizationUsageSection(props: OrganizationUsageSectionProps) {
 
   // A deep link can point past the last page after a filter or range change.
   // Clamp it once the total is known; otherwise the backend would return a
-  // positive total with an empty page and the table would look empty.
+  // positive total with an empty page and the table would look empty. The
+  // settlement view has no pages, so the fallback only applies to the detail.
   useEffect(() => {
+    if (view !== 'detail') return
     const total = usage.data?.rows.total ?? 0
     if (total <= 0) return
     const lastPage = Math.max(1, Math.ceil(total / pageSize))
@@ -122,7 +134,7 @@ export function OrganizationUsageSection(props: OrganizationUsageSectionProps) {
         }),
       })
     }
-  }, [usage.data?.rows.total, page, pageSize, navigate])
+  }, [view, usage.data?.rows.total, page, pageSize, navigate])
 
   const handleExport = async (granularity: UsageExportGranularity) => {
     setExporting(granularity)
@@ -188,97 +200,133 @@ export function OrganizationUsageSection(props: OrganizationUsageSectionProps) {
       icon='usage'
       title={t('Usage')}
       description={t('Per-day usage and charges for the organization.')}
-      count={usage.data?.rows.total}
+      count={view === 'detail' ? usage.data?.rows.total : undefined}
       scroll
     >
       <div className='flex h-full min-h-0 flex-col gap-3'>
         <div className='flex flex-wrap items-center gap-3'>
-          <UsageDateRangePicker
-            start={window.start}
-            end={window.end}
-            onChange={(range) => {
-              const next = usageDateParams(range)
+          <ToggleGroup
+            value={[view]}
+            onValueChange={(value) => {
+              const next = value.find((item) => item !== view)
+              if (!next) return
               navigate({
                 search: (previous) => ({
                   ...previous,
-                  usageStart: next.start,
-                  usageEnd: next.end,
-                  page: undefined,
+                  usageView: next,
                 }),
               })
             }}
-          />
+            aria-label={t('Usage view')}
+            variant='outline'
+            size='sm'
+          >
+            <ToggleGroupItem value='detail'>
+              {t('Usage detail')}
+            </ToggleGroupItem>
+            <ToggleGroupItem value='settlement'>
+              {t('Member settlement')}
+            </ToggleGroupItem>
+          </ToggleGroup>
+          {view === 'detail' ? (
+            <UsageDateRangePicker
+              start={window.start}
+              end={window.end}
+              onChange={(range) => {
+                const next = usageDateParams(range)
+                navigate({
+                  search: (previous) => ({
+                    ...previous,
+                    usageStart: next.start,
+                    usageEnd: next.end,
+                    page: undefined,
+                  }),
+                })
+              }}
+            />
+          ) : null}
         </div>
-        {backfillPending ? (
-          <div
-            role='status'
-            className='rounded-lg border border-amber-500/40 bg-amber-500/5 px-4 py-2 text-sm text-amber-700 dark:text-amber-400'
-          >
-            {t('History is still being prepared.')}
-          </div>
-        ) : null}
-        {failed ? (
-          <div
-            role='alert'
-            className='border-destructive/40 bg-destructive/5 text-destructive flex items-center justify-between gap-3 rounded-lg border px-4 py-2 text-sm'
-          >
-            {t('Failed to load')}
-            <Button
-              type='button'
-              variant='outline'
-              size='sm'
-              onClick={usage.refetch}
-            >
-              {t('Retry')}
-            </Button>
-          </div>
-        ) : null}
-        {!backfillPending && !failed ? (
-          // The organization page fixes its header and tabs, so the table is
-          // the only flexible area left. Keep it tall enough to stay usable on
-          // laptop screens; when the chrome above leaves less room, the
-          // section body scrolls (OrganizationSection scroll).
-          <div className='min-h-[520px] flex-1 rounded-lg border'>
-            {usage.data ? (
-              <UsageTable
-                data={usage.data}
-                loading={usage.isLoading}
-                filtering={usage.isFetching}
-                organizations={[]}
-                variant='organization'
-                initialFilters={filters}
-                page={page}
-                pageSize={pageSize}
-                exporting={exporting}
-                onExport={handleExport}
-                onFiltersChange={(values) =>
-                  navigate({
-                    search: (previous) => ({
-                      ...previous,
-                      usageModel: values.model ?? '',
-                      usageTokenId: values.tokenId
-                        ? String(values.tokenId)
-                        : '',
-                      usageUserId: values.userId ? String(values.userId) : '',
-                      page: undefined,
-                    }),
-                  })
-                }
-                onPageChange={(nextPage, nextPageSize) =>
-                  navigate({
-                    search: (previous) => ({
-                      ...previous,
-                      page: nextPage,
-                      pageSize: nextPageSize,
-                    }),
-                  })
-                }
-              />
-            ) : (
-              <div className='bg-muted/20 h-48 animate-pulse rounded-lg' />
-            )}
-          </div>
-        ) : null}
+        {view === 'settlement' ? (
+          <OrganizationSettlementView
+            organizationId={props.organizationId}
+            onForbidden={props.onForbidden}
+          />
+        ) : (
+          <>
+            {backfillPending ? (
+              <div
+                role='status'
+                className='rounded-lg border border-amber-500/40 bg-amber-500/5 px-4 py-2 text-sm text-amber-700 dark:text-amber-400'
+              >
+                {t('History is still being prepared.')}
+              </div>
+            ) : null}
+            {failed ? (
+              <div
+                role='alert'
+                className='border-destructive/40 bg-destructive/5 text-destructive flex items-center justify-between gap-3 rounded-lg border px-4 py-2 text-sm'
+              >
+                {t('Failed to load')}
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  onClick={usage.refetch}
+                >
+                  {t('Retry')}
+                </Button>
+              </div>
+            ) : null}
+            {!backfillPending && !failed ? (
+              // The organization page fixes its header and tabs, so the table is
+              // the only flexible area left. Keep it tall enough to stay usable on
+              // laptop screens; when the chrome above leaves less room, the
+              // section body scrolls (OrganizationSection scroll).
+              <div className='min-h-[520px] flex-1 rounded-lg border'>
+                {usage.data ? (
+                  <UsageTable
+                    data={usage.data}
+                    loading={usage.isLoading}
+                    filtering={usage.isFetching}
+                    organizations={[]}
+                    variant='organization'
+                    initialFilters={filters}
+                    page={page}
+                    pageSize={pageSize}
+                    exporting={exporting}
+                    onExport={handleExport}
+                    onFiltersChange={(values) =>
+                      navigate({
+                        search: (previous) => ({
+                          ...previous,
+                          usageModel: values.model ?? '',
+                          usageTokenId: values.tokenId
+                            ? String(values.tokenId)
+                            : '',
+                          usageUserId: values.userId
+                            ? String(values.userId)
+                            : '',
+                          page: undefined,
+                        }),
+                      })
+                    }
+                    onPageChange={(nextPage, nextPageSize) =>
+                      navigate({
+                        search: (previous) => ({
+                          ...previous,
+                          page: nextPage,
+                          pageSize: nextPageSize,
+                        }),
+                      })
+                    }
+                  />
+                ) : (
+                  <div className='bg-muted/20 h-48 animate-pulse rounded-lg' />
+                )}
+              </div>
+            ) : null}
+          </>
+        )}
       </div>
     </OrganizationSection>
   )

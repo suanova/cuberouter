@@ -149,6 +149,13 @@ export const organizationDetailSearchSchema = z.object({
   usageModel: z.string().optional().catch(''),
   usageTokenId: z.string().optional().catch(''),
   usageUserId: z.string().optional().catch(''),
+  // The usage page has two views: the request-level detail table and the
+  // member settlement report (organization ledger aggregates). The settlement
+  // range is `YYYY-MM` months; an invalid or absent value falls back to the
+  // current month in the component, the same way the other month selects do.
+  usageView: z.enum(['detail', 'settlement']).optional().catch('detail'),
+  usageSettlementStart: z.string().optional().catch(''),
+  usageSettlementEnd: z.string().optional().catch(''),
 
   // Time window shared by logs, tasks and audit
   startTime: z.number().optional().catch(undefined),
