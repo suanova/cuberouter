@@ -152,6 +152,16 @@ func TestClientErrors(t *testing.T) {
 		require.ErrorAs(t, err, &apiErr)
 		assert.Equal(t, "InvalidResponse", apiErr.Code)
 	})
+
+	t.Run("delete without result", func(t *testing.T) {
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			writeEnvelope(t, w, http.StatusOK, `{"ResponseMetadata":{}}`)
+		})
+		err := client.DeleteAsset(t.Context(), "asset-1")
+		var apiErr *APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, "InvalidResponse", apiErr.Code)
+	})
 }
 
 func TestClientGetAssetFailedStatus(t *testing.T) {

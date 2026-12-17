@@ -112,7 +112,7 @@ func mapUpstreamAssetError(err error) *AssetAPIError {
 			}
 			return NewAssetAPIError(http.StatusConflict, AssetCodeRunningTaskDeletion, "", message)
 		}
-		if apiErr.HTTPStatus == http.StatusNotFound || strings.Contains(apiErr.Code, "NotFound") {
+		if strings.Contains(apiErr.Code, "NotFound") {
 			message := apiErr.Message
 			if message == "" {
 				message = "asset not found"

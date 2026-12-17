@@ -179,7 +179,8 @@ func (c *Client) doAction(ctx context.Context, action string, payload any, out a
 	if out == nil {
 		return nil
 	}
-	if len(envelope.Result) == 0 {
+	trimmedResult := bytes.TrimSpace(envelope.Result)
+	if len(trimmedResult) == 0 || trimmedResult[0] != '{' {
 		return &APIError{HTTPStatus: resp.StatusCode, Code: "InvalidResponse", Message: "empty result", RequestID: envelope.ResponseMetadata.RequestID}
 	}
 	if err := common.Unmarshal(envelope.Result, out); err != nil {
@@ -254,7 +255,7 @@ func (c *Client) DeleteAsset(ctx context.Context, id string) error {
 		ID          string `json:"Id"`
 		ProjectName string `json:"ProjectName"`
 	}{ID: id, ProjectName: c.ProjectName}
-	return c.doAction(ctx, "DeleteAsset", payload, nil)
+	return c.doAction(ctx, "DeleteAsset", payload, &struct{}{})
 }
 
 func (c *Client) ListAssets(ctx context.Context, filter ListFilter) ([]AssetState, string, error) {
