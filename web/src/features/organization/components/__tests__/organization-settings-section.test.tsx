@@ -17,21 +17,25 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import { parseQuotaFromDollars, quotaUnitsToEditableAmount } from '@/lib/format'
 
-import { updateOrganization } from '../../api'
+import { getOrganizationExchangeRate, updateOrganization } from '../../api'
 import type { Organization } from '../../types'
 import { OrganizationPageProvider } from '../organization-page-provider'
 import { OrganizationSettingsSection } from '../organization-settings-section'
 
 vi.mock('../../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../api')>()),
+  getOrganizationExchangeRate: vi.fn(),
   updateOrganization: vi.fn(),
 }))
+
+const getExchangeRateMock = vi.mocked(getOrganizationExchangeRate)
 
 const ORGANIZATION: Organization = {
   id: 7,
@@ -50,20 +54,45 @@ const ORGANIZATION: Organization = {
   default_member_token_quota: 0,
 }
 
+const EXCHANGE_RATE_RESPONSE = {
+  success: true,
+  data: {
+    site_exchange_rate: 7.3,
+    configured_rate: null,
+    effective_rate: 7.3,
+    effective_at: 0,
+    history: [],
+  },
+}
+
+function sectionElement(organization: Organization, client: QueryClient) {
+  return (
+    <QueryClientProvider client={client}>
+      <OrganizationPageProvider
+        surface='member'
+        search={{}}
+        navigate={() => undefined}
+      >
+        <OrganizationSettingsSection
+          organization={organization}
+          canUpdate
+          canManageExchangeRate
+          canBackdate={false}
+          readOnly={false}
+          onUpdated={() => undefined}
+        />
+      </OrganizationPageProvider>
+    </QueryClientProvider>
+  )
+}
+
 function renderSection(organization: Organization = ORGANIZATION) {
+  getExchangeRateMock.mockResolvedValue(EXCHANGE_RATE_RESPONSE)
   return render(
-    <OrganizationPageProvider
-      surface='member'
-      search={{}}
-      navigate={() => undefined}
-    >
-      <OrganizationSettingsSection
-        organization={organization}
-        canUpdate
-        readOnly={false}
-        onUpdated={() => undefined}
-      />
-    </OrganizationPageProvider>
+    sectionElement(
+      organization,
+      new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    )
   )
 }
 
@@ -155,4 +184,23 @@ test('rejects a negative default key quota', async () => {
 
   expect(await screen.findByText('Enter a non-negative amount.')).toBeTruthy()
   expect(updateMock).not.toHaveBeenCalled()
+})
+
+test('switching organizations clears the exchange-rate draft', async () => {
+  const user = userEvent.setup()
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  getExchangeRateMock.mockResolvedValue(EXCHANGE_RATE_RESPONSE)
+  const view = render(sectionElement(ORGANIZATION, client))
+  await user.type(await screen.findByLabelText('Rate'), '9.5')
+
+  view.rerender(
+    sectionElement(
+      { ...ORGANIZATION, id: 8, name: 'Growth', slug: 'growth' },
+      client
+    )
+  )
+
+  expect(await screen.findByLabelText('Rate')).toHaveValue('')
 })

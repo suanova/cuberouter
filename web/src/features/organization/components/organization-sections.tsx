@@ -88,6 +88,10 @@ export function OrganizationSections(props: OrganizationSectionsProps) {
         <OrganizationSettingsSection
           organization={organization}
           canUpdate={capabilities.can_update_organization}
+          canManageExchangeRate={
+            capabilities.can_manage_organization_exchange_rate
+          }
+          canBackdate={actor.is_platform_admin}
           readOnly={props.readOnly}
           onUpdated={props.onUpdated}
         />

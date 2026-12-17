@@ -52,6 +52,7 @@ import {
   type OrganizationFormValues,
 } from '../lib'
 import type { Organization } from '../types'
+import { OrganizationExchangeRateCard } from './organization-exchange-rate-card'
 import { useOrganizationSurface } from './organization-page-provider'
 import {
   OrganizationSection,
@@ -62,6 +63,10 @@ type OrganizationSettingsSectionProps = {
   organization: Organization
   /** The caller may rename or re-describe the organization. */
   canUpdate: boolean
+  /** The caller may change the organization's settlement exchange rate. */
+  canManageExchangeRate: boolean
+  /** The caller may set a past effective time (platform administrators only). */
+  canBackdate: boolean
   /** Writes are unavailable; the form is not rendered at all. */
   readOnly: boolean
   /** Reload the detail payload after a successful save. */
@@ -240,6 +245,15 @@ export function OrganizationSettingsSection(
           </div>
         </form>
       </Form>
+
+      <div className='mt-4'>
+        <OrganizationExchangeRateCard
+          key={props.organization.id}
+          organizationId={props.organization.id}
+          canManage={props.canManageExchangeRate && !props.readOnly}
+          canBackdate={props.canBackdate}
+        />
+      </div>
     </OrganizationSection>
   )
 }

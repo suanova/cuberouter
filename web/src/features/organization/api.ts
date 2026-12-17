@@ -42,6 +42,7 @@ import type {
   OrganizationBillingSummary,
   OrganizationBillingUserSummaryResponse,
   OrganizationDetailResponse,
+  OrganizationExchangeRateView,
   OrganizationGroupsResponse,
   OrganizationInvitePublicView,
   OrganizationInviteRow,
@@ -292,6 +293,48 @@ export async function adjustOrganizationQuota(
       return res.data
     }
   )
+}
+
+// ============================================================================
+// Settlement Exchange Rate
+// ============================================================================
+
+/**
+ * The organization's settlement rate and its change history.
+ *
+ * The rate converts USD-anchored prices for the organization's members; it is a
+ * display/settlement view and never changes what the platform charges. The
+ * history is answered in ascending effective-time order so the card can render
+ * it as a timeline.
+ */
+export async function getOrganizationExchangeRate(
+  surface: OrganizationSurface,
+  organizationId: number
+): Promise<OrganizationApiResponse<OrganizationExchangeRateView>> {
+  const res = await api.get(
+    `${organizationResourceBase(surface, organizationId)}/exchange-rate`
+  )
+  return res.data
+}
+
+/**
+ * Writes one effective-time entry into the organization's rate history.
+ *
+ * `rate: null` starts following the site rate from `effective_at` onward;
+ * omitting `effective_at` takes effect immediately, which is also the only way
+ * an organization administrator may choose "now" — they cannot backdate the
+ * entry, while a platform administrator can (the correction path).
+ */
+export async function updateOrganizationExchangeRate(
+  surface: OrganizationSurface,
+  organizationId: number,
+  data: { rate: number | null; effective_at?: number }
+): Promise<ApiEnvelope> {
+  const res = await api.put(
+    `${organizationResourceBase(surface, organizationId)}/exchange-rate`,
+    data
+  )
+  return res.data
 }
 
 // ============================================================================

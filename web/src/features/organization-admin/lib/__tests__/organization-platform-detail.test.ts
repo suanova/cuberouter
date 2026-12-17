@@ -56,6 +56,7 @@ function capabilities(
     can_manage_member_discounts: false,
     can_manage_member_models: false,
     can_manage_member_quotas: false,
+    can_manage_organization_exchange_rate: true,
     can_transfer_owner: true,
     can_add_members_directly: true,
     can_exit_organization: false,
