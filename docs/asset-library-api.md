@@ -191,5 +191,5 @@
 ```
 
 - `channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）；渠道需处于启用状态。
-- `endpoint` 非回环地址时必须使用 `https`，签名请求不跟随重定向。
+- `endpoint` 必须使用 `https`，签名请求不跟随重定向。
 - `endpoint` / `region` / `project_name` / `qps` 均有默认值（如上所示），`project_name` 缺省为 `default`、`qps` 缺省为 8。

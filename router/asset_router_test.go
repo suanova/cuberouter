@@ -63,7 +63,7 @@ func newRouterMockArk(t *testing.T) *routerMockArk {
 		responses: make(map[string]func(body map[string]any) (int, string)),
 		calls:     make(map[string]int),
 	}
-	mock.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mock.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
 		_ = common.Unmarshal(raw, &body)
@@ -168,6 +168,11 @@ func setupRouterAssetTest(t *testing.T) *routerAssetFixture {
 	}).Error)
 
 	ark := newRouterMockArk(t)
+	previousTransport := http.DefaultTransport
+	if clientTransport, ok := ark.server.Client().Transport.(*http.Transport); ok {
+		http.DefaultTransport = clientTransport.Clone()
+	}
+	t.Cleanup(func() { http.DefaultTransport = previousTransport })
 	common.OptionMapRWMutex.Lock()
 	previousOptions := common.OptionMap
 	common.OptionMap = map[string]string{
