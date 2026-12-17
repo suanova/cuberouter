@@ -23,10 +23,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -652,7 +654,10 @@ func TestGetAssetOwnershipBranches(t *testing.T) {
 	assert.Equal(t, "active", view.Status)
 
 	foreignErr := func() *AssetAPIError { _, err := GetAsset(context.Background(), testAssetUserB, "asset-1"); return err }()
-	unknownErr := func() *AssetAPIError { _, err := GetAsset(context.Background(), testAssetUserA, "asset-unknown"); return err }()
+	unknownErr := func() *AssetAPIError {
+		_, err := GetAsset(context.Background(), testAssetUserA, "asset-unknown")
+		return err
+	}()
 	deletedErr := func() *AssetAPIError { _, err := GetAsset(context.Background(), testAssetUserA, "asset-2"); return err }()
 	for _, apiErr := range []*AssetAPIError{foreignErr, unknownErr, deletedErr} {
 		require.NotNil(t, apiErr)
@@ -855,6 +860,49 @@ func TestLookupAssetAccessCacheLRUAndTTL(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, found, "expired entry must miss")
 	})
+}
+
+func TestIsBlockedAssetDialIP(t *testing.T) {
+	cases := []struct {
+		ip      string
+		blocked bool
+	}{
+		{"127.0.0.1", true},
+		{"10.0.0.1", true},
+		{"172.16.5.4", true},
+		{"192.168.1.10", true},
+		{"169.254.169.254", true},
+		{"100.64.0.1", true},
+		{"198.18.0.1", true},
+		{"::1", true},
+		{"fe80::1", true},
+		{"8.8.8.8", false},
+		{"93.184.216.34", false},
+		{"2606:4700:4700::1111", false},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.blocked, isBlockedAssetDialIP(net.ParseIP(tc.ip)), tc.ip)
+	}
+}
+
+func TestPreflightAssetURLBlocksPrivateTargets(t *testing.T) {
+	var called atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	previous := assetHeadHTTPClient
+	assetHeadHTTPClient = newAssetHeadHTTPClient()
+	t.Cleanup(func() { assetHeadHTTPClient = previous })
+
+	apiErr := preflightAssetURL(context.Background(), server.URL+"/a.png", "image")
+	assert.Nil(t, apiErr)
+	assert.False(t, called.Load(), "private/loopback target must not be dialed")
+
+	redirectRequest, err := http.NewRequest(http.MethodHead, "http://93.184.216.34/a.png", nil)
+	require.NoError(t, err)
+	assert.ErrorIs(t, assetHeadHTTPClient.CheckRedirect(redirectRequest, nil), http.ErrUseLastResponse)
 }
 
 func TestQueueTimeoutMapsToRateLimited(t *testing.T) {

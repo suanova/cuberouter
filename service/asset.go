@@ -24,10 +24,12 @@ import (
 	"errors"
 	"fmt"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -54,7 +56,7 @@ const AssetStatusActive = assetStatusActive
 
 var (
 	assetUpstreamHTTPClient = &http.Client{Timeout: 30 * time.Second}
-	assetHeadHTTPClient     = &http.Client{Timeout: 5 * time.Second}
+	assetHeadHTTPClient     = newAssetHeadHTTPClient()
 	assetGroupIDPattern     = regexp.MustCompile(`^group-[A-Za-z0-9-]+$`)
 	assetMediaSizeLimit     = map[string]int64{
 		"image": 30 << 20,
@@ -186,6 +188,51 @@ func callAssetUpstream(ctx context.Context, up *assetUpstream, call func(context
 		logger.LogError(ctx, "ark asset upstream call failed: "+err.Error())
 	}
 	return mapUpstreamAssetError(err)
+}
+
+func newAssetHeadHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(network, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			ip := net.ParseIP(host)
+			if ip == nil || isBlockedAssetDialIP(ip) {
+				return errors.New("asset head preflight target address is not allowed")
+			}
+			return nil
+		},
+	}
+	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func isBlockedAssetDialIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true // 100.64.0.0/10 carrier-grade NAT
+		}
+		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+			return true // 198.18.0.0/15 benchmarking
+		}
+	}
+	return false
 }
 
 func preflightAssetURL(ctx context.Context, rawURL, assetType string) *AssetAPIError {

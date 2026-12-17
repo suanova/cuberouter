@@ -37,10 +37,17 @@ func testAssetPersistenceFlow(t *testing.T, db *gorm.DB) {
 	DB = db
 	t.Cleanup(func() { DB = previousDB })
 
+	// Simulate upgrading an existing database that predates the asset tables.
+	require.NoError(t, db.Exec("CREATE TABLE asset_upgrade_marker (marker VARCHAR(64))").Error)
+	require.NoError(t, db.Exec("INSERT INTO asset_upgrade_marker (marker) VALUES (?)", "keep").Error)
+
 	require.NoError(t, db.AutoMigrate(&AssetGroup{}, &Asset{}))
 	require.NoError(t, db.AutoMigrate(&AssetGroup{}, &Asset{}), "AutoMigrate must be idempotent")
 	assert.True(t, db.Migrator().HasIndex(&Asset{}, "uni_asset_provider_id"))
 	assert.True(t, db.Migrator().HasIndex(&AssetGroup{}, "uni_asset_group_provider_id"))
+	var markerCount int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM asset_upgrade_marker WHERE marker = ?", "keep").Scan(&markerCount).Error)
+	assert.Equal(t, int64(1), markerCount, "pre-existing tables must survive the asset migration")
 
 	now := int64(1765689600)
 	group1 := &AssetGroup{
