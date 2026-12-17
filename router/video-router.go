@@ -22,13 +22,13 @@ func SetVideoRouter(router *gin.Engine) {
 	// Task Plugin（62 类）渠道按渠道自身设置的 task_plugin_key 参与选择；其余任务
 	// 端点仍要求已 pin 的插件身份。
 	videoSubmitRouter := videoV1Router.Group("")
-	videoSubmitRouter.Use(middleware.AllowTaskPluginChannel(), middleware.TokenAuth(), middleware.Distribute())
+	videoSubmitRouter.Use(middleware.AllowTaskPluginChannel(), middleware.TokenAuth(), middleware.AssetReferenceGuard(), middleware.Distribute())
 	{
 		videoSubmitRouter.POST("/video/generations", controller.RelayTask)
 	}
 
 	videoFetchRouter := videoV1Router.Group("")
-	videoFetchRouter.Use(middleware.TokenAuth(), middleware.Distribute())
+	videoFetchRouter.Use(middleware.TokenAuth(), middleware.AssetReferenceGuard(), middleware.Distribute())
 	{
 		videoFetchRouter.GET("/video/generations/:task_id", controller.RelayTaskFetch)
 		videoFetchRouter.POST("/videos/:video_id/remix", controller.RelayTask)

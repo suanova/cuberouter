@@ -121,6 +121,7 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, bindi
 		middleware.SystemPerformanceCheck(),
 		middleware.ModelRequestRateLimit(),
 		middleware.PrepareTaskPluginRoute(),
+		middleware.AssetReferenceGuard(),
 		middleware.Distribute(),
 		controller.RelayTask,
 	}
