@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,6 +16,7 @@ var rateLimitScript string
 
 type RedisLimiter struct {
 	client         *redis.Client
+	mu             sync.RWMutex
 	limitScriptSHA string
 }
 
@@ -39,6 +41,30 @@ func New(ctx context.Context, r *redis.Client) *RedisLimiter {
 	return instance
 }
 
+func (rl *RedisLimiter) scriptSHA(ctx context.Context) (string, error) {
+	rl.mu.RLock()
+	sha := rl.limitScriptSHA
+	rl.mu.RUnlock()
+	if sha != "" {
+		return sha, nil
+	}
+	return rl.reloadScript(ctx, "")
+}
+
+func (rl *RedisLimiter) reloadScript(ctx context.Context, staleSHA string) (string, error) {
+	sha, err := rl.client.ScriptLoad(ctx, rateLimitScript).Result()
+	if err != nil {
+		return "", err
+	}
+	rl.mu.Lock()
+	if rl.limitScriptSHA == "" || rl.limitScriptSHA == staleSHA {
+		rl.limitScriptSHA = sha
+	}
+	current := rl.limitScriptSHA
+	rl.mu.Unlock()
+	return current, nil
+}
+
 func (rl *RedisLimiter) Allow(ctx context.Context, key string, opts ...Option) (bool, error) {
 	// 默认配置
 	config := &Config{
@@ -52,16 +78,31 @@ func (rl *RedisLimiter) Allow(ctx context.Context, key string, opts ...Option) (
 		opt(config)
 	}
 
-	// 执行限流
-	result, err := rl.client.EvalSha(
-		ctx,
-		rl.limitScriptSHA,
-		[]string{key},
-		config.Requested,
-		config.Rate,
-		config.Capacity,
-	).Int()
-
+	sha, err := rl.scriptSHA(ctx)
+	if err != nil {
+		return false, fmt.Errorf("rate limit failed: %w", err)
+	}
+	var result int
+	for attempt := 0; attempt < 2; attempt++ {
+		result, err = rl.client.EvalSha(
+			ctx,
+			sha,
+			[]string{key},
+			config.Requested,
+			config.Rate,
+			config.Capacity,
+		).Int()
+		if err == nil {
+			return result == 1, nil
+		}
+		if !strings.Contains(err.Error(), "NOSCRIPT") {
+			break
+		}
+		sha, err = rl.reloadScript(ctx, sha)
+		if err != nil {
+			break
+		}
+	}
 	if err != nil {
 		return false, fmt.Errorf("rate limit failed: %w", err)
 	}
