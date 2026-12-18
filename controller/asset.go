@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 
@@ -29,7 +30,8 @@ import (
 )
 
 type createAssetGroupRequest struct {
-	Name string `json:"name"`
+	Name      string `json:"name"`
+	LibraryID string `json:"library_id"`
 }
 
 type submitAssetRequest struct {
@@ -37,7 +39,12 @@ type submitAssetRequest struct {
 	URL          string                     `json:"url"`
 	AssetType    string                     `json:"asset_type"`
 	Name         string                     `json:"name"`
+	LibraryID    string                     `json:"library_id"`
 	AuthMaterial *service.AssetAuthMaterial `json:"auth_material"`
+}
+
+func assetScopedContext(c *gin.Context, explicitLibraryID string) context.Context {
+	return service.WithAssetRequestScope(c.Request.Context(), explicitLibraryID, service.AssetCallerGroups(c))
 }
 
 func CreateAssetGroup(c *gin.Context) {
@@ -46,7 +53,7 @@ func CreateAssetGroup(c *gin.Context) {
 		service.WriteAssetError(c, service.NewAssetAPIError(http.StatusBadRequest, service.AssetCodeInvalidParameter, "", "invalid request body"))
 		return
 	}
-	view, apiErr := service.CreateAssetGroup(c.Request.Context(), c.GetInt("id"), request.Name)
+	view, apiErr := service.CreateAssetGroup(assetScopedContext(c, request.LibraryID), c.GetInt("id"), request.Name)
 	if apiErr != nil {
 		service.WriteAssetError(c, apiErr)
 		return
@@ -60,7 +67,7 @@ func SubmitAsset(c *gin.Context) {
 		service.WriteAssetError(c, service.NewAssetAPIError(http.StatusBadRequest, service.AssetCodeInvalidParameter, "", "invalid request body"))
 		return
 	}
-	result, apiErr := service.SubmitAsset(c.Request.Context(), c.GetInt("id"), c.GetInt("token_id"), service.SubmitAssetInput{
+	result, apiErr := service.SubmitAsset(assetScopedContext(c, request.LibraryID), c.GetInt("id"), c.GetInt("token_id"), service.SubmitAssetInput{
 		GroupID:      request.GroupID,
 		URL:          request.URL,
 		AssetType:    request.AssetType,
@@ -75,7 +82,7 @@ func SubmitAsset(c *gin.Context) {
 }
 
 func GetAsset(c *gin.Context) {
-	view, apiErr := service.GetAsset(c.Request.Context(), c.GetInt("id"), c.Param("id"))
+	view, apiErr := service.GetAsset(assetScopedContext(c, ""), c.GetInt("id"), c.Param("id"))
 	if apiErr != nil {
 		service.WriteAssetError(c, apiErr)
 		return
@@ -93,7 +100,7 @@ func ListAssets(c *gin.Context) {
 		}
 		maxResults = parsed
 	}
-	view, apiErr := service.ListAssets(c.Request.Context(), c.GetInt("id"), service.ListAssetsQuery{
+	view, apiErr := service.ListAssets(assetScopedContext(c, c.Query("library_id")), c.GetInt("id"), service.ListAssetsQuery{
 		Status:     c.Query("status"),
 		GroupID:    c.Query("group_id"),
 		AssetType:  c.Query("asset_type"),
@@ -109,7 +116,7 @@ func ListAssets(c *gin.Context) {
 
 func DeleteAsset(c *gin.Context) {
 	id := c.Param("id")
-	if apiErr := service.DeleteAsset(c.Request.Context(), c.GetInt("id"), id); apiErr != nil {
+	if apiErr := service.DeleteAsset(assetScopedContext(c, ""), c.GetInt("id"), id); apiErr != nil {
 		service.WriteAssetError(c, apiErr)
 		return
 	}

@@ -264,6 +264,14 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 			optionRoute.GET("/waffo-pancake/subscription-product-options", controller.ListWaffoPancakeSubscriptionProductOptions)
 		}
 
+		assetLibraryAdminRoute := apiRouter.Group("/admin/asset-library")
+		assetLibraryAdminRoute.Use(middleware.AdminAuth())
+		{
+			assetLibraryAdminRoute.GET("/config", middleware.RequirePermission(authz.ChannelRead), controller.GetAssetLibraryConfig)
+			assetLibraryAdminRoute.PUT("/config", middleware.RequirePermission(authz.ChannelWrite), controller.UpdateAssetLibraryConfig)
+			assetLibraryAdminRoute.POST("/config/validate", middleware.RequirePermission(authz.ChannelRead), controller.ValidateAssetLibraryConfig)
+		}
+
 		// Custom OAuth provider management (root only)
 		customOAuthRoute := apiRouter.Group("/custom-oauth-provider")
 		customOAuthRoute.Use(middleware.RootAuth())

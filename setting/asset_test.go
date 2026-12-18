@@ -20,6 +20,8 @@ For commercial licensing, please contact support@quantumnous.com
 package setting
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -82,6 +84,18 @@ func TestGetAssetProviderChannelsNormalizesNonPositiveQPS(t *testing.T) {
 	channel, ok := GetAssetProviderChannel(AssetProviderArk)
 	require.True(t, ok)
 	assert.Equal(t, DefaultAssetQPS, channel.Qps)
+}
+
+func TestParseAssetProviderChannelsRejectsOverlongLibraryID(t *testing.T) {
+	validID := strings.Repeat("a", 64)
+	channels, err := ParseAssetProviderChannels(fmt.Sprintf("{%q:{\"channel_id\":54}}", validID))
+	require.NoError(t, err)
+	assert.Contains(t, channels, validID)
+
+	overlongID := strings.Repeat("a", 65)
+	_, err = ParseAssetProviderChannels(fmt.Sprintf("{%q:{\"channel_id\":54}}", overlongID))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "at most 64 characters")
 }
 
 func TestAssetProviderChannels2JsonString(t *testing.T) {

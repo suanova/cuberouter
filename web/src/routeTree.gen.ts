@@ -34,6 +34,7 @@ import { Route as PricingIndexRouteImport } from './routes/pricing/index'
 import { Route as RankingsIndexRouteImport } from './routes/rankings/index'
 import { Route as SetupIndexRouteImport } from './routes/setup/index'
 import { Route as authUserResetRouteImport } from './routes/(auth)/user/reset'
+import { Route as AuthenticatedAdminAssetLibraryRouteImport } from './routes/_authenticated/admin/asset-library'
 import { Route as AuthenticatedAdminImageOutputAuditRouteImport } from './routes/_authenticated/admin/image-output-audit'
 import { Route as AuthenticatedAdminOrganizationAuditLogsRouteImport } from './routes/_authenticated/admin/organization-audit-logs'
 import { Route as AuthenticatedCampaignsIndexRouteImport } from './routes/_authenticated/campaigns/index'
@@ -209,6 +210,12 @@ const authUserResetRoute = authUserResetRouteImport.update({
   path: '/user/reset',
   getParentRoute: () => authRouteRoute,
 } as any)
+const AuthenticatedAdminAssetLibraryRoute =
+  AuthenticatedAdminAssetLibraryRouteImport.update({
+    id: '/admin/asset-library',
+    path: '/admin/asset-library',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedAdminImageOutputAuditRoute =
   AuthenticatedAdminImageOutputAuditRouteImport.update({
     id: '/admin/image-output-audit',
@@ -529,6 +536,7 @@ export interface FileRoutesByFullPath {
   '/rankings/': typeof RankingsIndexRoute
   '/setup/': typeof SetupIndexRoute
   '/user/reset': typeof authUserResetRoute
+  '/admin/asset-library': typeof AuthenticatedAdminAssetLibraryRoute
   '/admin/image-output-audit': typeof AuthenticatedAdminImageOutputAuditRoute
   '/admin/organization-audit-logs': typeof AuthenticatedAdminOrganizationAuditLogsRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
@@ -603,6 +611,7 @@ export interface FileRoutesByTo {
   '/rankings': typeof RankingsIndexRoute
   '/setup': typeof SetupIndexRoute
   '/user/reset': typeof authUserResetRoute
+  '/admin/asset-library': typeof AuthenticatedAdminAssetLibraryRoute
   '/admin/image-output-audit': typeof AuthenticatedAdminImageOutputAuditRoute
   '/admin/organization-audit-logs': typeof AuthenticatedAdminOrganizationAuditLogsRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
@@ -681,6 +690,7 @@ export interface FileRoutesById {
   '/rankings/': typeof RankingsIndexRoute
   '/setup/': typeof SetupIndexRoute
   '/(auth)/user/reset': typeof authUserResetRoute
+  '/_authenticated/admin/asset-library': typeof AuthenticatedAdminAssetLibraryRoute
   '/_authenticated/admin/image-output-audit': typeof AuthenticatedAdminImageOutputAuditRoute
   '/_authenticated/admin/organization-audit-logs': typeof AuthenticatedAdminOrganizationAuditLogsRoute
   '/_authenticated/chat/$chatId': typeof AuthenticatedChatChatIdRoute
@@ -758,6 +768,7 @@ export interface FileRouteTypes {
     | '/rankings/'
     | '/setup/'
     | '/user/reset'
+    | '/admin/asset-library'
     | '/admin/image-output-audit'
     | '/admin/organization-audit-logs'
     | '/chat/$chatId'
@@ -832,6 +843,7 @@ export interface FileRouteTypes {
     | '/rankings'
     | '/setup'
     | '/user/reset'
+    | '/admin/asset-library'
     | '/admin/image-output-audit'
     | '/admin/organization-audit-logs'
     | '/chat/$chatId'
@@ -909,6 +921,7 @@ export interface FileRouteTypes {
     | '/rankings/'
     | '/setup/'
     | '/(auth)/user/reset'
+    | '/_authenticated/admin/asset-library'
     | '/_authenticated/admin/image-output-audit'
     | '/_authenticated/admin/organization-audit-logs'
     | '/_authenticated/chat/$chatId'
@@ -1156,6 +1169,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/user/reset'
       preLoaderRoute: typeof authUserResetRouteImport
       parentRoute: typeof authRouteRoute
+    }
+    '/_authenticated/admin/asset-library': {
+      id: '/_authenticated/admin/asset-library'
+      path: '/admin/asset-library'
+      fullPath: '/admin/asset-library'
+      preLoaderRoute: typeof AuthenticatedAdminAssetLibraryRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/admin/image-output-audit': {
       id: '/_authenticated/admin/image-output-audit'
@@ -1602,6 +1622,7 @@ const AuthenticatedSystemSettingsRouteRouteWithChildren =
 interface AuthenticatedRouteRouteChildren {
   AuthenticatedSystemSettingsRouteRoute: typeof AuthenticatedSystemSettingsRouteRouteWithChildren
   AuthenticatedChat2linkRoute: typeof AuthenticatedChat2linkRoute
+  AuthenticatedAdminAssetLibraryRoute: typeof AuthenticatedAdminAssetLibraryRoute
   AuthenticatedAdminImageOutputAuditRoute: typeof AuthenticatedAdminImageOutputAuditRoute
   AuthenticatedAdminOrganizationAuditLogsRoute: typeof AuthenticatedAdminOrganizationAuditLogsRoute
   AuthenticatedChatChatIdRoute: typeof AuthenticatedChatChatIdRoute
@@ -1640,6 +1661,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedSystemSettingsRouteRoute:
     AuthenticatedSystemSettingsRouteRouteWithChildren,
   AuthenticatedChat2linkRoute: AuthenticatedChat2linkRoute,
+  AuthenticatedAdminAssetLibraryRoute: AuthenticatedAdminAssetLibraryRoute,
   AuthenticatedAdminImageOutputAuditRoute:
     AuthenticatedAdminImageOutputAuditRoute,
   AuthenticatedAdminOrganizationAuditLogsRoute:

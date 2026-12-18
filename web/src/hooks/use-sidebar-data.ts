@@ -165,6 +165,11 @@ export function useSidebarData(): SidebarData {
             icon: Radio,
           },
           {
+            title: t('Asset Library'),
+            url: '/admin/asset-library',
+            icon: Box,
+          },
+          {
             title: t('Model Metadata'),
             url: '/models/metadata',
             icon: Box,

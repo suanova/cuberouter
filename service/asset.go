@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/arkasset"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -129,6 +131,7 @@ type SubmitAssetResult struct {
 }
 
 type assetUpstream struct {
+	libraryID   string
 	provider    string
 	channelID   int
 	qps         int
@@ -175,35 +178,239 @@ func normalizeAssetEndpoint(endpoint string) string {
 	return parsed.String()
 }
 
-// AssetAccessGroups returns the groups allowed to use the asset library.
-// Explicit ark.groups wins; otherwise the configured provider channel's groups
-// are inherited. ok is false when the provider configuration or its channel
-// cannot be resolved.
-func AssetAccessGroups() (groups []string, ok bool) {
-	channelConfig, ok := setting.GetAssetProviderChannel(setting.AssetProviderArk)
-	if !ok || channelConfig.ChannelId <= 0 {
+type assetRequestScope struct {
+	explicitLibraryID string
+	groups            []string
+}
+
+type assetRequestScopeKey struct{}
+
+// WithAssetRequestScope attaches the caller's asset library selection inputs
+// to ctx. explicitLibraryID comes from the request body's library_id field.
+func WithAssetRequestScope(ctx context.Context, explicitLibraryID string, callerGroups []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, assetRequestScopeKey{}, assetRequestScope{
+		explicitLibraryID: strings.TrimSpace(explicitLibraryID),
+		groups:            append([]string(nil), callerGroups...),
+	})
+}
+
+func assetRequestScopeFromContext(ctx context.Context) (assetRequestScope, bool) {
+	if ctx == nil {
+		return assetRequestScope{}, false
+	}
+	scope, ok := ctx.Value(assetRequestScopeKey{}).(assetRequestScope)
+	return scope, ok
+}
+
+// AssetCallerGroups resolves the caller groups used to select and authorize
+// asset libraries, matching the channel distribution using_group口径.
+func AssetCallerGroups(c *gin.Context) []string {
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if usingGroup == "" {
+		usingGroup = userGroup
+	}
+	if usingGroup == "auto" {
+		return GetRequestAutoGroups(c, userGroup)
+	}
+	if usingGroup == "" {
+		return nil
+	}
+	return []string{usingGroup}
+}
+
+func effectiveAssetLibraryKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return setting.AssetProviderArk
+	}
+	return key
+}
+
+func assetLibraryAllowedGroups(channelConfig setting.AssetProviderChannel) ([]string, bool) {
+	groups := channelConfig.Groups
+	if len(groups) == 0 {
+		if channelConfig.ChannelId <= 0 {
+			return nil, false
+		}
+		channel, err := model.CacheGetChannel(channelConfig.ChannelId)
+		if err != nil || channel == nil {
+			return nil, false
+		}
+		groups = channel.GetGroups()
+	}
+	normalized := make([]string, 0, len(groups))
+	for _, group := range groups {
+		group = strings.TrimSpace(group)
+		if group != "" {
+			normalized = append(normalized, group)
+		}
+	}
+	return normalized, true
+}
+
+func assetGroupsMatch(callerGroups, allowed []string) bool {
+	if len(callerGroups) == 0 || len(allowed) == 0 {
+		return false
+	}
+	for _, caller := range callerGroups {
+		if caller == "" {
+			continue
+		}
+		for _, group := range allowed {
+			if group != "" && caller == group {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func assetLibraryAllowsGroups(channelConfig setting.AssetProviderChannel, callerGroups []string) (allowed bool, resolved bool) {
+	groups, resolved := assetLibraryAllowedGroups(channelConfig)
+	if !resolved {
+		return true, false
+	}
+	return assetGroupsMatch(callerGroups, groups), true
+}
+
+// AssetLibraryCallerAccess reports whether the caller's groups may access the
+// given library. resolved is false when the library config or its inherited
+// channel groups cannot be resolved (callers keep legacy fail-open behavior).
+func AssetLibraryCallerAccess(c *gin.Context, libraryID string) (allowed bool, resolved bool) {
+	channelConfig, ok := setting.GetAssetProviderChannel(effectiveAssetLibraryKey(libraryID))
+	if !ok {
+		return true, false
+	}
+	return assetLibraryAllowsGroups(channelConfig, AssetCallerGroups(c))
+}
+
+// AssetCallerHasAnyLibrary reports whether any configured library is
+// accessible to the caller. It returns true when no library is configured so
+// handlers can surface the existing "not configured" error themselves.
+func AssetCallerHasAnyLibrary(c *gin.Context) bool {
+	configs := setting.GetAssetProviderChannels()
+	if len(configs) == 0 {
+		return true
+	}
+	callerGroups := AssetCallerGroups(c)
+	for _, channelConfig := range configs {
+		if allowed, resolved := assetLibraryAllowsGroups(channelConfig, callerGroups); !resolved || allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// AssetLibraryAllowedGroups returns the allowed groups for a library config.
+func AssetLibraryAllowedGroups(libraryID string) ([]string, bool) {
+	channelConfig, ok := setting.GetAssetProviderChannel(effectiveAssetLibraryKey(libraryID))
+	if !ok {
 		return nil, false
 	}
-	if len(channelConfig.Groups) > 0 {
-		return channelConfig.Groups, true
+	return assetLibraryAllowedGroups(channelConfig)
+}
+
+func selectedAssetLibrary(ctx context.Context) (string, setting.AssetProviderChannel, *AssetAPIError) {
+	configs := setting.GetAssetProviderChannels()
+	if len(configs) == 0 {
+		return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
 	}
-	channel, err := model.CacheGetChannel(channelConfig.ChannelId)
-	if err != nil || channel == nil {
-		return nil, false
+	scope, hasScope := assetRequestScopeFromContext(ctx)
+	explicitLibraryID := scope.explicitLibraryID
+	checkProvider := func(libraryID string, channelConfig setting.AssetProviderChannel) *AssetAPIError {
+		if channelConfig.Provider != "" && channelConfig.Provider != setting.AssetProviderArk {
+			return NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "unsupported asset provider")
+		}
+		if hasScope {
+			allowed, _ := assetLibraryAllowsGroups(channelConfig, scope.groups)
+			if !allowed {
+				return NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this group")
+			}
+		}
+		return nil
 	}
-	return channel.GetGroups(), true
+	if explicitLibraryID != "" {
+		channelConfig, ok := configs[explicitLibraryID]
+		if !ok {
+			return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusNotFound, AssetCodeLibraryNotFound, "library_id", "asset library not found")
+		}
+		if apiErr := checkProvider(explicitLibraryID, channelConfig); apiErr != nil {
+			return "", setting.AssetProviderChannel{}, apiErr
+		}
+		return explicitLibraryID, channelConfig, nil
+	}
+	if hasScope {
+		matches := make([]string, 0, len(configs))
+		for libraryID, channelConfig := range configs {
+			if allowed, resolved := assetLibraryAllowsGroups(channelConfig, scope.groups); !resolved || allowed {
+				matches = append(matches, libraryID)
+			}
+		}
+		sort.Strings(matches)
+		if len(matches) == 0 {
+			return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this group")
+		}
+		if len(matches) > 1 {
+			return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "library_id", "multiple asset libraries match this group; specify library_id")
+		}
+		channelConfig := configs[matches[0]]
+		if apiErr := checkProvider(matches[0], channelConfig); apiErr != nil {
+			return "", setting.AssetProviderChannel{}, apiErr
+		}
+		return matches[0], channelConfig, nil
+	}
+	if channelConfig, ok := configs[setting.AssetProviderArk]; ok {
+		return setting.AssetProviderArk, channelConfig, nil
+	}
+	if len(configs) == 1 {
+		for libraryID, channelConfig := range configs {
+			return libraryID, channelConfig, nil
+		}
+	}
+	return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "library_id", "library_id is required")
+}
+
+func authorizeAssetLibraryAccess(ctx context.Context, libraryID string) *AssetAPIError {
+	scope, hasScope := assetRequestScopeFromContext(ctx)
+	if !hasScope {
+		return nil
+	}
+	channelConfig, ok := setting.GetAssetProviderChannel(effectiveAssetLibraryKey(libraryID))
+	if !ok {
+		return nil
+	}
+	allowed, resolved := assetLibraryAllowsGroups(channelConfig, scope.groups)
+	if !resolved {
+		return nil
+	}
+	if !allowed {
+		return NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this group")
+	}
+	return nil
+}
+
+func resolveSelectedAssetUpstream(ctx context.Context) (*assetUpstream, *AssetAPIError) {
+	libraryID, channelConfig, apiErr := selectedAssetLibrary(ctx)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	if channelConfig.ChannelId <= 0 {
+		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
+	}
+	return resolveAssetUpstreamForTarget(libraryID, channelConfig, channelConfig.ChannelId, channelConfig.ProjectName, channelConfig.Endpoint, channelConfig.Region)
 }
 
 func resolveAssetUpstream() (*assetUpstream, *AssetAPIError) {
-	channelConfig, ok := setting.GetAssetProviderChannel(setting.AssetProviderArk)
-	if !ok || channelConfig.ChannelId <= 0 {
-		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
-	}
-	return resolveAssetUpstreamForTarget(channelConfig, channelConfig.ChannelId, channelConfig.ProjectName, channelConfig.Endpoint, channelConfig.Region)
+	return resolveSelectedAssetUpstream(context.Background())
 }
 
 func resolveAssetUpstreamForGroup(group *model.AssetGroup) (*assetUpstream, *AssetAPIError) {
-	channelConfig, ok := setting.GetAssetProviderChannel(setting.AssetProviderArk)
+	libraryID := effectiveAssetLibraryKey(group.LibraryId)
+	channelConfig, ok := setting.GetAssetProviderChannel(libraryID)
 	if !ok || channelConfig.ChannelId <= 0 {
 		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
 	}
@@ -224,10 +431,10 @@ func resolveAssetUpstreamForGroup(group *model.AssetGroup) (*assetUpstream, *Ass
 	if region == "" {
 		region = strings.TrimSpace(channelConfig.Region)
 	}
-	return resolveAssetUpstreamForTarget(channelConfig, channelID, projectName, endpoint, region)
+	return resolveAssetUpstreamForTarget(libraryID, channelConfig, channelID, projectName, endpoint, region)
 }
 
-func resolveAssetUpstreamForTarget(channelConfig setting.AssetProviderChannel, channelID int, projectName, endpoint, region string) (*assetUpstream, *AssetAPIError) {
+func resolveAssetUpstreamForTarget(libraryID string, channelConfig setting.AssetProviderChannel, channelID int, projectName, endpoint, region string) (*assetUpstream, *AssetAPIError) {
 	endpoint = normalizeAssetEndpoint(endpoint)
 	region = strings.TrimSpace(region)
 	channel, err := model.CacheGetChannel(channelID)
@@ -249,8 +456,13 @@ func resolveAssetUpstreamForTarget(channelConfig setting.AssetProviderChannel, c
 		secretKey,
 		assetUpstreamHTTPClient,
 	)
+	provider := channelConfig.Provider
+	if provider == "" {
+		provider = setting.AssetProviderArk
+	}
 	return &assetUpstream{
-		provider:    setting.AssetProviderArk,
+		libraryID:   libraryID,
+		provider:    provider,
 		channelID:   channelID,
 		qps:         channelConfig.Qps,
 		projectName: projectName,
@@ -333,35 +545,86 @@ func preflightAssetURL(ctx context.Context, rawURL, assetType string) *AssetAPIE
 	return nil
 }
 
+func AssetProviderConfigWarningsJSON(raw string) []string {
+	channels, err := setting.ParseAssetProviderChannels(raw)
+	if err != nil {
+		return []string{fmt.Sprintf("AssetProviderChannels is invalid: %v", err)}
+	}
+	return assetProviderConfigWarningsForChannels(channels)
+}
+
 func assetProviderConfigWarnings() []string {
+	return assetProviderConfigWarningsForChannels(setting.GetAssetProviderChannels())
+}
+
+func assetProviderConfigWarningsForChannels(channels map[string]setting.AssetProviderChannel) []string {
 	warnings := make([]string, 0)
-	channels := setting.GetAssetProviderChannels()
 	if len(channels) == 0 {
 		return append(warnings, "asset provider channels are not configured; asset library API is disabled until AssetProviderChannels is set")
 	}
-	channelConfig, ok := channels[setting.AssetProviderArk]
-	if !ok {
-		return append(warnings, "asset provider ark is not configured in AssetProviderChannels")
+	libraryIDs := make([]string, 0, len(channels))
+	for libraryID := range channels {
+		libraryIDs = append(libraryIDs, libraryID)
 	}
-	parsedEndpoint, parseEndpointErr := url.Parse(normalizeAssetEndpoint(channelConfig.Endpoint))
-	if parseEndpointErr != nil || parsedEndpoint.Scheme != "https" || parsedEndpoint.Host == "" {
-		warnings = append(warnings, fmt.Sprintf("asset provider endpoint %q must be a valid https URL", channelConfig.Endpoint))
+	sort.Strings(libraryIDs)
+	groupOwners := make(map[string][]string)
+	for _, libraryID := range libraryIDs {
+		channelConfig := channels[libraryID]
+		if strings.TrimSpace(libraryID) == "" {
+			warnings = append(warnings, "asset library id must not be empty")
+			continue
+		}
+		if channelConfig.Provider != "" && channelConfig.Provider != setting.AssetProviderArk {
+			warnings = append(warnings, fmt.Sprintf("asset library %q has unsupported provider %q", libraryID, channelConfig.Provider))
+		}
+		parsedEndpoint, parseEndpointErr := url.Parse(normalizeAssetEndpoint(channelConfig.Endpoint))
+		if parseEndpointErr != nil || parsedEndpoint.Scheme != "https" || parsedEndpoint.Host == "" {
+			warnings = append(warnings, fmt.Sprintf("asset library %q endpoint %q must be a valid https URL", libraryID, channelConfig.Endpoint))
+		}
+		channel, err := model.GetChannelById(channelConfig.ChannelId, true)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("asset library %q channel #%d is unavailable: %v", libraryID, channelConfig.ChannelId, err))
+			continue
+		}
+		if channel.Status != common.ChannelStatusEnabled {
+			warnings = append(warnings, fmt.Sprintf("asset library %q channel #%d is disabled (status=%d)", libraryID, channelConfig.ChannelId, channel.Status))
+		}
+		if channel.Type != constant.ChannelTypeVolcEngine && channel.Type != constant.ChannelTypeDoubaoVideo {
+			warnings = append(warnings, fmt.Sprintf(
+				"asset library %q channel #%d has unexpected type %d; expected VolcEngine or DoubaoVideo and the same project as the inference key",
+				libraryID, channelConfig.ChannelId, channel.Type,
+			))
+		}
+		if _, _, err := parseArkCredential(channel.Key); err != nil {
+			warnings = append(warnings, fmt.Sprintf("asset library %q channel #%d credential is invalid: %v", libraryID, channelConfig.ChannelId, err))
+		}
+		allowedGroups, resolved := assetLibraryAllowedGroups(channelConfig)
+		if resolved && len(allowedGroups) == 0 {
+			warnings = append(warnings, fmt.Sprintf("asset library %q channel #%d has no groups; asset library will deny all callers unless groups is set", libraryID, channelConfig.ChannelId))
+			continue
+		}
+		if resolved {
+			for _, group := range allowedGroups {
+				if group == "" {
+					continue
+				}
+				groupOwners[group] = append(groupOwners[group], libraryID)
+			}
+		}
 	}
-	channel, err := model.GetChannelById(channelConfig.ChannelId, true)
-	if err != nil {
-		return append(warnings, fmt.Sprintf("asset provider channel #%d is unavailable: %v", channelConfig.ChannelId, err))
+	groups := make([]string, 0, len(groupOwners))
+	for group := range groupOwners {
+		groups = append(groups, group)
 	}
-	if channel.Status != common.ChannelStatusEnabled {
-		warnings = append(warnings, fmt.Sprintf("asset provider channel #%d is disabled (status=%d)", channelConfig.ChannelId, channel.Status))
-	}
-	if channel.Type != constant.ChannelTypeVolcEngine && channel.Type != constant.ChannelTypeDoubaoVideo {
-		warnings = append(warnings, fmt.Sprintf(
-			"asset provider channel #%d has unexpected type %d; expected VolcEngine or DoubaoVideo and the same project as the inference key",
-			channelConfig.ChannelId, channel.Type,
-		))
-	}
-	if _, _, err := parseArkCredential(channel.Key); err != nil {
-		warnings = append(warnings, fmt.Sprintf("asset provider channel #%d credential is invalid: %v", channelConfig.ChannelId, err))
+	sort.Strings(groups)
+	for _, group := range groups {
+		owners := groupOwners[group]
+		if len(owners) > 1 {
+			warnings = append(warnings, fmt.Sprintf(
+				"asset library group %q is allowed by multiple libraries (%s); callers must specify library_id",
+				group, strings.Join(owners, ", "),
+			))
+		}
 	}
 	return warnings
 }
@@ -380,7 +643,7 @@ func CreateAssetGroup(ctx context.Context, userID int, name string) (*AssetGroup
 	if utf8.RuneCountInString(name) > 64 {
 		return nil, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "name", "name must be at most 64 characters")
 	}
-	up, apiErr := resolveAssetUpstream()
+	up, apiErr := resolveSelectedAssetUpstream(ctx)
 	if apiErr != nil {
 		return nil, apiErr
 	}
@@ -401,6 +664,7 @@ func CreateAssetGroup(ctx context.Context, userID int, name string) (*AssetGroup
 		UpdatedAt:       now,
 		UserId:          userID,
 		Provider:        up.provider,
+		LibraryId:       up.libraryID,
 		ProviderGroupId: providerGroupID,
 		Name:            name,
 		GroupType:       assetGroupTypeAIGC,
@@ -445,8 +709,12 @@ const (
 	assetDefaultGroupCompleteRetryInterval = 100 * time.Millisecond
 )
 
-func assetDefaultGroupKey(userID int, provider string, channelID int, projectName, endpoint, region string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d|%s|%s|%s", userID, provider, channelID, projectName, endpoint, region)))
+func assetDefaultGroupKey(userID int, provider, libraryID string, channelID int, projectName, endpoint, region string) string {
+	if libraryID == setting.AssetProviderArk {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%d|%s|%s|%s", userID, provider, channelID, projectName, endpoint, region)))
+		return fmt.Sprintf("%x", sum[:])
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%d|%s|%s|%s", userID, provider, libraryID, channelID, projectName, endpoint, region)))
 	return fmt.Sprintf("%x", sum[:])
 }
 
@@ -582,8 +850,8 @@ func provisionDefaultAssetGroup(ctx context.Context, up *assetUpstream, group *m
 
 func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream) (*model.AssetGroup, *AssetAPIError) {
 	defaultName := fmt.Sprintf("user-%d", userID)
-	defaultKey := assetDefaultGroupKey(userID, up.provider, up.channelID, up.projectName, up.endpoint, up.region)
-	lockKey := fmt.Sprintf("%d|%s|%d|%s|%s|%s", userID, up.provider, up.channelID, up.projectName, up.endpoint, up.region)
+	defaultKey := assetDefaultGroupKey(userID, up.provider, up.libraryID, up.channelID, up.projectName, up.endpoint, up.region)
+	lockKey := fmt.Sprintf("%d|%s|%s|%d|%s|%s|%s", userID, up.provider, up.libraryID, up.channelID, up.projectName, up.endpoint, up.region)
 	unlock, lockErr := lockAssetDefaultGroup(ctx, lockKey)
 	if lockErr != nil {
 		return nil, assetDefaultGroupWaitError(lockErr)
@@ -608,7 +876,7 @@ func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream)
 		var pending *model.AssetGroup
 		for i := range groups {
 			group := &groups[i]
-			if group.Name != defaultName || group.ChannelId != up.channelID || group.ProjectName != up.projectName ||
+			if group.Name != defaultName || effectiveAssetLibraryKey(group.LibraryId) != up.libraryID || group.ChannelId != up.channelID || group.ProjectName != up.projectName ||
 				normalizeAssetEndpoint(group.Endpoint) != up.endpoint || strings.TrimSpace(group.Region) != up.region {
 				continue
 			}
@@ -642,6 +910,7 @@ func ensureDefaultAssetGroup(ctx context.Context, userID int, up *assetUpstream)
 			UpdatedAt:       nowUnix,
 			UserId:          userID,
 			Provider:        up.provider,
+			LibraryId:       up.libraryID,
 			ProviderGroupId: placeholder,
 			DefaultGroupKey: &defaultKey,
 			Provisioning:    true,
@@ -678,7 +947,7 @@ func SubmitAsset(ctx context.Context, userID, tokenID int, input SubmitAssetInpu
 	if utf8.RuneCountInString(input.Name) > 64 {
 		return nil, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "name", "name must be at most 64 characters")
 	}
-	up, apiErr := resolveAssetUpstream()
+	up, apiErr := resolveSelectedAssetUpstream(ctx)
 	if apiErr != nil {
 		return nil, apiErr
 	}
@@ -693,7 +962,7 @@ func SubmitAsset(ctx context.Context, userID, tokenID int, input SubmitAssetInpu
 			logger.LogError(ctx, "load asset group failed: "+err.Error())
 			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
 		}
-		if group.ChannelId != up.channelID || group.ProjectName != up.projectName ||
+		if effectiveAssetLibraryKey(group.LibraryId) != up.libraryID || group.ChannelId != up.channelID || group.ProjectName != up.projectName ||
 			normalizeAssetEndpoint(group.Endpoint) != up.endpoint || strings.TrimSpace(group.Region) != up.region {
 			return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeGroupNotFound, "", "asset group not found")
 		}
@@ -742,6 +1011,7 @@ func SubmitAsset(ctx context.Context, userID, tokenID int, input SubmitAssetInpu
 		CreatedTokenId:  tokenID,
 		OwnerScope:      assetOwnerScopeUser,
 		Provider:        up.provider,
+		LibraryId:       up.libraryID,
 		ProviderAssetId: providerAssetID,
 		GroupId:         group.ID,
 		AssetType:       input.AssetType,
@@ -785,6 +1055,49 @@ type ListAssetsQuery struct {
 	AssetType  string
 	NextToken  string
 	MaxResults int
+	LibraryID  string
+}
+
+func assetResourceLibraryID(asset *model.Asset, group *model.AssetGroup) string {
+	if strings.TrimSpace(group.LibraryId) != "" {
+		return effectiveAssetLibraryKey(group.LibraryId)
+	}
+	return effectiveAssetLibraryKey(asset.LibraryId)
+}
+
+func accessibleAssetLibraryIDs(ctx context.Context) ([]string, map[string]struct{}, *AssetAPIError) {
+	scope, hasScope := assetRequestScopeFromContext(ctx)
+	if !hasScope {
+		return nil, nil, nil
+	}
+	configs := setting.GetAssetProviderChannels()
+	if len(configs) == 0 {
+		return nil, nil, nil
+	}
+	if explicit := effectiveAssetLibraryKey(scope.explicitLibraryID); scope.explicitLibraryID != "" {
+		config, ok := configs[explicit]
+		if !ok {
+			return nil, nil, NewAssetAPIError(http.StatusNotFound, AssetCodeLibraryNotFound, "library_id", "asset library not found")
+		}
+		allowed, resolved := assetLibraryAllowsGroups(config, scope.groups)
+		if resolved && !allowed {
+			return nil, nil, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this group")
+		}
+		return []string{explicit}, map[string]struct{}{explicit: {}}, nil
+	}
+	ids := make([]string, 0, len(configs))
+	set := make(map[string]struct{}, len(configs))
+	for libraryID, channelConfig := range configs {
+		if allowed, resolved := assetLibraryAllowsGroups(channelConfig, scope.groups); !resolved || allowed {
+			ids = append(ids, libraryID)
+			set[libraryID] = struct{}{}
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this group")
+	}
+	sort.Strings(ids)
+	return ids, set, nil
 }
 
 func mapArkAssetStatus(status string) string {
@@ -833,6 +1146,9 @@ func GetAsset(ctx context.Context, userID int, providerAssetId string) (*AssetVi
 	}
 	if group.UserId != userID {
 		return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeNotFound, "", "asset not found")
+	}
+	if apiErr := authorizeAssetLibraryAccess(ctx, assetResourceLibraryID(asset, group)); apiErr != nil {
+		return nil, apiErr
 	}
 
 	now := time.Now().Unix()
@@ -912,6 +1228,10 @@ func ListAssets(ctx context.Context, userID int, query ListAssetsQuery) (*AssetL
 		return &AssetListView{Total: 0, Items: []AssetView{}, NextToken: ""}
 	}
 	provider := setting.AssetProviderArk
+	accessibleLibraryIDs, accessibleLibrarySet, accessErr := accessibleAssetLibraryIDs(ctx)
+	if accessErr != nil {
+		return nil, accessErr
+	}
 
 	var groupID int64
 	if query.GroupID != "" {
@@ -922,6 +1242,11 @@ func ListAssets(ctx context.Context, userID int, query ListAssetsQuery) (*AssetL
 			}
 			logger.LogError(ctx, "load asset group failed: "+err.Error())
 			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		if accessibleLibrarySet != nil {
+			if _, allowed := accessibleLibrarySet[effectiveAssetLibraryKey(group.LibraryId)]; !allowed {
+				return emptyList(), nil
+			}
 		}
 		groupID = group.ID
 	}
@@ -939,16 +1264,22 @@ func ListAssets(ctx context.Context, userID int, query ListAssetsQuery) (*AssetL
 		if cursorAsset.UserId != userID || cursorAsset.Provider != provider {
 			return emptyList(), nil
 		}
+		if accessibleLibrarySet != nil {
+			if _, allowed := accessibleLibrarySet[effectiveAssetLibraryKey(cursorAsset.LibraryId)]; !allowed {
+				return emptyList(), nil
+			}
+		}
 		cursorID = cursorAsset.ID
 	}
 
 	rows, total, err := model.ListAssetsByUser(userID, model.AssetListFilter{
-		Provider:  provider,
-		Status:    query.Status,
-		AssetType: query.AssetType,
-		GroupId:   groupID,
-		CursorId:  cursorID,
-		Limit:     maxResults + 1,
+		Provider:   provider,
+		Status:     query.Status,
+		AssetType:  query.AssetType,
+		GroupId:    groupID,
+		LibraryIds: accessibleLibraryIDs,
+		CursorId:   cursorID,
+		Limit:      maxResults + 1,
 	})
 	if err != nil {
 		logger.LogError(ctx, "list assets failed: "+err.Error())
@@ -1002,6 +1333,9 @@ func DeleteAsset(ctx context.Context, userID int, providerAssetId string) *Asset
 	}
 	if group.UserId != userID {
 		return NewAssetAPIError(http.StatusNotFound, AssetCodeNotFound, "", "asset not found")
+	}
+	if apiErr := authorizeAssetLibraryAccess(ctx, assetResourceLibraryID(asset, group)); apiErr != nil {
+		return apiErr
 	}
 	up, apiErr := resolveAssetUpstreamForGroup(group)
 	if apiErr != nil {

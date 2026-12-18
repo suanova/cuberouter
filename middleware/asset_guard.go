@@ -56,38 +56,11 @@ func AssetPersonalScopeOnly() gin.HandlerFunc {
 	}
 }
 
-func callerMatchesAssetGroups(c *gin.Context, allowed []string) bool {
-	allowedSet := make(map[string]struct{}, len(allowed))
-	for _, group := range allowed {
-		allowedSet[group] = struct{}{}
-	}
-	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-	if usingGroup == "" {
-		usingGroup = userGroup
-	}
-	if usingGroup == "auto" {
-		for _, group := range service.GetRequestAutoGroups(c, userGroup) {
-			if _, ok := allowedSet[group]; ok {
-				return true
-			}
-		}
-		return false
-	}
-	_, ok := allowedSet[usingGroup]
-	return ok
-}
-
-// AssetGroupAccess restricts the asset lifecycle API to callers whose group
-// matches the configured provider allow-list or its channel groups.
+// AssetGroupAccess rejects callers whose groups are not allowed by any
+// configured asset library.
 func AssetGroupAccess() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		allowed, ok := service.AssetAccessGroups()
-		if !ok {
-			c.Next()
-			return
-		}
-		if !callerMatchesAssetGroups(c, allowed) {
+		if !service.AssetCallerHasAnyLibrary(c) {
 			service.WriteAssetError(c, service.NewAssetAPIError(
 				http.StatusForbidden,
 				service.AssetCodeAccessDenied,
@@ -136,18 +109,6 @@ func AssetReferenceGuard() gin.HandlerFunc {
 			))
 			return
 		}
-		allowed, resolved := service.AssetAccessGroups()
-		if !resolved {
-			logger.LogWarn(c.Request.Context(), "asset access groups unresolved; skipping asset reference group check")
-		} else if !callerMatchesAssetGroups(c, allowed) {
-			service.WriteAssetError(c, service.NewAssetAPIError(
-				http.StatusForbidden,
-				service.AssetCodeAccessDenied,
-				"",
-				"asset references are not available for this group",
-			))
-			return
-		}
 		userID := c.GetInt("id")
 		seen := make(map[string]struct{}, len(refs))
 		for _, ref := range refs {
@@ -155,7 +116,7 @@ func AssetReferenceGuard() gin.HandlerFunc {
 				continue
 			}
 			seen[ref] = struct{}{}
-			ownerID, status, found, err := service.LookupAssetAccess(c.Request.Context(), ref)
+			ownerID, status, libraryID, found, err := service.LookupAssetAccessWithLibrary(c.Request.Context(), ref)
 			if err != nil {
 				logger.LogError(c.Request.Context(), "asset guard lookup failed: "+err.Error())
 				service.WriteAssetError(c, service.NewAssetAPIError(
@@ -166,12 +127,33 @@ func AssetReferenceGuard() gin.HandlerFunc {
 				))
 				return
 			}
-			if !found || ownerID != userID {
+			if !found {
 				service.WriteAssetError(c, service.NewAssetAPIError(
 					http.StatusNotFound,
 					service.AssetCodeNotFound,
 					"",
 					"asset not found",
+				))
+				return
+			}
+			if ownerID != userID {
+				service.WriteAssetError(c, service.NewAssetAPIError(
+					http.StatusNotFound,
+					service.AssetCodeNotFound,
+					"",
+					"asset not found",
+				))
+				return
+			}
+			allowed, resolved := service.AssetLibraryCallerAccess(c, libraryID)
+			if !resolved {
+				logger.LogWarn(c.Request.Context(), "asset library access groups unresolved; skipping asset reference group check")
+			} else if !allowed {
+				service.WriteAssetError(c, service.NewAssetAPIError(
+					http.StatusForbidden,
+					service.AssetCodeAccessDenied,
+					"",
+					"asset references are not available for this group",
 				))
 				return
 			}

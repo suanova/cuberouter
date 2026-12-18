@@ -56,6 +56,7 @@ type AssetGroup struct {
 	UpdatedAt       int64   `json:"updated_at"`
 	UserId          int     `json:"user_id" gorm:"index"`
 	Provider        string  `json:"provider" gorm:"type:varchar(32);index"`
+	LibraryId       string  `json:"library_id" gorm:"type:varchar(64);index"`
 	ProviderGroupId string  `json:"provider_group_id" gorm:"type:varchar(191);uniqueIndex:uni_asset_group_provider_id"`
 	DefaultGroupKey *string `json:"-" gorm:"type:varchar(64);uniqueIndex:uni_asset_group_default_key"`
 	Provisioning    bool    `json:"-"`
@@ -76,6 +77,7 @@ type Asset struct {
 	CreatedTokenId  int    `json:"created_token_id" gorm:"index"`
 	OwnerScope      string `json:"owner_scope" gorm:"type:varchar(16)"` // user（默认）/ token
 	Provider        string `json:"provider" gorm:"type:varchar(32);index"`
+	LibraryId       string `json:"library_id" gorm:"type:varchar(64);index"`
 	ProviderAssetId string `json:"provider_asset_id" gorm:"type:varchar(191);uniqueIndex:uni_asset_provider_id"`
 	GroupId         int64  `json:"group_id" gorm:"index"`
 	AssetType       string `json:"asset_type" gorm:"type:varchar(16);index"`
@@ -90,12 +92,13 @@ type Asset struct {
 }
 
 type AssetListFilter struct {
-	Provider  string
-	Status    string
-	AssetType string
-	GroupId   int64
-	CursorId  int64
-	Limit     int
+	Provider   string
+	Status     string
+	AssetType  string
+	GroupId    int64
+	LibraryIds []string
+	CursorId   int64
+	Limit      int
 }
 
 func CreateAssetGroup(group *AssetGroup) error {
@@ -213,6 +216,20 @@ func ListAssetsByUser(userId int, filter AssetListFilter) ([]Asset, int64, error
 		}
 		if filter.GroupId > 0 {
 			query = query.Where("group_id = ?", filter.GroupId)
+		}
+		if len(filter.LibraryIds) > 0 {
+			includeLegacyDefault := false
+			for _, libraryID := range filter.LibraryIds {
+				if libraryID == "ark" {
+					includeLegacyDefault = true
+					break
+				}
+			}
+			if includeLegacyDefault {
+				query = query.Where("(library_id IN ? OR library_id = '' OR library_id IS NULL)", filter.LibraryIds)
+			} else {
+				query = query.Where("library_id IN ?", filter.LibraryIds)
+			}
 		}
 		return query
 	}
