@@ -413,6 +413,8 @@ func migrateDB() error {
 		&OrganizationQuotaAdjustment{},
 		&OrganizationJoinRule{},
 		&OrganizationExchangeRate{},
+		&AssetGroup{},
+		&Asset{},
 	)
 	if err != nil {
 		return err

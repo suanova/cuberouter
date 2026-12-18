@@ -1,12 +1,15 @@
 package common
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
 )
+
+var lookupIPAddr = net.DefaultResolver.LookupIPAddr
 
 // SSRFProtection SSRF防护配置
 type SSRFProtection struct {
@@ -325,6 +328,14 @@ func (p *SSRFProtection) ValidateResolvedIP(host string, ip net.IP) error {
 
 // ValidateURL 验证URL是否安全
 func (p *SSRFProtection) ValidateURL(urlStr string) error {
+	return p.ValidateURLContext(context.Background(), urlStr)
+}
+
+// ValidateURLContext 验证URL是否安全，并在域名解析阶段响应上下文取消与超时。
+func (p *SSRFProtection) ValidateURLContext(ctx context.Context, urlStr string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// 解析URL
 	u, err := url.Parse(urlStr)
 	if err != nil {
@@ -364,12 +375,12 @@ func (p *SSRFProtection) ValidateURL(urlStr string) error {
 	}
 
 	// 解析域名对应IP并检查
-	ips, err := net.LookupIP(host)
+	addrs, err := lookupIPAddr(ctx, host)
 	if err != nil {
 		return fmt.Errorf("DNS resolution failed for %s: %v", host, err)
 	}
-	for _, ip := range ips {
-		if err := p.ValidateResolvedIP(host, ip); err != nil {
+	for _, addr := range addrs {
+		if err := p.ValidateResolvedIP(host, addr.IP); err != nil {
 			return err
 		}
 	}
@@ -378,6 +389,11 @@ func (p *SSRFProtection) ValidateURL(urlStr string) error {
 
 // ValidateURLWithFetchSetting 使用FetchSetting配置验证URL
 func ValidateURLWithFetchSetting(urlStr string, enableSSRFProtection, allowPrivateIp bool, domainFilterMode bool, ipFilterMode bool, domainList, ipList, allowedPorts []string, applyIPFilterForDomain bool) error {
+	return ValidateURLWithFetchSettingContext(context.Background(), urlStr, enableSSRFProtection, allowPrivateIp, domainFilterMode, ipFilterMode, domainList, ipList, allowedPorts, applyIPFilterForDomain)
+}
+
+// ValidateURLWithFetchSettingContext 使用FetchSetting配置验证URL，域名解析遵循上下文取消/超时。
+func ValidateURLWithFetchSettingContext(ctx context.Context, urlStr string, enableSSRFProtection, allowPrivateIp bool, domainFilterMode bool, ipFilterMode bool, domainList, ipList, allowedPorts []string, applyIPFilterForDomain bool) error {
 	// 如果SSRF防护被禁用，直接返回成功
 	if !enableSSRFProtection {
 		return nil
@@ -387,5 +403,5 @@ func ValidateURLWithFetchSetting(urlStr string, enableSSRFProtection, allowPriva
 	if err != nil {
 		return err
 	}
-	return protection.ValidateURL(urlStr)
+	return protection.ValidateURLContext(ctx, urlStr)
 }
