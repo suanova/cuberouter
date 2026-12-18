@@ -199,16 +199,6 @@ export function MultiSelect(props: MultiSelectProps) {
     setInputValue(value)
   }
 
-  const handleValueChange = (next: string[]) => {
-    props.onChange(next)
-    // When an item is picked (multiple mode), Base UI keeps the input but most
-    // UX patterns clear it. Clearing once a value is added makes batch picking
-    // feel snappier and matches popular chip-style multiselects.
-    if (next.length > props.selected.length) {
-      setInputValue('')
-    }
-  }
-
   const handleOpenChange = (
     nextOpen: boolean,
     eventDetails: ComboboxChangeEventDetails
@@ -216,8 +206,9 @@ export function MultiSelect(props: MultiSelectProps) {
     // Base UI closes the popup when an item is picked while the search filters
     // the list (its rule for an input outside the popup). In a multi-select
     // that turns one search into a single pick: each further match would need
-    // the list reopened and the query retyped. Keep the list open instead — the
-    // pick clears the query, so the next match is one click away.
+    // the list reopened and the query retyped. Keep the list open with the
+    // query intact instead, so the filtered matches stay pickable; clicking
+    // outside or pressing Escape still closes the list.
     if (!nextOpen && eventDetails.reason === 'item-press') {
       eventDetails.cancel()
       return
@@ -275,7 +266,7 @@ export function MultiSelect(props: MultiSelectProps) {
       multiple
       items={items}
       value={props.selected}
-      onValueChange={handleValueChange}
+      onValueChange={props.onChange}
       inputValue={inputValue}
       onInputValueChange={handleInputValueChange}
       open={open}
