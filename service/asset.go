@@ -175,6 +175,25 @@ func normalizeAssetEndpoint(endpoint string) string {
 	return parsed.String()
 }
 
+// AssetAccessGroups returns the groups allowed to use the asset library.
+// Explicit ark.groups wins; otherwise the configured provider channel's groups
+// are inherited. ok is false when the provider configuration or its channel
+// cannot be resolved.
+func AssetAccessGroups() (groups []string, ok bool) {
+	channelConfig, ok := setting.GetAssetProviderChannel(setting.AssetProviderArk)
+	if !ok || channelConfig.ChannelId <= 0 {
+		return nil, false
+	}
+	if len(channelConfig.Groups) > 0 {
+		return channelConfig.Groups, true
+	}
+	channel, err := model.CacheGetChannel(channelConfig.ChannelId)
+	if err != nil || channel == nil {
+		return nil, false
+	}
+	return channel.GetGroups(), true
+}
+
 func resolveAssetUpstream() (*assetUpstream, *AssetAPIError) {
 	channelConfig, ok := setting.GetAssetProviderChannel(setting.AssetProviderArk)
 	if !ok || channelConfig.ChannelId <= 0 {
