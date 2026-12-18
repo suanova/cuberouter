@@ -22,6 +22,7 @@ func SetRouter(router *gin.Engine, assets WebAssets) {
 	SetTaskPluginProtocolRouter(router)
 	SetVideoRouter(router)
 	SetTaskRouter(router)
+	SetAssetRouter(router)
 	// The docs routes must exist before SetPluginRouter snapshots the static
 	// routes: a plugin route under /docs/{user,admin}/... would otherwise be
 	// admitted by the conflict check and then silently shadowed by these

@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { describe, expect, test, vi } from 'vitest'
@@ -278,7 +278,9 @@ describe('ModelDiscountEditor', () => {
 
     await user.click(screen.getByRole('combobox'))
 
-    expect(screen.getByPlaceholderText('Search models...')).toHaveFocus()
+    await waitFor(() =>
+      expect(screen.getByPlaceholderText('Search models...')).toHaveFocus()
+    )
   })
 
   test('selects a filtered model with the keyboard', async () => {

@@ -2,10 +2,39 @@ package common
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestDecodeJsonStrictRejectsTrailingData(t *testing.T) {
+	type payload struct {
+		Name string `json:"name"`
+	}
+	tests := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{name: "single object", body: `{"name":"valid"}`},
+		{name: "trailing whitespace", body: "{\"name\":\"valid\"} \n\t"},
+		{name: "trailing garbage", body: `{"name":"valid"}garbage`, wantErr: true},
+		{name: "second document", body: `{"name":"valid"}{"name":"extra"}`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got payload
+			err := DecodeJsonStrict(strings.NewReader(tt.body), &got)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "valid", got.Name)
+		})
+	}
+}
 
 func TestJsonRawMessageToString(t *testing.T) {
 	tests := []struct {

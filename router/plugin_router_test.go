@@ -753,7 +753,7 @@ func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {
 		production := productionPluginRouteHandlers(generation, binding)
 		// 生产链（0 pinRoute / 1 RelayCapacity / 2 TokenAuth /
 		// 3 SystemPerformanceCheck / 4 ModelRequestRateLimit / 5 PrepareTaskPluginRoute /
-		// 6 Distribute / 7 RelayTask）：用用户上下文 stub 替换 TokenAuth，其余保留。
+		// 6 AssetReferenceGuard / 7 Distribute / 8 RelayTask）：用用户上下文 stub 替换 TokenAuth，其余保留。
 		return []gin.HandlerFunc{
 			production[0],
 			production[1],
@@ -773,6 +773,7 @@ func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {
 			production[5],
 			production[6],
 			production[7],
+			production[8],
 		}
 	}
 	outer, registry := newPluginRouterTest(t, []*jsplugin.LoadedPlugin{kling}, authenticatedProductionHandlers)

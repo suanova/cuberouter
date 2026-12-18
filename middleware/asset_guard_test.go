@@ -1,0 +1,477 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package middleware
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+const (
+	guardOwnerUser   = 7
+	guardForeignUser = 8
+)
+
+var guardAssetSeq atomic.Int64
+
+func seedGuardAsset(t *testing.T, db *gorm.DB, userID int, suffix, status string, deletedAt int64) string {
+	t.Helper()
+	id := fmt.Sprintf("asset-%s-%d", suffix, guardAssetSeq.Add(1))
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: userID, Provider: "ark",
+		ProviderAssetId: id, AssetType: "image", Status: status, DeletedAt: deletedAt,
+	}).Error)
+	return id
+}
+
+func setupAssetGuardDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/asset-guard.db"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Asset{}))
+	previousDB := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = previousDB })
+	return db
+}
+
+type guardProbeResult struct {
+	recorder *httptest.ResponseRecorder
+	reached  bool
+	body     []byte
+}
+
+func probeAssetGuard(t *testing.T, userID int, contentType, body string, contextSetup func(*gin.Context)) guardProbeResult {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	result := guardProbeResult{}
+	router.POST("/probe", func(c *gin.Context) {
+		c.Set("id", userID)
+		if contextSetup != nil {
+			contextSetup(c)
+		}
+		c.Next()
+	}, AssetReferenceGuard(), func(c *gin.Context) {
+		result.reached = true
+		result.body, _ = io.ReadAll(c.Request.Body)
+		c.Status(http.StatusOK)
+	})
+	request := httptest.NewRequest(http.MethodPost, "/probe", strings.NewReader(body))
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
+	}
+	result.recorder = httptest.NewRecorder()
+	router.ServeHTTP(result.recorder, request)
+	return result
+}
+
+func assertGuardError(t *testing.T, result guardProbeResult, wantStatus int, wantCode string) {
+	t.Helper()
+	assert.Equal(t, wantStatus, result.recorder.Code)
+	assert.False(t, result.reached, "handler must not be reached")
+	var payload map[string]map[string]any
+	require.NoError(t, common.Unmarshal(result.recorder.Body.Bytes(), &payload))
+	require.Len(t, payload, 1)
+	errorObject, ok := payload["error"]
+	require.True(t, ok)
+	assert.Len(t, errorObject, 4)
+	assert.Equal(t, wantCode, errorObject["code"])
+	assert.NotContains(t, result.recorder.Body.String(), "request_id")
+	assert.NotContains(t, result.recorder.Body.String(), "new_api_error")
+}
+
+func buildGuardMultipartBody(t *testing.T, fields map[string]string) (string, string) {
+	t.Helper()
+	var buffer bytes.Buffer
+	writer := multipart.NewWriter(&buffer)
+	for name, value := range fields {
+		require.NoError(t, writer.WriteField(name, value))
+	}
+	require.NoError(t, writer.Close())
+	return buffer.String(), writer.FormDataContentType()
+}
+
+func TestAssetReferenceGuardPassesWithoutReferences(t *testing.T) {
+	setupAssetGuardDB(t)
+	body := `{"model":"m","prompt":"hello","content":[{"type":"text","text":"hi"}]}`
+	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+	assert.Equal(t, http.StatusOK, result.recorder.Code)
+	assert.True(t, result.reached)
+	assert.Equal(t, body, string(result.body))
+}
+
+func TestAssetReferenceGuardAllowsOwnedActiveReference(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	assetID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+	body := fmt.Sprintf(`{"model":"m","content":[{"type":"image_url","image_url":{"url":"asset://%s"}}]}`, assetID)
+	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+	assert.Equal(t, http.StatusOK, result.recorder.Code)
+	assert.True(t, result.reached)
+	assert.Equal(t, body, string(result.body))
+}
+
+func TestAssetReferenceGuardRejectsUnavailableReferences(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	foreignID := seedGuardAsset(t, db, guardForeignUser, "foreign", "active", 0)
+	deletedID := seedGuardAsset(t, db, guardOwnerUser, "deleted", "active", time.Now().Unix())
+	unknownID := "asset-unknown-" + strings.Repeat("9", 8)
+	for name, assetID := range map[string]string{
+		"foreign": foreignID,
+		"unknown": unknownID,
+		"deleted": deletedID,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"m","content":[{"type":"image_url","image_url":{"url":"asset://%s"}}]}`, assetID)
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+			assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
+		})
+	}
+}
+
+func TestAssetReferenceGuardRejectsNotActive(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	for _, status := range []string{"uploading", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			assetID := seedGuardAsset(t, db, guardOwnerUser, status, status, 0)
+			body := fmt.Sprintf(`{"model":"m","content":[{"type":"image_url","image_url":{"url":"asset://%s"}}]}`, assetID)
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+			assertGuardError(t, result, http.StatusBadRequest, "AssetNotReady")
+		})
+	}
+}
+
+func TestAssetReferenceGuardRejectsPromptReference(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	assetID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+	bodies := map[string]string{
+		"prompt field":  fmt.Sprintf(`{"model":"m","prompt":"use asset://%s"}`, assetID),
+		"content text":  fmt.Sprintf(`{"model":"m","content":[{"type":"text","text":"use asset://%s"}]}`, assetID),
+		"unknown field": fmt.Sprintf(`{"model":"m","name":"asset://%s"}`, assetID),
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+			assertGuardError(t, result, http.StatusBadRequest, "AssetReferenceInPrompt")
+		})
+	}
+}
+
+func TestAssetReferenceGuardScansTopLevelAndNestedFields(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	foreignID := seedGuardAsset(t, db, guardForeignUser, "foreign", "active", 0)
+	shapes := map[string]string{
+		"video_url":        fmt.Sprintf(`{"model":"m","content":[{"type":"video_url","video_url":{"url":"asset://%s"}}]}`, foreignID),
+		"audio_url":        fmt.Sprintf(`{"model":"m","content":[{"type":"audio_url","audio_url":{"url":"asset://%s"}}]}`, foreignID),
+		"top image":        fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, foreignID),
+		"images array":     fmt.Sprintf(`{"model":"m","images":["asset://%s"]}`, foreignID),
+		"input_reference":  fmt.Sprintf(`{"model":"m","input_reference":"asset://%s"}`, foreignID),
+		"metadata.content": fmt.Sprintf(`{"model":"m","metadata":{"content":[{"image_url":{"url":"asset://%s"}}]}}`, foreignID),
+	}
+	for name, body := range shapes {
+		t.Run(name, func(t *testing.T) {
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+			assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
+		})
+	}
+}
+
+func TestAssetReferenceGuardUsesTaskRequestPayload(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	foreignID := seedGuardAsset(t, db, guardForeignUser, "foreign", "active", 0)
+	activeID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+
+	rejected := probeAssetGuard(t, guardOwnerUser, "application/json", "{}", func(c *gin.Context) {
+		c.Set("task_request", map[string]any{
+			"model": "m",
+			"metadata": map[string]any{
+				"content": []any{
+					map[string]any{"image_url": map[string]any{"url": "asset://" + foreignID}},
+				},
+			},
+		})
+	})
+	assertGuardError(t, rejected, http.StatusNotFound, "AssetNotFound")
+
+	allowed := probeAssetGuard(t, guardOwnerUser, "application/json", "{}", func(c *gin.Context) {
+		c.Set("task_request", map[string]any{
+			"model": "m",
+			"content": []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "asset://" + activeID}},
+			},
+		})
+	})
+	assert.Equal(t, http.StatusOK, allowed.recorder.Code)
+	assert.True(t, allowed.reached)
+}
+
+func TestAssetReferenceGuardMultipartMetadataReference(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	foreignID := seedGuardAsset(t, db, guardForeignUser, "foreign", "active", 0)
+	metadata := fmt.Sprintf(`{"content":[{"image_url":{"url":"asset://%s"}}]}`, foreignID)
+	body, contentType := buildGuardMultipartBody(t, map[string]string{
+		"model":    "m",
+		"metadata": metadata,
+	})
+	result := probeAssetGuard(t, guardOwnerUser, contentType, body, nil)
+	assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
+}
+
+func TestAssetReferenceGuardFailsClosedOnDBError(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/asset-guard-broken.db"), &gorm.Config{})
+	require.NoError(t, err)
+	previousDB := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = previousDB })
+
+	assetID := fmt.Sprintf("asset-dberror-%d", guardAssetSeq.Add(1))
+	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
+	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+	assertGuardError(t, result, http.StatusInternalServerError, "InternalError")
+}
+
+func TestAssetReferenceGuardRejectsEscapedJSONReferences(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	now := time.Now().Unix()
+	foreignRef := fmt.Sprintf("ref-%d", guardAssetSeq.Add(1))
+	require.NoError(t, db.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: guardForeignUser, Provider: "ark",
+		ProviderAssetId: foreignRef, AssetType: "image", Status: "active",
+	}).Error)
+	activeRef := fmt.Sprintf("own-%d", guardAssetSeq.Add(1))
+	require.NoError(t, db.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: guardOwnerUser, Provider: "ark",
+		ProviderAssetId: activeRef, AssetType: "image", Status: "active",
+	}).Error)
+
+	cases := []struct {
+		name       string
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "escaped slashes",
+			body:       fmt.Sprintf(`{"model":"m","content":[{"type":"image_url","image_url":{"url":"asset:\/\/%s"}}]}`, foreignRef),
+			wantStatus: http.StatusNotFound,
+			wantCode:   "AssetNotFound",
+		},
+		{
+			name:       "unicode escaped letters",
+			body:       fmt.Sprintf(`{"model":"m","image":"\u0061sset://%s"}`, foreignRef),
+			wantStatus: http.StatusNotFound,
+			wantCode:   "AssetNotFound",
+		},
+		{
+			name:       "escaped prompt",
+			body:       fmt.Sprintf(`{"model":"m","prompt":"use asset:\/\/%s"}`, activeRef),
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "AssetReferenceInPrompt",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", tc.body, nil)
+			assertGuardError(t, result, tc.wantStatus, tc.wantCode)
+		})
+	}
+}
+
+func TestAssetReferenceGuardScansEncodedForms(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	now := time.Now().Unix()
+	foreignRef := fmt.Sprintf("ref-%d", guardAssetSeq.Add(1))
+	require.NoError(t, db.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: guardForeignUser, Provider: "ark",
+		ProviderAssetId: foreignRef, AssetType: "image", Status: "active",
+	}).Error)
+
+	formResult := probeAssetGuard(t, guardOwnerUser, "application/x-www-form-urlencoded",
+		"model=m&image=%61sset%3a%2f%2f"+foreignRef, nil)
+	assertGuardError(t, formResult, http.StatusNotFound, "AssetNotFound")
+
+	for name, metadata := range map[string]string{
+		"escaped metadata": fmt.Sprintf(`{"content":[{"image_url":{"url":"asset:\/\/%s"}}]}`, foreignRef),
+		"unicode metadata": fmt.Sprintf(`{"content":[{"image_url":{"url":"\u0061sset://%s"}}]}`, foreignRef),
+	} {
+		t.Run(name, func(t *testing.T) {
+			body, contentType := buildGuardMultipartBody(t, map[string]string{
+				"model":    "m",
+				"metadata": metadata,
+			})
+			result := probeAssetGuard(t, guardOwnerUser, contentType, body, nil)
+			assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
+		})
+	}
+
+	for name, body := range map[string]string{
+		"json metadata string escaped slashes": fmt.Sprintf(
+			`{"model":"m","metadata":"{\"content\":[{\"image_url\":{\"url\":\"asset:\\/\\/%s\"}}]}"}`, foreignRef),
+		"json metadata string unicode": fmt.Sprintf(
+			`{"model":"m","metadata":"{\"content\":[{\"image_url\":{\"url\":\"\\u0061sset://%s\"}}]}"}`, foreignRef),
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+			assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
+		})
+	}
+}
+
+func TestAssetReferenceGuardRemovesMultipartTempFiles(t *testing.T) {
+	setupAssetGuardDB(t)
+	previousLimit := constant.MaxFileDownloadMB
+	constant.MaxFileDownloadMB = 1
+	t.Cleanup(func() { constant.MaxFileDownloadMB = previousLimit })
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+
+	var buffer bytes.Buffer
+	writer := multipart.NewWriter(&buffer)
+	require.NoError(t, writer.WriteField("model", "m"))
+	part, err := writer.CreateFormFile("file", "large.bin")
+	require.NoError(t, err)
+	_, err = part.Write(bytes.Repeat([]byte("x"), 2<<20))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	result := probeAssetGuard(t, guardOwnerUser, writer.FormDataContentType(), buffer.String(), nil)
+	assert.Equal(t, http.StatusOK, result.recorder.Code)
+	assert.True(t, result.reached)
+	entries, err := os.ReadDir(tempDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "multipart temp files must be removed after guard parsing")
+}
+
+func TestAssetReferenceGuardFailsClosedOnInvalidBodies(t *testing.T) {
+	setupAssetGuardDB(t)
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{
+			name:        "trailing JSON with asset reference",
+			contentType: "application/json",
+			body:        `{"model":"m","image":"asset://foreign"}garbage`,
+		},
+		{
+			name:        "malformed JSON with asset reference",
+			contentType: "application/json",
+			body:        `{"model":"m","image":"asset://foreign"`,
+		},
+		{
+			name:        "malformed form with asset reference",
+			contentType: "application/x-www-form-urlencoded",
+			body:        `model=m&image=asset://foreign&bad=%zz`,
+		},
+		{
+			name:        "malformed multipart with asset reference",
+			contentType: "multipart/form-data; boundary=missing",
+			body:        `{"model":"m","image":"asset://foreign"}`,
+		},
+		{
+			name:        "unknown content type with asset reference",
+			contentType: "text/plain",
+			body:        `{"model":"m","image":"asset://foreign"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := probeAssetGuard(t, guardOwnerUser, tc.contentType, tc.body, nil)
+			assertGuardError(t, result, http.StatusBadRequest, "InvalidParameter")
+		})
+	}
+}
+
+func TestAssetReferenceGuardSkipsEmptyBody(t *testing.T) {
+	setupAssetGuardDB(t)
+	result := probeAssetGuard(t, guardOwnerUser, "", "", nil)
+	assert.Equal(t, http.StatusOK, result.recorder.Code)
+	assert.True(t, result.reached)
+}
+
+func TestAssetReferenceGuardRejectsOrganizationTokenReferences(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	assetID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
+
+	orgResult := probeAssetGuard(t, guardOwnerUser, "application/json", body, func(c *gin.Context) {
+		c.Set("token_id", 1)
+		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypeOrganization)
+	})
+	assertGuardError(t, orgResult, http.StatusForbidden, "AccessDenied")
+
+	personalResult := probeAssetGuard(t, guardOwnerUser, "application/json", body, func(c *gin.Context) {
+		c.Set("token_id", 2)
+		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypePersonal)
+	})
+	assert.Equal(t, http.StatusOK, personalResult.recorder.Code)
+	assert.True(t, personalResult.reached)
+}
+
+func TestAssetPersonalScopeOnly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	run := func(scope string, tokenID int) *httptest.ResponseRecorder {
+		router := gin.New()
+		router.POST("/asset", func(c *gin.Context) {
+			if scope != "" {
+				common.SetContextKey(c, constant.ContextKeyScopeType, scope)
+			}
+			if tokenID > 0 {
+				c.Set("token_id", tokenID)
+			}
+			c.Next()
+		}, AssetPersonalScopeOnly(), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/asset", nil))
+		return recorder
+	}
+
+	rejected := run(model.AccountContextTypeOrganization, 1)
+	var payload map[string]map[string]any
+	require.NoError(t, common.Unmarshal(rejected.Body.Bytes(), &payload))
+	assert.Equal(t, http.StatusForbidden, rejected.Code)
+	assert.Equal(t, "AccessDenied", payload["error"]["code"])
+	assert.Equal(t, "permission_error", payload["error"]["type"])
+
+	assert.Equal(t, http.StatusOK, run(model.AccountContextTypePersonal, 1).Code)
+	assert.Equal(t, http.StatusOK, run(model.AccountContextTypeOrganization, 0).Code)
+}

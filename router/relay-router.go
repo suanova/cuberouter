@@ -80,7 +80,7 @@ func SetRelayRouter(router *gin.Engine) {
 	playgroundVideoRouter.Use(middleware.RelayCapacity())
 	playgroundVideoRouter.Use(middleware.SystemPerformanceCheck())
 	playgroundVideoRouter.Use(middleware.AllowTaskPluginChannel())
-	playgroundVideoRouter.Use(middleware.UserAuth(), middleware.PlaygroundOrganizationFallback(), middleware.Distribute())
+	playgroundVideoRouter.Use(middleware.UserAuth(), middleware.PlaygroundOrganizationFallback(), middleware.AssetReferenceGuard(), middleware.Distribute())
 	{
 		playgroundVideoRouter.POST("/generations", controller.PlaygroundVideo)
 		playgroundVideoRouter.GET("/generations/:task_id", controller.PlaygroundVideoFetch)
