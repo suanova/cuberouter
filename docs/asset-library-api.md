@@ -137,6 +137,8 @@
 | 400 | `AssetNotReady` | `invalid_request_error` | 生成请求引用了非 `active` 的素材 |
 | 400 | `AssetReferenceInPrompt` | `invalid_request_error` | `prompt`/文本字段中出现 `asset://` |
 | 400 | `UnsupportedMedia` | `invalid_request_error` | HEAD 预检的 `Content-Type` 或 `Content-Length` 不合规 |
+| 401 | `Unauthorized` | `authentication_error` | 缺失或无效的令牌 |
+| 403 | `AccessDenied` | `permission_error` | 令牌受限（IP/分组）或用户被封禁 |
 | 404 | `AssetNotFound` | `not_found_error` | 素材不存在、非本人、已删除（三者同响应） |
 | 404 | `AssetGroupNotFound` | `not_found_error` | 素材组不存在或非本人 |
 | 409 | `InvalidAction.RunningTaskDeletion` | `invalid_request_error` | 删除被生成任务引用的素材 |

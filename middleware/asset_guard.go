@@ -134,6 +134,7 @@ func extractAssetGuardReferences(c *gin.Context) (refs []string, promptReference
 		if formErr != nil {
 			return nil, false, false
 		}
+		defer form.RemoveAll()
 		payload = formValuesToGuardPayload(form.Value)
 	case strings.Contains(contentType, "application/x-www-form-urlencoded"):
 		raw, bytesErr := storage.Bytes()
@@ -290,6 +291,15 @@ func collectAssetReferences(payload any) (refs []string, promptReference bool) {
 					default:
 						walk(child)
 					}
+				case "metadata":
+					if str, ok := child.(string); ok {
+						var decoded any
+						if err := common.UnmarshalJsonStr(str, &decoded); err == nil {
+							walk(decoded)
+							continue
+						}
+					}
+					walk(child)
 				case "prompt", "text":
 					if str, ok := child.(string); ok {
 						if strings.Contains(str, "asset://") {

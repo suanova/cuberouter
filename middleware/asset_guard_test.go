@@ -26,12 +26,14 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -337,4 +339,41 @@ func TestAssetReferenceGuardScansEncodedForms(t *testing.T) {
 			assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
 		})
 	}
+
+	for name, body := range map[string]string{
+		"json metadata string escaped slashes": fmt.Sprintf(
+			`{"model":"m","metadata":"{\"content\":[{\"image_url\":{\"url\":\"asset:\\/\\/%s\"}}]}"}`, foreignRef),
+		"json metadata string unicode": fmt.Sprintf(
+			`{"model":"m","metadata":"{\"content\":[{\"image_url\":{\"url\":\"\\u0061sset://%s\"}}]}"}`, foreignRef),
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", body, nil)
+			assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
+		})
+	}
+}
+
+func TestAssetReferenceGuardRemovesMultipartTempFiles(t *testing.T) {
+	setupAssetGuardDB(t)
+	previousLimit := constant.MaxFileDownloadMB
+	constant.MaxFileDownloadMB = 1
+	t.Cleanup(func() { constant.MaxFileDownloadMB = previousLimit })
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+
+	var buffer bytes.Buffer
+	writer := multipart.NewWriter(&buffer)
+	require.NoError(t, writer.WriteField("model", "m"))
+	part, err := writer.CreateFormFile("file", "large.bin")
+	require.NoError(t, err)
+	_, err = part.Write(bytes.Repeat([]byte("x"), 2<<20))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	result := probeAssetGuard(t, guardOwnerUser, writer.FormDataContentType(), buffer.String(), nil)
+	assert.Equal(t, http.StatusOK, result.recorder.Code)
+	assert.True(t, result.reached)
+	entries, err := os.ReadDir(tempDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "multipart temp files must be removed after guard parsing")
 }

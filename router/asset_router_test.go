@@ -257,7 +257,10 @@ func TestAssetRouterEndToEndFlow(t *testing.T) {
 	fixture := setupRouterAssetTest(t)
 
 	unauthorized := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "", `{"name":"my_figures"}`)
-	assert.Equal(t, http.StatusUnauthorized, unauthorized.Code)
+	decodeRouterAssetError(t, unauthorized, http.StatusUnauthorized, "Unauthorized", "authentication_error", "")
+
+	invalidToken := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "invalidtoken", `{"name":"my_figures"}`)
+	decodeRouterAssetError(t, invalidToken, http.StatusUnauthorized, "Unauthorized", "authentication_error", "")
 
 	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
 		return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q}}`, fixture.groupID)
@@ -395,6 +398,15 @@ func TestAssetRouterErrorResponseContract(t *testing.T) {
 
 	badJSON := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", routerAssetTokenA, "{")
 	decodeRouterAssetError(t, badJSON, http.StatusBadRequest, "InvalidParameter", "invalid_request_error", "")
+
+	trailingGroupJSON := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", routerAssetTokenA, `{"name":"my_figures"}garbage`)
+	decodeRouterAssetError(t, trailingGroupJSON, http.StatusBadRequest, "InvalidParameter", "invalid_request_error", "")
+	assert.Equal(t, 0, fixture.ark.callCount("CreateAssetGroup"))
+
+	trailingSubmitJSON := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets", routerAssetTokenA,
+		fmt.Sprintf(`{"url":%q,"asset_type":"image"}garbage`, fixture.fileServer.URL+"/a.png"))
+	decodeRouterAssetError(t, trailingSubmitJSON, http.StatusBadRequest, "InvalidParameter", "invalid_request_error", "")
+	assert.Equal(t, 0, fixture.ark.callCount("CreateAsset"))
 
 	badAssetType := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets", routerAssetTokenA,
 		fmt.Sprintf(`{"url":%q,"asset_type":"text"}`, fixture.fileServer.URL+"/a.png"))

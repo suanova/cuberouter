@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -249,4 +250,50 @@ func TestPlaygroundUsesPersonalGroupWithoutOrganizationContext(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), "pg-fb-user")
 	assert.NotContains(t, recorder.Body.String(), "pg-fb-org")
+}
+
+// TestPlaygroundVideoRouteGuardBlocksForeignAsset 验证 /pg/video/generations 在
+// 会话鉴权后、渠道分发前挂载了 asset:// 引用守卫。
+func TestPlaygroundVideoRouteGuardBlocksForeignAsset(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Asset{}, &model.AssetGroup{}, &model.Channel{}, &model.Task{}))
+	accessToken := seedPlaygroundOrgFallbackFixture(t, "pg-guard-user", "pg-guard-org", 1000, 1000, false)
+	var caller model.User
+	require.NoError(t, model.DB.Where("username = ?", "pg-fb-pg-guard-user").First(&caller).Error)
+	owner := model.User{
+		Username: "pg-guard-owner", Status: common.UserStatusEnabled, Group: "default",
+		Quota: 1000, AuthVersion: 1, AffCode: "pg-guard-owner-aff",
+	}
+	require.NoError(t, model.DB.Create(&owner).Error)
+
+	now := time.Now().Unix()
+	foreignID := "asset-pg-foreign"
+	ownedID := "asset-pg-owned"
+	require.NoError(t, model.DB.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: owner.Id, Provider: "ark",
+		ProviderAssetId: foreignID, AssetType: "image", Status: "active",
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: caller.Id, Provider: "ark",
+		ProviderAssetId: ownedID, AssetType: "image", Status: "active",
+	}).Error)
+
+	engine := gin.New()
+	SetRelayRouter(engine)
+	postVideo := func(assetID string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"image_url","image_url":{"url":"asset://%s"}}]}`, assetID)
+		request := httptest.NewRequest(http.MethodPost, "/pg/video/generations", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+accessToken)
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	foreignRecorder := postVideo(foreignID)
+	decodeRouterAssetError(t, foreignRecorder, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
+
+	ownedRecorder := postVideo(ownedID)
+	assert.NotEqual(t, http.StatusNotFound, ownedRecorder.Code, ownedRecorder.Body.String())
 }

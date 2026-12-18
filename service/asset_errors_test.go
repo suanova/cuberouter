@@ -38,6 +38,8 @@ func TestNewAssetAPIErrorDerivesType(t *testing.T) {
 		want   string
 	}{
 		{http.StatusBadRequest, "invalid_request_error"},
+		{http.StatusUnauthorized, "authentication_error"},
+		{http.StatusForbidden, "permission_error"},
 		{http.StatusNotFound, "not_found_error"},
 		{http.StatusConflict, "invalid_request_error"},
 		{http.StatusTooManyRequests, "rate_limit_error"},

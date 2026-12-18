@@ -30,9 +30,11 @@ import (
 )
 
 const (
+	AssetCodeInvalidParameter    = "InvalidParameter"
+	AssetCodeUnauthorized        = "Unauthorized"
+	AssetCodeAccessDenied        = "AccessDenied"
 	AssetCodeNotFound            = "AssetNotFound"
 	AssetCodeGroupNotFound       = "AssetGroupNotFound"
-	AssetCodeInvalidParameter    = "InvalidParameter"
 	AssetCodeNotReady            = "AssetNotReady"
 	AssetCodeReferenceInPrompt   = "AssetReferenceInPrompt"
 	AssetCodeUnsupportedMedia    = "UnsupportedMedia"
@@ -59,6 +61,10 @@ func NewAssetAPIError(status int, code, param, message string) *AssetAPIError {
 	switch status {
 	case http.StatusBadRequest, http.StatusConflict:
 		errorType = "invalid_request_error"
+	case http.StatusUnauthorized:
+		errorType = "authentication_error"
+	case http.StatusForbidden:
+		errorType = "permission_error"
 	case http.StatusNotFound:
 		errorType = "not_found_error"
 	case http.StatusTooManyRequests:
