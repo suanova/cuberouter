@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDecodeJsonRejectsTrailingData(t *testing.T) {
+func TestDecodeJsonStrictRejectsTrailingData(t *testing.T) {
 	type payload struct {
 		Name string `json:"name"`
 	}
@@ -25,7 +25,7 @@ func TestDecodeJsonRejectsTrailingData(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var got payload
-			err := DecodeJson(strings.NewReader(tt.body), &got)
+			err := DecodeJsonStrict(strings.NewReader(tt.body), &got)
 			if tt.wantErr {
 				require.Error(t, err)
 				return

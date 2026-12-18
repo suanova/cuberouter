@@ -36,7 +36,11 @@ import (
 // billing are entered.
 func AssetReferenceGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		refs, promptReference, proceed := extractAssetGuardReferences(c)
+		refs, promptReference, proceed, apiErr := extractAssetGuardReferences(c)
+		if apiErr != nil {
+			service.WriteAssetError(c, apiErr)
+			return
+		}
 		if !proceed {
 			c.Next()
 			return
@@ -95,20 +99,33 @@ func AssetReferenceGuard() gin.HandlerFunc {
 	}
 }
 
-func extractAssetGuardReferences(c *gin.Context) (refs []string, promptReference bool, proceed bool) {
+func extractAssetGuardReferences(c *gin.Context) (refs []string, promptReference bool, proceed bool, apiErr *service.AssetAPIError) {
 	if value, exists := c.Get("task_request"); exists {
 		refs, promptReference = collectAssetReferences(value)
-		return refs, promptReference, true
+		return refs, promptReference, true, nil
+	}
+	if c.Request.ContentLength == 0 {
+		return nil, false, false, nil
 	}
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
-		return nil, false, false
+		logger.LogError(c.Request.Context(), "asset guard body storage failed: "+err.Error())
+		return nil, false, false, service.NewAssetAPIError(http.StatusInternalServerError, service.AssetCodeInternalError, "", "internal server error")
 	}
 	restoreBody := func() {
 		_, _ = storage.Seek(0, io.SeekStart)
 		c.Request.Body = io.NopCloser(storage)
 	}
 	restoreBody()
+	defer restoreBody()
+
+	invalidBodyErr := func(message string) *service.AssetAPIError {
+		return service.NewAssetAPIError(http.StatusBadRequest, service.AssetCodeInvalidParameter, "", message)
+	}
+	internalError := func(err error) *service.AssetAPIError {
+		logger.LogError(c.Request.Context(), "asset guard body read failed: "+err.Error())
+		return service.NewAssetAPIError(http.StatusInternalServerError, service.AssetCodeInternalError, "", "internal server error")
+	}
 
 	contentType := strings.ToLower(c.GetHeader("Content-Type"))
 	var payload any
@@ -119,39 +136,40 @@ func extractAssetGuardReferences(c *gin.Context) (refs []string, promptReference
 		// forms like "asset:\/\/" still contain "asset", and any \u escape
 		// can spell it, so neither bypasses the guard.
 		needle, scanErr := storageHasJSONAssetNeedle(storage)
-		if scanErr != nil || !needle {
-			return nil, false, false
+		if scanErr != nil {
+			return nil, false, false, internalError(scanErr)
+		}
+		if !needle {
+			return nil, false, false, nil
 		}
 		if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
-			return nil, false, false
+			return nil, false, false, internalError(seekErr)
 		}
-		if err := common.DecodeJson(storage, &payload); err != nil {
-			return nil, false, false
+		if err := common.DecodeJsonStrict(storage, &payload); err != nil {
+			return nil, false, false, invalidBodyErr("invalid request body")
 		}
-		restoreBody()
 	case strings.Contains(contentType, "multipart/form-data"):
 		form, formErr := common.ParseMultipartFormReusable(c)
 		if formErr != nil {
-			return nil, false, false
+			return nil, false, false, invalidBodyErr("invalid request body")
 		}
 		defer form.RemoveAll()
 		payload = formValuesToGuardPayload(form.Value)
 	case strings.Contains(contentType, "application/x-www-form-urlencoded"):
 		raw, bytesErr := storage.Bytes()
 		if bytesErr != nil {
-			return nil, false, false
+			return nil, false, false, internalError(bytesErr)
 		}
 		values, parseErr := url.ParseQuery(string(raw))
 		if parseErr != nil {
-			return nil, false, false
+			return nil, false, false, invalidBodyErr("invalid request body")
 		}
-		restoreBody()
 		payload = formValuesToGuardPayload(values)
 	default:
-		return nil, false, false
+		return nil, false, false, invalidBodyErr("unsupported content type")
 	}
 	refs, promptReference = collectAssetReferences(payload)
-	return refs, promptReference, true
+	return refs, promptReference, true, nil
 }
 
 func storageHasJSONAssetNeedle(storage common.BodyStorage) (bool, error) {

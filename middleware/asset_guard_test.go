@@ -377,3 +377,51 @@ func TestAssetReferenceGuardRemovesMultipartTempFiles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries, "multipart temp files must be removed after guard parsing")
 }
+
+func TestAssetReferenceGuardFailsClosedOnInvalidBodies(t *testing.T) {
+	setupAssetGuardDB(t)
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{
+			name:        "trailing JSON with asset reference",
+			contentType: "application/json",
+			body:        `{"model":"m","image":"asset://foreign"}garbage`,
+		},
+		{
+			name:        "malformed JSON with asset reference",
+			contentType: "application/json",
+			body:        `{"model":"m","image":"asset://foreign"`,
+		},
+		{
+			name:        "malformed form with asset reference",
+			contentType: "application/x-www-form-urlencoded",
+			body:        `model=m&image=asset://foreign&bad=%zz`,
+		},
+		{
+			name:        "malformed multipart with asset reference",
+			contentType: "multipart/form-data; boundary=missing",
+			body:        `{"model":"m","image":"asset://foreign"}`,
+		},
+		{
+			name:        "unknown content type with asset reference",
+			contentType: "text/plain",
+			body:        `{"model":"m","image":"asset://foreign"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := probeAssetGuard(t, guardOwnerUser, tc.contentType, tc.body, nil)
+			assertGuardError(t, result, http.StatusBadRequest, "InvalidParameter")
+		})
+	}
+}
+
+func TestAssetReferenceGuardSkipsEmptyBody(t *testing.T) {
+	setupAssetGuardDB(t)
+	result := probeAssetGuard(t, guardOwnerUser, "", "", nil)
+	assert.Equal(t, http.StatusOK, result.recorder.Code)
+	assert.True(t, result.reached)
+}

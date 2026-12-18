@@ -416,6 +416,19 @@ func TestAssetRouterErrorResponseContract(t *testing.T) {
 	decodeRouterAssetError(t, unknownAsset, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
 }
 
+func TestAssetRouterRestrictedIPUsesAssetErrorEnvelope(t *testing.T) {
+	fixture := setupRouterAssetTest(t)
+	ipRestricted := "10.0.0.0/8"
+	require.NoError(t, fixture.db.Create(&model.Token{
+		Id: 3, UserId: routerAssetUserA, Key: "assetiprestricted", Status: common.TokenStatusEnabled,
+		Name: "asset-ip-restricted", ExpiredTime: -1, UnlimitedQuota: true, AllowIps: &ipRestricted,
+	}).Error)
+
+	restricted := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetiprestricted", `{"name":"my_figures"}`)
+	decodeRouterAssetError(t, restricted, http.StatusForbidden, "AccessDenied", "permission_error", "")
+	assert.Equal(t, 0, fixture.ark.callCount("CreateAssetGroup"))
+}
+
 func TestAssetRouterGuardBlocksCrossTenantVideoGeneration(t *testing.T) {
 	fixture := setupRouterAssetTest(t)
 	now := time.Now().Unix()

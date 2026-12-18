@@ -42,7 +42,7 @@ type submitAssetRequest struct {
 
 func CreateAssetGroup(c *gin.Context) {
 	var request createAssetGroupRequest
-	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+	if err := common.DecodeJsonStrict(c.Request.Body, &request); err != nil {
 		service.WriteAssetError(c, service.NewAssetAPIError(http.StatusBadRequest, service.AssetCodeInvalidParameter, "", "invalid request body"))
 		return
 	}
@@ -56,7 +56,7 @@ func CreateAssetGroup(c *gin.Context) {
 
 func SubmitAsset(c *gin.Context) {
 	var request submitAssetRequest
-	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+	if err := common.DecodeJsonStrict(c.Request.Body, &request); err != nil {
 		service.WriteAssetError(c, service.NewAssetAPIError(http.StatusBadRequest, service.AssetCodeInvalidParameter, "", "invalid request body"))
 		return
 	}

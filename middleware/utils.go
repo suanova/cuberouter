@@ -31,6 +31,9 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 	}
 	userId := c.GetInt("id")
 	if c.GetBool(assetErrorEnvelopeContextKey) {
+		if codeStr == string(types.ErrorCodeAccessDenied) {
+			codeStr = service.AssetCodeAccessDenied
+		}
 		if codeStr == "" {
 			switch statusCode {
 			case http.StatusBadRequest:
