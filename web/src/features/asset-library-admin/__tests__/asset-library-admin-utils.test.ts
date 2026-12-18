@@ -126,4 +126,28 @@ describe('serializeAssetLibraries', () => {
       )
     ).toEqual({})
   })
+
+  test('keeps a __proto__ library id as an own property', () => {
+    const original = '{"__proto__":{"provider":"ark","channel_id":4}}'
+    const serialized = serializeAssetLibraries(original, [
+      {
+        ...emptyAssetLibrary(),
+        key: '__proto__',
+        channelId: '4',
+        projectName: 'sf',
+      },
+    ])
+
+    const parsed = JSON.parse(serialized) as Record<string, unknown>
+    expect(Object.hasOwn(parsed, '__proto__')).toBe(true)
+    expect(parsed['__proto__']).toEqual({
+      provider: 'ark',
+      channel_id: 4,
+      project_name: 'sf',
+      endpoint: 'https://ark.cn-beijing.volcengineapi.com',
+      region: 'cn-beijing',
+      qps: 8,
+    })
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype)
+  })
 })

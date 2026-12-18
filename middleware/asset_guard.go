@@ -136,6 +136,15 @@ func AssetReferenceGuard() gin.HandlerFunc {
 				))
 				return
 			}
+			if ownerID != userID {
+				service.WriteAssetError(c, service.NewAssetAPIError(
+					http.StatusNotFound,
+					service.AssetCodeNotFound,
+					"",
+					"asset not found",
+				))
+				return
+			}
 			allowed, resolved := service.AssetLibraryCallerAccess(c, libraryID)
 			if !resolved {
 				logger.LogWarn(c.Request.Context(), "asset library access groups unresolved; skipping asset reference group check")
@@ -145,15 +154,6 @@ func AssetReferenceGuard() gin.HandlerFunc {
 					service.AssetCodeAccessDenied,
 					"",
 					"asset references are not available for this group",
-				))
-				return
-			}
-			if ownerID != userID {
-				service.WriteAssetError(c, service.NewAssetAPIError(
-					http.StatusNotFound,
-					service.AssetCodeNotFound,
-					"",
-					"asset not found",
 				))
 				return
 			}

@@ -140,6 +140,16 @@ func TestAssetLibraryMigrationConfiguredDatabases(t *testing.T) {
 				assert.Equal(t, "", stored.LibraryId)
 				assert.Equal(t, 7, stored.UserId)
 				assert.Equal(t, "active", stored.Status)
+
+				previousDB := DB
+				DB = db
+				t.Cleanup(func() { DB = previousDB })
+				legacyList, total, err := ListAssetsByUser(7, AssetListFilter{Provider: "ark", LibraryIds: []string{"ark"}})
+				require.NoError(t, err)
+				require.Equal(t, int64(1), total)
+				require.Len(t, legacyList, 1)
+				assert.Equal(t, "asset-legacy", legacyList[0].ProviderAssetId)
+
 				require.NoError(t, db.Model(&stored).Update("library_id", "yiguang").Error)
 				var updated Asset
 				require.NoError(t, db.Where("provider_asset_id = ?", "asset-legacy").First(&updated).Error)
@@ -147,4 +157,36 @@ func TestAssetLibraryMigrationConfiguredDatabases(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestListAssetsByUserIncludesLegacyNullLibraryID(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "asset-legacy-null.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, db.AutoMigrate(&Asset{}))
+
+	now := time.Now().Unix()
+	legacy := &Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: 7, Provider: "ark",
+		ProviderAssetId: "asset-legacy-null", AssetType: "image", Status: "active",
+	}
+	require.NoError(t, db.Create(legacy).Error)
+	require.NoError(t, db.Exec("UPDATE assets SET library_id = NULL WHERE id = ?", legacy.ID).Error)
+
+	previousDB := DB
+	DB = db
+	t.Cleanup(func() { DB = previousDB })
+
+	legacyAssets, total, err := ListAssetsByUser(7, AssetListFilter{Provider: "ark", LibraryIds: []string{"ark"}})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Len(t, legacyAssets, 1)
+	assert.Equal(t, "asset-legacy-null", legacyAssets[0].ProviderAssetId)
+
+	scoped, scopedTotal, err := ListAssetsByUser(7, AssetListFilter{Provider: "ark", LibraryIds: []string{"yiguang"}})
+	require.NoError(t, err)
+	assert.Zero(t, scopedTotal)
+	assert.Empty(t, scoped)
 }

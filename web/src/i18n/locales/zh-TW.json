@@ -6602,6 +6602,7 @@
     "Comma-separated group names. Leave blank to inherit the channel's groups.": "逗號分隔的分組名稱；留空表示繼承渠道的分組。",
     "Configuration warnings": "組態提示",
     "Configuration valid": "組態有效",
+    "Validating configuration...": "正在驗證設定...",
     "Asset library configuration passed validation.": "素材庫組態驗證通過。",
     "Save Asset Library settings": "儲存素材庫設定",
     "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.": "VolcEngine 或 DoubaoVideo 渠道，其 AK|SK 憑證需具備管理 Ark 素材的權限。",

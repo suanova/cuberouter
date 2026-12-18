@@ -53,6 +53,7 @@ import {
 } from '@/components/ui/select'
 import { getChannels } from '@/features/channels/api'
 import { CHANNEL_TYPES } from '@/features/channels/constants'
+import type { Channel } from '@/features/channels/types'
 import { useResetForm } from '@/features/system-settings/hooks/use-reset-form'
 import { useDebounce } from '@/hooks'
 
@@ -112,12 +113,25 @@ const createAssetLibrarySchema = (t: (key: string) => string) =>
           groups: z.string(),
         })
       )
-      .refine(
-        (libraries) =>
-          new Set(libraries.map((library) => library.key.trim())).size ===
-          libraries.length,
-        t('Library IDs must be unique')
-      ),
+      .superRefine((libraries, ctx) => {
+        const seen = new Set<string>()
+        const duplicates = new Set<string>()
+        for (const library of libraries) {
+          const key = library.key.trim()
+          if (!key) continue
+          if (seen.has(key)) duplicates.add(key)
+          seen.add(key)
+        }
+        if (duplicates.size === 0) return
+        libraries.forEach((library, index) => {
+          if (!duplicates.has(library.key.trim())) return
+          ctx.addIssue({
+            code: 'custom',
+            path: [index, 'key'],
+            message: t('Library IDs must be unique'),
+          })
+        })
+      }),
   })
 
 type ChannelOption = { value: string; label: string }
@@ -129,6 +143,7 @@ type LibraryRowProps = {
   index: number
   channelId: string
   channelOptions: ChannelOption[]
+  disabled: boolean
   onRemove: () => void
 }
 
@@ -158,6 +173,7 @@ function LibraryRow(props: LibraryRowProps) {
           type='button'
           variant='ghost'
           size='sm'
+          disabled={props.disabled}
           onClick={props.onRemove}
         >
           {t('Remove')}
@@ -171,7 +187,11 @@ function LibraryRow(props: LibraryRowProps) {
             <FormItem>
               <FormLabel>{t('Library ID')}</FormLabel>
               <FormControl>
-                <Input placeholder='yiguang' {...field} />
+                <Input
+                  placeholder='yiguang'
+                  {...field}
+                  disabled={props.disabled}
+                />
               </FormControl>
               <FormDescription>
                 {t('Used in the library_id field and to identify the library.')}
@@ -190,6 +210,7 @@ function LibraryRow(props: LibraryRowProps) {
                 items={options}
                 value={field.value || null}
                 onValueChange={(value) => field.onChange(value ?? '')}
+                disabled={props.disabled}
               >
                 <FormControl>
                   <SelectTrigger
@@ -225,7 +246,11 @@ function LibraryRow(props: LibraryRowProps) {
             <FormItem>
               <FormLabel>{t('Project name')}</FormLabel>
               <FormControl>
-                <Input placeholder='default' {...field} />
+                <Input
+                  placeholder='default'
+                  {...field}
+                  disabled={props.disabled}
+                />
               </FormControl>
               <FormDescription>
                 {t('Must match the Ark project of the inference keys.')}
@@ -241,7 +266,11 @@ function LibraryRow(props: LibraryRowProps) {
             <FormItem>
               <FormLabel>{t('Region')}</FormLabel>
               <FormControl>
-                <Input placeholder='cn-beijing' {...field} />
+                <Input
+                  placeholder='cn-beijing'
+                  {...field}
+                  disabled={props.disabled}
+                />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -258,6 +287,7 @@ function LibraryRow(props: LibraryRowProps) {
                   type='url'
                   placeholder='https://ark.cn-beijing.volcengineapi.com'
                   {...field}
+                  disabled={props.disabled}
                 />
               </FormControl>
               <FormDescription>
@@ -274,7 +304,13 @@ function LibraryRow(props: LibraryRowProps) {
             <FormItem>
               <FormLabel>{t('QPS')}</FormLabel>
               <FormControl>
-                <Input type='number' min={1} placeholder='8' {...field} />
+                <Input
+                  type='number'
+                  min={1}
+                  placeholder='8'
+                  {...field}
+                  disabled={props.disabled}
+                />
               </FormControl>
               <FormDescription>
                 {t('Default is 8 QPS per asset channel.')}
@@ -291,7 +327,11 @@ function LibraryRow(props: LibraryRowProps) {
               <FormItem>
                 <FormLabel>{t('Allowed groups')}</FormLabel>
                 <FormControl>
-                  <Input placeholder='yiguang, default' {...field} />
+                  <Input
+                    placeholder='yiguang, default'
+                    {...field}
+                    disabled={props.disabled}
+                  />
                 </FormControl>
                 <FormDescription>
                   {t(
@@ -342,24 +382,37 @@ function AssetLibrarySettingsForm(props: { raw: string }) {
     queryFn: () => validateAssetLibraryConfig(debouncedCandidate),
     retry: false,
   })
-  const warnings = validationQuery.data?.data?.warnings ?? []
+  const validationCurrent = candidateValue === debouncedCandidate
+  const warnings = validationCurrent
+    ? (validationQuery.data?.data?.warnings ?? [])
+    : []
 
   const channelsQuery = useQuery({
     queryKey: ['asset-library-admin-channels'],
     queryFn: async () => {
-      const responses = await Promise.all(
-        ASSET_PROVIDER_CHANNEL_TYPES.map((type) =>
-          getChannels({ p: 1, page_size: 100, type })
-        )
+      const fetchTypeChannels = async (type: number): Promise<Channel[]> => {
+        const channels: Channel[] = []
+        let page = 1
+        let total = 0
+        do {
+          const response = await getChannels({ p: page, page_size: 100, type })
+          const items = response.data?.items ?? []
+          channels.push(...items)
+          total = response.data?.total ?? channels.length
+          if (items.length === 0) break
+          page += 1
+        } while (channels.length < total)
+        return channels
+      }
+      const pages = await Promise.all(
+        ASSET_PROVIDER_CHANNEL_TYPES.map(fetchTypeChannels)
       )
       const seen = new Set<number>()
-      return responses
-        .flatMap((response) => response.data?.items ?? [])
-        .filter((channel) => {
-          if (seen.has(channel.id)) return false
-          seen.add(channel.id)
-          return true
-        })
+      return pages.flat().filter((channel) => {
+        if (seen.has(channel.id)) return false
+        seen.add(channel.id)
+        return true
+      })
     },
     staleTime: 60_000,
   })
@@ -395,6 +448,7 @@ function AssetLibrarySettingsForm(props: { raw: string }) {
     },
   })
 
+  const isSaving = updateMutation.isPending || form.formState.isSubmitting
   const onSubmit = async (values: AssetLibraryForm) => {
     const next = serializeAssetLibraries(props.raw, values.libraries)
     const result = await updateMutation.mutateAsync(next)
@@ -403,8 +457,15 @@ function AssetLibrarySettingsForm(props: { raw: string }) {
     }
   }
 
+  const pendingValidation = (
+    <p className='text-muted-foreground text-sm'>
+      {t('Validating configuration...')}
+    </p>
+  )
   let validationFeedback: ReactNode = null
-  if (warnings.length > 0) {
+  if (!validationCurrent) {
+    validationFeedback = pendingValidation
+  } else if (warnings.length > 0) {
     validationFeedback = (
       <Alert variant='destructive'>
         <AlertTitle>{t('Configuration warnings')}</AlertTitle>
@@ -426,22 +487,20 @@ function AssetLibrarySettingsForm(props: { raw: string }) {
         </AlertDescription>
       </Alert>
     )
+  } else if (validationQuery.isFetching) {
+    validationFeedback = pendingValidation
   }
 
   return (
     <Form {...form}>
-      <SectionPageLayout fixedContent>
+      <SectionPageLayout>
         <SectionPageLayout.Title>{t('Asset Library')}</SectionPageLayout.Title>
         <SectionPageLayout.Actions>
           <Button
             type='button'
             size='sm'
             onClick={form.handleSubmit(onSubmit)}
-            disabled={
-              updateMutation.isPending ||
-              form.formState.isSubmitting ||
-              !form.formState.isDirty
-            }
+            disabled={isSaving || !form.formState.isDirty}
           >
             {t('Save Asset Library settings')}
           </Button>
@@ -460,6 +519,7 @@ function AssetLibrarySettingsForm(props: { raw: string }) {
                   index={index}
                   channelId={libraries[index]?.channelId ?? ''}
                   channelOptions={channelOptions}
+                  disabled={isSaving}
                   onRemove={() => remove(index)}
                 />
               ))
@@ -467,6 +527,7 @@ function AssetLibrarySettingsForm(props: { raw: string }) {
             <Button
               type='button'
               variant='outline'
+              disabled={isSaving}
               onClick={() => append(emptyAssetLibrary())}
             >
               {t('Add library')}
@@ -488,7 +549,7 @@ export function AssetLibraryAdminPage() {
 
   if (configQuery.isLoading) {
     return (
-      <SectionPageLayout fixedContent>
+      <SectionPageLayout>
         <SectionPageLayout.Title>{t('Asset Library')}</SectionPageLayout.Title>
         <SectionPageLayout.Content>
           <div className='text-muted-foreground flex min-h-40 items-center justify-center text-sm'>
@@ -501,7 +562,7 @@ export function AssetLibraryAdminPage() {
 
   if (configQuery.isError) {
     return (
-      <SectionPageLayout fixedContent>
+      <SectionPageLayout>
         <SectionPageLayout.Title>{t('Asset Library')}</SectionPageLayout.Title>
         <SectionPageLayout.Content>
           <Alert variant='destructive'>

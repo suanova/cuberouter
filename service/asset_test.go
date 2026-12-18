@@ -1671,7 +1671,7 @@ func TestAssetProviderConfigWarningsJSON(t *testing.T) {
 
 	invalidJSON := AssetProviderConfigWarningsJSON(`{`)
 	require.Len(t, invalidJSON, 1)
-	assert.Contains(t, invalidJSON[0], "not valid JSON")
+	assert.Contains(t, invalidJSON[0], "AssetProviderChannels is invalid")
 
 	require.NoError(t, fixture.db.Model(&model.Channel{}).Where("id = ?", 54).Update("status", common.ChannelStatusManuallyDisabled).Error)
 	disabled := fmt.Sprintf(`{"ark":{"channel_id":54,"endpoint":%q,"project_name":"proj","groups":["yiguang"]}}`, fixture.ark.server.URL)
@@ -1683,6 +1683,10 @@ func TestAssetProviderConfigWarningsJSON(t *testing.T) {
 	}).Error)
 	emptyGroups := fmt.Sprintf(`{"ark":{"channel_id":54,"endpoint":%q,"project_name":"proj"}}`, fixture.ark.server.URL)
 	assert.Contains(t, strings.Join(AssetProviderConfigWarningsJSON(emptyGroups), "\n"), "has no groups")
+
+	require.NoError(t, fixture.db.Model(&model.Channel{}).Where("id = ?", 54).Update("group", " , ").Error)
+	blankGroups := fmt.Sprintf(`{"ark":{"channel_id":54,"endpoint":%q,"project_name":"proj"}}`, fixture.ark.server.URL)
+	assert.Contains(t, strings.Join(AssetProviderConfigWarningsJSON(blankGroups), "\n"), "has no groups")
 }
 
 func configureAssetLibrariesRaw(t *testing.T, raw string) {

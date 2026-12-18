@@ -21,10 +21,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
+import { getChannels } from '@/features/channels/api'
+import type { GetChannelsResponse } from '@/features/channels/types'
+
 import {
   getAssetLibraryConfig,
   updateAssetLibraryConfig,
   validateAssetLibraryConfig,
+  type AssetLibraryConfigResponse,
 } from '../api'
 import { AssetLibraryAdminPage } from '../index'
 
@@ -35,19 +39,19 @@ vi.mock('../api', () => ({
 }))
 
 vi.mock('@/features/channels/api', () => ({
-  getChannels: vi.fn(async ({ type }: { type?: number }) => ({
-    success: true,
-    data: {
-      items:
-        type === 45
-          ? [{ id: 4, name: 'volces-yg-asset', type: 45, status: 1 }]
-          : [],
-      total: type === 45 ? 1 : 0,
-      page: 1,
-      page_size: 100,
-    },
-  })),
+  getChannels: vi.fn(),
 }))
+
+function channelsResponse(
+  items: Record<string, unknown>[],
+  total: number,
+  page = 1
+): GetChannelsResponse {
+  return {
+    success: true,
+    data: { items, total, page, page_size: 100 },
+  } as unknown as GetChannelsResponse
+}
 
 const configuredRaw = JSON.stringify({
   yiguang: {
@@ -81,6 +85,15 @@ function renderPage() {
 
 describe('AssetLibraryAdminPage', () => {
   beforeEach(() => {
+    vi.mocked(getChannels).mockReset()
+    vi.mocked(getChannels).mockImplementation(async ({ type } = {}) =>
+      channelsResponse(
+        type === 45
+          ? [{ id: 4, name: 'volces-yg-asset', type: 45, status: 1 }]
+          : [],
+        type === 45 ? 1 : 0
+      )
+    )
     vi.mocked(getAssetLibraryConfig).mockReset()
     vi.mocked(getAssetLibraryConfig).mockResolvedValue({
       success: true,
@@ -154,5 +167,134 @@ describe('AssetLibraryAdminPage', () => {
     expect(Object.keys(saved)).toEqual(['yiguang', 'supplier_b'])
     expect(saved.supplier_b.project_name).toBe('other2')
     expect(saved.supplier_b.groups).toEqual(['supplier_b', 'default'])
+  })
+
+  test('loads later channel pages so their channels can be selected', async () => {
+    vi.mocked(getChannels).mockImplementation(async ({ type, p } = {}) => {
+      if (type !== 45) return channelsResponse([], 0)
+      if ((p ?? 1) === 1) {
+        return channelsResponse(
+          [{ id: 4, name: 'volces-yg-asset', type: 45, status: 1 }],
+          2
+        )
+      }
+      return channelsResponse(
+        [{ id: 5, name: 'late-ark-channel', type: 45, status: 1 }],
+        2,
+        2
+      )
+    })
+    renderPage()
+    await screen.findAllByLabelText('Library ID')
+
+    await waitFor(() => {
+      expect(getChannels).toHaveBeenCalledWith({
+        p: 2,
+        page_size: 100,
+        type: 45,
+      })
+    })
+
+    fireEvent.click(screen.getAllByRole('combobox', { name: 'Ark channel' })[0])
+    const option = await screen.findByRole('option', {
+      name: /late-ark-channel/,
+    })
+    fireEvent.pointerDown(option)
+    fireEvent.click(option)
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Save Asset Library settings' })
+    )
+
+    await waitFor(() => {
+      expect(updateAssetLibraryConfig).toHaveBeenCalledTimes(1)
+    })
+    const saved = JSON.parse(
+      vi.mocked(updateAssetLibraryConfig).mock.calls[0][0]
+    )
+    expect(saved.yiguang.channel_id).toBe(5)
+  })
+
+  test('shows pending validation instead of a stale result during debounce', async () => {
+    renderPage()
+    await screen.findAllByLabelText('Library ID')
+    expect(await screen.findByText('Configuration valid')).toBeInTheDocument()
+
+    fireEvent.change(screen.getAllByLabelText('Project name')[0], {
+      target: { value: 'sf-next' },
+    })
+
+    expect(screen.queryByText('Configuration valid')).not.toBeInTheDocument()
+    expect(screen.getByText('Validating configuration...')).toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(validateAssetLibraryConfig).toHaveBeenCalledWith(
+        expect.stringContaining('"project_name":"sf-next"')
+      )
+    })
+    expect(await screen.findByText('Configuration valid')).toBeInTheDocument()
+  })
+
+  test('shows an error when trimmed library IDs are duplicated', async () => {
+    renderPage()
+    const libraryIds = await screen.findAllByLabelText('Library ID')
+    fireEvent.change(libraryIds[1], { target: { value: ' yiguang ' } })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Save Asset Library settings' })
+    )
+
+    expect(
+      await screen.findAllByText('Library IDs must be unique')
+    ).toHaveLength(2)
+    expect(updateAssetLibraryConfig).not.toHaveBeenCalled()
+  })
+
+  test('disables library controls while a save is in flight', async () => {
+    let resolveUpdate: ((value: AssetLibraryConfigResponse) => void) | undefined
+    const pendingUpdate = new Promise<AssetLibraryConfigResponse>((resolve) => {
+      resolveUpdate = resolve
+    })
+    vi.mocked(updateAssetLibraryConfig).mockImplementation(() => pendingUpdate)
+
+    renderPage()
+    await screen.findAllByLabelText('Library ID')
+    fireEvent.change(screen.getAllByLabelText('Project name')[0], {
+      target: { value: 'sf-saved' },
+    })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Save Asset Library settings' })
+    )
+
+    await waitFor(() => {
+      expect(updateAssetLibraryConfig).toHaveBeenCalledTimes(1)
+    })
+    expect(screen.getAllByLabelText('Project name')[0]).toBeDisabled()
+    expect(screen.getAllByLabelText('Library ID')[0]).toBeDisabled()
+    expect(screen.getAllByRole('button', { name: 'Remove' })[0]).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Add library' })).toBeDisabled()
+
+    resolveUpdate?.({
+      success: true,
+      data: {
+        AssetProviderChannels: vi.mocked(updateAssetLibraryConfig).mock
+          .calls[0][0],
+      },
+    })
+    await waitFor(() => {
+      expect(screen.getAllByLabelText('Project name')[0]).not.toBeDisabled()
+    })
+    expect(screen.getAllByLabelText('Library ID')[0]).not.toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Add library' })
+    ).not.toBeDisabled()
+  })
+
+  test('keeps every library row inside the page scroll container', async () => {
+    renderPage()
+    const projectInputs = await screen.findAllByLabelText('Project name')
+    const addButton = screen.getByRole('button', { name: 'Add library' })
+    const scrollContainer = addButton.closest('.overflow-auto')
+
+    expect(scrollContainer).not.toBeNull()
+    expect(scrollContainer).toContainElement(projectInputs[1])
   })
 })

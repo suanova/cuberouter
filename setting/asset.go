@@ -20,7 +20,9 @@ For commercial licensing, please contact support@quantumnous.com
 package setting
 
 import (
+	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 )
@@ -32,6 +34,7 @@ const (
 	DefaultAssetRegion       = "cn-beijing"
 	DefaultAssetProjectName  = "default"
 	DefaultAssetQPS          = 8
+	assetLibraryIDMaxLength  = 64
 )
 
 type AssetProviderChannel struct {
@@ -95,6 +98,9 @@ func ParseAssetProviderChannels(raw string) (map[string]AssetProviderChannel, er
 		return nil, err
 	}
 	for provider, channel := range parsed {
+		if utf8.RuneCountInString(provider) > assetLibraryIDMaxLength {
+			return nil, fmt.Errorf("asset library id %q must be at most %d characters", provider, assetLibraryIDMaxLength)
+		}
 		channels[provider] = normalizeAssetProviderChannel(channel)
 	}
 	return channels, nil

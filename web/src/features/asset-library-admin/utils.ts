@@ -119,11 +119,13 @@ export function serializeAssetLibraries(
   libraries: AssetLibraryFormValues[]
 ): string {
   const originalRoot = parseJsonObject(originalRaw)
-  const root: Record<string, unknown> = {}
+  const entries: [string, Record<string, unknown>][] = []
   for (const library of libraries) {
     const key = library.key.trim()
     if (!key) continue
-    const originalEntry = asObject(originalRoot[key])
+    const originalEntry = Object.hasOwn(originalRoot, key)
+      ? asObject(originalRoot[key])
+      : {}
     const entry: Record<string, unknown> = {}
     if (
       typeof originalEntry.provider === 'string' &&
@@ -149,7 +151,7 @@ export function serializeAssetLibraries(
     if (groups.length > 0) {
       entry.groups = groups
     }
-    root[key] = entry
+    entries.push([key, entry])
   }
-  return JSON.stringify(root)
+  return JSON.stringify(Object.fromEntries(entries))
 }

@@ -231,17 +231,25 @@ func effectiveAssetLibraryKey(key string) string {
 }
 
 func assetLibraryAllowedGroups(channelConfig setting.AssetProviderChannel) ([]string, bool) {
-	if len(channelConfig.Groups) > 0 {
-		return channelConfig.Groups, true
+	groups := channelConfig.Groups
+	if len(groups) == 0 {
+		if channelConfig.ChannelId <= 0 {
+			return nil, false
+		}
+		channel, err := model.CacheGetChannel(channelConfig.ChannelId)
+		if err != nil || channel == nil {
+			return nil, false
+		}
+		groups = channel.GetGroups()
 	}
-	if channelConfig.ChannelId <= 0 {
-		return nil, false
+	normalized := make([]string, 0, len(groups))
+	for _, group := range groups {
+		group = strings.TrimSpace(group)
+		if group != "" {
+			normalized = append(normalized, group)
+		}
 	}
-	channel, err := model.CacheGetChannel(channelConfig.ChannelId)
-	if err != nil || channel == nil {
-		return nil, false
-	}
-	return channel.GetGroups(), true
+	return normalized, true
 }
 
 func assetGroupsMatch(callerGroups, allowed []string) bool {
@@ -540,7 +548,7 @@ func preflightAssetURL(ctx context.Context, rawURL, assetType string) *AssetAPIE
 func AssetProviderConfigWarningsJSON(raw string) []string {
 	channels, err := setting.ParseAssetProviderChannels(raw)
 	if err != nil {
-		return []string{fmt.Sprintf("AssetProviderChannels is not valid JSON: %v", err)}
+		return []string{fmt.Sprintf("AssetProviderChannels is invalid: %v", err)}
 	}
 	return assetProviderConfigWarningsForChannels(channels)
 }

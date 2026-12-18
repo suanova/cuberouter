@@ -226,7 +226,7 @@ func ListAssetsByUser(userId int, filter AssetListFilter) ([]Asset, int64, error
 				}
 			}
 			if includeLegacyDefault {
-				query = query.Where("(library_id IN ? OR library_id = '')", filter.LibraryIds)
+				query = query.Where("(library_id IN ? OR library_id = '' OR library_id IS NULL)", filter.LibraryIds)
 			} else {
 				query = query.Where("library_id IN ?", filter.LibraryIds)
 			}

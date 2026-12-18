@@ -203,7 +203,7 @@
 }
 ```
 
-- 每个 key 是一个独立素材库 id；`channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）；渠道需处于启用状态。
+- 每个 key 是一个独立素材库 id（≤ 64 字符）；`channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）；渠道需处于启用状态。
 - `groups` 可选：非空时作为该素材库允许分组白名单；缺省或空数组时继承 `channel_id` 对应渠道的 `Group`（支持逗号分隔多个分组）。判断使用调用者 `using_group`（Token 显式 pin 的分组优先，否则账户/上下文分组；`auto` 按请求解析出的 auto 分组集合匹配）；素材管理接口与 `asset://` 引用守卫都按素材所属库的白名单校验，不匹配返回 403 `AccessDenied`。
 - 缺省 `library_id` 时按调用者分组自动匹配唯一素材库；多个库共享同一分组时自动选择会有歧义，校验接口会给出告警，调用方需显式传 `library_id`。
 - `endpoint` 必须使用 `https`，签名请求不跟随重定向；素材上游调用与 HEAD 预检都遵循系统 Fetch 设置，请确保 Ark endpoint 在 Fetch 策略允许范围内（默认允许公网 https）。

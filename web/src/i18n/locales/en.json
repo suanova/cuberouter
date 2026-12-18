@@ -6602,6 +6602,7 @@
     "Comma-separated group names. Leave blank to inherit the channel's groups.": "Comma-separated group names. Leave blank to inherit the channel's groups.",
     "Configuration warnings": "Configuration warnings",
     "Configuration valid": "Configuration valid",
+    "Validating configuration...": "Validating configuration...",
     "Asset library configuration passed validation.": "Asset library configuration passed validation.",
     "Save Asset Library settings": "Save Asset Library settings",
     "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.": "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.",

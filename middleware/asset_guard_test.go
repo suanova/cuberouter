@@ -612,3 +612,16 @@ func TestAssetReferenceGuardUsesAssetLibraryGroups(t *testing.T) {
 	assert.Equal(t, http.StatusOK, allowed.recorder.Code)
 	assert.True(t, allowed.reached)
 }
+
+func TestAssetReferenceGuardHidesForeignAssetsInDeniedLibrary(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	foreignID := seedGuardAsset(t, db, guardForeignUser, "foreign-denied", "active", 0)
+	require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", foreignID).Update("library_id", "yiguang").Error)
+	setAssetGuardProviderOption(t, `{"yiguang":{"channel_id":54,"groups":["yiguang"]}}`)
+	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, foreignID)
+	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "supplier_b")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	})
+	assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
+}

@@ -93,7 +93,17 @@ func TestValidateAssetLibraryConfigReturnsWarnings(t *testing.T) {
 	require.NoError(t, common.Unmarshal(invalid.Body.Bytes(), &parsed))
 	assert.True(t, parsed.Success)
 	require.Len(t, parsed.Data.Warnings, 1)
-	assert.Contains(t, parsed.Data.Warnings[0], "not valid JSON")
+	assert.Contains(t, parsed.Data.Warnings[0], "AssetProviderChannels is invalid")
+
+	overlong := run(fmt.Sprintf(
+		`{"AssetProviderChannels":%q}`,
+		fmt.Sprintf("{%q:{\"channel_id\":54}}", strings.Repeat("a", 65)),
+	))
+	require.Equal(t, http.StatusOK, overlong.Code)
+	require.NoError(t, common.Unmarshal(overlong.Body.Bytes(), &parsed))
+	assert.True(t, parsed.Success)
+	require.Len(t, parsed.Data.Warnings, 1)
+	assert.Contains(t, parsed.Data.Warnings[0], "at most 64 characters")
 
 	badBody := run(`{`)
 	assert.Equal(t, http.StatusBadRequest, badBody.Code)
@@ -144,4 +154,49 @@ func TestAssetLibraryConfigGetAndUpdate(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(invalidRecorder.Body.Bytes(), &invalidResponse))
 	assert.False(t, invalidResponse.Success)
+}
+
+func TestAssetLibraryConfigUpdateRejectsOverlongLibraryID(t *testing.T) {
+	db := setupAssetSettingsTest(t)
+
+	raw := fmt.Sprintf("{%q:{\"channel_id\":54}}", strings.Repeat("a", 65))
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/admin/asset-library/config", strings.NewReader(fmt.Sprintf(`{"AssetProviderChannels":%q}`, raw)))
+	UpdateAssetLibraryConfig(c)
+
+	var response struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.False(t, response.Success)
+	assert.Contains(t, response.Message, "at most 64 characters")
+	var stored int64
+	require.NoError(t, db.Model(&model.Option{}).Count(&stored).Error)
+	assert.Zero(t, stored)
+}
+
+func TestAssetLibraryConfigUpdateReportsPersistenceFailure(t *testing.T) {
+	db := setupAssetSettingsTest(t)
+	require.NoError(t, db.Migrator().DropTable(&model.Option{}))
+
+	raw := `{"yiguang":{"channel_id":54,"project_name":"sf"}}`
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/admin/asset-library/config", strings.NewReader(fmt.Sprintf(`{"AssetProviderChannels":%q}`, raw)))
+	UpdateAssetLibraryConfig(c)
+
+	var response struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.False(t, response.Success)
+	assert.NotEmpty(t, response.Message)
+
+	common.OptionMapRWMutex.RLock()
+	_, updated := common.OptionMap[setting.AssetProviderChannelsKey]
+	common.OptionMapRWMutex.RUnlock()
+	assert.False(t, updated)
 }

@@ -59,7 +59,9 @@ func UpdateAssetLibraryConfig(c *gin.Context) {
 		common.ApiErrorMsg(c, "invalid AssetProviderChannels: "+err.Error())
 		return
 	}
-	if err := model.UpdateOption(setting.AssetProviderChannelsKey, request.AssetProviderChannels); err != nil {
+	if err := model.UpdateOptionsBulk(map[string]string{
+		setting.AssetProviderChannelsKey: request.AssetProviderChannels,
+	}); err != nil {
 		common.ApiErrorMsg(c, err.Error())
 		return
 	}
