@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { api } from '@/lib/api'
 
 import type {
+  AssetProviderConfigValidationResponse,
   FetchUpstreamRatiosRequest,
   LogCleanupTask,
   SystemOptionsResponse,
@@ -37,6 +38,14 @@ export async function getSystemOptions() {
 
 export async function updateSystemOption(request: UpdateOptionRequest) {
   const res = await api.put<UpdateOptionResponse>('/api/option/', request)
+  return res.data
+}
+
+export async function validateAssetProviderConfig(value: string) {
+  const res = await api.post<AssetProviderConfigValidationResponse>(
+    '/api/option/asset-provider/validate',
+    { value }
+  )
   return res.data
 }
 

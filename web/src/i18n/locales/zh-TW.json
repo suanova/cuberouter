@@ -6586,6 +6586,24 @@
     "Member settlement": "成員結算",
     "Platform amount": "平台金額",
     "Settlement amount": "結算金額",
-    "Current month settlement": "本月結算"
+    "Current month settlement": "本月結算",
+    "Asset Library": "素材庫",
+    "Ark channel": "Ark 渠道",
+    "Select a channel": "選擇渠道",
+    "Endpoint must be a valid https URL": "Endpoint 必須是有效的 https URL",
+    "QPS must be a positive integer": "QPS 必須是正整數",
+    "Project name": "專案名稱",
+    "Must match the Ark project of the inference keys.": "必須與推理 Key 所屬的 Ark 專案一致。",
+    "Region": "區域",
+    "Must be a valid https URL.": "必須是有效的 https URL。",
+    "QPS": "QPS",
+    "Default is 8 QPS per asset channel.": "每個素材渠道預設 8 QPS。",
+    "Allowed groups": "允許分組",
+    "Comma-separated group names. Leave blank to inherit the channel's groups.": "逗號分隔的分組名稱；留空表示繼承渠道的分組。",
+    "Configuration warnings": "組態提示",
+    "Configuration valid": "組態有效",
+    "Asset library configuration passed validation.": "素材庫組態驗證通過。",
+    "Save Asset Library settings": "儲存素材庫設定",
+    "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.": "VolcEngine 或 DoubaoVideo 渠道，其 AK|SK 憑證需具備管理 Ark 素材的權限。"
   }
 }

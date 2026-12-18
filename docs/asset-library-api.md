@@ -179,7 +179,7 @@
 
 ## 管理端配置
 
-素材渠道通过系统设置 `AssetProviderChannels` 指定（admin option API 写入，JSON）：
+素材渠道通过系统设置 `AssetProviderChannels` 指定（admin option API 写入，JSON）；也可在管理端「系统设置 → 运营设置 → 素材库」表单中配置，页面会通过 `POST /api/option/asset-provider/validate` 实时显示配置校验告警（渠道不可用/禁用/类型不符/凭据格式错误/分组为空等）：
 
 ```json
 {

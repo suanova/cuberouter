@@ -1663,3 +1663,24 @@ func TestAssetAccessCacheSkipsFillAfterInvalidation(t *testing.T) {
 	assert.Equal(t, 7, entry.userID)
 	assert.Equal(t, "active", entry.status)
 }
+
+func TestAssetProviderConfigWarningsJSON(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	valid := fmt.Sprintf(`{"ark":{"channel_id":54,"endpoint":%q,"project_name":"proj","groups":["yiguang"]}}`, fixture.ark.server.URL)
+	assert.Empty(t, AssetProviderConfigWarningsJSON(valid))
+
+	invalidJSON := AssetProviderConfigWarningsJSON(`{`)
+	require.Len(t, invalidJSON, 1)
+	assert.Contains(t, invalidJSON[0], "not valid JSON")
+
+	require.NoError(t, fixture.db.Model(&model.Channel{}).Where("id = ?", 54).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	disabled := fmt.Sprintf(`{"ark":{"channel_id":54,"endpoint":%q,"project_name":"proj","groups":["yiguang"]}}`, fixture.ark.server.URL)
+	assert.Contains(t, strings.Join(AssetProviderConfigWarningsJSON(disabled), "\n"), "is disabled")
+
+	require.NoError(t, fixture.db.Model(&model.Channel{}).Where("id = ?", 54).Updates(map[string]any{
+		"status": common.ChannelStatusEnabled,
+		"group":  "",
+	}).Error)
+	emptyGroups := fmt.Sprintf(`{"ark":{"channel_id":54,"endpoint":%q,"project_name":"proj"}}`, fixture.ark.server.URL)
+	assert.Contains(t, strings.Join(AssetProviderConfigWarningsJSON(emptyGroups), "\n"), "has no groups")
+}

@@ -333,9 +333,20 @@ func preflightAssetURL(ctx context.Context, rawURL, assetType string) *AssetAPIE
 	return nil
 }
 
+func AssetProviderConfigWarningsJSON(raw string) []string {
+	channels, err := setting.ParseAssetProviderChannels(raw)
+	if err != nil {
+		return []string{fmt.Sprintf("AssetProviderChannels is not valid JSON: %v", err)}
+	}
+	return assetProviderConfigWarningsForChannels(channels)
+}
+
 func assetProviderConfigWarnings() []string {
+	return assetProviderConfigWarningsForChannels(setting.GetAssetProviderChannels())
+}
+
+func assetProviderConfigWarningsForChannels(channels map[string]setting.AssetProviderChannel) []string {
 	warnings := make([]string, 0)
-	channels := setting.GetAssetProviderChannels()
 	if len(channels) == 0 {
 		return append(warnings, "asset provider channels are not configured; asset library API is disabled until AssetProviderChannels is set")
 	}
@@ -362,6 +373,9 @@ func assetProviderConfigWarnings() []string {
 	}
 	if _, _, err := parseArkCredential(channel.Key); err != nil {
 		warnings = append(warnings, fmt.Sprintf("asset provider channel #%d credential is invalid: %v", channelConfig.ChannelId, err))
+	}
+	if len(channelConfig.Groups) == 0 && len(channel.GetGroups()) == 0 {
+		warnings = append(warnings, fmt.Sprintf("asset provider channel #%d has no groups; asset library will deny all callers unless ark.groups is set", channelConfig.ChannelId))
 	}
 	return warnings
 }

@@ -79,6 +79,22 @@ func normalizeAssetProviderChannel(channel AssetProviderChannel) AssetProviderCh
 	return channel
 }
 
+func ParseAssetProviderChannels(raw string) (map[string]AssetProviderChannel, error) {
+	channels := make(map[string]AssetProviderChannel)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return channels, nil
+	}
+	var parsed map[string]AssetProviderChannel
+	if err := common.UnmarshalJsonStr(raw, &parsed); err != nil {
+		return nil, err
+	}
+	for provider, channel := range parsed {
+		channels[provider] = normalizeAssetProviderChannel(channel)
+	}
+	return channels, nil
+}
+
 func GetAssetProviderChannels() map[string]AssetProviderChannel {
 	common.OptionMapRWMutex.RLock()
 	raw := ""
@@ -87,17 +103,9 @@ func GetAssetProviderChannels() map[string]AssetProviderChannel {
 	}
 	common.OptionMapRWMutex.RUnlock()
 
-	channels := make(map[string]AssetProviderChannel)
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return channels
-	}
-	var parsed map[string]AssetProviderChannel
-	if err := common.UnmarshalJsonStr(raw, &parsed); err != nil {
-		return channels
-	}
-	for provider, channel := range parsed {
-		channels[provider] = normalizeAssetProviderChannel(channel)
+	channels, err := ParseAssetProviderChannels(raw)
+	if err != nil {
+		return map[string]AssetProviderChannel{}
 	}
 	return channels
 }
