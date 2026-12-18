@@ -65,6 +65,39 @@ test('keeps the list open after picking from a search so more matches can be pic
   expect(chips()).toEqual(['gpt-4o', 'gpt-4o-mini'])
 })
 
+test('keeps the search query and filtered matches after a pick', async () => {
+  const user = userEvent.setup()
+  render(<ControlledMultiSelect />)
+
+  const input = screen.getByRole('combobox', { name: 'Select models' })
+  await user.click(input)
+  await user.type(input, 'gpt')
+  await user.click(await screen.findByRole('option', { name: 'gpt-4o' }))
+
+  expect(input).toHaveValue('gpt')
+  expect(
+    screen.queryByRole('option', { name: 'claude-3' })
+  ).not.toBeInTheDocument()
+  await user.click(await screen.findByRole('option', { name: 'gpt-4o-mini' }))
+  expect(chips()).toEqual(['gpt-4o', 'gpt-4o-mini'])
+})
+
+test('closes the list only on an outside click while a search is active', async () => {
+  const user = userEvent.setup()
+  render(<ControlledMultiSelect />)
+
+  const input = screen.getByRole('combobox', { name: 'Select models' })
+  await user.click(input)
+  await user.type(input, 'gpt')
+  await user.click(await screen.findByRole('option', { name: 'gpt-4o' }))
+  expect(input).toHaveAttribute('aria-expanded', 'true')
+
+  await user.click(document.body)
+  expect(input).toHaveAttribute('aria-expanded', 'false')
+  expect(input).toHaveValue('')
+  expect(chips()).toEqual(['gpt-4o'])
+})
+
 test('still closes the list on Escape after a search', async () => {
   const user = userEvent.setup()
   render(<ControlledMultiSelect />)
