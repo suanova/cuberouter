@@ -35,11 +35,12 @@ const (
 )
 
 type AssetProviderChannel struct {
-	ChannelId   int    `json:"channel_id"`
-	ProjectName string `json:"project_name"`
-	Endpoint    string `json:"endpoint"`
-	Region      string `json:"region"`
-	Qps         int    `json:"qps"`
+	ChannelId   int      `json:"channel_id"`
+	ProjectName string   `json:"project_name"`
+	Endpoint    string   `json:"endpoint"`
+	Region      string   `json:"region"`
+	Qps         int      `json:"qps"`
+	Groups      []string `json:"groups,omitempty"`
 }
 
 func normalizeAssetProviderChannel(channel AssetProviderChannel) AssetProviderChannel {
@@ -54,6 +55,26 @@ func normalizeAssetProviderChannel(channel AssetProviderChannel) AssetProviderCh
 	}
 	if channel.Qps <= 0 {
 		channel.Qps = DefaultAssetQPS
+	}
+	if len(channel.Groups) > 0 {
+		seen := make(map[string]struct{}, len(channel.Groups))
+		normalized := make([]string, 0, len(channel.Groups))
+		for _, group := range channel.Groups {
+			group = strings.TrimSpace(group)
+			if group == "" {
+				continue
+			}
+			if _, ok := seen[group]; ok {
+				continue
+			}
+			seen[group] = struct{}{}
+			normalized = append(normalized, group)
+		}
+		if len(normalized) > 0 {
+			channel.Groups = normalized
+		} else {
+			channel.Groups = nil
+		}
 	}
 	return channel
 }
