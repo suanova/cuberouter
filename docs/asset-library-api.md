@@ -3,7 +3,7 @@
 火山方舟私域虚拟人像素材库的网关接入。客户使用中转 API Key 调用，不接触火山控制台与 AK/SK；素材归属与状态以网关数据库为唯一真相，跨客户隔离由网关强制。
 
 - Base：`/doubao/api/v3/assets`
-- 鉴权：`Authorization: Bearer sk-<你的中转 API Key>`（与视频任务接口一致，不选渠道、不需要 `model`）；仅支持个人 API Key，组织 Key 调用素材库或引用 `asset://` 均返回 403 `AccessDenied`
+- 鉴权：`Authorization: Bearer sk-<你的中转 API Key>`（与视频任务接口一致，不选渠道、不需要 `model`）；仅支持个人 API Key，且调用者 `using_group` 必须在允许分组内；组织 Key 或分组不匹配调用素材库/引用 `asset://` 均返回 403 `AccessDenied`
 - 响应：普通 JSON（非 SSE）
 - 计费：素材接口不参与计费，不创建 `Task`、不写 `logs`
 
@@ -118,6 +118,7 @@
 校验规则：
 
 - 支持的引用位置：`content[].image_url.url` / `video_url.url` / `audio_url.url`、顶层 `image`、`images[]`、`input_reference`（以及嵌套在 `metadata` 中的同类字段）。
+- 调用者 `using_group` 必须在素材库允许分组内，否则 403 `AccessDenied`（分组规则见「管理端配置」）。
 - 引用必须属于发起调用的用户，否则 404 `AssetNotFound`（与不存在同响应，不泄露存在性）。
 - 引用素材必须处于 `active`，否则 400 `AssetNotReady`。
 - `prompt` / 文本字段中出现 `asset://` 返回 400 `AssetReferenceInPrompt`（请改用「图片N」等指代，素材引用只能放在媒体 URL 字段）。
@@ -138,7 +139,7 @@
 | 400 | `AssetReferenceInPrompt` | `invalid_request_error` | `prompt`/文本字段中出现 `asset://` |
 | 400 | `UnsupportedMedia` | `invalid_request_error` | HEAD 预检的 `Content-Type` 或 `Content-Length` 不合规 |
 | 401 | `Unauthorized` | `authentication_error` | 缺失或无效的令牌 |
-| 403 | `AccessDenied` | `permission_error` | 令牌受限（IP/分组）、组织 Key 访问素材库/引用素材或用户被封禁 |
+| 403 | `AccessDenied` | `permission_error` | 令牌受限（IP/分组）、组织 Key 访问素材库/引用素材、分组不在素材库允许范围或用户被封禁 |
 | 404 | `AssetNotFound` | `not_found_error` | 素材不存在、非本人、已删除（三者同响应） |
 | 404 | `AssetGroupNotFound` | `not_found_error` | 素材组不存在或非本人 |
 | 409 | `InvalidAction.RunningTaskDeletion` | `invalid_request_error` | 删除被生成任务引用的素材 |
@@ -187,11 +188,13 @@
     "project_name": "default",
     "endpoint": "https://ark.cn-beijing.volcengineapi.com",
     "region": "cn-beijing",
-    "qps": 8
+    "qps": 8,
+    "groups": ["yiguang"]
   }
 }
 ```
 
 - `channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）；渠道需处于启用状态。
+- `groups` 可选：非空时作为素材库允许分组白名单；缺省或空数组时继承 `channel_id` 对应渠道的 `Group`（支持逗号分隔多个分组）。判断使用调用者 `using_group`（Token 显式 pin 的分组优先，否则账户/上下文分组；`auto` 按请求解析出的 auto 分组集合匹配）；素材管理接口与 `asset://` 引用守卫都按该白名单校验，不匹配返回 403 `AccessDenied`。
 - `endpoint` 必须使用 `https`，签名请求不跟随重定向；素材上游调用与 HEAD 预检都遵循系统 Fetch 设置，请确保 Ark endpoint 在 Fetch 策略允许范围内（默认允许公网 https）。
 - `endpoint` / `region` / `project_name` / `qps` 均有默认值（如上所示），`project_name` 缺省为 `default`、`qps` 缺省为 8。

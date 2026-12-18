@@ -56,6 +56,50 @@ func AssetPersonalScopeOnly() gin.HandlerFunc {
 	}
 }
 
+func callerMatchesAssetGroups(c *gin.Context, allowed []string) bool {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, group := range allowed {
+		allowedSet[group] = struct{}{}
+	}
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if usingGroup == "" {
+		usingGroup = userGroup
+	}
+	if usingGroup == "auto" {
+		for _, group := range service.GetRequestAutoGroups(c, userGroup) {
+			if _, ok := allowedSet[group]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := allowedSet[usingGroup]
+	return ok
+}
+
+// AssetGroupAccess restricts the asset lifecycle API to callers whose group
+// matches the configured provider allow-list or its channel groups.
+func AssetGroupAccess() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		allowed, ok := service.AssetAccessGroups()
+		if !ok {
+			c.Next()
+			return
+		}
+		if !callerMatchesAssetGroups(c, allowed) {
+			service.WriteAssetError(c, service.NewAssetAPIError(
+				http.StatusForbidden,
+				service.AssetCodeAccessDenied,
+				"",
+				"asset library is not available for this group",
+			))
+			return
+		}
+		c.Next()
+	}
+}
+
 // AssetReferenceGuard rejects generation requests that reference assets the
 // caller does not own or that are not active, before channel distribution and
 // billing are entered.
@@ -89,6 +133,18 @@ func AssetReferenceGuard() gin.HandlerFunc {
 				service.AssetCodeAccessDenied,
 				"",
 				"asset references require a personal API key",
+			))
+			return
+		}
+		allowed, resolved := service.AssetAccessGroups()
+		if !resolved {
+			logger.LogWarn(c.Request.Context(), "asset access groups unresolved; skipping asset reference group check")
+		} else if !callerMatchesAssetGroups(c, allowed) {
+			service.WriteAssetError(c, service.NewAssetAPIError(
+				http.StatusForbidden,
+				service.AssetCodeAccessDenied,
+				"",
+				"asset references are not available for this group",
 			))
 			return
 		}

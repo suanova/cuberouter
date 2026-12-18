@@ -49,6 +49,14 @@ func TestGetAssetProviderChannelsAppliesDefaults(t *testing.T) {
 	assert.Equal(t, DefaultAssetEndpoint, channel.Endpoint)
 	assert.Equal(t, DefaultAssetRegion, channel.Region)
 	assert.Equal(t, DefaultAssetQPS, channel.Qps)
+	assert.Empty(t, channel.Groups)
+}
+
+func TestGetAssetProviderChannelsNormalizesGroups(t *testing.T) {
+	setAssetChannelsOption(t, `{"ark":{"channel_id":54,"groups":[" yiguang ","","yiguang","vip"]}}`)
+	channel, ok := GetAssetProviderChannel(AssetProviderArk)
+	require.True(t, ok)
+	assert.Equal(t, []string{"yiguang", "vip"}, channel.Groups)
 }
 
 func TestGetAssetProviderChannelsPreservesExplicitValues(t *testing.T) {

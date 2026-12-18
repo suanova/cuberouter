@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -474,4 +477,115 @@ func TestAssetPersonalScopeOnly(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, run(model.AccountContextTypePersonal, 1).Code)
 	assert.Equal(t, http.StatusOK, run(model.AccountContextTypeOrganization, 0).Code)
+}
+
+func setAssetGuardProviderOption(t *testing.T, raw string) {
+	t.Helper()
+	common.OptionMapRWMutex.Lock()
+	previous := common.OptionMap
+	common.OptionMap = map[string]string{setting.AssetProviderChannelsKey: raw}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previous
+		common.OptionMapRWMutex.Unlock()
+	})
+}
+
+func configureGuardAutoGroupSettings(t *testing.T) {
+	t.Helper()
+	originalMax := setting.GetMaxTokenAutoGroups()
+	originalAutoGroups := setting.AutoGroups2JsonString()
+	originalUsableGroups := setting.UserUsableGroups2JSONString()
+	originalRatios := ratio_setting.GroupRatio2JSONString()
+	require.NoError(t, setting.UpdateMaxTokenAutoGroups("2"))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["yiguang"]`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","yiguang":"Yiguang"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"yiguang":1}`))
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateMaxTokenAutoGroups(strconv.Itoa(originalMax)))
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(originalAutoGroups))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalUsableGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios))
+	})
+}
+
+func TestAssetReferenceGuardEnforcesAllowedGroups(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	ownedID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+	foreignID := seedGuardAsset(t, db, guardForeignUser, "foreign", "active", 0)
+	ownedBody := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, ownedID)
+	foreignBody := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, foreignID)
+	optionRaw := `{"ark":{"channel_id":54,"groups":["yiguang"]}}`
+
+	t.Run("allowed using group", func(t *testing.T) {
+		setAssetGuardProviderOption(t, optionRaw)
+		result := probeAssetGuard(t, guardOwnerUser, "application/json", ownedBody, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "yiguang")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		})
+		assert.Equal(t, http.StatusOK, result.recorder.Code)
+		assert.True(t, result.reached)
+	})
+
+	t.Run("denied group", func(t *testing.T) {
+		setAssetGuardProviderOption(t, optionRaw)
+		result := probeAssetGuard(t, guardOwnerUser, "application/json", ownedBody, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		})
+		assertGuardError(t, result, http.StatusForbidden, "AccessDenied")
+		var payload map[string]map[string]any
+		require.NoError(t, common.Unmarshal(result.recorder.Body.Bytes(), &payload))
+		assert.Equal(t, "permission_error", payload["error"]["type"])
+	})
+
+	t.Run("no references bypasses group gate", func(t *testing.T) {
+		setAssetGuardProviderOption(t, optionRaw)
+		result := probeAssetGuard(t, guardOwnerUser, "application/json", `{"model":"m","prompt":"hello"}`, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		})
+		assert.Equal(t, http.StatusOK, result.recorder.Code)
+		assert.True(t, result.reached)
+	})
+
+	t.Run("auto group matches allowed", func(t *testing.T) {
+		configureGuardAutoGroupSettings(t)
+		setAssetGuardProviderOption(t, optionRaw)
+		result := probeAssetGuard(t, guardOwnerUser, "application/json", ownedBody, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, []string{"yiguang"})
+		})
+		assert.Equal(t, http.StatusOK, result.recorder.Code)
+		assert.True(t, result.reached)
+	})
+
+	t.Run("auto group without allowed match denied", func(t *testing.T) {
+		configureGuardAutoGroupSettings(t)
+		setAssetGuardProviderOption(t, optionRaw)
+		result := probeAssetGuard(t, guardOwnerUser, "application/json", ownedBody, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, []string{"default"})
+		})
+		assertGuardError(t, result, http.StatusForbidden, "AccessDenied")
+	})
+
+	t.Run("unresolved provider keeps ownership check", func(t *testing.T) {
+		setAssetGuardProviderOption(t, `{}`)
+		owned := probeAssetGuard(t, guardOwnerUser, "application/json", ownedBody, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		})
+		assert.Equal(t, http.StatusOK, owned.recorder.Code)
+		assert.True(t, owned.reached)
+
+		foreign := probeAssetGuard(t, guardOwnerUser, "application/json", foreignBody, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		})
+		assertGuardError(t, foreign, http.StatusNotFound, "AssetNotFound")
+	})
 }

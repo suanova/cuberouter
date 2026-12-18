@@ -554,3 +554,81 @@ func TestAssetRouterRejectsOrganizationToken(t *testing.T) {
 	decodeRouterAssetError(t, listResp, http.StatusForbidden, "AccessDenied", "permission_error", "")
 	assert.Equal(t, 0, fixture.ark.callCount("CreateAssetGroup"))
 }
+
+func configureRouterAssetProvider(t *testing.T, fixture *routerAssetFixture, groups []string) {
+	t.Helper()
+	groupsField := ""
+	if groups != nil {
+		encoded, err := common.Marshal(groups)
+		require.NoError(t, err)
+		groupsField = fmt.Sprintf(`,"groups":%s`, encoded)
+	}
+	raw := fmt.Sprintf(
+		`{"ark":{"channel_id":54,"project_name":"proj","endpoint":%q,"region":"cn-beijing","qps":10000%s}}`,
+		fixture.ark.server.URL, groupsField,
+	)
+	common.OptionMapRWMutex.Lock()
+	common.OptionMap[setting.AssetProviderChannelsKey] = raw
+	common.OptionMapRWMutex.Unlock()
+}
+
+func TestAssetRouterExplicitGroupRestriction(t *testing.T) {
+	fixture := setupRouterAssetTest(t)
+	configureRouterAssetProvider(t, fixture, []string{"yiguang"})
+
+	requests := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/doubao/api/v3/assets/groups", `{"name":"my_figures"}`},
+		{http.MethodPost, "/doubao/api/v3/assets", `{"url":"https://example.com/a.png","asset_type":"image"}`},
+		{http.MethodGet, "/doubao/api/v3/assets", ""},
+		{http.MethodGet, "/doubao/api/v3/assets/" + fixture.assetID, ""},
+		{http.MethodDelete, "/doubao/api/v3/assets/" + fixture.assetID, ""},
+	}
+	for _, tc := range requests {
+		resp := fixture.request(t, tc.method, tc.path, routerAssetTokenA, tc.body)
+		decodeRouterAssetError(t, resp, http.StatusForbidden, "AccessDenied", "permission_error", "")
+	}
+	assert.Equal(t, 0, fixture.ark.callCount("CreateAssetGroup"))
+
+	require.NoError(t, fixture.db.Model(&model.User{}).Where("id = ?", routerAssetUserA).Update("group", "yiguang").Error)
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q}}`, fixture.groupID)
+	})
+	allowed := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", routerAssetTokenA, `{"name":"my_figures"}`)
+	require.Equal(t, http.StatusOK, allowed.Code, allowed.Body.String())
+	assert.Equal(t, 1, fixture.ark.callCount("CreateAssetGroup"))
+}
+
+func TestAssetRouterInheritsProviderChannelGroup(t *testing.T) {
+	fixture := setupRouterAssetTest(t)
+	require.NoError(t, fixture.db.Model(&model.Channel{}).Where("id = ?", 54).Update("group", "yiguang").Error)
+
+	denied := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", routerAssetTokenA, "")
+	decodeRouterAssetError(t, denied, http.StatusForbidden, "AccessDenied", "permission_error", "")
+
+	require.NoError(t, fixture.db.Model(&model.User{}).Where("id = ?", routerAssetUserA).Update("group", "yiguang").Error)
+	allowed := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", routerAssetTokenA, "")
+	require.Equal(t, http.StatusOK, allowed.Code, allowed.Body.String())
+}
+
+func TestAssetRouterExplicitGroupsOverrideChannelGroup(t *testing.T) {
+	fixture := setupRouterAssetTest(t)
+	require.NoError(t, fixture.db.Model(&model.Channel{}).Where("id = ?", 54).Update("group", "yiguang").Error)
+	configureRouterAssetProvider(t, fixture, []string{"default"})
+
+	allowed := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", routerAssetTokenA, "")
+	require.Equal(t, http.StatusOK, allowed.Code, allowed.Body.String())
+}
+
+func TestAssetRouterUnresolvedProviderSkipsGroupGate(t *testing.T) {
+	fixture := setupRouterAssetTest(t)
+	common.OptionMapRWMutex.Lock()
+	common.OptionMap[setting.AssetProviderChannelsKey] = "{}"
+	common.OptionMapRWMutex.Unlock()
+
+	allowed := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", routerAssetTokenA, "")
+	require.Equal(t, http.StatusOK, allowed.Code, allowed.Body.String())
+}
