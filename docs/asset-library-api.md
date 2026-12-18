@@ -3,7 +3,8 @@
 火山方舟私域虚拟人像素材库的网关接入。客户使用中转 API Key 调用，不接触火山控制台与 AK/SK；素材归属与状态以网关数据库为唯一真相，跨客户隔离由网关强制。
 
 - Base：`/doubao/api/v3/assets`
-- 鉴权：`Authorization: Bearer sk-<你的中转 API Key>`（与视频任务接口一致，不选渠道、不需要 `model`）；仅支持个人 API Key，且调用者 `using_group` 必须在允许分组内；组织 Key 或分组不匹配调用素材库/引用 `asset://` 均返回 403 `AccessDenied`
+- 鉴权：`Authorization: Bearer sk-<你的中转 API Key>`（与视频任务接口一致，不选渠道、不需要 `model`）；仅支持个人 API Key，且调用者 `using_group` 必须在目标素材库的允许分组内；组织 Key 或分组不匹配调用素材库/引用 `asset://` 均返回 403 `AccessDenied`
+- 多素材库：一个站点可配置多个素材库（各自独立渠道/项目/分组）。创建素材组和提交素材可通过请求体 `library_id` 显式指定；缺省时按调用者 `using_group` 唯一匹配，命中多个库时必须显式传 `library_id`。查询/删除/引用校验按素材所属库的分组判断权限。
 - 响应：普通 JSON（非 SSE）
 - 计费：素材接口不参与计费，不创建 `Task`、不写 `logs`
 
@@ -14,11 +15,11 @@
 `POST /doubao/api/v3/assets/groups`
 
 ```json
-请求: { "name": "my_figures" }
+请求: { "name": "my_figures", "library_id": "yiguang" }
 响应: { "id": "group-xxx", "name": "my_figures", "created_at": 1765689600 }
 ```
 
-- `name` 必填，≤ 64 字符。
+- `name` 必填，≤ 64 字符；`library_id` 可选，缺省按调用者分组自动选择素材库。
 - 提交素材时 `group_id` 可选；缺省时网关自动为当前用户维护一个名为 `user-<user_id>` 的默认组。
 
 ### 2. 提交素材
@@ -28,6 +29,7 @@
 ```json
 请求: {
   "group_id": "group-xxx",          // 可选；必须是本人的组
+  "library_id": "yiguang",          // 可选；缺省按调用者分组唯一匹配素材库
   "url": "https://...",             // 必填，公网可达；仅支持 URL，不支持 Base64
   "asset_type": "image",            // image / video / audio
   "name": "optional",
@@ -42,7 +44,7 @@
 
 提交前校验：
 
-- `url` 必须是 `http/https`；`asset_type` 必须是 `image` / `video` / `audio`；`group_id` 必须属于本人且属于当前素材渠道/项目配置（否则 404）；`name` 可选，≤ 64 字符。
+- `url` 必须是 `http/https`；`asset_type` 必须是 `image` / `video` / `audio`；`group_id` 必须属于本人且属于当前素材库的渠道/项目配置（否则 404）；`name` 可选，≤ 64 字符。
 - 网关对 `url` 发起 `HEAD` 预检：仅在 HEAD 成功且返回了明确的 `Content-Type` / `Content-Length` 时拦截不匹配的类型或超限大小；HEAD 失败或上游不返回长度时不拦截，交由火山判定。预检遵循系统 Fetch 设置（默认禁止内网/回环/链路本地地址与未允许端口，管理员可调整），不跟随重定向；被策略拒绝时按 HEAD 失败处理。
 - 宽高比、时长、帧率、编码等需要读取字节的规格不在网关校验，由火山在入库失败时通过 `fail_code` / `fail_reason` 回填。
 
@@ -79,7 +81,7 @@
 
 ### 4. 列表
 
-`GET /doubao/api/v3/assets?status=active&group_id=group-xxx&asset_type=image&max_results=20&next_token=asset-yyy`
+`GET /doubao/api/v3/assets?status=active&group_id=group-xxx&asset_type=image&library_id=yiguang&max_results=20&next_token=asset-yyy`
 
 ```json
 响应 200: {
@@ -89,7 +91,7 @@
 }
 ```
 
-- 只返回当前用户本人素材；`group_id` 不存在或非本人时返回空列表（不返回 404，避免探测）。
+- 只返回当前用户本人、且属于当前调用者可用素材库的素材；`group_id` 不存在、非本人或属于不可用素材库时返回空列表（不返回 404，避免探测）；可用 `library_id` 查询参数进一步限定单个素材库（不存在返回 404 `AssetLibraryNotFound`）。
 - `max_results` 默认 20，上限 100（超过 100 按 100 处理；小于 1 或非整数返回 400）。
 - `next_token` 为上一页最后一条的 `id`，按主键游标翻页；没有下一页时为空字符串。`total` 为当前过滤条件下的总数（不受游标影响）。
 - `items` 始终为数组（无数据时为 `[]`）。
@@ -102,7 +104,7 @@
 响应 200: { "id": "asset-xxx", "deleted": true }
 ```
 
-- 仅限本人素材；非本人、不存在、已删除统一返回 404 `AssetNotFound`。
+- 仅限本人素材且所属素材库对调用者分组可用；非本人、不存在、已删除统一返回 404 `AssetNotFound`，分组不允许返回 403 `AccessDenied`。
 - 素材正被生成任务引用时火山返回 409，网关原样映射为 409 `InvalidAction.RunningTaskDeletion`。
 - 删除成功后该素材不再出现在查询与列表中。
 
@@ -118,7 +120,7 @@
 校验规则：
 
 - 支持的引用位置：`content[].image_url.url` / `video_url.url` / `audio_url.url`、顶层 `image`、`images[]`、`input_reference`（以及嵌套在 `metadata` 中的同类字段）。
-- 调用者 `using_group` 必须在素材库允许分组内，否则 403 `AccessDenied`（分组规则见「管理端配置」）。
+- 调用者 `using_group` 必须在被引用素材所属素材库的允许分组内，否则 403 `AccessDenied`（分组规则见「管理端配置」）。
 - 引用必须属于发起调用的用户，否则 404 `AssetNotFound`（与不存在同响应，不泄露存在性）。
 - 引用素材必须处于 `active`，否则 400 `AssetNotReady`。
 - `prompt` / 文本字段中出现 `asset://` 返回 400 `AssetReferenceInPrompt`（请改用「图片N」等指代，素材引用只能放在媒体 URL 字段）。
@@ -134,7 +136,7 @@
 
 | HTTP | code | type | 场景 |
 |---|---|---|---|
-| 400 | `InvalidParameter` | `invalid_request_error` | `url` 非 http(s)、`asset_type` 非法、`group_id` 格式错误、`name` 超长、`max_results` 非法、请求体不是合法 JSON |
+| 400 | `InvalidParameter` | `invalid_request_error` | `url` 非 http(s)、`asset_type` 非法、`group_id`/`library_id` 格式错误、多个素材库命中且未指定 `library_id`、`name` 超长、`max_results` 非法、请求体不是合法 JSON |
 | 400 | `AssetNotReady` | `invalid_request_error` | 生成请求引用了非 `active` 的素材 |
 | 400 | `AssetReferenceInPrompt` | `invalid_request_error` | `prompt`/文本字段中出现 `asset://` |
 | 400 | `UnsupportedMedia` | `invalid_request_error` | HEAD 预检的 `Content-Type` 或 `Content-Length` 不合规 |
@@ -142,6 +144,7 @@
 | 403 | `AccessDenied` | `permission_error` | 令牌受限（IP/分组）、组织 Key 访问素材库/引用素材、分组不在素材库允许范围或用户被封禁 |
 | 404 | `AssetNotFound` | `not_found_error` | 素材不存在、非本人、已删除（三者同响应） |
 | 404 | `AssetGroupNotFound` | `not_found_error` | 素材组不存在或非本人 |
+| 404 | `AssetLibraryNotFound` | `not_found_error` | 显式指定的 `library_id` 不存在 |
 | 409 | `InvalidAction.RunningTaskDeletion` | `invalid_request_error` | 删除被生成任务引用的素材 |
 | 429 | `RateLimitExceeded` | `rate_limit_error` | 素材管控面排队超时 |
 | 500 | `InternalError` | `api_error` | 网关内部/数据库错误 |
@@ -179,22 +182,29 @@
 
 ## 管理端配置
 
-素材渠道通过系统设置 `AssetProviderChannels` 指定（admin option API 写入，JSON）；也可在管理端「系统设置 → 运营设置 → 素材库」表单中配置，页面会通过 `POST /api/option/asset-provider/validate` 实时显示配置校验告警（渠道不可用/禁用/类型不符/凭据格式错误/分组为空等）：
+素材库通过 `AssetProviderChannels` 配置（map key 为素材库 id，`provider` 可选、默认 `ark`）；也可在管理端侧边栏「管理员 → 素材库」（`/admin/asset-library`）中由管理员配置，页面通过 `POST /api/admin/asset-library/config/validate` 实时显示配置校验告警（渠道不可用/禁用/类型不符/凭据格式错误/分组为空/多个库共享同一分组等）。后端管理员接口：`GET/PUT /api/admin/asset-library/config`、`POST /api/admin/asset-library/config/validate`（需要管理员渠道读写权限）：
 
 ```json
 {
-  "ark": {
+  "yiguang": {
+    "provider": "ark",
     "channel_id": 54,
-    "project_name": "default",
+    "project_name": "sf",
     "endpoint": "https://ark.cn-beijing.volcengineapi.com",
     "region": "cn-beijing",
     "qps": 8,
     "groups": ["yiguang"]
+  },
+  "supplier_b": {
+    "channel_id": 55,
+    "project_name": "other",
+    "groups": ["supplier_b"]
   }
 }
 ```
 
-- `channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）；渠道需处于启用状态。
-- `groups` 可选：非空时作为素材库允许分组白名单；缺省或空数组时继承 `channel_id` 对应渠道的 `Group`（支持逗号分隔多个分组）。判断使用调用者 `using_group`（Token 显式 pin 的分组优先，否则账户/上下文分组；`auto` 按请求解析出的 auto 分组集合匹配）；素材管理接口与 `asset://` 引用守卫都按该白名单校验，不匹配返回 403 `AccessDenied`。
+- 每个 key 是一个独立素材库 id；`channel_id` 指向一个火山渠道，其 `Key` 格式为 `AK|SK`（需要 `ark:*Asset*` 权限）；渠道需处于启用状态。
+- `groups` 可选：非空时作为该素材库允许分组白名单；缺省或空数组时继承 `channel_id` 对应渠道的 `Group`（支持逗号分隔多个分组）。判断使用调用者 `using_group`（Token 显式 pin 的分组优先，否则账户/上下文分组；`auto` 按请求解析出的 auto 分组集合匹配）；素材管理接口与 `asset://` 引用守卫都按素材所属库的白名单校验，不匹配返回 403 `AccessDenied`。
+- 缺省 `library_id` 时按调用者分组自动匹配唯一素材库；多个库共享同一分组时自动选择会有歧义，校验接口会给出告警，调用方需显式传 `library_id`。
 - `endpoint` 必须使用 `https`，签名请求不跟随重定向；素材上游调用与 HEAD 预检都遵循系统 Fetch 设置，请确保 Ark endpoint 在 Fetch 策略允许范围内（默认允许公网 https）。
 - `endpoint` / `region` / `project_name` / `qps` 均有默认值（如上所示），`project_name` 缺省为 `default`、`qps` 缺省为 8。

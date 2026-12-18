@@ -36,8 +36,9 @@ const (
 )
 
 type assetAccessEntry struct {
-	userID int
-	status string
+	userID    int
+	status    string
+	libraryID string
 }
 
 type assetAccessCacheNode struct {
@@ -134,20 +135,29 @@ func (s *assetAccessCacheStore) delete(key string) {
 }
 
 func LookupAssetAccess(ctx context.Context, providerAssetId string) (userID int, status string, found bool, err error) {
+	userID, status, _, found, err = LookupAssetAccessWithLibrary(ctx, providerAssetId)
+	return userID, status, found, err
+}
+
+func LookupAssetAccessWithLibrary(ctx context.Context, providerAssetId string) (userID int, status, libraryID string, found bool, err error) {
 	if entry, ok := assetAccessCache.get(providerAssetId); ok {
-		return entry.userID, entry.status, true, nil
+		return entry.userID, entry.status, entry.libraryID, true, nil
 	}
 	generation := assetAccessCache.generationSnapshot()
 	asset, err := model.GetAssetByProviderId(providerAssetId)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return 0, "", false, nil
+			return 0, "", "", false, nil
 		}
-		return 0, "", false, err
+		return 0, "", "", false, err
 	}
-	entry := assetAccessEntry{userID: asset.UserId, status: asset.Status}
+	entry := assetAccessEntry{
+		userID:    asset.UserId,
+		status:    asset.Status,
+		libraryID: effectiveAssetLibraryKey(asset.LibraryId),
+	}
 	assetAccessCache.putIfUnchanged(providerAssetId, entry, generation)
-	return entry.userID, entry.status, true, nil
+	return entry.userID, entry.status, entry.libraryID, true, nil
 }
 
 func InvalidateAssetAccess(providerAssetId string) {

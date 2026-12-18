@@ -29,6 +29,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -36,30 +37,45 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestValidateAssetProviderConfigReturnsWarnings(t *testing.T) {
+func setupAssetSettingsTest(t *testing.T) *gorm.DB {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/asset-settings.db"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.Channel{}))
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Option{}))
 	previousDB := model.DB
 	model.DB = db
-	t.Cleanup(func() { model.DB = previousDB })
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
 	require.NoError(t, db.Create(&model.Channel{
 		Id: 54, Type: constant.ChannelTypeVolcEngine, Key: "AK|SK",
 		Status: common.ChannelStatusEnabled, Name: "ark-asset", Group: "default",
 	}).Error)
+	return db
+}
+
+func TestValidateAssetLibraryConfigReturnsWarnings(t *testing.T) {
+	setupAssetSettingsTest(t)
 
 	run := func(body string) *httptest.ResponseRecorder {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
-		c.Request = httptest.NewRequest(http.MethodPost, "/api/option/asset-provider/validate", strings.NewReader(body))
-		ValidateAssetProviderConfig(c)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/admin/asset-library/config/validate", strings.NewReader(body))
+		ValidateAssetLibraryConfig(c)
 		return recorder
 	}
 
 	valid := run(fmt.Sprintf(
-		`{"value":%q}`,
-		`{"ark":{"channel_id":54,"project_name":"proj","endpoint":"https://ark.example.com","region":"cn-beijing","qps":8,"groups":["yiguang"]}}`,
+		`{"AssetProviderChannels":%q}`,
+		`{"yiguang":{"channel_id":54,"project_name":"proj","endpoint":"https://ark.example.com","region":"cn-beijing","qps":8,"groups":["yiguang"]}}`,
 	))
 	require.Equal(t, http.StatusOK, valid.Code)
 	var parsed struct {
@@ -72,7 +88,7 @@ func TestValidateAssetProviderConfigReturnsWarnings(t *testing.T) {
 	assert.True(t, parsed.Success)
 	assert.Empty(t, parsed.Data.Warnings)
 
-	invalid := run(`{"value":"{"}`)
+	invalid := run(`{"AssetProviderChannels":"{"}`)
 	require.Equal(t, http.StatusOK, invalid.Code)
 	require.NoError(t, common.Unmarshal(invalid.Body.Bytes(), &parsed))
 	assert.True(t, parsed.Success)
@@ -81,4 +97,51 @@ func TestValidateAssetProviderConfigReturnsWarnings(t *testing.T) {
 
 	badBody := run(`{`)
 	assert.Equal(t, http.StatusBadRequest, badBody.Code)
+}
+
+func TestAssetLibraryConfigGetAndUpdate(t *testing.T) {
+	db := setupAssetSettingsTest(t)
+
+	raw := `{"yiguang":{"channel_id":54,"project_name":"sf","groups":["yiguang"]},"supplier_b":{"channel_id":54,"project_name":"other","groups":["supplier_b"]}}`
+	updateRecorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(updateRecorder)
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/admin/asset-library/config", strings.NewReader(fmt.Sprintf(`{"AssetProviderChannels":%q}`, raw)))
+	UpdateAssetLibraryConfig(c)
+	require.Equal(t, http.StatusOK, updateRecorder.Code)
+	var updateResponse struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(updateRecorder.Body.Bytes(), &updateResponse))
+	assert.True(t, updateResponse.Success)
+
+	var stored model.Option
+	require.NoError(t, db.Where("`key` = ?", setting.AssetProviderChannelsKey).First(&stored).Error)
+	assert.Equal(t, raw, stored.Value)
+	common.OptionMapRWMutex.RLock()
+	assert.Equal(t, raw, common.OptionMap[setting.AssetProviderChannelsKey])
+	common.OptionMapRWMutex.RUnlock()
+
+	getRecorder := httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(getRecorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/admin/asset-library/config", nil)
+	GetAssetLibraryConfig(c)
+	var getResponse struct {
+		Success bool `json:"success"`
+		Data    struct {
+			AssetProviderChannels string `json:"AssetProviderChannels"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(getRecorder.Body.Bytes(), &getResponse))
+	assert.True(t, getResponse.Success)
+	assert.Equal(t, raw, getResponse.Data.AssetProviderChannels)
+
+	invalidRecorder := httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(invalidRecorder)
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/admin/asset-library/config", strings.NewReader(`{"AssetProviderChannels":"not-json"}`))
+	UpdateAssetLibraryConfig(c)
+	var invalidResponse struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(invalidRecorder.Body.Bytes(), &invalidResponse))
+	assert.False(t, invalidResponse.Success)
 }

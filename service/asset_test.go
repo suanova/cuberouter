@@ -1240,7 +1240,7 @@ func TestSubmitAssetConcurrentDefaultGroupCreation(t *testing.T) {
 func TestSubmitAssetWaitsForAnotherReplicaProvisioningDefaultGroup(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
 	now := time.Now().Unix()
-	key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
+	key := assetDefaultGroupKey(testAssetUserA, "ark", "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
 	pending := &model.AssetGroup{
 		CreatedAt: now, UpdatedAt: now, UserId: testAssetUserA, Provider: "ark",
 		ProviderGroupId: "pending-other", DefaultGroupKey: &key, Provisioning: true,
@@ -1371,7 +1371,7 @@ func TestSubmitAssetRetriesCompletionWithReturnedGroupID(t *testing.T) {
 func TestSubmitAssetTakesOverExpiredDefaultGroupClaim(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
 	now := time.Now().Unix()
-	key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
+	key := assetDefaultGroupKey(testAssetUserA, "ark", "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
 	expiredAt := time.Now().Add(-2 * assetDefaultGroupClaimLease).Unix()
 	stale := &model.AssetGroup{
 		CreatedAt: now, UpdatedAt: expiredAt, UserId: testAssetUserA, Provider: "ark",
@@ -1463,7 +1463,7 @@ func TestSubmitAssetRecoversFromDefaultGroupInsertConflict(t *testing.T) {
 	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
 		return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"asset-1"}}`
 	})
-	key := assetDefaultGroupKey(testAssetUserA, "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
+	key := assetDefaultGroupKey(testAssetUserA, "ark", "ark", 54, "proj", fixture.ark.server.URL, "cn-beijing")
 	var injected atomic.Bool
 	callbackName := "test:insert_competing_default_group"
 	err := fixture.db.Callback().Create().Before("gorm:create").Register(callbackName, func(tx *gorm.DB) {
@@ -1683,4 +1683,95 @@ func TestAssetProviderConfigWarningsJSON(t *testing.T) {
 	}).Error)
 	emptyGroups := fmt.Sprintf(`{"ark":{"channel_id":54,"endpoint":%q,"project_name":"proj"}}`, fixture.ark.server.URL)
 	assert.Contains(t, strings.Join(AssetProviderConfigWarningsJSON(emptyGroups), "\n"), "has no groups")
+}
+
+func configureAssetLibrariesRaw(t *testing.T, raw string) {
+	t.Helper()
+	common.OptionMapRWMutex.Lock()
+	previous := common.OptionMap
+	common.OptionMap = map[string]string{setting.AssetProviderChannelsKey: raw}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previous
+		common.OptionMapRWMutex.Unlock()
+	})
+}
+
+func TestAssetMultiLibrarySelectionAndIsolation(t *testing.T) {
+	fixture := setupAssetServiceTest(t)
+	configureAssetLibrariesRaw(t, fmt.Sprintf(
+		`{"yiguang":{"channel_id":54,"project_name":"proj_yg","endpoint":%q,"region":"cn-beijing","qps":5,"groups":["yiguang"]},"supplier_b":{"channel_id":54,"project_name":"proj_sb","endpoint":%q,"region":"cn-beijing","qps":5,"groups":["supplier_b"]}}`,
+		fixture.ark.server.URL, fixture.ark.server.URL,
+	))
+	callSeq := 0
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		callSeq++
+		return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":"group-multi-%d"}}`, callSeq)
+	})
+
+	ygCtx := WithAssetRequestScope(context.Background(), "", []string{"yiguang"})
+	ygView, apiErr := CreateAssetGroup(ygCtx, testAssetUserA, "g-yg")
+	require.Nil(t, apiErr)
+	ygGroup, err := model.GetAssetGroupByProviderId(testAssetUserA, "ark", ygView.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "yiguang", ygGroup.LibraryId)
+	assert.Equal(t, "proj_yg", ygGroup.ProjectName)
+
+	sbCtx := WithAssetRequestScope(context.Background(), "", []string{"supplier_b"})
+	sbView, apiErr := CreateAssetGroup(sbCtx, testAssetUserA, "g-sb")
+	require.Nil(t, apiErr)
+	sbGroup, err := model.GetAssetGroupByProviderId(testAssetUserA, "ark", sbView.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "supplier_b", sbGroup.LibraryId)
+	assert.Equal(t, "proj_sb", sbGroup.ProjectName)
+
+	_, apiErr = CreateAssetGroup(WithAssetRequestScope(context.Background(), "", []string{"default"}), testAssetUserA, "g-denied")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.Status)
+	assert.Equal(t, AssetCodeAccessDenied, apiErr.Code)
+
+	_, apiErr = CreateAssetGroup(WithAssetRequestScope(context.Background(), "", []string{"yiguang", "supplier_b"}), testAssetUserA, "g-ambiguous")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+	assert.Equal(t, AssetCodeInvalidParameter, apiErr.Code)
+	assert.Equal(t, "library_id", apiErr.Param)
+
+	_, apiErr = CreateAssetGroup(WithAssetRequestScope(context.Background(), "ghost", []string{"yiguang"}), testAssetUserA, "g-missing")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusNotFound, apiErr.Status)
+	assert.Equal(t, AssetCodeLibraryNotFound, apiErr.Code)
+
+	explicitView, apiErr := CreateAssetGroup(WithAssetRequestScope(context.Background(), "supplier_b", []string{"yiguang", "supplier_b"}), testAssetUserA, "g-explicit")
+	require.Nil(t, apiErr)
+	explicitGroup, err := model.GetAssetGroupByProviderId(testAssetUserA, "ark", explicitView.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "supplier_b", explicitGroup.LibraryId)
+
+	assetYg := fixture.seedAsset(t, testAssetUserA, "asset-yg", ygGroup.ID, "image", "active")
+	require.NoError(t, fixture.db.Model(&model.Asset{}).Where("id = ?", assetYg.ID).Update("library_id", "yiguang").Error)
+	assetSb := fixture.seedAsset(t, testAssetUserA, "asset-sb", sbGroup.ID, "image", "active")
+	require.NoError(t, fixture.db.Model(&model.Asset{}).Where("id = ?", assetSb.ID).Update("library_id", "supplier_b").Error)
+
+	ygList, apiErr := ListAssets(ygCtx, testAssetUserA, ListAssetsQuery{})
+	require.Nil(t, apiErr)
+	require.Equal(t, int64(1), ygList.Total)
+	require.Len(t, ygList.Items, 1)
+	assert.Equal(t, "asset-yg", ygList.Items[0].ID)
+
+	sbList, apiErr := ListAssets(sbCtx, testAssetUserA, ListAssetsQuery{})
+	require.Nil(t, apiErr)
+	require.Equal(t, int64(1), sbList.Total)
+	require.Len(t, sbList.Items, 1)
+	assert.Equal(t, "asset-sb", sbList.Items[0].ID)
+
+	_, apiErr = GetAsset(sbCtx, testAssetUserA, "asset-yg")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.Status)
+	assert.Equal(t, AssetCodeAccessDenied, apiErr.Code)
+
+	apiErr = DeleteAsset(sbCtx, testAssetUserA, "asset-yg")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.Status)
+	assert.Empty(t, fixture.ark.callsFor("DeleteAsset"))
 }

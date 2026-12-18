@@ -257,12 +257,19 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 			optionRoute.GET("/channel_affinity_cache", controller.GetChannelAffinityCacheStats)
 			optionRoute.DELETE("/channel_affinity_cache", controller.ClearChannelAffinityCache)
 			optionRoute.POST("/rest_model_ratio", controller.ResetModelRatio)
-			optionRoute.POST("/asset-provider/validate", controller.ValidateAssetProviderConfig)
 			optionRoute.GET("/waffo-pancake/catalog", controller.ListWaffoPancakeCatalog)
 			optionRoute.POST("/waffo-pancake/pair", controller.CreateWaffoPancakePair)
 			optionRoute.POST("/waffo-pancake/save", controller.SaveWaffoPancake)
 			optionRoute.POST("/waffo-pancake/subscription-product", controller.CreateWaffoPancakeSubscriptionProduct)
 			optionRoute.GET("/waffo-pancake/subscription-product-options", controller.ListWaffoPancakeSubscriptionProductOptions)
+		}
+
+		assetLibraryAdminRoute := apiRouter.Group("/admin/asset-library")
+		assetLibraryAdminRoute.Use(middleware.AdminAuth())
+		{
+			assetLibraryAdminRoute.GET("/config", middleware.RequirePermission(authz.ChannelRead), controller.GetAssetLibraryConfig)
+			assetLibraryAdminRoute.PUT("/config", middleware.RequirePermission(authz.ChannelWrite), controller.UpdateAssetLibraryConfig)
+			assetLibraryAdminRoute.POST("/config/validate", middleware.RequirePermission(authz.ChannelRead), controller.ValidateAssetLibraryConfig)
 		}
 
 		// Custom OAuth provider management (root only)

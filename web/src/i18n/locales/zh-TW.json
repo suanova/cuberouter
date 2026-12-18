@@ -6604,6 +6604,14 @@
     "Configuration valid": "組態有效",
     "Asset library configuration passed validation.": "素材庫組態驗證通過。",
     "Save Asset Library settings": "儲存素材庫設定",
-    "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.": "VolcEngine 或 DoubaoVideo 渠道，其 AK|SK 憑證需具備管理 Ark 素材的權限。"
+    "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.": "VolcEngine 或 DoubaoVideo 渠道，其 AK|SK 憑證需具備管理 Ark 素材的權限。",
+    "Library": "素材庫",
+    "Library ID": "素材庫 ID",
+    "Library ID is required": "素材庫 ID 必填",
+    "Library IDs must be unique": "素材庫 ID 不可重複",
+    "Used in the library_id field and to identify the library.": "用於請求中的 library_id 欄位和識別該素材庫。",
+    "Add library": "新增素材庫",
+    "No asset libraries configured.": "尚未設定素材庫。",
+    "Failed to load asset library settings.": "載入素材庫設定失敗。"
   }
 }

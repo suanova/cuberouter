@@ -6604,6 +6604,14 @@
     "Configuration valid": "Configuration valid",
     "Asset library configuration passed validation.": "Asset library configuration passed validation.",
     "Save Asset Library settings": "Save Asset Library settings",
-    "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.": "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets."
+    "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.": "VolcEngine or DoubaoVideo channel whose AK|SK credentials can manage Ark assets.",
+    "Library": "Library",
+    "Library ID": "Library ID",
+    "Library ID is required": "Library ID is required",
+    "Library IDs must be unique": "Library IDs must be unique",
+    "Used in the library_id field and to identify the library.": "Used in the library_id field and to identify the library.",
+    "Add library": "Add library",
+    "No asset libraries configured.": "No asset libraries configured.",
+    "Failed to load asset library settings.": "Failed to load asset library settings."
   }
 }

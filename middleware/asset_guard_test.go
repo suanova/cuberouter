@@ -589,3 +589,26 @@ func TestAssetReferenceGuardEnforcesAllowedGroups(t *testing.T) {
 		assertGuardError(t, foreign, http.StatusNotFound, "AssetNotFound")
 	})
 }
+
+func TestAssetReferenceGuardUsesAssetLibraryGroups(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	ygID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+	sbID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+	require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", ygID).Update("library_id", "yiguang").Error)
+	require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", sbID).Update("library_id", "supplier_b").Error)
+	setAssetGuardProviderOption(t, `{"yiguang":{"channel_id":54,"groups":["yiguang"]},"supplier_b":{"channel_id":54,"groups":["supplier_b"]}}`)
+
+	sbCtx := func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "supplier_b")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	}
+	ybBody := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, ygID)
+	sbBody := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, sbID)
+
+	denied := probeAssetGuard(t, guardOwnerUser, "application/json", ybBody, sbCtx)
+	assertGuardError(t, denied, http.StatusForbidden, "AccessDenied")
+
+	allowed := probeAssetGuard(t, guardOwnerUser, "application/json", sbBody, sbCtx)
+	assert.Equal(t, http.StatusOK, allowed.recorder.Code)
+	assert.True(t, allowed.reached)
+}

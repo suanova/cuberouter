@@ -35,6 +35,7 @@ const (
 	AssetCodeAccessDenied        = "AccessDenied"
 	AssetCodeNotFound            = "AssetNotFound"
 	AssetCodeGroupNotFound       = "AssetGroupNotFound"
+	AssetCodeLibraryNotFound     = "AssetLibraryNotFound"
 	AssetCodeNotReady            = "AssetNotReady"
 	AssetCodeReferenceInPrompt   = "AssetReferenceInPrompt"
 	AssetCodeUnsupportedMedia    = "UnsupportedMedia"

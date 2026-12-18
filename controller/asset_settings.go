@@ -23,18 +23,31 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 )
 
-type assetProviderConfigValidateRequest struct {
-	Value string `json:"value"`
+type assetLibraryConfigRequest struct {
+	AssetProviderChannels string `json:"AssetProviderChannels"`
 }
 
-// ValidateAssetProviderConfig validates a candidate AssetProviderChannels
-// option value without saving it and returns the same warnings logged at startup.
-func ValidateAssetProviderConfig(c *gin.Context) {
-	var request assetProviderConfigValidateRequest
+// GetAssetLibraryConfig returns the raw AssetProviderChannels option for the
+// administrator asset library settings page.
+func GetAssetLibraryConfig(c *gin.Context) {
+	common.OptionMapRWMutex.RLock()
+	raw := ""
+	if common.OptionMap != nil {
+		raw = common.OptionMap[setting.AssetProviderChannelsKey]
+	}
+	common.OptionMapRWMutex.RUnlock()
+	common.ApiSuccess(c, gin.H{"AssetProviderChannels": raw})
+}
+
+// UpdateAssetLibraryConfig persists a validated AssetProviderChannels value.
+func UpdateAssetLibraryConfig(c *gin.Context) {
+	var request assetLibraryConfigRequest
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
@@ -42,7 +55,29 @@ func ValidateAssetProviderConfig(c *gin.Context) {
 		})
 		return
 	}
-	warnings := service.AssetProviderConfigWarningsJSON(request.Value)
+	if _, err := setting.ParseAssetProviderChannels(request.AssetProviderChannels); err != nil {
+		common.ApiErrorMsg(c, "invalid AssetProviderChannels: "+err.Error())
+		return
+	}
+	if err := model.UpdateOption(setting.AssetProviderChannelsKey, request.AssetProviderChannels); err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	common.ApiSuccess(c, gin.H{"AssetProviderChannels": request.AssetProviderChannels})
+}
+
+// ValidateAssetLibraryConfig validates a candidate AssetProviderChannels value
+// without saving it and returns the same warnings logged at startup.
+func ValidateAssetLibraryConfig(c *gin.Context) {
+	var request assetLibraryConfigRequest
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"message": "invalid request body",
+		})
+		return
+	}
+	warnings := service.AssetProviderConfigWarningsJSON(request.AssetProviderChannels)
 	if warnings == nil {
 		warnings = []string{}
 	}

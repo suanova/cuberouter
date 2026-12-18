@@ -35,6 +35,7 @@ const (
 )
 
 type AssetProviderChannel struct {
+	Provider    string   `json:"provider,omitempty"`
 	ChannelId   int      `json:"channel_id"`
 	ProjectName string   `json:"project_name"`
 	Endpoint    string   `json:"endpoint"`
@@ -44,6 +45,10 @@ type AssetProviderChannel struct {
 }
 
 func normalizeAssetProviderChannel(channel AssetProviderChannel) AssetProviderChannel {
+	channel.Provider = strings.ToLower(strings.TrimSpace(channel.Provider))
+	if channel.Provider == "" {
+		channel.Provider = AssetProviderArk
+	}
 	if strings.TrimSpace(channel.Endpoint) == "" {
 		channel.Endpoint = DefaultAssetEndpoint
 	}
