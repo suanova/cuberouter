@@ -26,10 +26,35 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
+
+func isOrganizationScopedToken(c *gin.Context) bool {
+	return c.GetInt("token_id") > 0 &&
+		common.GetContextKeyString(c, constant.ContextKeyScopeType) == model.AccountContextTypeOrganization
+}
+
+// AssetPersonalScopeOnly rejects organization-scoped API tokens on the asset
+// lifecycle API: assets belong to a personal user ID and must not be reachable
+// through shared or delegated organization keys.
+func AssetPersonalScopeOnly() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if isOrganizationScopedToken(c) {
+			service.WriteAssetError(c, service.NewAssetAPIError(
+				http.StatusForbidden,
+				service.AssetCodeAccessDenied,
+				"",
+				"asset library requires a personal API key",
+			))
+			return
+		}
+		c.Next()
+	}
+}
 
 // AssetReferenceGuard rejects generation requests that reference assets the
 // caller does not own or that are not active, before channel distribution and
@@ -56,6 +81,15 @@ func AssetReferenceGuard() gin.HandlerFunc {
 		}
 		if len(refs) == 0 {
 			c.Next()
+			return
+		}
+		if isOrganizationScopedToken(c) {
+			service.WriteAssetError(c, service.NewAssetAPIError(
+				http.StatusForbidden,
+				service.AssetCodeAccessDenied,
+				"",
+				"asset references require a personal API key",
+			))
 			return
 		}
 		userID := c.GetInt("id")

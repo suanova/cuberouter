@@ -425,3 +425,53 @@ func TestAssetReferenceGuardSkipsEmptyBody(t *testing.T) {
 	assert.Equal(t, http.StatusOK, result.recorder.Code)
 	assert.True(t, result.reached)
 }
+
+func TestAssetReferenceGuardRejectsOrganizationTokenReferences(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	assetID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
+
+	orgResult := probeAssetGuard(t, guardOwnerUser, "application/json", body, func(c *gin.Context) {
+		c.Set("token_id", 1)
+		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypeOrganization)
+	})
+	assertGuardError(t, orgResult, http.StatusForbidden, "AccessDenied")
+
+	personalResult := probeAssetGuard(t, guardOwnerUser, "application/json", body, func(c *gin.Context) {
+		c.Set("token_id", 2)
+		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypePersonal)
+	})
+	assert.Equal(t, http.StatusOK, personalResult.recorder.Code)
+	assert.True(t, personalResult.reached)
+}
+
+func TestAssetPersonalScopeOnly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	run := func(scope string, tokenID int) *httptest.ResponseRecorder {
+		router := gin.New()
+		router.POST("/asset", func(c *gin.Context) {
+			if scope != "" {
+				common.SetContextKey(c, constant.ContextKeyScopeType, scope)
+			}
+			if tokenID > 0 {
+				c.Set("token_id", tokenID)
+			}
+			c.Next()
+		}, AssetPersonalScopeOnly(), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/asset", nil))
+		return recorder
+	}
+
+	rejected := run(model.AccountContextTypeOrganization, 1)
+	var payload map[string]map[string]any
+	require.NoError(t, common.Unmarshal(rejected.Body.Bytes(), &payload))
+	assert.Equal(t, http.StatusForbidden, rejected.Code)
+	assert.Equal(t, "AccessDenied", payload["error"]["code"])
+	assert.Equal(t, "permission_error", payload["error"]["type"])
+
+	assert.Equal(t, http.StatusOK, run(model.AccountContextTypePersonal, 1).Code)
+	assert.Equal(t, http.StatusOK, run(model.AccountContextTypeOrganization, 0).Code)
+}

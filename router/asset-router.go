@@ -27,7 +27,7 @@ import (
 
 func SetAssetRouter(router *gin.Engine) {
 	assetRouter := router.Group("/doubao/api/v3/assets")
-	assetRouter.Use(middleware.RouteTag("relay"), middleware.AssetErrorEnvelope(), middleware.TokenAuth())
+	assetRouter.Use(middleware.RouteTag("relay"), middleware.AssetErrorEnvelope(), middleware.TokenAuth(), middleware.AssetPersonalScopeOnly())
 	{
 		assetRouter.POST("/groups", controller.CreateAssetGroup)
 		assetRouter.POST("", controller.SubmitAsset)

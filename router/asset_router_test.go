@@ -520,3 +520,37 @@ func TestProductionPluginRouteGuardMounted(t *testing.T) {
 	outer.ServeHTTP(recorder, request)
 	decodeRouterAssetError(t, recorder, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
 }
+
+func TestAssetRouterRejectsOrganizationToken(t *testing.T) {
+	fixture := setupRouterAssetTest(t)
+	require.NoError(t, fixture.db.AutoMigrate(&model.Organization{}, &model.OrganizationMember{}, &model.OrganizationTokenSystemBlocker{}))
+	org := &model.Organization{
+		Name: "asset-org", Slug: "asset-org-" + fixture.suffix, Group: "default",
+		Status: model.OrganizationStatusActive, Quota: 1000,
+		OwnerUserId: routerAssetUserA, CreatedBy: routerAssetUserA,
+	}
+	require.NoError(t, fixture.db.Create(org).Error)
+	require.NoError(t, fixture.db.Create(&model.OrganizationMember{
+		OrganizationId: org.Id, UserId: routerAssetUserB, Role: model.OrganizationRoleMember,
+		Status: model.OrganizationMemberStatusActive,
+	}).Error)
+	require.NoError(t, fixture.db.Create(&model.Token{
+		Id: 4, UserId: routerAssetUserB, Key: "assetorgtoken", Status: common.TokenStatusEnabled,
+		Name: "asset-org-token", ExpiredTime: -1, UnlimitedQuota: true,
+		ScopeType: model.TokenScopeOrganization, ScopeId: org.Id, OrganizationId: org.Id,
+		Visibility: model.TokenVisibilityPrivate, ResponsibleUserId: routerAssetUserB,
+		CreatorUserId: routerAssetUserA,
+	}).Error)
+	now := time.Now().Unix()
+	require.NoError(t, fixture.db.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: routerAssetUserB, Provider: "ark",
+		ProviderAssetId: fixture.assetID, AssetType: "image", Status: "active",
+	}).Error)
+
+	groupResp := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgtoken", `{"name":"org_group"}`)
+	decodeRouterAssetError(t, groupResp, http.StatusForbidden, "AccessDenied", "permission_error", "")
+
+	listResp := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", "assetorgtoken", "")
+	decodeRouterAssetError(t, listResp, http.StatusForbidden, "AccessDenied", "permission_error", "")
+	assert.Equal(t, 0, fixture.ark.callCount("CreateAssetGroup"))
+}
