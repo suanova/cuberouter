@@ -1,12 +1,12 @@
-# 附录 E：工具映射（内部）
+# 附录 IA：工具映射（内部）
 
-> 【内部】本附录仅供 cuberouter 内部使用，对外分发时整节移除。工具映射为 informative（非规范）；规范的判据以主文与附录 A–D 为准。
+> 规范主文见 [供应商接入准入验收标准](../supplier-onboarding-standard.md)。本附录描述工具映射为 CubeRouter 内部测试工具，本附录仅供 cuberouter 内部使用，不随主标准分发。
 
-## E.1 当前工具覆盖
+## IA.1 当前工具覆盖
 
 基于 **2026-12-18** 版 `llm-api-test`（含 `compatibility` / `profile` / `latency` / `throughput` / `cache` / `rate` / `soak`）与基线产物：
 
-### 层 1：一致性与功能（文本三协议）
+### 一致性与功能（文本三协议）
 
 - `compatibility` 默认 **35** 条用例：chat 11 / responses 13 / messages 11；含 15 条负例（auth-invalid、auth-missing、missing-model、missing-required、invalid-param）、工具完整闭环（真实调用 ID + 结果回传 + 最终收据）、`stream-usage`（终态标记 + usage 字段/求和）。
 - **194** 条 opt-in probes（chat 69 / responses 75 / messages 50 = 44 条采样边界 + 111 条能力参数 + 39 条视觉探针）：
@@ -17,7 +17,7 @@
 - **`profile` 与基线对比**：`profile` 从基线生成 reviewed 快照（`-o` 必填、per-format 非流式 `basic` 预检、未 review 拒绝、模型名不一致告警），`compatibility --profile` 按 outcome + facts 对比（PASS / FAIL / INCONCLUSIVE / NOT_RUN，profile 外探针为 `NOT_RUN`）；四态判定、intent（positive / negative / probe）、逐交互 evidence（请求体、HTTP 状态、finish/terminal、raw usage 与 `usage_issues`、error 对象、计时、原始响应）。
 - **DeepSeek 基线产物**：`profiles/deepseek-flash.yaml`（reviewed 2026-12-18）、`baselines/deepseek-flash/*.json`（compat / latency / cache-groups / profile 自检）、`baselines/deepseek-flash/official-contract.md`（字段级契约对照）。
 
-### 层 2：容量、性能与稳定性（文本三协议）
+### 容量、性能与稳定性（文本三协议）
 
 | 命令 | 覆盖内容 |
 |---|---|
@@ -30,9 +30,9 @@
 ### 证据输出
 
 - `-o report.json`：per-case `evidence`、逐请求 `requests[]`（tpot_ms / otps / tokens / cache / started_at / finished_at / answer_ok 等）、profile 元数据；基线 JSON 产物可复用为对照。
-- 当前仍以 JSON 证据 + 人工整理报告为主，尚无标准报告/证据包导出一键产出（见 E.2）。
+- 当前仍以 JSON 证据 + 人工整理报告为主，尚无标准报告/证据包导出一键产出（见 IA.2）。
 
-## E.2 仍为 TODO
+## IA.2 仍为 TODO
 
 1. **多模态适配**：图像生成/编辑（`/v1/images/generations`、`/v1/images/edits`）、视频异步任务（提交/状态/轮询/产物）、TTS/ASR（`/v1/audio/speech`、`/v1/audio/transcriptions`）的用例矩阵、指标采集与计费核验工具尚未实现。
 2. **计费与用量核验工具化**：e2e 扣费对账、消费日志 quota 校验、失败/429/取消退费、异常结束结算、任务计费单位（按张/按秒/按字符/按次）对账尚未工具化。
