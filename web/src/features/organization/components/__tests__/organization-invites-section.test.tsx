@@ -18,7 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -31,6 +31,9 @@ import type { OrganizationInviteRow } from '../../types'
 import { OrganizationInvitesSection } from '../organization-invites-section'
 
 const pageRoute = vi.hoisted(() => ({ search: {}, navigate: vi.fn() }))
+const toastMocks = vi.hoisted(() => ({ error: vi.fn(), success: vi.fn() }))
+
+vi.mock('sonner', () => ({ toast: toastMocks }))
 
 vi.mock(
   '@/features/organization/components/organization-page-provider',
@@ -103,6 +106,8 @@ beforeEach(() => {
   createInviteMock.mockReset()
   listInvitesMock.mockReset()
   regenerateLinkMock.mockReset()
+  toastMocks.error.mockReset()
+  toastMocks.success.mockReset()
 })
 
 describe('organization invitations section', () => {
@@ -184,6 +189,10 @@ describe('organization invitations section', () => {
     await userEvent.click(
       await screen.findByRole('menuitem', { name: 'Retry' })
     )
+    const confirm = await screen.findByRole('alertdialog')
+    await userEvent.click(
+      within(confirm).getByRole('button', { name: 'Retry' })
+    )
 
     expect(createInviteMock).toHaveBeenCalledWith(ORGANIZATION_ID, {
       email: 'target@example.com',
@@ -224,6 +233,10 @@ describe('organization invitations section', () => {
     await userEvent.click(
       await screen.findByRole('menuitem', { name: 'Retry' })
     )
+    const confirm = await screen.findByRole('alertdialog')
+    await userEvent.click(
+      within(confirm).getByRole('button', { name: 'Retry' })
+    )
 
     const input = await screen.findByRole('textbox', {
       name: 'Invitation link',
@@ -231,6 +244,44 @@ describe('organization invitations section', () => {
     expect(input).toHaveValue(
       'https://router.example/organization/invite/retry-failed-token'
     )
+  })
+
+  test('translates access denied when regenerating a link fails', async () => {
+    listInvitesMock.mockResolvedValue({
+      success: true,
+      data: { page: 1, page_size: 10, total: 1, items: [inviteRow()] },
+    })
+    regenerateLinkMock.mockRejectedValue({
+      response: {
+        data: {
+          code: 'organization_access_denied',
+          message: 'permission denied',
+        },
+      },
+    })
+    renderSection()
+
+    const [menu] = await screen.findAllByRole('button', { name: 'Open menu' })
+    await userEvent.click(menu)
+    await userEvent.click(
+      await screen.findByRole('menuitem', { name: 'Regenerate link' })
+    )
+
+    await waitFor(() =>
+      expect(toastMocks.error).toHaveBeenCalledWith(
+        'You cannot regenerate invitation links in this organization'
+      )
+    )
+    expect(
+      screen.queryByRole('textbox', { name: 'Invitation link' })
+    ).not.toBeInTheDocument()
+    const [menuAfter] = await screen.findAllByRole('button', {
+      name: 'Open menu',
+    })
+    await userEvent.click(menuAfter)
+    expect(
+      await screen.findByRole('menuitem', { name: 'Regenerate link' })
+    ).toBeInTheDocument()
   })
 
   test('offers regeneration for an expired invitation', async () => {

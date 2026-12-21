@@ -295,7 +295,13 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
             await props.onCreated()
             return
           }
-          toast.error(t('Failed to create the invitation'))
+          toast.error(
+            t(
+              'The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.'
+            )
+          )
+          props.onOpenChange(false)
+          await props.onCreated()
           return
         }
         toast.success(t('Invitation sent'))
@@ -377,15 +383,17 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
     submitLabel = t('Generate invitation link')
     submittingLabel = t('Generating...')
   }
+  const handleOpenChange = (open: boolean) => {
+    if (!open && (isSubmitting || isResending)) return
+    props.onOpenChange(open)
+  }
 
   if (inviteResult) {
     const isLinkOnly = inviteResult.kind === 'link_only'
     return (
       <Dialog
         open={props.open}
-        onOpenChange={(open) => {
-          props.onOpenChange(open)
-        }}
+        onOpenChange={handleOpenChange}
         title={
           isLinkOnly
             ? t('Invitation link generated')
@@ -421,9 +429,7 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
     <>
       <Dialog
         open={props.open}
-        onOpenChange={(open) => {
-          props.onOpenChange(open)
-        }}
+        onOpenChange={handleOpenChange}
         title={t('Invite member')}
         description={
           sendEmailSelected
@@ -517,9 +523,12 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
               name='send_email'
               render={({ field }) => (
                 <FormItem>
-                  <FormLabel>{t('Delivery method')}</FormLabel>
+                  <FormLabel id='organization-invite-delivery-label'>
+                    {t('Delivery method')}
+                  </FormLabel>
                   <FormControl>
                     <RadioGroup
+                      aria-labelledby='organization-invite-delivery-label'
                       value={field.value ? 'email' : 'link'}
                       onValueChange={(value) =>
                         field.onChange(value === 'email')

@@ -117,7 +117,10 @@ export function OrganizationInviteLanding() {
       await refreshAccountContexts()
       await alignOrganizationAccountContext(invite.organization_id, queryClient)
       toast.success(t('Invitation accepted'))
-      await navigate({ to: '/usage' })
+      await navigate({
+        to: '/usage',
+        search: { overviewOrganizationId: String(invite.organization_id) },
+      })
     } catch (error) {
       toast.error(
         t(

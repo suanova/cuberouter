@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
 import { Link2, Loader2, MailPlus, RotateCw, Trash2 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -101,8 +101,11 @@ export function OrganizationInvitesSection(
   const [isInviteOpen, setIsInviteOpen] = useState(false)
   const [revoking, setRevoking] = useState<OrganizationInviteRow | null>(null)
   const [isRevoking, setIsRevoking] = useState(false)
+  const [retryingConfirm, setRetryingConfirm] =
+    useState<OrganizationInviteRow | null>(null)
   const [retryingId, setRetryingId] = useState<number | null>(null)
   const [regeneratingId, setRegeneratingId] = useState<number | null>(null)
+  const regeneratingRef = useRef(false)
   const [inviteLink, setInviteLink] = useState<OrganizationInviteLink | null>(
     null
   )
@@ -189,6 +192,12 @@ export function OrganizationInvitesSection(
     }
   }
 
+  const handleConfirmRetry = async () => {
+    if (!retryingConfirm) return
+    await handleRetry(retryingConfirm)
+    setRetryingConfirm(null)
+  }
+
   /**
    * Replaces the invitation link without sending an email.
    *
@@ -196,6 +205,8 @@ export function OrganizationInvitesSection(
    * administrator copies the fresh link and delivers it out of band.
    */
   const handleRegenerateLink = async (invite: OrganizationInviteRow) => {
+    if (regeneratingRef.current) return
+    regeneratingRef.current = true
     setRegeneratingId(invite.id)
     try {
       const result = await regenerateOrganizationInviteLink(
@@ -204,7 +215,9 @@ export function OrganizationInvitesSection(
       )
       if (!result.success || !result.data) {
         toast.error(
-          result.message || t('Failed to regenerate the invitation link')
+          result.code === 'organization_access_denied'
+            ? t('You cannot regenerate invitation links in this organization')
+            : t('Failed to regenerate the invitation link')
         )
         return
       }
@@ -216,9 +229,14 @@ export function OrganizationInvitesSection(
         toast.error(t(messageKey))
         return
       }
-      const message = organizationInviteErrorBody(error)?.message
-      toast.error(message || t('Failed to regenerate the invitation link'))
+      const data = organizationInviteErrorBody(error)
+      toast.error(
+        data?.code === 'organization_access_denied'
+          ? t('You cannot regenerate invitation links in this organization')
+          : t('Failed to regenerate the invitation link')
+      )
     } finally {
+      regeneratingRef.current = false
       setRegeneratingId(null)
     }
   }
@@ -232,7 +250,7 @@ export function OrganizationInvitesSection(
         canRevokeInvites: props.canRevokeInvites,
         retryingId,
         regeneratingId,
-        onRetry: (invite) => void handleRetry(invite),
+        onRetry: (invite) => setRetryingConfirm(invite),
         onRegenerateLink: (invite) => void handleRegenerateLink(invite),
         onRevoke: (invite) => setRevoking(invite),
       }),
@@ -324,6 +342,20 @@ export function OrganizationInvitesSection(
         destructive
         isLoading={isRevoking}
         handleConfirm={() => void handleRevoke()}
+      />
+
+      <ConfirmDialog
+        open={retryingConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open && retryingId === null) setRetryingConfirm(null)
+        }}
+        title={t('Retry sending invitation?')}
+        desc={t(
+          'Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.'
+        )}
+        confirmText={t('Retry')}
+        isLoading={retryingId !== null}
+        handleConfirm={() => void handleConfirmRetry()}
       />
 
       <OrganizationInviteLinkDialog
@@ -489,7 +521,7 @@ function InviteRowActions(props: {
       {canRegenerate ? (
         <DropdownMenuItem
           onSelect={() => context.onRegenerateLink(invite)}
-          disabled={context.regeneratingId === invite.id}
+          disabled={context.regeneratingId !== null}
         >
           {t('Regenerate link')}
           <DropdownMenuShortcut>

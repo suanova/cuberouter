@@ -357,6 +357,9 @@ describe('organization invite dialog member restrictions', () => {
     })
     const { onCreated, onOpenChange } = renderDialog()
 
+    expect(
+      screen.getByRole('radiogroup', { name: 'Delivery method' })
+    ).toBeInTheDocument()
     fillEmail()
     await userEvent.click(
       screen.getByRole('radio', {
@@ -412,5 +415,50 @@ describe('organization invite dialog member restrictions', () => {
     expect(toastError).toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalledWith(false)
     expect(onCreated).toHaveBeenCalled()
+  })
+
+  test('closes and refreshes when a replayed link-only response has no link', async () => {
+    createInviteMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        id: 12,
+        organization_id: ORGANIZATION_ID,
+        target_email: 'a@example.com',
+        role: 'member',
+        status: 'pending',
+      },
+    })
+    const { onCreated, onOpenChange } = renderDialog()
+
+    fillEmail()
+    await userEvent.click(
+      screen.getByRole('radio', {
+        name: 'Generate invitation link only (no email)',
+      })
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Generate invitation link' })
+    )
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(toastError).toHaveBeenCalled()
+    expect(onCreated).toHaveBeenCalled()
+    expect(
+      screen.queryByRole('textbox', { name: 'Invitation link' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('ignores close requests while the invitation request is pending', async () => {
+    createInviteMock.mockImplementationOnce(() => new Promise(() => undefined))
+    const { onOpenChange } = renderDialog()
+
+    fillEmail()
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Send invitation' })
+    )
+    await waitFor(() => expect(createInviteMock).toHaveBeenCalled())
+    await userEvent.click(screen.getByRole('button', { name: 'Close' }))
+
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
 })

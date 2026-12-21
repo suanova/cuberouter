@@ -19,13 +19,15 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import type { OrganizationInviteLink } from '../../types'
 import { OrganizationInviteLinkDialog } from '../organization-invite-link-dialog'
 
 const fixtures = vi.hoisted(() => ({
   copyToClipboard: vi.fn(async () => true),
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
 }))
 
 vi.mock('@/lib/copy-to-clipboard', () => ({
@@ -33,7 +35,7 @@ vi.mock('@/lib/copy-to-clipboard', () => ({
 }))
 
 vi.mock('sonner', () => ({
-  toast: { error: vi.fn(), success: vi.fn() },
+  toast: { error: fixtures.toastError, success: fixtures.toastSuccess },
 }))
 
 function inviteLink(
@@ -58,6 +60,12 @@ function renderDialog(
   )
   return onOpenChange
 }
+
+beforeEach(() => {
+  fixtures.copyToClipboard.mockReset().mockResolvedValue(true)
+  fixtures.toastError.mockReset()
+  fixtures.toastSuccess.mockReset()
+})
 
 afterEach(() => {
   fixtures.copyToClipboard.mockClear()
@@ -87,6 +95,21 @@ describe('organization invite link dialog', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Copied' })).toBeInTheDocument()
     )
+  })
+
+  test('reports a failed clipboard copy without showing the copied state', async () => {
+    fixtures.copyToClipboard.mockResolvedValueOnce(false)
+    renderDialog()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Copy Link' }))
+
+    await waitFor(() => expect(fixtures.toastError).toHaveBeenCalled())
+    expect(
+      screen.getByRole('button', { name: 'Copy Link' })
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Copied' })
+    ).not.toBeInTheDocument()
   })
 
   test('closes through the dialog footer action', async () => {

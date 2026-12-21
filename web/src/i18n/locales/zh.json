@@ -6631,6 +6631,10 @@
     "No email is sent. Copy the link after generating it and send it to the recipient yourself.": "不会发送邮件。生成后请复制链接并发送给受邀人。受邀人需要使用当前邮箱注册或登录。",
     "Generate invitation link": "生成邀请链接",
     "Link generated": "已生成链接",
-    "Invitation Link Generated": "邀请链接已生成"
+    "Invitation Link Generated": "邀请链接已生成",
+    "You cannot regenerate invitation links in this organization": "无法在此组织中重新生成邀请链接",
+    "The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.": "邀请已创建，但链接已无法再次获取。请在邀请列表中重新生成链接。",
+    "Retry sending invitation?": "重新发送邀请？",
+    "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.": "重试会重新发送邀请邮件并替换当前链接，现有链接将立即失效。"
   }
 }

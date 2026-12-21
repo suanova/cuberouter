@@ -186,6 +186,16 @@ describe('organizationInviteCanRegenerateLink', () => {
     ).toBe(true)
   })
 
+  test('does not rotate an expired invitation while delivery is in flight', () => {
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'expired', delivery_status: 'pending' },
+        true,
+        false
+      )
+    ).toBe(false)
+  })
+
   test('does not reopen accepted or revoked invitations', () => {
     expect(
       organizationInviteCanRegenerateLink(

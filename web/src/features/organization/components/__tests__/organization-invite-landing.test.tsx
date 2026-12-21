@@ -104,7 +104,10 @@ describe('organization invite landing', () => {
     await userEvent.click(acceptButton)
 
     await waitFor(() =>
-      expect(routerMocks.navigate).toHaveBeenCalledWith({ to: '/usage' })
+      expect(routerMocks.navigate).toHaveBeenCalledWith({
+        to: '/usage',
+        search: { overviewOrganizationId: '4' },
+      })
     )
     expect(alignContextMock).toHaveBeenCalledWith(4, expect.anything())
   })

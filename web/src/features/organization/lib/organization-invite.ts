@@ -132,7 +132,9 @@ export function organizationInviteCanRegenerateLink(
   readOnly: boolean
 ): boolean {
   if (!canCreateInvites || readOnly || !invite) return false
-  if (invite.status === 'expired') return true
+  if (invite.status === 'expired') {
+    return invite.delivery_status !== 'pending'
+  }
   if (invite.status !== 'pending') return false
   return (
     organizationInviteDisplayStatus(invite.status, invite.delivery_status) !==

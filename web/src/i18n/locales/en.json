@@ -6631,6 +6631,10 @@
     "No email is sent. Copy the link after generating it and send it to the recipient yourself.": "No email is sent. Copy the link after generating it and send it to the recipient yourself. The recipient must register or sign in with this email address.",
     "Generate invitation link": "Generate invitation link",
     "Link generated": "Link generated",
-    "Invitation Link Generated": "Invitation Link Generated"
+    "Invitation Link Generated": "Invitation Link Generated",
+    "You cannot regenerate invitation links in this organization": "You cannot regenerate invitation links in this organization",
+    "The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.": "The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.",
+    "Retry sending invitation?": "Retry sending invitation?",
+    "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.": "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately."
   }
 }
