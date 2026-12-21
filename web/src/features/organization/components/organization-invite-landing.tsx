@@ -119,7 +119,10 @@ export function OrganizationInviteLanding() {
       toast.success(t('Invitation accepted'))
       await navigate({
         to: '/usage',
-        search: { overviewOrganizationId: String(invite.organization_id) },
+        search: {
+          scope: 'self',
+          overviewOrganizationId: String(invite.organization_id),
+        },
       })
     } catch (error) {
       toast.error(

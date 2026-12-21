@@ -103,6 +103,7 @@ var (
 	ErrOrganizationInviteDeliveryInProgress = errors.New("organization invite delivery in progress")
 	ErrOrganizationInviteRecipientRejected  = errors.New("organization invite recipient rejected")
 	ErrOrganizationInviteAlreadySent        = errors.New("pending invite already sent")
+	ErrOrganizationInviteLinkReplay         = errors.New("invite link must be regenerated after an idempotent replay")
 )
 
 type OrganizationInviteDeliveryError struct {
@@ -362,6 +363,9 @@ func CreateEmailInvite(operatorUserId, organizationId int, accessMode string, re
 		return nil, err
 	}
 	if persisted.RawToken == "" {
+		if !persisted.SendEmail {
+			return nil, ErrOrganizationInviteLinkReplay
+		}
 		invite := persisted.Invite
 		invite.Token = ""
 		return &InviteCreateView{OrganizationInvite: invite}, nil
@@ -474,7 +478,7 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 						return ErrOrganizationInviteRecipientRejected
 					}
 				case model.OrganizationInviteDeliverySent:
-					if normalized.SendEmail && !req.ForceRotate {
+					if !req.ForceRotate {
 						return ErrOrganizationInviteAlreadySent
 					}
 				}
@@ -506,7 +510,7 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 					return errors.New("organization idempotency conflict")
 				}
 				existingInvite.Token = ""
-				persisted = &persistedOrganizationEmailInvite{Invite: existingInvite, IdempotencyRecordId: idempotencyState.Record.Id}
+				persisted = &persistedOrganizationEmailInvite{Invite: existingInvite, IdempotencyRecordId: idempotencyState.Record.Id, SendEmail: normalized.SendEmail}
 				return nil
 			}
 			if idempotencyState.ResumeInviteId > 0 && (!hasExistingInvite || existingInvite.Id != idempotencyState.ResumeInviteId) {

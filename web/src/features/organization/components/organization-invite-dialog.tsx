@@ -111,6 +111,7 @@ type SendOutcome =
       link: OrganizationInviteLink | null
     }
   | { kind: 'userAlreadyJoined' }
+  | { kind: 'linkReplay' }
   | { kind: 'failed'; message: string }
 
 type InviteResult = {
@@ -275,6 +276,8 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
           }
         case 'userAlreadyJoined':
           return { kind: 'userAlreadyJoined' }
+        case 'linkReplay':
+          return { kind: 'linkReplay' }
         case 'confirmResend':
           return { kind: 'confirmResend' }
         default:
@@ -331,6 +334,15 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
       case 'userAlreadyJoined':
         toast.error(t('The user has already joined this organization'))
         return
+      case 'linkReplay':
+        toast.error(
+          t(
+            'The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.'
+          )
+        )
+        props.onOpenChange(false)
+        await props.onCreated()
+        return
       default:
         toast.error(outcome.message)
     }
@@ -377,6 +389,20 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
     label: t(organizationRoleLabelKey(role)),
   }))
   const sendEmailSelected = form.watch('send_email')
+  const resendIsLinkOnly = pendingResend?.values.send_email === false
+  const resendTitle = resendIsLinkOnly
+    ? t('Replace the existing invitation link?')
+    : t('Send another invitation?')
+  const resendDescription = resendIsLinkOnly
+    ? t(
+        'An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.'
+      )
+    : t(
+        'An invitation for this address is already pending. Sending another one replaces the link that is already in their inbox.'
+      )
+  const resendConfirmText = resendIsLinkOnly
+    ? t('Generate invitation link')
+    : t('Send invitation')
   let submitLabel = t('Send invitation')
   let submittingLabel = t('Sending...')
   if (!sendEmailSelected) {
@@ -680,11 +706,9 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
       <ConfirmDialog
         open={pendingResend !== null}
         onOpenChange={(open) => !open && setPendingResend(null)}
-        title={t('Send another invitation?')}
-        desc={t(
-          'An invitation for this address is already pending. Sending another one replaces the link that is already in their inbox.'
-        )}
-        confirmText={t('Send invitation')}
+        title={resendTitle}
+        desc={resendDescription}
+        confirmText={resendConfirmText}
         isLoading={isResending}
         handleConfirm={() => void handleResend()}
       />

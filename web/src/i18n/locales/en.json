@@ -6635,6 +6635,8 @@
     "You cannot regenerate invitation links in this organization": "You cannot regenerate invitation links in this organization",
     "The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.": "The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.",
     "Retry sending invitation?": "Retry sending invitation?",
-    "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.": "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately."
+    "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.": "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.",
+    "Replace the existing invitation link?": "Replace the existing invitation link?",
+    "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.": "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox."
   }
 }

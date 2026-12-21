@@ -6635,6 +6635,8 @@
     "You cannot regenerate invitation links in this organization": "无法在此组织中重新生成邀请链接",
     "The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.": "邀请已创建，但链接已无法再次获取。请在邀请列表中重新生成链接。",
     "Retry sending invitation?": "重新发送邀请？",
-    "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.": "重试会重新发送邀请邮件并替换当前链接，现有链接将立即失效。"
+    "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.": "重试会重新发送邀请邮件并替换当前链接，现有链接将立即失效。",
+    "Replace the existing invitation link?": "替换现有邀请链接？",
+    "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.": "该邮箱已有待确认的邀请。生成新链接会替换对方收件箱中的现有链接。"
   }
 }

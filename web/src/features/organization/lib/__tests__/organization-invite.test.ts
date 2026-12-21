@@ -301,6 +301,16 @@ describe('organizationInviteCreateFailureAction', () => {
     ).toEqual({ action: 'userAlreadyJoined' })
   })
 
+  test('a link-only idempotent replay is reported as needing regeneration', () => {
+    expect(
+      organizationInviteCreateFailureAction({
+        response: {
+          data: { code: 'organization_invite_link_replay' },
+        },
+      })
+    ).toEqual({ action: 'linkReplay' })
+  })
+
   test('anything else is left to the generic message', () => {
     expect(organizationInviteCreateFailureAction(undefined)).toEqual({
       action: 'generic',

@@ -258,6 +258,7 @@ export type OrganizationInviteCreateFailure =
   | { action: 'deliveryFailure'; messageKey: string }
   | { action: 'confirmResend' }
   | { action: 'knownDeliveryFailure'; messageKey: string }
+  | { action: 'linkReplay' }
   | { action: 'userAlreadyJoined' }
   | { action: 'generic' }
 
@@ -268,6 +269,9 @@ export function organizationInviteCreateFailureAction(
   const data = organizationInviteErrorBody(error)
   const code = data?.code
 
+  if (code === 'organization_invite_link_replay') {
+    return { action: 'linkReplay' }
+  }
   if (code === 'organization_invite_delivery_failed' && messageKey) {
     return { action: 'deliveryFailure', messageKey }
   }

@@ -192,6 +192,7 @@ func TestWriteOrganizationErrorReturnsStableInviteConflictCodes(t *testing.T) {
 		{name: "delivery in progress", err: service.ErrOrganizationInviteDeliveryInProgress, code: "organization_invite_delivery_in_progress"},
 		{name: "recipient rejected", err: service.ErrOrganizationInviteRecipientRejected, code: "organization_invite_recipient_rejected"},
 		{name: "already sent", err: service.ErrOrganizationInviteAlreadySent, code: "organization_invite_already_sent"},
+		{name: "link replay", err: service.ErrOrganizationInviteLinkReplay, code: "organization_invite_link_replay"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

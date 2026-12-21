@@ -292,6 +292,9 @@ func writeOrganizationError(c *gin.Context, err error) {
 	} else if errors.Is(err, service.ErrOrganizationInviteAlreadySent) {
 		status = http.StatusConflict
 		code = types.ErrorCodeOrganizationInviteAlreadySent
+	} else if errors.Is(err, service.ErrOrganizationInviteLinkReplay) {
+		status = http.StatusConflict
+		code = types.ErrorCodeOrganizationInviteLinkReplay
 	} else if errors.As(err, &blockedErr) {
 		status = http.StatusConflict
 		code = types.ErrorCodeOrganizationOperationBlocked
