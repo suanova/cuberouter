@@ -60,6 +60,7 @@ const ORGANIZATION_AUDIT_ACTION_LABELS: Record<string, string> = {
   'invite.create': 'Invitation Sent',
   'invite.resend': 'Invitation Resent',
   'invite.reopen': 'Invitation Reopened',
+  'invite.regenerate_link': 'Invitation Link Regenerated',
   'invite.accept': 'Invitation Accepted',
   'invite.revoke': 'Invitation Revoked',
   'billing.repair_failed': 'Billing Repair Failed',

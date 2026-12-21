@@ -320,6 +320,20 @@ export interface OrganizationInviteRow {
 }
 
 /**
+ * A freshly generated invitation link.
+ *
+ * Only returned once, when the link is created: the database stores the
+ * token's hash, so the raw URL cannot be read back later.
+ */
+export interface OrganizationInviteLink {
+  invite_id: number
+  target_email: string
+  role: OrganizationRole
+  invite_url: string
+  expired_at: number
+}
+
+/**
  * The invitation as an unauthenticated visitor sees it.
  *
  * `email_matched` is the server's verdict on whether the signed-in viewer may

@@ -6613,6 +6613,12 @@
     "Used in the library_id field and to identify the library.": "Used in the library_id field and to identify the library.",
     "Add library": "Add library",
     "No asset libraries configured.": "No asset libraries configured.",
-    "Failed to load asset library settings.": "Failed to load asset library settings."
+    "Failed to load asset library settings.": "Failed to load asset library settings.",
+    "Invitation link": "Invitation link",
+    "Share this link with the recipient. It only works for the invited email address, and the previous link no longer works.": "Share this link with the recipient. It only works for the invited email address, and the previous link no longer works.",
+    "This link is only shown once. Copy it before closing; you can regenerate it again if it is lost.": "This link is only shown once. Copy it before closing; you can regenerate it again if it is lost.",
+    "Regenerate link": "Regenerate link",
+    "Failed to regenerate the invitation link": "Failed to regenerate the invitation link",
+    "Invitation Link Regenerated": "Invitation Link Regenerated"
   }
 }

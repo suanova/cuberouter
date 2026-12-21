@@ -18,7 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
-import { Loader2, MailPlus, RotateCw, Trash2 } from 'lucide-react'
+import { Link2, Loader2, MailPlus, RotateCw, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -26,30 +26,34 @@ import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { DataTableRowActionMenu } from '@/components/data-table/core/row-action-menu'
+import { StatusBadge } from '@/components/status-badge'
+import { Button } from '@/components/ui/button'
 import {
   DropdownMenuItem,
   DropdownMenuShortcut,
 } from '@/components/ui/dropdown-menu'
-import { Button } from '@/components/ui/button'
-import { StatusBadge } from '@/components/status-badge'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { formatTimestamp } from '@/lib/format'
 
 import {
   createOrganizationInvite,
   listOrganizationInvites,
+  regenerateOrganizationInviteLink,
   revokeOrganizationInvite,
 } from '../api'
 import { organizationRoleLabelKey } from '../constants'
 import { useOrganizationPagedSection } from '../hooks/use-organization-paged-query'
 import {
+  organizationInviteCanRegenerateLink,
   organizationInviteCanRetry,
   organizationInviteDeliveryErrorMessageKey,
+  organizationInviteErrorBody,
   organizationInviteStatusMeta,
 } from '../lib'
 import { ORGANIZATION_DEFAULT_PAGE_SIZE } from '../lib/organization-pagination'
-import type { OrganizationInviteRow } from '../types'
+import type { OrganizationInviteLink, OrganizationInviteRow } from '../types'
 import { OrganizationInviteDialog } from './organization-invite-dialog'
+import { OrganizationInviteLinkDialog } from './organization-invite-link-dialog'
 import { OrganizationInviteRestrictionsCell } from './organization-invite-restrictions-cell'
 import {
   useOrganizationSectionRoute,
@@ -61,7 +65,8 @@ import {
   OrganizationSectionRefresh,
 } from './organization-section'
 
-const INVITES_COLUMN_VISIBILITY_STORAGE_KEY = 'organization-invites-column-visibility'
+const INVITES_COLUMN_VISIBILITY_STORAGE_KEY =
+  'organization-invites-column-visibility'
 
 type OrganizationInvitesSectionProps = {
   organizationId: number
@@ -96,17 +101,22 @@ export function OrganizationInvitesSection(
   const [revoking, setRevoking] = useState<OrganizationInviteRow | null>(null)
   const [isRevoking, setIsRevoking] = useState(false)
   const [retryingId, setRetryingId] = useState<number | null>(null)
+  const [regeneratingId, setRegeneratingId] = useState<number | null>(null)
+  const [inviteLink, setInviteLink] = useState<OrganizationInviteLink | null>(
+    null
+  )
 
-  const { pagination, onPaginationChange, ensurePageInRange } = useTableUrlState({
-    search,
-    navigate,
-    pagination: {
-      defaultPage: 1,
-      defaultPageSize: ORGANIZATION_DEFAULT_PAGE_SIZE,
-    },
-    globalFilter: { enabled: false },
-    columnFilters: [],
-  })
+  const { pagination, onPaginationChange, ensurePageInRange } =
+    useTableUrlState({
+      search,
+      navigate,
+      pagination: {
+        defaultPage: 1,
+        defaultPageSize: ORGANIZATION_DEFAULT_PAGE_SIZE,
+      },
+      globalFilter: { enabled: false },
+      columnFilters: [],
+    })
 
   const params = {
     p: pagination.pageIndex + 1,
@@ -164,10 +174,46 @@ export function OrganizationInvitesSection(
       }
     } catch (error) {
       const messageKey = organizationInviteDeliveryErrorMessageKey(error)
-      toast.error(messageKey ? t(messageKey) : t('Failed to resend the invitation'))
+      toast.error(
+        messageKey ? t(messageKey) : t('Failed to resend the invitation')
+      )
     } finally {
       setRetryingId(null)
       invites.refetch()
+    }
+  }
+
+  /**
+   * Replaces the invitation link without sending an email.
+   *
+   * This is the fallback when the recipient never received the email: the
+   * administrator copies the fresh link and delivers it out of band.
+   */
+  const handleRegenerateLink = async (invite: OrganizationInviteRow) => {
+    setRegeneratingId(invite.id)
+    try {
+      const result = await regenerateOrganizationInviteLink(
+        props.organizationId,
+        invite.id
+      )
+      if (!result.success || !result.data) {
+        toast.error(
+          result.message || t('Failed to regenerate the invitation link')
+        )
+        return
+      }
+      setInviteLink(result.data)
+      invites.refetch()
+    } catch (error) {
+      const messageKey = organizationInviteDeliveryErrorMessageKey(error)
+      if (messageKey) {
+        toast.error(t(messageKey))
+        return
+      }
+      const message = organizationInviteErrorBody(error)?.message
+      toast.error(message || t('Failed to regenerate the invitation link'))
+    } finally {
+      setRegeneratingId(null)
     }
   }
 
@@ -179,7 +225,9 @@ export function OrganizationInvitesSection(
         canCreateInvites: props.canCreateInvites,
         canRevokeInvites: props.canRevokeInvites,
         retryingId,
+        regeneratingId,
         onRetry: (invite) => void handleRetry(invite),
+        onRegenerateLink: (invite) => void handleRegenerateLink(invite),
         onRevoke: (invite) => setRevoking(invite),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -189,6 +237,7 @@ export function OrganizationInvitesSection(
       props.canCreateInvites,
       props.canRevokeInvites,
       retryingId,
+      regeneratingId,
     ]
   )
 
@@ -270,6 +319,11 @@ export function OrganizationInvitesSection(
         isLoading={isRevoking}
         handleConfirm={() => void handleRevoke()}
       />
+
+      <OrganizationInviteLinkDialog
+        link={inviteLink}
+        onOpenChange={(open) => !open && setInviteLink(null)}
+      />
     </OrganizationSection>
   )
 }
@@ -280,7 +334,9 @@ type InviteColumnContext = {
   canCreateInvites: boolean
   canRevokeInvites: boolean
   retryingId: number | null
+  regeneratingId: number | null
   onRetry: (invite: OrganizationInviteRow) => void
+  onRegenerateLink: (invite: OrganizationInviteRow) => void
   onRevoke: (invite: OrganizationInviteRow) => void
 }
 
@@ -306,7 +362,9 @@ function buildInviteColumns(
       header: t('Role'),
       enableSorting: false,
       size: 120,
-      cell: ({ row }) => <span>{t(organizationRoleLabelKey(row.original.role))}</span>,
+      cell: ({ row }) => (
+        <span>{t(organizationRoleLabelKey(row.original.role))}</span>
+      ),
     },
     {
       id: 'restrictions',
@@ -372,8 +430,9 @@ function InviteTimestamp(props: { value?: number }) {
 }
 
 /**
- * Actions exist only while the invitation is pending: once it has been accepted,
- * expired or revoked, nothing here can change it.
+ * Actions exist while the invitation can still be accepted: pending rows can be
+ * retried, have their link regenerated or be revoked; expired rows can only
+ * have a fresh link generated. Accepted and revoked invitations are settled.
  *
  * Retry is offered for a send that failed or whose outcome is unknown, and
  * revoke for anything still pending — including one whose send failed, since the
@@ -386,17 +445,25 @@ function InviteRowActions(props: {
   const { t } = useTranslation()
   const { context, invite } = props
 
-  if (invite.status !== 'pending' || context.readOnly) return null
+  if (context.readOnly) return null
 
   const canRetry = organizationInviteCanRetry(
     invite,
     context.canCreateInvites,
     context.readOnly
   )
-  if (!canRetry && !context.canRevokeInvites) return null
+  const canRegenerate = organizationInviteCanRegenerateLink(
+    invite,
+    context.canCreateInvites,
+    context.readOnly
+  )
+  const isPending = invite.status === 'pending'
+  if (!canRetry && !canRegenerate && !(isPending && context.canRevokeInvites)) {
+    return null
+  }
 
   return (
-    <DataTableRowActionMenu ariaLabel={t('Open menu')} contentClassName='w-40'>
+    <DataTableRowActionMenu ariaLabel={t('Open menu')} contentClassName='w-48'>
       {canRetry ? (
         <DropdownMenuItem
           onSelect={() => context.onRetry(invite)}
@@ -413,16 +480,34 @@ function InviteRowActions(props: {
         </DropdownMenuItem>
       ) : null}
 
-      <DropdownMenuItem
-        onSelect={() => context.onRevoke(invite)}
-        className='text-destructive focus:text-destructive'
-        disabled={!context.canRevokeInvites}
-      >
-        {t('Revoke')}
-        <DropdownMenuShortcut>
-          <Trash2 size={16} />
-        </DropdownMenuShortcut>
-      </DropdownMenuItem>
+      {canRegenerate ? (
+        <DropdownMenuItem
+          onSelect={() => context.onRegenerateLink(invite)}
+          disabled={context.regeneratingId === invite.id}
+        >
+          {t('Regenerate link')}
+          <DropdownMenuShortcut>
+            {context.regeneratingId === invite.id ? (
+              <Loader2 className='animate-spin' size={16} />
+            ) : (
+              <Link2 size={16} />
+            )}
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+      ) : null}
+
+      {isPending ? (
+        <DropdownMenuItem
+          onSelect={() => context.onRevoke(invite)}
+          className='text-destructive focus:text-destructive'
+          disabled={!context.canRevokeInvites}
+        >
+          {t('Revoke')}
+          <DropdownMenuShortcut>
+            <Trash2 size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+      ) : null}
     </DataTableRowActionMenu>
   )
 }

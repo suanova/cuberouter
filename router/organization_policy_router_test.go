@@ -154,6 +154,67 @@ func TestOrganizationAccountContextInviteRevokeRouteUsesWorkspaceMode(t *testing
 	require.Equal(t, http.StatusForbidden, deniedRecorder.Code)
 }
 
+func TestOrganizationAccountContextInviteRegenerateLinkRouteUsesWorkspaceMode(t *testing.T) {
+	setupOrganizationPolicyRouterTestDB(t)
+	owner := createOrganizationPolicyRouterUser(t, "router-invite-regenerate-owner", common.RoleCommonUser)
+	nonMember := createOrganizationPolicyRouterUser(t, "router-invite-regenerate-non-member", common.RoleCommonUser)
+	organization, err := service.CreateOrganization(owner.Id, service.CreateOrganizationRequest{Name: "Router Invite Regenerate Org"})
+	require.NoError(t, err)
+	invite := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "router-regenerate@example.com", Role: model.OrganizationRoleMember, Token: "router-regenerate-old-token", Status: model.OrganizationInviteStatusPending, InviterUserId: owner.Id, DeliveryStatus: model.OrganizationInviteDeliverySent, ExpiredAt: common.GetTimestamp() + 60}
+	require.NoError(t, model.DB.Create(&invite).Error)
+
+	trustedMode := ""
+	router := gin.New()
+	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("router-test-secret"))))
+	router.Use(func(c *gin.Context) {
+		c.Next()
+		trustedMode = common.GetContextKeyString(c, constant.ContextKeyOrganizationAccessMode)
+	})
+	SetApiRouter(router)
+
+	path := "/api/organizations/" + strconv.Itoa(organization.Id) + "/invitations/" + strconv.Itoa(invite.Id) + "/regenerate-link"
+	req := httptest.NewRequest(http.MethodPost, path, nil)
+	req.Header.Set("Authorization", owner.GetAccessToken())
+	req.Header.Set("New-Api-User", strconv.Itoa(owner.Id))
+	req.Header.Set("X-Account-Context-Type", "organization")
+	req.Header.Set("X-Account-Context-Id", strconv.Itoa(organization.Id))
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, service.OrganizationAccessModeWorkspace, trustedMode)
+	var response struct {
+		Success bool `json:"success"`
+		Data    struct {
+			InviteId    int    `json:"invite_id"`
+			TargetEmail string `json:"target_email"`
+			InviteURL   string `json:"invite_url"`
+			ExpiredAt   int64  `json:"expired_at"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	require.Equal(t, invite.Id, response.Data.InviteId)
+	require.Equal(t, "router-regenerate@example.com", response.Data.TargetEmail)
+	_, newToken, found := strings.Cut(response.Data.InviteURL, "/organization/invite/")
+	require.True(t, found, response.Data.InviteURL)
+	require.NotEmpty(t, newToken)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	require.Equal(t, model.HashOrganizationInviteToken(newToken), stored.TokenHash)
+	require.NotEqual(t, model.HashOrganizationInviteToken(invite.Token), stored.TokenHash)
+	require.Equal(t, model.OrganizationInviteStatusPending, stored.Status)
+
+	deniedReq := httptest.NewRequest(http.MethodPost, path, nil)
+	deniedReq.Header.Set("Authorization", nonMember.GetAccessToken())
+	deniedReq.Header.Set("New-Api-User", strconv.Itoa(nonMember.Id))
+	deniedReq.Header.Set("X-Account-Context-Type", "organization")
+	deniedReq.Header.Set("X-Account-Context-Id", strconv.Itoa(organization.Id))
+	deniedRecorder := httptest.NewRecorder()
+	router.ServeHTTP(deniedRecorder, deniedReq)
+	require.Equal(t, http.StatusForbidden, deniedRecorder.Code)
+}
+
 func TestOrganizationAccountContextTokenDeleteRouteUsesWorkspaceResourcePolicy(t *testing.T) {
 	setupOrganizationPolicyRouterTestDB(t)
 	owner := createOrganizationPolicyRouterUser(t, "router-token-delete-owner", common.RoleCommonUser)

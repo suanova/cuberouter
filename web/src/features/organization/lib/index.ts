@@ -120,6 +120,7 @@ export {
 // Invitations
 // ============================================================================
 export {
+  organizationInviteCanRegenerateLink,
   organizationInviteCanRetry,
   organizationInviteCreateFailureAction,
   organizationInviteDeliveryErrorMessageKey,

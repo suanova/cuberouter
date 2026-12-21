@@ -44,6 +44,7 @@ import type {
   OrganizationDetailResponse,
   OrganizationExchangeRateView,
   OrganizationGroupsResponse,
+  OrganizationInviteLink,
   OrganizationInvitePublicView,
   OrganizationInviteRow,
   OrganizationListResponse,
@@ -727,6 +728,18 @@ export async function createOrganizationInvite(
       return res.data
     }
   )
+}
+
+export async function regenerateOrganizationInviteLink(
+  organizationId: number,
+  inviteId: number
+): Promise<OrganizationApiResponse<OrganizationInviteLink>> {
+  const res = await api.post(
+    `/api/organizations/${organizationId}/invitations/${inviteId}/regenerate-link`,
+    {},
+    { skipErrorHandler: true }
+  )
+  return res.data
 }
 
 export async function revokeOrganizationInvite(

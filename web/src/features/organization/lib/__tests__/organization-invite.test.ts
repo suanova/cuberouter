@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import {
+  organizationInviteCanRegenerateLink,
   organizationInviteCanRetry,
   organizationInviteCreateFailureAction,
   organizationInviteDeliveryErrorMessageKey,
@@ -30,7 +31,9 @@ import {
 describe('organizationInviteDisplayStatus', () => {
   test('a pending invite is described by how its delivery went', () => {
     expect(organizationInviteDisplayStatus('pending', 'sent')).toBe('pending')
-    expect(organizationInviteDisplayStatus('pending', 'pending')).toBe('sending')
+    expect(organizationInviteDisplayStatus('pending', 'pending')).toBe(
+      'sending'
+    )
     expect(organizationInviteDisplayStatus('pending', 'rejected')).toBe(
       'rejected'
     )
@@ -58,9 +61,7 @@ describe('organizationInviteDisplayStatus', () => {
 
 describe('organizationInviteStatusMeta', () => {
   test('only the states the recipient cannot act on are errors', () => {
-    expect(
-      organizationInviteStatusMeta('pending', 'sent').variant
-    ).toBe('info')
+    expect(organizationInviteStatusMeta('pending', 'sent').variant).toBe('info')
     expect(organizationInviteStatusMeta('pending', 'pending').variant).toBe(
       'cyan'
     )
@@ -127,7 +128,11 @@ describe('organizationInviteCanRetry', () => {
       )
     ).toBe(false)
     expect(
-      organizationInviteCanRetry({ status: 'accepted', delivery_status: 'sent' }, true, false)
+      organizationInviteCanRetry(
+        { status: 'accepted', delivery_status: 'sent' },
+        true,
+        false
+      )
     ).toBe(false)
   })
 
@@ -136,6 +141,66 @@ describe('organizationInviteCanRetry', () => {
     expect(organizationInviteCanRetry(failed, false, false)).toBe(false)
     expect(organizationInviteCanRetry(failed, true, true)).toBe(false)
     expect(organizationInviteCanRetry(null, true, false)).toBe(false)
+  })
+})
+
+describe('organizationInviteCanRegenerateLink', () => {
+  test('offers a fresh link for pending invitations once delivery is settled', () => {
+    for (const deliveryStatus of ['sent', 'failed', 'rejected', 'unknown']) {
+      expect(
+        organizationInviteCanRegenerateLink(
+          { status: 'pending', delivery_status: deliveryStatus },
+          true,
+          false
+        )
+      ).toBe(true)
+    }
+  })
+
+  test('does not rotate a link while the email is still being sent', () => {
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'pending', delivery_status: 'pending' },
+        true,
+        false
+      )
+    ).toBe(false)
+  })
+
+  test('offers a fresh link for expired invitations', () => {
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'expired', delivery_status: 'sent' },
+        true,
+        false
+      )
+    ).toBe(true)
+  })
+
+  test('does not reopen accepted or revoked invitations', () => {
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'accepted', delivery_status: 'sent' },
+        true,
+        false
+      )
+    ).toBe(false)
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'revoked', delivery_status: 'sent' },
+        true,
+        false
+      )
+    ).toBe(false)
+  })
+
+  test('requires the create capability and a writable organization', () => {
+    const pending = { status: 'pending', delivery_status: 'failed' }
+    expect(organizationInviteCanRegenerateLink(pending, false, false)).toBe(
+      false
+    )
+    expect(organizationInviteCanRegenerateLink(pending, true, true)).toBe(false)
+    expect(organizationInviteCanRegenerateLink(null, true, false)).toBe(false)
   })
 })
 

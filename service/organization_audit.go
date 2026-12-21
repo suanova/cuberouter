@@ -65,6 +65,7 @@ const (
 	organizationAuditActionInviteCreate               = "organization.invite.create"
 	organizationAuditActionInviteResend               = "organization.invite.resend"
 	organizationAuditActionInviteReopen               = "organization.invite.reopen"
+	organizationAuditActionInviteRegenerateLink       = "organization.invite.regenerate_link"
 	organizationAuditActionInviteAccept               = "organization.invite.accept"
 	organizationAuditActionInviteRevoke               = "organization.invite.revoke"
 	organizationAuditActionBillingRepairFailed        = "organization.billing.repair_failed"

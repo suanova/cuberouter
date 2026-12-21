@@ -6613,6 +6613,12 @@
     "Used in the library_id field and to identify the library.": "用於請求中的 library_id 欄位和識別該素材庫。",
     "Add library": "新增素材庫",
     "No asset libraries configured.": "尚未設定素材庫。",
-    "Failed to load asset library settings.": "載入素材庫設定失敗。"
+    "Failed to load asset library settings.": "載入素材庫設定失敗。",
+    "Invitation link": "邀請連結",
+    "Share this link with the recipient. It only works for the invited email address, and the previous link no longer works.": "將此連結傳送給收件人。該連結僅對受邀信箱有效，先前的連結已失效。",
+    "This link is only shown once. Copy it before closing; you can regenerate it again if it is lost.": "該連結僅顯示一次，請關閉前複製；如果遺失可重新產生。",
+    "Regenerate link": "重新產生連結",
+    "Failed to regenerate the invitation link": "重新產生邀請連結失敗",
+    "Invitation Link Regenerated": "邀請連結已重新產生"
   }
 }

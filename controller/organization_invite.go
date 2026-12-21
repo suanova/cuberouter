@@ -124,18 +124,32 @@ func AcceptOrganizationInvite(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
+// RegenerateOrganizationInviteLink 重新生成待接受邀请的链接，供管理员线下发给无法收信的用户
+func RegenerateOrganizationInviteLink(c *gin.Context) {
+	organizationId, ok := parseOrganizationId(c)
+	if !ok {
+		return
+	}
+	inviteId, ok := parseOrganizationInviteId(c)
+	if !ok {
+		return
+	}
+	link, err := service.RegenerateInviteLink(c.GetInt("id"), organizationId, organizationAccessMode(c), inviteId, organizationAuditRequestMetadata(c))
+	if err != nil {
+		writeOrganizationError(c, err)
+		return
+	}
+	common.ApiSuccess(c, link)
+}
+
 // RevokeOrganizationInvite 撤销组织邀请
 func RevokeOrganizationInvite(c *gin.Context) {
 	organizationId, ok := parseOrganizationId(c)
 	if !ok {
 		return
 	}
-	inviteId, err := strconv.Atoi(c.Param("invitationId"))
-	if err != nil || inviteId <= 0 {
-		inviteId, err = strconv.Atoi(c.Param("inviteId"))
-	}
-	if err != nil || inviteId <= 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid invite id"})
+	inviteId, ok := parseOrganizationInviteId(c)
+	if !ok {
 		return
 	}
 	if err := service.RevokeInvite(c.GetInt("id"), organizationId, organizationAccessMode(c), inviteId, c.Query("reason"), organizationAuditRequestMetadata(c)); err != nil {
@@ -143,4 +157,16 @@ func RevokeOrganizationInvite(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, nil)
+}
+
+func parseOrganizationInviteId(c *gin.Context) (int, bool) {
+	inviteId, err := strconv.Atoi(c.Param("invitationId"))
+	if err != nil || inviteId <= 0 {
+		inviteId, err = strconv.Atoi(c.Param("inviteId"))
+	}
+	if err != nil || inviteId <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid invite id"})
+		return 0, false
+	}
+	return inviteId, true
 }

@@ -113,6 +113,28 @@ export function organizationInviteCanRetry(
 }
 
 /**
+ * Whether a fresh link can be generated for the invitation.
+ *
+ * A pending invitation still in flight cannot be rotated without racing the
+ * send, and accepted or revoked invitations must not be reopened by a link.
+ * Expired invitations can: regenerating gives the recipient a new chance to
+ * join without the administrator sending another email.
+ */
+export function organizationInviteCanRegenerateLink(
+  invite: { status?: string; delivery_status?: string } | null | undefined,
+  canCreateInvites: boolean,
+  readOnly: boolean
+): boolean {
+  if (!canCreateInvites || readOnly || !invite) return false
+  if (invite.status === 'expired') return true
+  if (invite.status !== 'pending') return false
+  return (
+    organizationInviteDisplayStatus(invite.status, invite.delivery_status) !==
+    'sending'
+  )
+}
+
+/**
  * The error body `writeOrganizationError` builds for an invitation failure.
  *
  * `delivery_status` only accompanies a delivery failure; the other codes are

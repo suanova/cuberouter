@@ -96,6 +96,7 @@ func setOrganizationApiRoutes(apiRouter *gin.RouterGroup) {
 	organizationAccountContextRoute.Use(middleware.UserAuth(), middleware.AccountContext(), middleware.OrganizationAccountContextAuth())
 	{
 		organizationAccountContextRoute.POST("/:id/invitations", controller.CreateOrganizationInvite)
+		organizationAccountContextRoute.POST("/:id/invitations/:invitationId/regenerate-link", controller.RegenerateOrganizationInviteLink)
 		organizationAccountContextRoute.DELETE("/:id/invitations/:invitationId", controller.RevokeOrganizationInvite)
 		organizationAccountContextRoute.POST("/:id/tokens", controller.CreateOrganizationToken)
 		organizationAccountContextRoute.POST("/:id/token-batches", controller.BatchCreateOrganizationTokens)

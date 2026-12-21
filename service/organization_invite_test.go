@@ -29,6 +29,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -817,6 +818,194 @@ func TestOrganizationInviteCreateSuccessCreatesPendingInvite(t *testing.T) {
 	require.Empty(t, storedInvite.Token)
 	require.Equal(t, model.HashOrganizationInviteToken(invite.Token), storedInvite.TokenHash)
 	require.NotEqual(t, invite.Token, storedInvite.TokenHash)
+}
+
+func TestRegenerateInviteLinkRotatesTokenRefreshesExpiryAndAudits(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	previousServerAddress := system_setting.ServerAddress
+	system_setting.ServerAddress = "https://router.example/"
+	t.Cleanup(func() { system_setting.ServerAddress = previousServerAddress })
+	now := common.GetTimestamp()
+	invite := model.OrganizationInvite{
+		OrganizationId: organization.Id,
+		Type:           model.OrganizationInviteTypeEmail,
+		TargetEmail:    "target@example.com",
+		Role:           model.OrganizationRoleAdmin,
+		Token:          "old-link-token",
+		Status:         model.OrganizationInviteStatusPending,
+		InviterUserId:  admin.Id,
+		DeliveryStatus: model.OrganizationInviteDeliverySent,
+		ExpiredAt:      now + 60,
+		UpdatedAt:      now - 100,
+	}
+	require.NoError(t, model.DB.Create(&invite).Error)
+
+	regenerated, err := RegenerateInviteLink(admin.Id, organization.Id, OrganizationAccessModeWorkspace, invite.Id)
+
+	require.NoError(t, err)
+	require.NotNil(t, regenerated)
+	require.Equal(t, invite.Id, regenerated.InviteId)
+	require.Equal(t, "target@example.com", regenerated.TargetEmail)
+	require.Equal(t, model.OrganizationRoleAdmin, regenerated.Role)
+	require.Greater(t, regenerated.ExpiredAt, invite.ExpiredAt)
+	require.True(t, strings.HasPrefix(regenerated.InviteURL, "https://router.example/organization/invite/"))
+	newToken := strings.TrimPrefix(regenerated.InviteURL, "https://router.example/organization/invite/")
+	require.Len(t, newToken, 43)
+	require.NotEqual(t, invite.Token, newToken)
+	_, err = GetInviteByToken(invite.Token, 0)
+	require.Error(t, err)
+	view, err := GetInviteByToken(newToken, 0)
+	require.NoError(t, err)
+	require.Equal(t, invite.Id, view.Id)
+
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	require.Empty(t, stored.Token)
+	require.Equal(t, model.HashOrganizationInviteToken(newToken), stored.TokenHash)
+	require.Equal(t, model.OrganizationInviteStatusPending, stored.Status)
+	require.Equal(t, regenerated.ExpiredAt, stored.ExpiredAt)
+
+	var audit model.OrganizationAuditLog
+	require.NoError(t, model.DB.Where("organization_id = ? AND target_id = ? AND action_type = ?", organization.Id, invite.Id, organizationAuditActionInviteRegenerateLink).First(&audit).Error)
+	require.Equal(t, "regenerated link", audit.Reason)
+}
+
+func TestRegenerateInviteLinkReopensExpiredInvite(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	invite := model.OrganizationInvite{
+		OrganizationId: organization.Id,
+		Type:           model.OrganizationInviteTypeEmail,
+		TargetEmail:    "expired@example.com",
+		Role:           model.OrganizationRoleMember,
+		Token:          "expired-link-token",
+		Status:         model.OrganizationInviteStatusExpired,
+		InviterUserId:  admin.Id,
+		DeliveryStatus: model.OrganizationInviteDeliverySent,
+		ExpiredAt:      now - 60,
+		UpdatedAt:      now - 60,
+	}
+	require.NoError(t, model.DB.Create(&invite).Error)
+
+	regenerated, err := RegenerateInviteLink(admin.Id, organization.Id, OrganizationAccessModeWorkspace, invite.Id)
+
+	require.NoError(t, err)
+	require.NotNil(t, regenerated)
+	require.Greater(t, regenerated.ExpiredAt, now)
+	_, newToken, found := strings.Cut(regenerated.InviteURL, "/organization/invite/")
+	require.True(t, found)
+	require.NotEmpty(t, newToken)
+	view, err := GetInviteByToken(newToken, 0)
+	require.NoError(t, err)
+	require.Equal(t, invite.Id, view.Id)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	require.Equal(t, model.OrganizationInviteStatusPending, stored.Status)
+	require.Equal(t, regenerated.ExpiredAt, stored.ExpiredAt)
+}
+
+func TestRegenerateInviteLinkRejectsUnavailableInvitesAndInFlightDelivery(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	testCases := []struct {
+		name           string
+		status         string
+		deliveryStatus string
+		expectedError  string
+	}{
+		{name: "accepted", status: model.OrganizationInviteStatusAccepted, deliveryStatus: model.OrganizationInviteDeliverySent, expectedError: "invite is not pending"},
+		{name: "revoked", status: model.OrganizationInviteStatusRevoked, deliveryStatus: model.OrganizationInviteDeliverySent, expectedError: "invite is not pending"},
+		{name: "delivery in flight", status: model.OrganizationInviteStatusPending, deliveryStatus: model.OrganizationInviteDeliveryPending, expectedError: ErrOrganizationInviteDeliveryInProgress.Error()},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			invite := model.OrganizationInvite{
+				OrganizationId: organization.Id,
+				Type:           model.OrganizationInviteTypeEmail,
+				TargetEmail:    strings.ReplaceAll(tc.name, " ", "-") + "@example.com",
+				Role:           model.OrganizationRoleMember,
+				Token:          tc.name + "-link-token",
+				Status:         tc.status,
+				InviterUserId:  admin.Id,
+				DeliveryStatus: tc.deliveryStatus,
+				ExpiredAt:      now + 60,
+				UpdatedAt:      now,
+			}
+			require.NoError(t, model.DB.Create(&invite).Error)
+
+			regenerated, err := RegenerateInviteLink(admin.Id, organization.Id, OrganizationAccessModeWorkspace, invite.Id)
+
+			require.ErrorContains(t, err, tc.expectedError)
+			require.Nil(t, regenerated)
+			var stored model.OrganizationInvite
+			require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+			require.Equal(t, model.HashOrganizationInviteToken(invite.Token), stored.TokenHash)
+		})
+	}
+}
+
+func TestRegenerateInviteLinkRepairsStalePendingDelivery(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	invite := model.OrganizationInvite{
+		OrganizationId: organization.Id,
+		Type:           model.OrganizationInviteTypeEmail,
+		TargetEmail:    "stale@example.com",
+		Role:           model.OrganizationRoleMember,
+		Token:          "stale-link-token",
+		Status:         model.OrganizationInviteStatusPending,
+		InviterUserId:  admin.Id,
+		DeliveryStatus: model.OrganizationInviteDeliveryPending,
+		ExpiredAt:      now + 60,
+		UpdatedAt:      now - organizationInviteDeliveryLeaseSeconds - 1,
+	}
+	require.NoError(t, model.DB.Create(&invite).Error)
+
+	regenerated, err := RegenerateInviteLink(admin.Id, organization.Id, OrganizationAccessModeWorkspace, invite.Id)
+
+	require.NoError(t, err)
+	require.NotNil(t, regenerated)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	require.Equal(t, model.OrganizationInviteDeliveryUnknown, stored.DeliveryStatus)
+	require.Equal(t, model.OrganizationInviteStatusPending, stored.Status)
+}
+
+func TestRegenerateInviteLinkRequiresOrganizationInviteManagement(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	invite := model.OrganizationInvite{
+		OrganizationId: organization.Id,
+		Type:           model.OrganizationInviteTypeEmail,
+		TargetEmail:    "permission@example.com",
+		Role:           model.OrganizationRoleMember,
+		Token:          "permission-link-token",
+		Status:         model.OrganizationInviteStatusPending,
+		InviterUserId:  admin.Id,
+		DeliveryStatus: model.OrganizationInviteDeliverySent,
+	}
+	require.NoError(t, model.DB.Create(&invite).Error)
+	member := createServiceTestUser(t, "regenerate-member", common.RoleCommonUser)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: member.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+	platformAdmin := createServiceTestUser(t, "regenerate-platform-admin", common.RoleAdminUser)
+
+	testCases := []struct {
+		name       string
+		operatorId int
+		accessMode string
+	}{
+		{name: "member", operatorId: member.Id, accessMode: OrganizationAccessModeWorkspace},
+		{name: "platform admin", operatorId: platformAdmin.Id, accessMode: OrganizationAccessModeAdmin},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			regenerated, err := RegenerateInviteLink(tc.operatorId, organization.Id, tc.accessMode, invite.Id)
+			require.ErrorContains(t, err, "permission denied")
+			require.Nil(t, regenerated)
+			var stored model.OrganizationInvite
+			require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+			require.Equal(t, model.HashOrganizationInviteToken(invite.Token), stored.TokenHash)
+		})
+	}
 }
 
 func TestOrganizationInviteCreateRejectsExistingActiveMemberEmail(t *testing.T) {

@@ -41,6 +41,14 @@ type InviteView struct {
 	InviterDisplayName string `json:"inviter_display_name"`
 }
 
+type RegeneratedInviteLink struct {
+	InviteId    int    `json:"invite_id"`
+	TargetEmail string `json:"target_email"`
+	Role        string `json:"role"`
+	InviteURL   string `json:"invite_url"`
+	ExpiredAt   int64  `json:"expired_at"`
+}
+
 type CreateInviteRequest struct {
 	Email          string
 	Role           string
@@ -115,6 +123,10 @@ func organizationInviteExpiredAt(now int64) int64 {
 		return 0
 	}
 	return now + int64(ttlSeconds)
+}
+
+func organizationInviteURL(token string) string {
+	return strings.TrimRight(system_setting.ServerAddress, "/") + "/organization/invite/" + token
 }
 
 func NormalizeEmail(email string) string {
@@ -607,7 +619,7 @@ func deliverOrganizationEmailInvite(persisted *persistedOrganizationEmailInvite)
 		if invite.DeliveryStatus != model.OrganizationInviteDeliveryPending {
 			return errors.New("organization invite delivery is not pending")
 		}
-		inviteURL := strings.TrimRight(system_setting.ServerAddress, "/") + "/organization/invite/" + persisted.RawToken
+		inviteURL := organizationInviteURL(persisted.RawToken)
 		var inviter model.User
 		_ = tx.Select("username", "display_name").Where("id = ?", invite.InviterUserId).First(&inviter).Error
 		inviterName := strings.TrimSpace(inviter.DisplayName)
@@ -854,6 +866,63 @@ func AcceptInvite(token string, userId int, auditMetadata ...OrganizationAuditRe
 	// 机会；这里与成员增删、组织启停等路径保持同一口径。
 	invalidateUserModelAllowListCaches(userId)
 	return nil
+}
+
+func RegenerateInviteLink(operatorUserId, organizationId int, accessMode string, inviteId int, auditMetadata ...OrganizationAuditRequestMetadata) (*RegeneratedInviteLink, error) {
+	if operatorUserId <= 0 || organizationId <= 0 || inviteId <= 0 {
+		return nil, errors.New("invalid organization invite request")
+	}
+	now := common.GetTimestamp()
+	var link *RegeneratedInviteLink
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		organization, decision, err := lockedOrganizationManagementDecisionWithTx(tx, operatorUserId, organizationId, accessMode, OrganizationCapabilityManageInvitations)
+		if err != nil {
+			return err
+		}
+		if decision.Role == OrganizationPolicyRolePlatformAdmin || decision.Role == OrganizationPolicyRolePlatformRoot {
+			return errors.New("permission denied")
+		}
+		if _, err := repairStaleOrganizationInviteDeliveries(tx, organizationId, now); err != nil {
+			return err
+		}
+		var invite model.OrganizationInvite
+		if err := model.LockForUpdate(tx).Where("id = ? AND organization_id = ?", inviteId, organizationId).First(&invite).Error; err != nil {
+			return err
+		}
+		if invite.Status != model.OrganizationInviteStatusPending && invite.Status != model.OrganizationInviteStatusExpired {
+			return errors.New("invite is not pending")
+		}
+		if invite.Status == model.OrganizationInviteStatusPending && invite.DeliveryStatus == model.OrganizationInviteDeliveryPending {
+			return ErrOrganizationInviteDeliveryInProgress
+		}
+		token, err := generateOrganizationInviteToken()
+		if err != nil {
+			return err
+		}
+		before := invite
+		invite.TokenHash = model.HashOrganizationInviteToken(token)
+		invite.Status = model.OrganizationInviteStatusPending
+		invite.ExpiredAt = organizationInviteExpiredAt(now)
+		invite.UpdatedAt = now
+		if err := tx.Model(&invite).Select("token_hash", "status", "expired_at", "updated_at").Updates(&invite).Error; err != nil {
+			return err
+		}
+		if err := recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionInviteRegenerateLink, "invite", invite.Id, before, invite, "regenerated link", auditMetadata...); err != nil {
+			return err
+		}
+		link = &RegeneratedInviteLink{
+			InviteId:    invite.Id,
+			TargetEmail: invite.TargetEmail,
+			Role:        invite.Role,
+			InviteURL:   organizationInviteURL(token),
+			ExpiredAt:   invite.ExpiredAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return link, nil
 }
 
 func RevokeInvite(operatorUserId, organizationId int, accessMode string, inviteId int, reason string, auditMetadata ...OrganizationAuditRequestMetadata) error {
