@@ -143,7 +143,7 @@
 | 缓存 session | 稳定前缀（system + tools） + 增长历史；默认 8 turns；chat/responses 自动前缀缓存、messages `cache_control: ephemeral` 断点；非流式 | `cache.req_hit`、`cache.session_hit`、`cache.warm_hit`、`cache.field_presence`、`cache.verdict` |
 | 缓存 groups | 默认 8 组 × 4 阶段：prewarm → warm1 → cold → warm2（偶数组）/ prewarm → cold → warm1 → warm2（奇数组）；prewarm 后 cache-wait（默认 3s）；每组独立 warm/cold 前缀；流式 | `cache.req_hit`、`cache.token_cov`、`cache.cold_pollution`、`cache.ttft_delta`、`cache.verdict`；messages 受 total-input 契约限制 |
 | 容量/限流 | 开放环 offered rate；档位按输入长度 × 速率/并发；加盐无缓存；禁止自动重试 | `cap.offered`、`cap.achieved`、`cap.errors`（429/5xx）、`cap.shed_incomplete`、`cap.inflight`、`cap.point`；429 错误码与限流维度对齐 |
-| 稳定性 soak | 默认 1h，短/长 turn 混合（如每 10 个 long turn）；空闲探测 1m/5m/10m；stall 看门狗 | `soak.turns`、`soak.classes`、`soak.ok_rate`（初版 ≥99%，分母为执行 turns）、`soak.max_consecutive_fail`、`soak.idle_probe`、`soak.drift`；当前工具支持 chat/messages |
+| 稳定性 soak | 默认 1h，短/长 turn 混合（如每 10 个 long turn）；空闲探测 1m/5m/10m；stall 看门狗 | `soak.turns`、`soak.classes`、`soak.ok_rate`（初版 ≥99%，分母为执行 turns）、`soak.max_consecutive_fail`、`soak.idle_probe`、`soak.drift`；当前工具支持 chat/responses/messages，并记录连接复用/重试观测 |
 
 重试政策：所有测量类阶段禁止自动重试；每次尝试计入尝试/发送分母；429/5xx 单列并计入失败分类；指数退避仅作为生产客户端建议。
 

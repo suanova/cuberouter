@@ -304,7 +304,7 @@
 - 默认 1h（可扩展 6–24h）；每间隔发送一个流式 turn（短 turn 为主，每 N 个插入长 turn）；空闲探测 **1m/5m/10m** 后报告首个 turn；stall 看门狗（无事件即中止并归类 `stall`）。
 - 失败分类：`conn`（连接重置/拒绝/EOF）、`timeout`、`stall`、`dropped`（终态前断流）、`http-429`、`http-5xx`、`http-4xx`、`other`；逐类计数、失败时间线、最长连续失败（`soak.max_consecutive_fail`）、空闲探测结果、按时间桶的时延漂移（`soak.drift`）。
 - 指标：`soak.turns`、`soak.classes`、`soak.ok_rate`（ok turns ÷ 执行（尝试）turns，初版准入门槛 ≥99%；计划 turns 与差额单列）、`soak.max_consecutive_fail`、`soak.idle_probe`、`soak.drift`。
-- 多协议可并行各自会话；1h 结果不代表 24h SLA；当前工具支持 chat/messages，responses 待补（见内部文档附录 IA）。
+- 多协议可并行各自会话；1h 结果不代表 24h SLA；当前工具支持 chat/responses/messages，并记录连接复用/重试观测（见内部文档附录 IA）。
 
 ### 5.7 多模态性能
 
