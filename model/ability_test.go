@@ -94,3 +94,88 @@ func TestUpdateAbilitiesSkipsEmptyModel(t *testing.T) {
 	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ?", channel.Id).Count(&count).Error)
 	require.Zero(t, count)
 }
+
+func TestAddAbilitiesTrimsModelTokens(t *testing.T) {
+	channel := &Channel{
+		Id:     99004,
+		Type:   constant.ChannelTypeOpenAI,
+		Name:   "padded-channel",
+		Key:    "key",
+		Models: " model-a , ,model-b, ",
+		Group:  "root",
+		Status: common.ChannelStatusEnabled,
+	}
+	cleanupAbilityTestChannel(t, channel.Id)
+
+	require.NoError(t, channel.AddAbilities(nil))
+
+	var models []string
+	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ?", channel.Id).Order("model").Pluck("model", &models).Error)
+	require.Equal(t, []string{"model-a", "model-b"}, models)
+}
+
+func TestUpdateAbilitiesTrimsModelTokens(t *testing.T) {
+	channel := &Channel{
+		Id:     99005,
+		Type:   constant.ChannelTypeOpenAI,
+		Name:   "updated-padded-channel",
+		Key:    "key",
+		Models: "model-a",
+		Group:  "root",
+		Status: common.ChannelStatusEnabled,
+	}
+	cleanupAbilityTestChannel(t, channel.Id)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	channel.Models = " model-a , ,model-b, "
+	require.NoError(t, channel.UpdateAbilities(nil))
+
+	var models []string
+	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ?", channel.Id).Order("model").Pluck("model", &models).Error)
+	require.Equal(t, []string{"model-a", "model-b"}, models)
+}
+
+func TestChannelGetModelsNormalizesTokens(t *testing.T) {
+	channel := Channel{Models: " model-a , ,model-b, "}
+	require.Equal(t, []string{"model-a", "model-b"}, channel.GetModels())
+}
+
+func TestInitChannelCachePublishesGroupWithoutAbilities(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	channel := &Channel{
+		Id:     99011,
+		Type:   constant.ChannelTypeOpenAI,
+		Name:   "cache-lonely-group",
+		Key:    "key",
+		Models: "model-a",
+		Group:  "lonely-group",
+		Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NotPanics(t, InitChannelCache)
+	require.True(t, IsChannelEnabledForGroupModel("lonely-group", "model-a", channel.Id))
+}
+
+func TestInitChannelCacheSkipsBlankModelTokens(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	channel := &Channel{
+		Id:     99012,
+		Type:   constant.ChannelTypeOpenAI,
+		Name:   "cache-blank-models",
+		Key:    "key",
+		Models: "model-a, ,model-b,",
+		Group:  "blank-group",
+		Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NotPanics(t, InitChannelCache)
+
+	channelSyncLock.RLock()
+	models := group2model2channels["blank-group"]
+	channelSyncLock.RUnlock()
+	require.Len(t, models, 2)
+	require.Contains(t, models, "model-a")
+	require.Contains(t, models, "model-b")
+}

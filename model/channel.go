@@ -292,10 +292,14 @@ func (channel *Channel) SaveChannelInfo() error {
 }
 
 func (channel *Channel) GetModels() []string {
-	if channel.Models == "" {
-		return []string{}
+	models := make([]string, 0)
+	for _, model := range strings.Split(channel.Models, ",") {
+		model = strings.TrimSpace(model)
+		if model != "" {
+			models = append(models, model)
+		}
 	}
-	return strings.Split(strings.Trim(channel.Models, ","), ",")
+	return models
 }
 
 func (channel *Channel) GetGroups() []string {
