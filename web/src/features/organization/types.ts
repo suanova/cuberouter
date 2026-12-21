@@ -319,6 +319,14 @@ export interface OrganizationInviteRow {
   inviter_display_name?: string
 }
 
+export interface OrganizationInviteCreateResult extends OrganizationInviteRow {
+  /**
+   * The invitation URL, returned only by this response so the administrator
+   * can copy it immediately. Absent on an idempotent replay.
+   */
+  invite_url?: string
+}
+
 /**
  * A freshly generated invitation link.
  *

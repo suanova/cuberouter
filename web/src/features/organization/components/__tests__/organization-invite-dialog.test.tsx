@@ -80,12 +80,14 @@ type CapabilityOverrides = {
 function renderDialog(capabilities: CapabilityOverrides = {}): {
   onOpenChange: ReturnType<typeof vi.fn>
   onCreated: ReturnType<typeof vi.fn>
+  onInviteLink: ReturnType<typeof vi.fn>
 } {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   const onOpenChange = vi.fn()
   const onCreated = vi.fn()
+  const onInviteLink = vi.fn()
   render(
     <QueryClientProvider client={queryClient}>
       <OrganizationInviteDialog
@@ -93,12 +95,13 @@ function renderDialog(capabilities: CapabilityOverrides = {}): {
         open
         onOpenChange={onOpenChange}
         onCreated={onCreated}
+        onInviteLink={onInviteLink}
         canManageMemberModels={capabilities.models ?? true}
         canManageMemberQuotas={capabilities.quotas ?? true}
       />
     </QueryClientProvider>
   )
-  return { onOpenChange, onCreated }
+  return { onOpenChange, onCreated, onInviteLink }
 }
 
 function fillEmail(): void {
@@ -315,5 +318,65 @@ describe('organization invite dialog member restrictions', () => {
         quota_limit: 5_000_000,
       })
     )
+  })
+
+  test('hands over the generated link after a successful send', async () => {
+    createInviteMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        id: 12,
+        organization_id: ORGANIZATION_ID,
+        target_email: 'a@example.com',
+        role: 'member',
+        status: 'pending',
+        invite_url: 'https://router.example/organization/invite/new-token',
+        expired_at: 1_800_000_000,
+      },
+    })
+    const { onInviteLink, onOpenChange } = renderDialog()
+
+    fillEmail()
+    await submitInvite()
+
+    await waitFor(() =>
+      expect(onInviteLink).toHaveBeenCalledWith({
+        invite_id: 12,
+        target_email: 'a@example.com',
+        role: 'member',
+        invite_url: 'https://router.example/organization/invite/new-token',
+        expired_at: 1_800_000_000,
+      })
+    )
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+  })
+
+  test('hands over the generated link when the email delivery fails', async () => {
+    createInviteMock.mockRejectedValueOnce({
+      response: {
+        data: {
+          code: 'organization_invite_delivery_failed',
+          delivery_status: 'failed',
+          invite_id: 12,
+          invite_url: 'https://router.example/organization/invite/failed-token',
+          expired_at: 1_800_000_000,
+        },
+      },
+    })
+    const { onInviteLink, onOpenChange } = renderDialog()
+
+    fillEmail()
+    await submitInvite()
+
+    await waitFor(() =>
+      expect(onInviteLink).toHaveBeenCalledWith({
+        invite_id: 12,
+        target_email: 'a@example.com',
+        role: 'member',
+        invite_url: 'https://router.example/organization/invite/failed-token',
+        expired_at: 1_800_000_000,
+      })
+    )
+    expect(toastError).toHaveBeenCalled()
+    expect(onOpenChange).toHaveBeenCalledWith(false)
   })
 })

@@ -44,6 +44,7 @@ import type {
   OrganizationDetailResponse,
   OrganizationExchangeRateView,
   OrganizationGroupsResponse,
+  OrganizationInviteCreateResult,
   OrganizationInviteLink,
   OrganizationInvitePublicView,
   OrganizationInviteRow,
@@ -702,7 +703,7 @@ export async function createOrganizationInvite(
     models?: string[]
     quota_limit?: number
   }
-): Promise<OrganizationApiResponse<OrganizationInviteRow>> {
+): Promise<OrganizationApiResponse<OrganizationInviteCreateResult>> {
   if (data.force_rotate !== true) {
     const res = await api.post(
       `/api/organizations/${organizationId}/invitations`,

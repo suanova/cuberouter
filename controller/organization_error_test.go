@@ -157,8 +157,29 @@ func TestWriteOrganizationErrorReturnsTypedInviteDeliveryFailure(t *testing.T) {
 	require.Contains(t, body, `"invite_id":42`)
 	require.Contains(t, body, `"delivery_status":"rejected"`)
 	require.Contains(t, body, `"message":"organization invite email delivery failed"`)
+	require.NotContains(t, body, `"invite_url"`)
 	require.NotContains(t, body, "User not found")
 	require.NotContains(t, body, "secret@example.com")
+}
+
+func TestWriteOrganizationErrorReturnsInviteLinkOnDeliveryFailure(t *testing.T) {
+	t.Parallel()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+
+	writeOrganizationError(c, &service.OrganizationInviteDeliveryError{
+		InviteID:       42,
+		DeliveryStatus: "failed",
+		InviteURL:      "https://router.example/organization/invite/fresh-token",
+		ExpiredAt:      1800000000,
+		Cause:          errors.New("smtp secret failure"),
+	})
+
+	require.Equal(t, http.StatusBadGateway, recorder.Code)
+	body := recorder.Body.String()
+	require.Contains(t, body, `"invite_url":"https://router.example/organization/invite/fresh-token"`)
+	require.Contains(t, body, `"expired_at":1800000000`)
+	require.NotContains(t, body, "smtp secret failure")
 }
 
 func TestWriteOrganizationErrorReturnsStableInviteConflictCodes(t *testing.T) {

@@ -266,6 +266,10 @@ func TestOrganizationInviteEmailSendFailurePersistsFailedDelivery(t *testing.T) 
 	require.Equal(t, model.OrganizationInviteDeliveryFailed, deliveryErr.DeliveryStatus)
 	require.NotContains(t, err.Error(), "smtp down")
 	require.Nil(t, invite)
+	_, failedToken, found := strings.Cut(deliveryErr.InviteURL, "/organization/invite/")
+	require.True(t, found)
+	require.NotEmpty(t, failedToken)
+	require.NotZero(t, deliveryErr.ExpiredAt)
 
 	var stored model.OrganizationInvite
 	require.NoError(t, model.DB.Where("organization_id = ?", organization.Id).First(&stored).Error)
@@ -274,6 +278,8 @@ func TestOrganizationInviteEmailSendFailurePersistsFailedDelivery(t *testing.T) 
 	require.Equal(t, 1, stored.DeliveryAttempts)
 	require.Equal(t, "connect:failed", stored.LastDeliveryError)
 	require.Zero(t, stored.DeliveredAt)
+	require.Equal(t, model.HashOrganizationInviteToken(failedToken), stored.TokenHash)
+	require.Equal(t, stored.ExpiredAt, deliveryErr.ExpiredAt)
 }
 
 func TestOrganizationInviteRecipientRejectionPersistsRejectedDelivery(t *testing.T) {
@@ -859,6 +865,12 @@ func TestOrganizationInviteCreateSuccessCreatesPendingInvite(t *testing.T) {
 	require.Greater(t, invite.ExpiredAt, common.GetTimestamp())
 	require.Equal(t, "target@example.com", sentReceiver)
 	require.True(t, strings.Contains(sentContent, "/organization/invite/"+invite.Token))
+	require.True(t, strings.HasSuffix(invite.InviteURL, "/organization/invite/"+invite.Token))
+	payload, err := common.Marshal(invite)
+	require.NoError(t, err)
+	require.Contains(t, string(payload), `"invite_url":"`)
+	require.Contains(t, string(payload), `"target_email":"target@example.com"`)
+	require.NotContains(t, string(payload), `"token"`)
 
 	var storedInvite model.OrganizationInvite
 	require.NoError(t, model.DB.First(&storedInvite, invite.Id).Error)
@@ -1210,6 +1222,7 @@ func TestOrganizationInviteForceRotateWithIdempotencyKeyReplaysWithoutRawToken(t
 	require.NoError(t, err)
 	require.Equal(t, invite.Id, replayed.Id)
 	require.Empty(t, replayed.Token)
+	require.Empty(t, replayed.InviteURL)
 	require.Equal(t, 1, sentCount)
 }
 

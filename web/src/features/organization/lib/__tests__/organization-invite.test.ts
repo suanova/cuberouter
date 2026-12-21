@@ -25,6 +25,8 @@ import {
   organizationInviteCreateFailureAction,
   organizationInviteDeliveryErrorMessageKey,
   organizationInviteDisplayStatus,
+  organizationInviteLinkFromCreateError,
+  organizationInviteLinkFromCreateResult,
   organizationInviteStatusMeta,
 } from '../organization-invite'
 
@@ -286,5 +288,83 @@ describe('organizationInviteCreateFailureAction', () => {
     expect(organizationInviteCreateFailureAction(undefined)).toEqual({
       action: 'generic',
     })
+  })
+})
+
+describe('organizationInviteLinkFromCreateResult', () => {
+  test('builds the copyable link from a create or resend response', () => {
+    expect(
+      organizationInviteLinkFromCreateResult({
+        id: 12,
+        target_email: 'target@example.com',
+        role: 'admin',
+        invite_url: 'https://router.example/organization/invite/new-token',
+        expired_at: 1_800_000_000,
+      })
+    ).toEqual({
+      invite_id: 12,
+      target_email: 'target@example.com',
+      role: 'admin',
+      invite_url: 'https://router.example/organization/invite/new-token',
+      expired_at: 1_800_000_000,
+    })
+  })
+
+  test('returns null when the response carries no raw link', () => {
+    expect(
+      organizationInviteLinkFromCreateResult({
+        id: 12,
+        target_email: 'target@example.com',
+        role: 'member',
+      })
+    ).toBeNull()
+    expect(organizationInviteLinkFromCreateResult(undefined)).toBeNull()
+  })
+})
+
+describe('organizationInviteLinkFromCreateError', () => {
+  test('builds the fallback link from a delivery failure body', () => {
+    expect(
+      organizationInviteLinkFromCreateError(
+        {
+          response: {
+            data: {
+              code: 'organization_invite_delivery_failed',
+              delivery_status: 'failed',
+              invite_id: 12,
+              invite_url:
+                'https://router.example/organization/invite/new-token',
+              expired_at: 1_800_000_000,
+            },
+          },
+        },
+        { target_email: 'target@example.com', role: 'admin' }
+      )
+    ).toEqual({
+      invite_id: 12,
+      target_email: 'target@example.com',
+      role: 'admin',
+      invite_url: 'https://router.example/organization/invite/new-token',
+      expired_at: 1_800_000_000,
+    })
+  })
+
+  test('returns null when the failure carried no link', () => {
+    expect(
+      organizationInviteLinkFromCreateError(
+        {
+          response: {
+            data: { code: 'organization_invite_already_sent' },
+          },
+        },
+        { target_email: 'target@example.com', role: 'member' }
+      )
+    ).toBeNull()
+    expect(
+      organizationInviteLinkFromCreateError(undefined, {
+        target_email: 'target@example.com',
+        role: 'member',
+      })
+    ).toBeNull()
   })
 })

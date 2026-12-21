@@ -41,6 +41,11 @@ type InviteView struct {
 	InviterDisplayName string `json:"inviter_display_name"`
 }
 
+type InviteCreateView struct {
+	model.OrganizationInvite
+	InviteURL string `json:"invite_url,omitempty"`
+}
+
 type RegeneratedInviteLink struct {
 	InviteId    int    `json:"invite_id"`
 	TargetEmail string `json:"target_email"`
@@ -101,6 +106,8 @@ var (
 type OrganizationInviteDeliveryError struct {
 	InviteID       int
 	DeliveryStatus string
+	InviteURL      string
+	ExpiredAt      int64
 	Cause          error
 }
 
@@ -342,7 +349,7 @@ func repairExpiredOrganizationInvites(tx *gorm.DB, organizationId int, now int64
 	return result.RowsAffected, result.Error
 }
 
-func CreateEmailInvite(operatorUserId, organizationId int, accessMode string, req CreateInviteRequest, auditMetadata ...OrganizationAuditRequestMetadata) (*model.OrganizationInvite, error) {
+func CreateEmailInvite(operatorUserId, organizationId int, accessMode string, req CreateInviteRequest, auditMetadata ...OrganizationAuditRequestMetadata) (*InviteCreateView, error) {
 	persisted, err := persistOrganizationEmailInvite(operatorUserId, organizationId, accessMode, req, auditMetadata...)
 	if err != nil {
 		return nil, err
@@ -350,14 +357,14 @@ func CreateEmailInvite(operatorUserId, organizationId int, accessMode string, re
 	if persisted.RawToken == "" {
 		invite := persisted.Invite
 		invite.Token = ""
-		return &invite, nil
+		return &InviteCreateView{OrganizationInvite: invite}, nil
 	}
 	if err := deliverOrganizationEmailInvite(persisted); err != nil {
 		return nil, err
 	}
 	invite := persisted.Invite
 	invite.Token = persisted.RawToken
-	return &invite, nil
+	return &InviteCreateView{OrganizationInvite: invite, InviteURL: organizationInviteURL(persisted.RawToken)}, nil
 }
 
 func normalizeOrganizationInviteRequest(req CreateInviteRequest) (normalizedOrganizationInviteRequest, error) {
@@ -672,7 +679,13 @@ func deliverOrganizationEmailInvite(persisted *persistedOrganizationEmailInvite)
 		if err := finalizeOrganizationInviteDelivery(persisted, deliveryStatus, organizationInviteDeliveryErrorSummary(sendErr, deliveryStatus), 0); err != nil {
 			return err
 		}
-		return &OrganizationInviteDeliveryError{InviteID: persisted.Invite.Id, DeliveryStatus: deliveryStatus, Cause: sendErr}
+		return &OrganizationInviteDeliveryError{
+			InviteID:       persisted.Invite.Id,
+			DeliveryStatus: deliveryStatus,
+			InviteURL:      organizationInviteURL(persisted.RawToken),
+			ExpiredAt:      persisted.Invite.ExpiredAt,
+			Cause:          sendErr,
+		}
 	}
 	return finalizeOrganizationInviteDelivery(persisted, model.OrganizationInviteDeliverySent, "", common.GetTimestamp())
 }

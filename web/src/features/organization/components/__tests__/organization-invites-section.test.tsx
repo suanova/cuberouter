@@ -23,6 +23,7 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import {
+  createOrganizationInvite,
   listOrganizationInvites,
   regenerateOrganizationInviteLink,
 } from '../../api'
@@ -43,10 +44,12 @@ vi.mock(
 
 vi.mock('../../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../api')>()),
+  createOrganizationInvite: vi.fn(),
   listOrganizationInvites: vi.fn(),
   regenerateOrganizationInviteLink: vi.fn(),
 }))
 
+const createInviteMock = vi.mocked(createOrganizationInvite)
 const listInvitesMock = vi.mocked(listOrganizationInvites)
 const regenerateLinkMock = vi.mocked(regenerateOrganizationInviteLink)
 
@@ -97,6 +100,7 @@ function renderSection(
 }
 
 beforeEach(() => {
+  createInviteMock.mockReset()
   listInvitesMock.mockReset()
   regenerateLinkMock.mockReset()
 })
@@ -149,6 +153,48 @@ describe('organization invitations section', () => {
       screen.queryByRole('menuitem', { name: 'Regenerate link' })
     ).not.toBeInTheDocument()
     expect(screen.getByRole('menuitem', { name: 'Revoke' })).toBeInTheDocument()
+  })
+
+  test('offers the fresh link after retrying a failed delivery', async () => {
+    listInvitesMock.mockResolvedValue({
+      success: true,
+      data: {
+        page: 1,
+        page_size: 10,
+        total: 1,
+        items: [inviteRow({ delivery_status: 'failed' })],
+      },
+    })
+    createInviteMock.mockResolvedValue({
+      success: true,
+      data: {
+        id: INVITE_ID,
+        organization_id: ORGANIZATION_ID,
+        target_email: 'target@example.com',
+        role: 'member',
+        status: 'pending',
+        invite_url: 'https://router.example/organization/invite/retry-token',
+        expired_at: 1_800_000_000,
+      },
+    })
+    renderSection()
+
+    const [menu] = await screen.findAllByRole('button', { name: 'Open menu' })
+    await userEvent.click(menu)
+    await userEvent.click(
+      await screen.findByRole('menuitem', { name: 'Retry' })
+    )
+
+    expect(createInviteMock).toHaveBeenCalledWith(ORGANIZATION_ID, {
+      email: 'target@example.com',
+      role: 'member',
+    })
+    const input = await screen.findByRole('textbox', {
+      name: 'Invitation link',
+    })
+    expect(input).toHaveValue(
+      'https://router.example/organization/invite/retry-token'
+    )
   })
 
   test('offers regeneration for an expired invitation', async () => {

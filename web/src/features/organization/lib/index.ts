@@ -126,6 +126,8 @@ export {
   organizationInviteDeliveryErrorMessageKey,
   organizationInviteDisplayStatus,
   organizationInviteErrorBody,
+  organizationInviteLinkFromCreateError,
+  organizationInviteLinkFromCreateResult,
   organizationInviteStatusMeta,
   ORGANIZATION_INVITE_STATUS_META,
   type OrganizationInviteApiError,

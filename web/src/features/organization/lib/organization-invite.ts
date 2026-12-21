@@ -19,6 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { StatusVariant } from '@/components/status-badge'
 
+import type { OrganizationInviteLink, OrganizationInviteRow } from '../types'
+
 /**
  * What an invitation is actually doing, once delivery is taken into account.
  *
@@ -144,6 +146,9 @@ export type OrganizationInviteErrorBody = {
   code?: string
   delivery_status?: string
   message?: string
+  invite_id?: number
+  invite_url?: string
+  expired_at?: number
 }
 
 /** The shape an axios rejection carries; only the server's body is read. */
@@ -161,7 +166,51 @@ export type OrganizationInviteApiError = {
 export function organizationInviteErrorBody(
   error: unknown
 ): OrganizationInviteErrorBody | undefined {
-  return (error as OrganizationInviteApiError | null | undefined)?.response?.data
+  return (error as OrganizationInviteApiError | null | undefined)?.response
+    ?.data
+}
+
+type OrganizationInviteLinkSource = {
+  id: number
+  target_email: string
+  role: OrganizationInviteRow['role']
+  invite_url?: string
+  expired_at?: number
+}
+
+/** Builds the copyable link from a create/resend response that carries one. */
+export function organizationInviteLinkFromCreateResult(
+  invite: OrganizationInviteLinkSource | null | undefined
+): OrganizationInviteLink | null {
+  if (!invite?.invite_url) return null
+  return {
+    invite_id: invite.id,
+    target_email: invite.target_email,
+    role: invite.role,
+    invite_url: invite.invite_url,
+    expired_at: invite.expired_at ?? 0,
+  }
+}
+
+/**
+ * Builds the copyable link from a delivery-failure response.
+ *
+ * The backend still returns the link when the mail could not be sent: the
+ * invitation record exists, so the administrator can share it out of band.
+ */
+export function organizationInviteLinkFromCreateError(
+  error: unknown,
+  fallback: Pick<OrganizationInviteRow, 'target_email' | 'role'>
+): OrganizationInviteLink | null {
+  const data = organizationInviteErrorBody(error)
+  if (!data?.invite_url) return null
+  return {
+    invite_id: data.invite_id ?? 0,
+    target_email: fallback.target_email,
+    role: fallback.role,
+    invite_url: data.invite_url,
+    expired_at: data.expired_at ?? 0,
+  }
 }
 
 /**

@@ -62,7 +62,12 @@ import {
   ORGANIZATION_ASSIGNABLE_ROLES,
   organizationRoleLabelKey,
 } from '../constants'
-import { organizationInviteCreateFailureAction } from '../lib'
+import {
+  organizationInviteCreateFailureAction,
+  organizationInviteLinkFromCreateError,
+  organizationInviteLinkFromCreateResult,
+} from '../lib'
+import type { OrganizationInviteLink } from '../types'
 
 const CREATE_INVITE_FORM_ID = 'organization-create-invite-form'
 
@@ -89,10 +94,18 @@ type PendingResend = {
  * to send another". Collapsing them into a message would lose that difference.
  */
 type SendOutcome =
-  | { kind: 'sent' }
+  | { kind: 'sent'; link: OrganizationInviteLink | null }
   | { kind: 'confirmResend' }
-  | { kind: 'deliveryFailure'; messageKey: string }
-  | { kind: 'knownDeliveryFailure'; messageKey: string }
+  | {
+      kind: 'deliveryFailure'
+      messageKey: string
+      link: OrganizationInviteLink | null
+    }
+  | {
+      kind: 'knownDeliveryFailure'
+      messageKey: string
+      link: OrganizationInviteLink | null
+    }
   | { kind: 'userAlreadyJoined' }
   | { kind: 'failed'; message: string }
 
@@ -101,6 +114,8 @@ type OrganizationInviteDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreated: () => Promise<unknown> | unknown
+  /** Receives the freshly generated link so the page can show it for copying. */
+  onInviteLink?: (link: OrganizationInviteLink) => void
   /** The caller may set the member's model allow-list. */
   canManageMemberModels: boolean
   /** The caller may set the member's quota ceiling. */
@@ -212,16 +227,28 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
           message: result.message || t('Failed to create the invitation'),
         }
       }
-      return { kind: 'sent' }
+      return {
+        kind: 'sent',
+        link: organizationInviteLinkFromCreateResult(result.data),
+      }
     } catch (error) {
       const failure = organizationInviteCreateFailureAction(error)
+      const link = organizationInviteLinkFromCreateError(error, {
+        target_email: values.email.trim(),
+        role: values.role,
+      })
       switch (failure.action) {
         case 'deliveryFailure':
-          return { kind: 'deliveryFailure', messageKey: failure.messageKey }
+          return {
+            kind: 'deliveryFailure',
+            messageKey: failure.messageKey,
+            link,
+          }
         case 'knownDeliveryFailure':
           return {
             kind: 'knownDeliveryFailure',
             messageKey: failure.messageKey,
+            link,
           }
         case 'userAlreadyJoined':
           return { kind: 'userAlreadyJoined' }
@@ -242,6 +269,7 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
         toast.success(t('Invitation sent'))
         props.onOpenChange(false)
         await props.onCreated()
+        if (outcome.link) props.onInviteLink?.(outcome.link)
         return
       case 'confirmResend':
         setPendingResend(resend)
@@ -252,9 +280,15 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
         props.onOpenChange(false)
         toast.error(t(outcome.messageKey))
         await props.onCreated()
+        if (outcome.link) props.onInviteLink?.(outcome.link)
         return
       case 'knownDeliveryFailure':
         toast.error(t(outcome.messageKey))
+        if (outcome.link) {
+          props.onOpenChange(false)
+          await props.onCreated()
+          props.onInviteLink?.(outcome.link)
+        }
         return
       case 'userAlreadyJoined':
         toast.error(t('The user has already joined this organization'))

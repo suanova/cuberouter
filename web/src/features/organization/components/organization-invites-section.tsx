@@ -48,6 +48,8 @@ import {
   organizationInviteCanRetry,
   organizationInviteDeliveryErrorMessageKey,
   organizationInviteErrorBody,
+  organizationInviteLinkFromCreateError,
+  organizationInviteLinkFromCreateResult,
   organizationInviteStatusMeta,
 } from '../lib'
 import { ORGANIZATION_DEFAULT_PAGE_SIZE } from '../lib/organization-pagination'
@@ -169,6 +171,8 @@ export function OrganizationInvitesSection(
       })
       if (result.success) {
         toast.success(t('Invitation sent'))
+        const link = organizationInviteLinkFromCreateResult(result.data)
+        if (link) setInviteLink(link)
       } else {
         toast.error(result.message || t('Failed to resend the invitation'))
       }
@@ -177,6 +181,11 @@ export function OrganizationInvitesSection(
       toast.error(
         messageKey ? t(messageKey) : t('Failed to resend the invitation')
       )
+      const link = organizationInviteLinkFromCreateError(error, {
+        target_email: invite.target_email,
+        role: invite.role,
+      })
+      if (link) setInviteLink(link)
     } finally {
       setRetryingId(null)
       invites.refetch()
@@ -303,6 +312,7 @@ export function OrganizationInvitesSection(
         open={isInviteOpen}
         onOpenChange={setIsInviteOpen}
         onCreated={() => invites.refetch()}
+        onInviteLink={setInviteLink}
         canManageMemberModels={props.canManageMemberModels}
         canManageMemberQuotas={props.canManageMemberQuotas}
       />
