@@ -287,7 +287,11 @@ func ListOrganizationInvitesPaged(operatorUserId, organizationId int, accessMode
 	if actor.Organization.Status == model.OrganizationStatusDissolved && !actor.IsPlatformAdmin {
 		return nil, 0, errors.New("organization dissolved")
 	}
-	if _, err := repairStaleOrganizationInviteDeliveries(model.DB, organizationId, common.GetTimestamp()); err != nil {
+	now := common.GetTimestamp()
+	if _, err := repairStaleOrganizationInviteDeliveries(model.DB, organizationId, now); err != nil {
+		return nil, 0, err
+	}
+	if _, err := repairExpiredOrganizationInvites(model.DB, organizationId, now); err != nil {
 		return nil, 0, err
 	}
 	if req.Offset < 0 {
@@ -321,6 +325,19 @@ func repairStaleOrganizationInviteDeliveries(tx *gorm.DB, organizationId int, no
 			"delivery_status":     model.OrganizationInviteDeliveryUnknown,
 			"last_delivery_error": "lease_expired:unknown",
 			"updated_at":          now,
+		})
+	return result.RowsAffected, result.Error
+}
+
+func repairExpiredOrganizationInvites(tx *gorm.DB, organizationId int, now int64) (int64, error) {
+	if tx == nil || organizationId <= 0 {
+		return 0, nil
+	}
+	result := tx.Model(&model.OrganizationInvite{}).
+		Where("organization_id = ? AND status = ? AND expired_at > 0 AND expired_at <= ?", organizationId, model.OrganizationInviteStatusPending, now).
+		Updates(map[string]any{
+			"status":     model.OrganizationInviteStatusExpired,
+			"updated_at": now,
 		})
 	return result.RowsAffected, result.Error
 }

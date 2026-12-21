@@ -544,6 +544,53 @@ func TestOrganizationInviteListRepairsOnlyStalePendingDelivery(t *testing.T) {
 	require.Equal(t, model.OrganizationInviteDeliveryPending, accepted.DeliveryStatus)
 }
 
+func TestOrganizationInviteListMarksOverduePendingInvitesExpired(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	buildInvite := func(email string, status string, expiredAt int64) model.OrganizationInvite {
+		return model.OrganizationInvite{
+			OrganizationId: organization.Id,
+			Type:           model.OrganizationInviteTypeEmail,
+			TargetEmail:    email,
+			Role:           model.OrganizationRoleMember,
+			Token:          email + "-token",
+			Status:         status,
+			DeliveryStatus: model.OrganizationInviteDeliverySent,
+			InviterUserId:  admin.Id,
+			CreatedAt:      now - 600,
+			UpdatedAt:      now - 300,
+			ExpiredAt:      expiredAt,
+		}
+	}
+	overdue := buildInvite("overdue@example.com", model.OrganizationInviteStatusPending, now-1)
+	future := buildInvite("future@example.com", model.OrganizationInviteStatusPending, now+3600)
+	noExpiry := buildInvite("no-expiry@example.com", model.OrganizationInviteStatusPending, 0)
+	accepted := buildInvite("accepted@example.com", model.OrganizationInviteStatusAccepted, now-1)
+	revoked := buildInvite("revoked@example.com", model.OrganizationInviteStatusRevoked, now-1)
+	for _, invite := range []*model.OrganizationInvite{&overdue, &future, &noExpiry, &accepted, &revoked} {
+		require.NoError(t, model.DB.Create(invite).Error)
+	}
+
+	invites, total, err := ListOrganizationInvitesPaged(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationInviteListRequest{Limit: 10})
+
+	require.NoError(t, err)
+	require.EqualValues(t, 5, total)
+	require.Len(t, invites, 5)
+	statuses := make(map[int]string, len(invites))
+	for _, invite := range invites {
+		statuses[invite.Id] = invite.Status
+	}
+	require.Equal(t, model.OrganizationInviteStatusExpired, statuses[overdue.Id])
+	require.Equal(t, model.OrganizationInviteStatusPending, statuses[future.Id])
+	require.Equal(t, model.OrganizationInviteStatusPending, statuses[noExpiry.Id])
+	require.Equal(t, model.OrganizationInviteStatusAccepted, statuses[accepted.Id])
+	require.Equal(t, model.OrganizationInviteStatusRevoked, statuses[revoked.Id])
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, overdue.Id).Error)
+	require.Equal(t, model.OrganizationInviteStatusExpired, stored.Status)
+	require.GreaterOrEqual(t, stored.UpdatedAt, now)
+}
+
 func TestOrganizationInviteForceRotateFailedDeliveryResumesSameIdempotency(t *testing.T) {
 	admin, organization := createOrganizationInviteTestOrg(t)
 	now := common.GetTimestamp()
@@ -2072,6 +2119,56 @@ func TestOrganizationInviteMemberRestrictionsExternalDatabase(t *testing.T) {
 	require.NoError(t, db.Where("organization_id = ? AND user_id = ?", organization.Id, target.Id).First(&member).Error)
 	require.ElementsMatch(t, models, model.ParseMemberModelAccess(member.ModelAccess))
 	require.Equal(t, 300, member.QuotaLimit)
+}
+
+// TestOrganizationInviteListExpiryExternalDatabase 在真实 MySQL / PostgreSQL 上
+// 验证列表读取把逾期 pending 邀请标记为 expired，且不为其它状态误伤。
+// 需要 TEST_MYSQL_DSN 或 TEST_POSTGRES_DSN 且 ORGANIZATION_TEST_ALLOW_DESTRUCTIVE=1。
+func TestOrganizationInviteListExpiryExternalDatabase(t *testing.T) {
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.User{},
+		&model.Organization{},
+		&model.OrganizationMember{},
+		&model.OrganizationDisableRecord{},
+		&model.OrganizationAuditLog{},
+		&model.OrganizationInvite{},
+	))
+
+	suffix := strings.ReplaceAll(common.GetUUID(), "-", "")[:8]
+	owner := model.User{Username: "external-invite-list-owner-" + suffix, Password: "password", DisplayName: "external-invite-list-owner", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "eil-o-" + suffix}
+	require.NoError(t, db.Create(&owner).Error)
+	organization, err := CreateOrganization(owner.Id, CreateOrganizationRequest{Name: "External Invite List " + suffix})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationAuditLog{}).Error)
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationInvite{}).Error)
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationMember{}).Error)
+		require.NoError(t, db.Where("id = ?", organization.Id).Delete(&model.Organization{}).Error)
+		require.NoError(t, db.Unscoped().Delete(&model.User{}, []int{owner.Id}).Error)
+	})
+
+	now := common.GetTimestamp()
+	overdue := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "overdue-" + suffix + "@example.com", Role: model.OrganizationRoleMember, Token: "external-overdue-" + suffix, Status: model.OrganizationInviteStatusPending, DeliveryStatus: model.OrganizationInviteDeliverySent, InviterUserId: owner.Id, CreatedAt: now - 600, UpdatedAt: now - 300, ExpiredAt: now - 60}
+	future := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "future-" + suffix + "@example.com", Role: model.OrganizationRoleMember, Token: "external-future-" + suffix, Status: model.OrganizationInviteStatusPending, DeliveryStatus: model.OrganizationInviteDeliverySent, InviterUserId: owner.Id, CreatedAt: now - 600, UpdatedAt: now - 300, ExpiredAt: now + 3600}
+	require.NoError(t, db.Create(&overdue).Error)
+	require.NoError(t, db.Create(&future).Error)
+
+	invites, total, err := ListOrganizationInvitesPaged(owner.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationInviteListRequest{Limit: 10})
+
+	require.NoError(t, err)
+	require.EqualValues(t, 2, total)
+	require.Len(t, invites, 2)
+	statuses := make(map[int]string, len(invites))
+	for _, invite := range invites {
+		statuses[invite.Id] = invite.Status
+	}
+	require.Equal(t, model.OrganizationInviteStatusExpired, statuses[overdue.Id])
+	require.Equal(t, model.OrganizationInviteStatusPending, statuses[future.Id])
+	var stored model.OrganizationInvite
+	require.NoError(t, db.First(&stored, overdue.Id).Error)
+	require.Equal(t, model.OrganizationInviteStatusExpired, stored.Status)
+	require.GreaterOrEqual(t, stored.UpdatedAt, now)
 }
 
 func TestOrganizationInviteReopenOfAcceptedInviteChecksQuotaBudget(t *testing.T) {
