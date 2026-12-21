@@ -36,6 +36,7 @@ export type OrganizationInviteDisplayStatus =
   | 'failed'
   | 'rejected'
   | 'deliveryUnknown'
+  | 'linkOnly'
   | 'accepted'
   | 'expired'
   | 'revoked'
@@ -57,6 +58,8 @@ export function organizationInviteDisplayStatus(
       return 'rejected'
     case 'unknown':
       return 'deliveryUnknown'
+    case 'link_only':
+      return 'linkOnly'
     default:
       // A pending invitation with no successful send is a failed one; the
       // record survives so the address can be retried.
@@ -80,6 +83,7 @@ export const ORGANIZATION_INVITE_STATUS_META: Record<
   failed: { labelKey: 'Email delivery failed', variant: 'danger' },
   rejected: { labelKey: 'Email undeliverable', variant: 'danger' },
   deliveryUnknown: { labelKey: 'Delivery status unknown', variant: 'warning' },
+  linkOnly: { labelKey: 'Link generated', variant: 'cyan' },
   expired: { labelKey: 'Expired', variant: 'warning' },
   revoked: { labelKey: 'Revoked', variant: 'neutral' },
   unknown: { labelKey: 'Unknown status', variant: 'neutral' },

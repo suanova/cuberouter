@@ -35,6 +35,67 @@ type OrganizationInviteLinkDialogProps = {
 }
 
 /**
+ * The copyable link, its expiry and the warning that it is shown only once.
+ *
+ * Shared by the regenerate dialog and the invite dialog's link-only result so
+ * both places present the raw link the same way.
+ */
+export function OrganizationInviteLinkPanel(props: {
+  link: OrganizationInviteLink
+}) {
+  const { t } = useTranslation()
+  const { copiedText, copyToClipboard } = useCopyToClipboard()
+  const link = props.link
+  const copied = copiedText === link.invite_url
+
+  return (
+    <div className='space-y-4'>
+      <div className='space-y-2'>
+        <div className='flex flex-col gap-2 sm:flex-row'>
+          <Input
+            readOnly
+            value={link.invite_url}
+            aria-label={t('Invitation link')}
+            className='font-mono text-xs'
+            onFocus={(event) => event.currentTarget.select()}
+          />
+          <Button
+            type='button'
+            variant='outline'
+            className='shrink-0'
+            onClick={() => void copyToClipboard(link.invite_url)}
+          >
+            {copied ? (
+              <Check className='size-4' />
+            ) : (
+              <Copy className='size-4' />
+            )}
+            {copied ? t('Copied') : t('Copy Link')}
+          </Button>
+        </div>
+        <p className='text-muted-foreground text-sm'>
+          {t(
+            'This link is only shown once. Copy it before closing; you can regenerate it again if it is lost.'
+          )}
+        </p>
+      </div>
+      <dl className='grid gap-1 text-sm sm:grid-cols-[auto_1fr] sm:gap-x-4'>
+        <dt className='text-muted-foreground'>{t('Email')}</dt>
+        <dd className='break-all'>{link.target_email}</dd>
+        <dt className='text-muted-foreground'>{t('Role')}</dt>
+        <dd>{t(organizationRoleLabelKey(link.role))}</dd>
+        {link.expired_at > 0 ? (
+          <>
+            <dt className='text-muted-foreground'>{t('Expires at')}</dt>
+            <dd>{formatTimestamp(link.expired_at)}</dd>
+          </>
+        ) : null}
+      </dl>
+    </div>
+  )
+}
+
+/**
  * Shows a freshly regenerated invitation link so the administrator can send it
  * to a recipient whose email never arrived.
  *
@@ -46,9 +107,7 @@ export function OrganizationInviteLinkDialog(
   props: OrganizationInviteLinkDialogProps
 ) {
   const { t } = useTranslation()
-  const { copiedText, copyToClipboard } = useCopyToClipboard()
   const link = props.link
-  const copied = link !== null && copiedText === link.invite_url
 
   return (
     <Dialog
@@ -69,51 +128,7 @@ export function OrganizationInviteLinkDialog(
         </Button>
       }
     >
-      {link ? (
-        <div className='space-y-4'>
-          <div className='space-y-2'>
-            <div className='flex flex-col gap-2 sm:flex-row'>
-              <Input
-                readOnly
-                value={link.invite_url}
-                aria-label={t('Invitation link')}
-                className='font-mono text-xs'
-                onFocus={(event) => event.currentTarget.select()}
-              />
-              <Button
-                type='button'
-                variant='outline'
-                className='shrink-0'
-                onClick={() => void copyToClipboard(link.invite_url)}
-              >
-                {copied ? (
-                  <Check className='size-4' />
-                ) : (
-                  <Copy className='size-4' />
-                )}
-                {copied ? t('Copied') : t('Copy Link')}
-              </Button>
-            </div>
-            <p className='text-muted-foreground text-sm'>
-              {t(
-                'This link is only shown once. Copy it before closing; you can regenerate it again if it is lost.'
-              )}
-            </p>
-          </div>
-          <dl className='grid gap-1 text-sm sm:grid-cols-[auto_1fr] sm:gap-x-4'>
-            <dt className='text-muted-foreground'>{t('Email')}</dt>
-            <dd className='break-all'>{link.target_email}</dd>
-            <dt className='text-muted-foreground'>{t('Role')}</dt>
-            <dd>{t(organizationRoleLabelKey(link.role))}</dd>
-            {link.expired_at > 0 ? (
-              <>
-                <dt className='text-muted-foreground'>{t('Expires at')}</dt>
-                <dd>{formatTimestamp(link.expired_at)}</dd>
-              </>
-            ) : null}
-          </dl>
-        </div>
-      ) : null}
+      {link ? <OrganizationInviteLinkPanel link={link} /> : null}
     </Dialog>
   )
 }

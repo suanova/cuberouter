@@ -61,6 +61,7 @@ type CreateInviteRequest struct {
 	IdempotencyKey string
 	Models         *[]string
 	QuotaLimit     *int
+	SendEmail      *bool
 }
 
 type normalizedOrganizationInviteRequest struct {
@@ -69,6 +70,7 @@ type normalizedOrganizationInviteRequest struct {
 	IdempotencyKey string
 	Models         *[]string
 	QuotaLimit     *int
+	SendEmail      bool
 }
 
 type OrganizationInviteListRequest struct {
@@ -188,9 +190,10 @@ type persistedOrganizationEmailInvite struct {
 	Invite              model.OrganizationInvite
 	RawToken            string
 	IdempotencyRecordId int
+	SendEmail           bool
 }
 
-func organizationInviteForceRotateRequestHash(operatorUserId, organizationId int, targetEmail string, role string, models *[]string, quotaLimit *int) (string, error) {
+func organizationInviteForceRotateRequestHash(operatorUserId, organizationId int, targetEmail string, role string, sendEmail bool, models *[]string, quotaLimit *int) (string, error) {
 	var normalizedModels any
 	if models != nil {
 		normalizedModels = model.MarshalMemberModelAccess(*models)
@@ -201,6 +204,7 @@ func organizationInviteForceRotateRequestHash(operatorUserId, organizationId int
 		"organization_id":  organizationId,
 		"target_email":     targetEmail,
 		"role":             role,
+		"send_email":       sendEmail,
 		"models":           normalizedModels,
 		"quota_limit":      quotaLimit,
 	})
@@ -359,8 +363,10 @@ func CreateEmailInvite(operatorUserId, organizationId int, accessMode string, re
 		invite.Token = ""
 		return &InviteCreateView{OrganizationInvite: invite}, nil
 	}
-	if err := deliverOrganizationEmailInvite(persisted); err != nil {
-		return nil, err
+	if persisted.SendEmail {
+		if err := deliverOrganizationEmailInvite(persisted); err != nil {
+			return nil, err
+		}
 	}
 	invite := persisted.Invite
 	invite.Token = persisted.RawToken
@@ -401,6 +407,7 @@ func normalizeOrganizationInviteRequest(req CreateInviteRequest) (normalizedOrga
 		IdempotencyKey: idempotencyKey,
 		Models:         req.Models,
 		QuotaLimit:     req.QuotaLimit,
+		SendEmail:      req.SendEmail == nil || *req.SendEmail,
 	}, nil
 }
 
@@ -415,7 +422,7 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 	targetEmail, role, idempotencyKey := normalized.TargetEmail, normalized.Role, normalized.IdempotencyKey
 	var requestHash string
 	if req.ForceRotate {
-		requestHash, err = organizationInviteForceRotateRequestHash(operatorUserId, organizationId, targetEmail, role, normalized.Models, normalized.QuotaLimit)
+		requestHash, err = organizationInviteForceRotateRequestHash(operatorUserId, organizationId, targetEmail, role, normalized.SendEmail, normalized.Models, normalized.QuotaLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -443,6 +450,9 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 		var existingInvite model.OrganizationInvite
 		hasExistingInvite := false
 		auditAction := organizationAuditActionInviteCreate
+		if !normalized.SendEmail {
+			auditAction = organizationAuditActionInviteLinkCreate
+		}
 		auditReason := ""
 		err = model.LockForUpdate(tx).Where("organization_id = ? AND target_email = ?", organizationId, targetEmail).First(&existingInvite).Error
 		if err == nil {
@@ -455,20 +465,26 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 				case model.OrganizationInviteDeliveryPending:
 					return ErrOrganizationInviteDeliveryInProgress
 				case model.OrganizationInviteDeliveryRejected:
-					return ErrOrganizationInviteRecipientRejected
+					if normalized.SendEmail {
+						return ErrOrganizationInviteRecipientRejected
+					}
 				case model.OrganizationInviteDeliverySent:
-					if !req.ForceRotate {
+					if normalized.SendEmail && !req.ForceRotate {
 						return ErrOrganizationInviteAlreadySent
 					}
 				}
-				auditAction = organizationAuditActionInviteResend
-				if req.ForceRotate {
-					auditReason = "resend"
-				} else {
-					auditReason = "retry delivery"
+				if normalized.SendEmail {
+					auditAction = organizationAuditActionInviteResend
+					if req.ForceRotate {
+						auditReason = "resend"
+					} else {
+						auditReason = "retry delivery"
+					}
 				}
 			} else {
-				auditAction = organizationAuditActionInviteReopen
+				if normalized.SendEmail {
+					auditAction = organizationAuditActionInviteReopen
+				}
 				auditReason = "reopen from " + existingInvite.Status
 			}
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -536,8 +552,12 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 			existingInvite.AcceptedAt = 0
 			existingInvite.RevokedAt = 0
 			existingInvite.Reason = ""
-			existingInvite.DeliveryStatus = model.OrganizationInviteDeliveryPending
-			existingInvite.DeliveryAttempts++
+			if normalized.SendEmail {
+				existingInvite.DeliveryStatus = model.OrganizationInviteDeliveryPending
+				existingInvite.DeliveryAttempts++
+			} else {
+				existingInvite.DeliveryStatus = model.OrganizationInviteDeliveryLinkOnly
+			}
 			existingInvite.LastDeliveryError = ""
 			existingInvite.DeliveredAt = 0
 			updateColumns := []string{"type", "role", "token_hash", "status", "inviter_user_id", "accepted_user_id", "updated_at", "expired_at", "accepted_at", "revoked_at", "reason", "delivery_status", "delivery_attempts", "last_delivery_error", "delivered_at"}
@@ -561,13 +581,19 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 					return err
 				}
 			}
-			persisted = &persistedOrganizationEmailInvite{Invite: existingInvite, RawToken: token}
+			persisted = &persistedOrganizationEmailInvite{Invite: existingInvite, RawToken: token, SendEmail: normalized.SendEmail}
 			if idempotencyState != nil {
 				persisted.IdempotencyRecordId = idempotencyState.Record.Id
 			}
 			return nil
 		}
-		candidate := &model.OrganizationInvite{OrganizationId: organizationId, Type: model.OrganizationInviteTypeEmail, TargetEmail: targetEmail, Role: role, Token: token, TokenHash: model.HashOrganizationInviteToken(token), Status: model.OrganizationInviteStatusPending, InviterUserId: operatorUserId, CreatedAt: now, UpdatedAt: now, ExpiredAt: expiredAt, DeliveryStatus: model.OrganizationInviteDeliveryPending, DeliveryAttempts: 1}
+		deliveryStatus := model.OrganizationInviteDeliveryPending
+		deliveryAttempts := 1
+		if !normalized.SendEmail {
+			deliveryStatus = model.OrganizationInviteDeliveryLinkOnly
+			deliveryAttempts = 0
+		}
+		candidate := &model.OrganizationInvite{OrganizationId: organizationId, Type: model.OrganizationInviteTypeEmail, TargetEmail: targetEmail, Role: role, Token: token, TokenHash: model.HashOrganizationInviteToken(token), Status: model.OrganizationInviteStatusPending, InviterUserId: operatorUserId, CreatedAt: now, UpdatedAt: now, ExpiredAt: expiredAt, DeliveryStatus: deliveryStatus, DeliveryAttempts: deliveryAttempts}
 		if normalized.Models != nil {
 			raw := model.MarshalMemberModelAccess(*normalized.Models)
 			candidate.ModelAccess = &raw
@@ -578,7 +604,7 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 		if err := tx.Create(candidate).Error; err != nil {
 			return err
 		}
-		if err := recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionInviteCreate, "invite", candidate.Id, nil, candidate, "", auditMetadata...); err != nil {
+		if err := recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, auditAction, "invite", candidate.Id, nil, candidate, "", auditMetadata...); err != nil {
 			return err
 		}
 		if idempotencyState != nil {
@@ -586,7 +612,7 @@ func persistOrganizationEmailInvite(operatorUserId, organizationId int, accessMo
 				return err
 			}
 		}
-		persisted = &persistedOrganizationEmailInvite{Invite: *candidate, RawToken: token}
+		persisted = &persistedOrganizationEmailInvite{Invite: *candidate, RawToken: token, SendEmail: normalized.SendEmail}
 		if idempotencyState != nil {
 			persisted.IdempotencyRecordId = idempotencyState.Record.Id
 		}

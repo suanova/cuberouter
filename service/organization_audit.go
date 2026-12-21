@@ -63,6 +63,7 @@ const (
 	organizationAuditActionTokenDelete                = "organization.token.delete"
 	organizationAuditActionTokenResponsibilityUpdate  = "organization.token.responsibility_update"
 	organizationAuditActionInviteCreate               = "organization.invite.create"
+	organizationAuditActionInviteLinkCreate           = "organization.invite.link_create"
 	organizationAuditActionInviteResend               = "organization.invite.resend"
 	organizationAuditActionInviteReopen               = "organization.invite.reopen"
 	organizationAuditActionInviteRegenerateLink       = "organization.invite.regenerate_link"

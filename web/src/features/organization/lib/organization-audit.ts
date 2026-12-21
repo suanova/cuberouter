@@ -58,6 +58,7 @@ const ORGANIZATION_AUDIT_ACTION_LABELS: Record<string, string> = {
   'token.delete': 'API Key Deleted',
   'token.responsibility_update': 'API Key Owner Changed',
   'invite.create': 'Invitation Sent',
+  'invite.link_create': 'Invitation Link Generated',
   'invite.resend': 'Invitation Resent',
   'invite.reopen': 'Invitation Reopened',
   'invite.regenerate_link': 'Invitation Link Regenerated',

@@ -80,14 +80,12 @@ type CapabilityOverrides = {
 function renderDialog(capabilities: CapabilityOverrides = {}): {
   onOpenChange: ReturnType<typeof vi.fn>
   onCreated: ReturnType<typeof vi.fn>
-  onInviteLink: ReturnType<typeof vi.fn>
 } {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   const onOpenChange = vi.fn()
   const onCreated = vi.fn()
-  const onInviteLink = vi.fn()
   render(
     <QueryClientProvider client={queryClient}>
       <OrganizationInviteDialog
@@ -95,13 +93,12 @@ function renderDialog(capabilities: CapabilityOverrides = {}): {
         open
         onOpenChange={onOpenChange}
         onCreated={onCreated}
-        onInviteLink={onInviteLink}
         canManageMemberModels={capabilities.models ?? true}
         canManageMemberQuotas={capabilities.quotas ?? true}
       />
     </QueryClientProvider>
   )
-  return { onOpenChange, onCreated, onInviteLink }
+  return { onOpenChange, onCreated }
 }
 
 function fillEmail(): void {
@@ -320,7 +317,7 @@ describe('organization invite dialog member restrictions', () => {
     )
   })
 
-  test('hands over the generated link after a successful send', async () => {
+  test('closes without a link result after a successful email send', async () => {
     createInviteMock.mockResolvedValueOnce({
       success: true,
       data: {
@@ -333,24 +330,63 @@ describe('organization invite dialog member restrictions', () => {
         expired_at: 1_800_000_000,
       },
     })
-    const { onInviteLink, onOpenChange } = renderDialog()
+    const { onCreated, onOpenChange } = renderDialog()
 
     fillEmail()
     await submitInvite()
 
-    await waitFor(() =>
-      expect(onInviteLink).toHaveBeenCalledWith({
-        invite_id: 12,
-        target_email: 'a@example.com',
-        role: 'member',
-        invite_url: 'https://router.example/organization/invite/new-token',
-        expired_at: 1_800_000_000,
-      })
-    )
-    expect(onOpenChange).toHaveBeenCalledWith(false)
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(onCreated).toHaveBeenCalled()
+    expect(
+      screen.queryByRole('textbox', { name: 'Invitation link' })
+    ).not.toBeInTheDocument()
   })
 
-  test('hands over the generated link when the email delivery fails', async () => {
+  test('shows the generated link inline in link-only mode', async () => {
+    createInviteMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        id: 12,
+        organization_id: ORGANIZATION_ID,
+        target_email: 'a@example.com',
+        role: 'member',
+        status: 'pending',
+        invite_url: 'https://router.example/organization/invite/new-token',
+        expired_at: 1_800_000_000,
+      },
+    })
+    const { onCreated, onOpenChange } = renderDialog()
+
+    fillEmail()
+    await userEvent.click(
+      screen.getByRole('radio', {
+        name: 'Generate invitation link only (no email)',
+      })
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Generate invitation link' })
+    )
+
+    expect(createInviteMock).toHaveBeenCalledWith(ORGANIZATION_ID, {
+      email: 'a@example.com',
+      role: 'member',
+      force_rotate: false,
+      send_email: false,
+      models: [],
+      quota_limit: 0,
+    })
+    const input = await screen.findByRole('textbox', {
+      name: 'Invitation link',
+    })
+    expect(input).toHaveValue(
+      'https://router.example/organization/invite/new-token'
+    )
+    expect(screen.queryByRole('textbox', { name: 'Email' })).toBeNull()
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+    expect(onCreated).toHaveBeenCalled()
+  })
+
+  test('shows the generated link inline when the email delivery fails', async () => {
     createInviteMock.mockRejectedValueOnce({
       response: {
         data: {
@@ -362,21 +398,19 @@ describe('organization invite dialog member restrictions', () => {
         },
       },
     })
-    const { onInviteLink, onOpenChange } = renderDialog()
+    const { onCreated, onOpenChange } = renderDialog()
 
     fillEmail()
     await submitInvite()
 
-    await waitFor(() =>
-      expect(onInviteLink).toHaveBeenCalledWith({
-        invite_id: 12,
-        target_email: 'a@example.com',
-        role: 'member',
-        invite_url: 'https://router.example/organization/invite/failed-token',
-        expired_at: 1_800_000_000,
-      })
+    const input = await screen.findByRole('textbox', {
+      name: 'Invitation link',
+    })
+    expect(input).toHaveValue(
+      'https://router.example/organization/invite/failed-token'
     )
     expect(toastError).toHaveBeenCalled()
-    expect(onOpenChange).toHaveBeenCalledWith(false)
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+    expect(onCreated).toHaveBeenCalled()
   })
 })

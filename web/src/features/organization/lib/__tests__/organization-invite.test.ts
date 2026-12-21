@@ -42,6 +42,9 @@ describe('organizationInviteDisplayStatus', () => {
     expect(organizationInviteDisplayStatus('pending', 'unknown')).toBe(
       'deliveryUnknown'
     )
+    expect(organizationInviteDisplayStatus('pending', 'link_only')).toBe(
+      'linkOnly'
+    )
     expect(organizationInviteDisplayStatus('pending', 'failed')).toBe('failed')
   })
 
@@ -76,6 +79,10 @@ describe('organizationInviteStatusMeta', () => {
     expect(organizationInviteStatusMeta('pending', 'failed').variant).toBe(
       'danger'
     )
+    expect(organizationInviteStatusMeta('pending', 'link_only')).toEqual({
+      labelKey: 'Link generated',
+      variant: 'cyan',
+    })
   })
 
   test('every display status has a label', () => {

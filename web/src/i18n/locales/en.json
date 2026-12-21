@@ -6619,6 +6619,18 @@
     "This link is only shown once. Copy it before closing; you can regenerate it again if it is lost.": "This link is only shown once. Copy it before closing; you can regenerate it again if it is lost.",
     "Regenerate link": "Regenerate link",
     "Failed to regenerate the invitation link": "Failed to regenerate the invitation link",
-    "Invitation Link Regenerated": "Invitation Link Regenerated"
+    "Invitation Link Regenerated": "Invitation Link Regenerated",
+    "Invitation link generated": "Invitation link generated",
+    "No email was sent. Copy the link and send it to the recipient yourself.": "No email was sent. Copy the link and send it to the recipient yourself.",
+    "The invitation was created, but the email could not be sent. Copy the link and send it to the recipient yourself.": "The invitation was created, but the email could not be sent. Copy the link and send it to the recipient yourself.",
+    "The recipient joins this organization by following the invitation link. The link expires on its own.": "The recipient joins this organization by following the invitation link. The link expires on its own.",
+    "Delivery method": "Delivery method",
+    "Send invitation email": "Send invitation email",
+    "Generate invitation link only (no email)": "Generate invitation link only (no email)",
+    "The recipient receives an invitation email with the link.": "The recipient receives an invitation email with the link.",
+    "No email is sent. Copy the link after generating it and send it to the recipient yourself.": "No email is sent. Copy the link after generating it and send it to the recipient yourself.",
+    "Generate invitation link": "Generate invitation link",
+    "Link generated": "Link generated",
+    "Invitation Link Generated": "Invitation Link Generated"
   }
 }

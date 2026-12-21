@@ -311,7 +311,7 @@ export interface OrganizationInviteRow {
   accepted_at?: number
   revoked_at?: number
   reason?: string
-  /** `pending` | `sent` | `rejected` | `unknown`. */
+  /** `pending` | `sent` | `rejected` | `unknown` | `link_only`. */
   delivery_status?: string
   delivery_attempts?: number
   delivered_at?: number

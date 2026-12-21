@@ -702,6 +702,7 @@ export async function createOrganizationInvite(
     force_rotate?: boolean
     models?: string[]
     quota_limit?: number
+    send_email?: boolean
   }
 ): Promise<OrganizationApiResponse<OrganizationInviteCreateResult>> {
   if (data.force_rotate !== true) {

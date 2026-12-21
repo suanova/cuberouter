@@ -40,6 +40,7 @@ type createOrganizationInviteRequest struct {
 	ForceRotate bool      `json:"force_rotate"`
 	Models      *[]string `json:"models"`
 	QuotaLimit  *int      `json:"quota_limit"`
+	SendEmail   *bool     `json:"send_email"`
 }
 
 type acceptOrganizationInviteRequest struct {
@@ -82,7 +83,7 @@ func CreateOrganizationInvite(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	invite, err := service.CreateEmailInvite(c.GetInt("id"), organizationId, organizationAccessMode(c), service.CreateInviteRequest{Email: req.inviteEmail(), Role: req.Role, ForceRotate: req.ForceRotate, IdempotencyKey: c.GetHeader("Idempotency-Key"), Models: req.Models, QuotaLimit: req.QuotaLimit}, organizationAuditRequestMetadata(c))
+	invite, err := service.CreateEmailInvite(c.GetInt("id"), organizationId, organizationAccessMode(c), service.CreateInviteRequest{Email: req.inviteEmail(), Role: req.Role, ForceRotate: req.ForceRotate, IdempotencyKey: c.GetHeader("Idempotency-Key"), Models: req.Models, QuotaLimit: req.QuotaLimit, SendEmail: req.SendEmail}, organizationAuditRequestMetadata(c))
 	if err != nil {
 		writeOrganizationError(c, err)
 		return

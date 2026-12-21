@@ -155,7 +155,7 @@ describe('organization invitations section', () => {
     expect(screen.getByRole('menuitem', { name: 'Revoke' })).toBeInTheDocument()
   })
 
-  test('offers the fresh link after retrying a failed delivery', async () => {
+  test('does not reopen a link dialog after a successful retry', async () => {
     listInvitesMock.mockResolvedValue({
       success: true,
       data: {
@@ -189,11 +189,47 @@ describe('organization invitations section', () => {
       email: 'target@example.com',
       role: 'member',
     })
+    await waitFor(() => expect(listInvitesMock).toHaveBeenCalledTimes(2))
+    expect(
+      screen.queryByRole('textbox', { name: 'Invitation link' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('shows the fallback link when retrying hits a delivery failure', async () => {
+    listInvitesMock.mockResolvedValue({
+      success: true,
+      data: {
+        page: 1,
+        page_size: 10,
+        total: 1,
+        items: [inviteRow({ delivery_status: 'failed' })],
+      },
+    })
+    createInviteMock.mockRejectedValue({
+      response: {
+        data: {
+          code: 'organization_invite_delivery_failed',
+          delivery_status: 'failed',
+          invite_id: INVITE_ID,
+          invite_url:
+            'https://router.example/organization/invite/retry-failed-token',
+          expired_at: 1_800_000_000,
+        },
+      },
+    })
+    renderSection()
+
+    const [menu] = await screen.findAllByRole('button', { name: 'Open menu' })
+    await userEvent.click(menu)
+    await userEvent.click(
+      await screen.findByRole('menuitem', { name: 'Retry' })
+    )
+
     const input = await screen.findByRole('textbox', {
       name: 'Invitation link',
     })
     expect(input).toHaveValue(
-      'https://router.example/organization/invite/retry-token'
+      'https://router.example/organization/invite/retry-failed-token'
     )
   })
 
