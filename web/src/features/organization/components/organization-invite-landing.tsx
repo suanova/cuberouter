@@ -204,7 +204,7 @@ export function OrganizationInviteLanding() {
             <Button
               className='w-full sm:w-auto'
               variant='outline'
-              onClick={() => void navigate({ to: '/organizations' })}
+              onClick={() => void navigate({ to: '/usage' })}
             >
               {t('Cancel')}
             </Button>

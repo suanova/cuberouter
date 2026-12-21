@@ -108,4 +108,13 @@ describe('organization invite landing', () => {
     )
     expect(alignContextMock).toHaveBeenCalledWith(4, expect.anything())
   })
+
+  test('redirects a cancelled visit to the usage page', async () => {
+    renderLanding()
+
+    const cancelButton = await screen.findByRole('button', { name: 'Cancel' })
+    await userEvent.click(cancelButton)
+
+    expect(routerMocks.navigate).toHaveBeenCalledWith({ to: '/usage' })
+  })
 })
