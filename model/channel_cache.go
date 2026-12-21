@@ -50,16 +50,19 @@ func InitChannelCache() {
 		if len(models) == 0 {
 			continue
 		}
+		seen := make(map[string]struct{}, len(models))
 		for _, group := range channel.GetGroups() {
-			if group == "" {
-				continue
-			}
 			model2channels := newGroup2model2channels[group]
 			if model2channels == nil {
 				model2channels = make(map[string][]int)
 				newGroup2model2channels[group] = model2channels
 			}
 			for _, model := range models {
+				key := group + "\x00" + model
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
 				model2channels[model] = append(model2channels[model], channel.Id)
 			}
 		}

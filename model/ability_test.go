@@ -140,6 +140,80 @@ func TestChannelGetModelsNormalizesTokens(t *testing.T) {
 	require.Equal(t, []string{"model-a", "model-b"}, channel.GetModels())
 }
 
+func TestChannelGetGroupsNormalizesTokens(t *testing.T) {
+	channel := Channel{Group: " root , ,vip, "}
+	require.Equal(t, []string{"root", "vip"}, channel.GetGroups())
+}
+
+func TestAddAbilitiesNormalizesGroups(t *testing.T) {
+	channel := &Channel{
+		Id:     99006,
+		Type:   constant.ChannelTypeOpenAI,
+		Name:   "padded-groups-channel",
+		Key:    "key",
+		Models: "model-a",
+		Group:  " root , ,vip, ",
+		Status: common.ChannelStatusEnabled,
+	}
+	cleanupAbilityTestChannel(t, channel.Id)
+
+	require.NoError(t, channel.AddAbilities(nil))
+
+	var abilities []Ability
+	require.NoError(t, DB.Where("channel_id = ?", channel.Id).Find(&abilities).Error)
+	groups := make([]string, 0, len(abilities))
+	for _, ability := range abilities {
+		groups = append(groups, ability.Group)
+	}
+	require.ElementsMatch(t, []string{"root", "vip"}, groups)
+}
+
+func TestUpdateAbilitiesNormalizesGroups(t *testing.T) {
+	channel := &Channel{
+		Id:     99007,
+		Type:   constant.ChannelTypeOpenAI,
+		Name:   "updated-padded-groups-channel",
+		Key:    "key",
+		Models: "model-a",
+		Group:  "root",
+		Status: common.ChannelStatusEnabled,
+	}
+	cleanupAbilityTestChannel(t, channel.Id)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	channel.Group = " root , ,vip, "
+	require.NoError(t, channel.UpdateAbilities(nil))
+
+	var abilities []Ability
+	require.NoError(t, DB.Where("channel_id = ?", channel.Id).Find(&abilities).Error)
+	groups := make([]string, 0, len(abilities))
+	for _, ability := range abilities {
+		groups = append(groups, ability.Group)
+	}
+	require.ElementsMatch(t, []string{"root", "vip"}, groups)
+}
+
+func TestInitChannelCacheDeduplicatesChannelModelEntries(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	channel := &Channel{
+		Id:     99013,
+		Type:   constant.ChannelTypeOpenAI,
+		Name:   "cache-duplicate-tokens",
+		Key:    "key",
+		Models: "model-a, model-a,  model-a ",
+		Group:  "dup-group, dup-group ",
+		Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NotPanics(t, InitChannelCache)
+
+	channelSyncLock.RLock()
+	channels := append([]int(nil), group2model2channels["dup-group"]["model-a"]...)
+	channelSyncLock.RUnlock()
+	require.Equal(t, []int{channel.Id}, channels)
+}
+
 func TestInitChannelCachePublishesGroupWithoutAbilities(t *testing.T) {
 	resetPricingEndpointTestTables(t)
 	channel := &Channel{
