@@ -49,6 +49,7 @@ export default defineConfig({
                 { text: '游乐场', link: '/guide/playground' },
                 { text: '使用日志', link: '/guide/log' },
                 { text: '任务日志', link: '/guide/task' },
+                { text: '素材库', link: '/guide/asset-library' },
                 { text: '个人设置', link: '/guide/personal-setting' },
                 { text: '定价说明', link: '/guide/pricing' }
               ]
@@ -181,6 +182,7 @@ export default defineConfig({
                 { text: 'Playground', link: '/en/guide/playground' },
                 { text: 'Usage Logs', link: '/en/guide/log' },
                 { text: 'Task Logs', link: '/en/guide/task' },
+                { text: 'Asset Library', link: '/en/guide/asset-library' },
                 { text: 'Profile Settings', link: '/en/guide/personal-setting' },
                 { text: 'Pricing', link: '/en/guide/pricing' }
               ]
@@ -313,6 +315,7 @@ export default defineConfig({
                 { text: '遊樂場', link: '/zh-Hant/guide/playground' },
                 { text: '使用日誌', link: '/zh-Hant/guide/log' },
                 { text: '任務日誌', link: '/zh-Hant/guide/task' },
+                { text: '素材庫', link: '/zh-Hant/guide/asset-library' },
                 { text: '個人資料', link: '/zh-Hant/guide/personal-setting' },
                 { text: '定價說明', link: '/zh-Hant/guide/pricing' }
               ]

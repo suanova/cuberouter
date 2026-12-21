@@ -72,6 +72,7 @@ Content-Type: application/json
 
 - Image, video, and audio material URLs must be **public HTTP(S) addresses** the upstream can access; they cannot point to localhost, intranet addresses, or pages that require login.
 - For material that requires authentication, download it to object storage or a CDN first, then pass the public URL.
+- Private materials you reuse (such as virtual-human portraits) can be uploaded to the [Asset Library](/en/guide/asset-library) and referenced in media fields with `asset://<id>`.
 - Duration and resolution affect both the generation result and the cost; pass them explicitly rather than relying on defaults.
 - Different models use different field names under `metadata`; each series is described below.
 
