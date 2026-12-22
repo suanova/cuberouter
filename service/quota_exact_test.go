@@ -24,6 +24,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
@@ -68,22 +69,74 @@ func TestAudioConsumeLogExactQuota(t *testing.T) {
 	ctx, info := newSettleLogTestContext(t, user)
 	info.OriginModelName = "audio-exact-log-model"
 	info.PriceData = hosttypes.PriceData{
-		UsePrice:       true,
-		ModelPrice:     0.000351,
+		ModelRatio:     0.3,
 		GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
 	}
-	info.FinalPreConsumedQuota = 176
+	info.FinalPreConsumedQuota = 300
 
 	PostAudioConsumeQuota(ctx, info, &dto.Usage{
-		PromptTokens:     10,
-		CompletionTokens: 5,
-		TotalTokens:      15,
+		PromptTokens:        1001,
+		TotalTokens:         1001,
+		PromptTokensDetails: dto.InputTokenDetails{TextTokens: 1001},
 	}, "")
 
 	entry, other := loadLatestConsumeLogOther(t)
-	require.Equal(t, 176, entry.Quota)
-	require.Equal(t, "175.5", other[common.BillingExactQuotaKey])
+	require.Equal(t, 300, entry.Quota)
+	require.Equal(t, "300.3", other[common.BillingExactQuotaKey])
 	require.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+}
+
+// UsePrice 音频/WSS 在 A+B 之前就没有把 PriceData.ModelPrice 传进
+// calculateAudioQuota；本分支不修正该既有行为，日志按 0 扣费并记录 exact 0。
+func TestAudioAndWssUsePriceConsumeLogKeepsUnwiredModelPrice(t *testing.T) {
+	cases := []struct {
+		name string
+		post func(ctx *gin.Context, info *relaycommon.RelayInfo)
+	}{
+		{
+			name: "audio",
+			post: func(ctx *gin.Context, info *relaycommon.RelayInfo) {
+				PostAudioConsumeQuota(ctx, info, &dto.Usage{
+					PromptTokens:     10,
+					CompletionTokens: 5,
+					TotalTokens:      15,
+				}, "")
+			},
+		},
+		{
+			name: "wss",
+			post: func(ctx *gin.Context, info *relaycommon.RelayInfo) {
+				PostWssConsumeQuota(ctx, info, "wss-use-price-unwired", &dto.RealtimeUsage{
+					TotalTokens:  15,
+					InputTokens:  10,
+					OutputTokens: 5,
+				}, "")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupServiceTestDB(t)
+			gin.SetMode(gin.TestMode)
+
+			user := createServiceTestUser(t, "audio_use_price_unwired_"+tc.name, common.RoleCommonUser)
+			ctx, info := newSettleLogTestContext(t, user)
+			info.OriginModelName = "use-price-unwired-model"
+			info.PriceData = hosttypes.PriceData{
+				UsePrice:       true,
+				ModelPrice:     0.000351,
+				GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+			}
+
+			tc.post(ctx, info)
+
+			entry, other := loadLatestConsumeLogOther(t)
+			require.Equal(t, 0, entry.Quota)
+			assert.Equal(t, "0", other[common.BillingExactQuotaKey])
+			assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+			assert.Equal(t, 0.000351, other["model_price"])
+		})
+	}
 }
 
 func TestAudioConsumeLogExactQuotaTiered(t *testing.T) {
@@ -129,16 +182,15 @@ func TestAudioConsumeLogExactQuotaOmittedOnSaturation(t *testing.T) {
 	ctx, info := newSettleLogTestContext(t, user)
 	info.OriginModelName = "audio-exact-saturate-model"
 	info.PriceData = hosttypes.PriceData{
-		UsePrice:       true,
-		ModelPrice:     10000,
+		ModelRatio:     10000000000,
 		GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
 	}
 	info.FinalPreConsumedQuota = common.MaxQuota
 
 	PostAudioConsumeQuota(ctx, info, &dto.Usage{
-		PromptTokens:     10,
-		CompletionTokens: 5,
-		TotalTokens:      15,
+		PromptTokens:        1001,
+		TotalTokens:         1001,
+		PromptTokensDetails: dto.InputTokenDetails{TextTokens: 1001},
 	}, "")
 
 	require.NotNil(t, info.QuotaClamp)
