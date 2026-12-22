@@ -1,0 +1,86 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package model
+
+import (
+	"testing"
+
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+func newErrorMetricTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&ErrorMetric{}, &ErrorMetricAttempts{}))
+	oldDB := DB
+	DB = db
+	t.Cleanup(func() { DB = oldDB })
+	return db
+}
+
+func TestErrorMetricUpsertAccumulatesAndFilters(t *testing.T) {
+	newErrorMetricTestDB(t)
+	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
+		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 2},
+		{BucketTs: 60, NodeName: "node-2", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", ErrorCount: 1},
+	}, []*ErrorMetricAttempts{
+		{BucketTs: 60, NodeName: "node-1", Attempts: 10},
+	}))
+	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
+		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 3},
+	}, []*ErrorMetricAttempts{
+		{BucketTs: 60, NodeName: "node-1", Attempts: 5},
+	}))
+
+	rows, err := GetErrorMetrics(0, 120, "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, int64(5), rows[0].ErrorCount)
+
+	nodeRows, err := GetErrorMetrics(0, 120, "node-2", 0, "")
+	require.NoError(t, err)
+	require.Len(t, nodeRows, 1)
+	assert.Equal(t, "upstream", nodeRows[0].Source)
+
+	none, err := GetErrorMetrics(0, 120, "", 99, "")
+	require.NoError(t, err)
+	assert.Empty(t, none)
+
+	attempts, err := GetErrorMetricAttempts(0, 120, "node-1")
+	require.NoError(t, err)
+	require.Len(t, attempts, 1)
+	assert.Equal(t, int64(15), attempts[0].Attempts)
+
+	require.NoError(t, DeleteErrorMetricsBefore(30))
+	rows, err = GetErrorMetrics(0, 120, "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.NoError(t, DeleteErrorMetricsBefore(61))
+	rows, err = GetErrorMetrics(0, 120, "", 0, "")
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	attempts, err = GetErrorMetricAttempts(0, 120, "")
+	require.NoError(t, err)
+	assert.Empty(t, attempts)
+}
