@@ -37,9 +37,19 @@ function Checkbox({ className, ...props }: CheckboxPrimitive.Root.Props) {
       <CheckboxPrimitive.Indicator
         data-slot='checkbox-indicator'
         className='grid place-content-center text-current transition-none [&>svg]:size-3.5'
-      >
-        <HugeiconsIcon icon={Tick02Icon} strokeWidth={2} />
-      </CheckboxPrimitive.Indicator>
+        render={(indicatorProps, state) => (
+          <span {...indicatorProps}>
+            {state.indeterminate ? (
+              <span
+                data-slot='checkbox-indicator-indeterminate'
+                className='h-0.5 w-2 rounded-full bg-current'
+              />
+            ) : (
+              <HugeiconsIcon icon={Tick02Icon} strokeWidth={2} />
+            )}
+          </span>
+        )}
+      />
     </CheckboxPrimitive.Root>
   )
 }
