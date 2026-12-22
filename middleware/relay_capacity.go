@@ -1,7 +1,10 @@
 package middleware
 
 import (
+	"net/http"
+
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/gin-gonic/gin"
 )
 
@@ -14,10 +17,49 @@ import (
 // 前的检查/等待时段）在途 gauge 覆盖。被过载保护 503 拒绝的请求另由
 // SystemPerformanceCheck 的 503 分支调用 RecordOverloadReject 计入
 // rejected_503（见 performance.go），即 attempts ⊇ rejected_503。
+//
+// 同时它是错误指标的单一记录出口：controller.Relay 或显式出口写入的归因优先；
+// 中间件直接 abort 的请求按 context error code / HTTP 状态兜底；panic 记为
+// gateway/internal 后原样 re-panic，交给外层 gin Recovery 写 500。
 func RelayCapacity() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		perfmetrics.RelayRequestStart()
-		defer perfmetrics.RelayRequestEnd()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				attr := errattribution.Attribution{
+					Source: errattribution.SourceGateway, Category: "internal", Code: "panic",
+				}
+				perfmetrics.RecordRelayOutcome(perfmetrics.ErrorOutcome{
+					ModelName:   c.GetString("original_model"),
+					ChannelId:   int64(c.GetInt("channel_id")),
+					Attribution: &attr,
+				})
+				perfmetrics.RelayRequestEnd()
+				panic(recovered)
+			}
+			recordRelayErrorOutcome(c)
+			perfmetrics.RelayRequestEnd()
+		}()
 		c.Next()
 	}
+}
+
+func recordRelayErrorOutcome(c *gin.Context) {
+	attr, ok := requestErrorAttribution(c)
+	if !ok && c.Writer.Status() >= http.StatusBadRequest {
+		attr = errattribution.Classify(errattribution.Input{
+			ErrorCode:  requestErrorCode(c),
+			StatusCode: c.Writer.Status(),
+		})
+		ok = true
+	}
+	var attribution *errattribution.Attribution
+	if ok {
+		attribution = &attr
+	}
+	perfmetrics.RecordRelayOutcome(perfmetrics.ErrorOutcome{
+		ModelName:   c.GetString("original_model"),
+		ChannelId:   int64(c.GetInt("channel_id")),
+		Attribution: attribution,
+	})
 }

@@ -1,11 +1,13 @@
 package controller
 
 import (
+	"errors"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -53,4 +55,27 @@ func TestAttachUpstreamErrorDiagnosticsWithoutDiagnostics(t *testing.T) {
 
 	require.Empty(t, other)
 	require.Empty(t, c.GetString(common.UpstreamRequestIdKey))
+}
+
+func TestAttributionForRelayError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstreamErr := types.NewOpenAIError(errors.New("rate limited"), types.ErrorCodeBadResponseStatusCode, 400)
+	upstreamErr.Diagnostics = &types.UpstreamErrorDiagnostics{StatusCode: 429}
+	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "429"},
+		attributionForRelayError(upstreamErr))
+
+	fallbackUpstream := types.NewOpenAIError(errors.New("bad gateway"), types.ErrorCodeBadResponseStatusCode, 502)
+	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "502"},
+		attributionForRelayError(fallbackUpstream))
+
+	transportErr := types.NewError(errors.New("dial tcp: lookup api.example.com: i/o timeout"), types.ErrorCodeDoRequestFailed,
+		types.ErrOptionWithTransportCause("dns"))
+	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: "dns"},
+		attributionForRelayError(transportErr))
+
+	canceledErr := types.NewError(errors.New("context canceled"), types.ErrorCodeDoRequestFailed,
+		types.ErrOptionWithTransportCause("canceled"))
+	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceClient, Category: "cancelled", Code: "request_cancelled"},
+		attributionForRelayError(canceledErr))
 }

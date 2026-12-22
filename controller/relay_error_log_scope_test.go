@@ -151,3 +151,34 @@ func TestProcessChannelErrorRecordsRelayScopeOnErrorLog(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessChannelErrorRecordsAttributionFields(t *testing.T) {
+	setupErrorLogScopeTestDB(t)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set("id", 42)
+	c.Set("username", "frank")
+	c.Set("token_name", "POC")
+	c.Set("original_model", "gpt-6.1-terra-b")
+	c.Set("token_id", 442)
+	c.Set("group", "default")
+	c.Set("channel_id", 30)
+	c.Set("channel_name", "baidu-gpt")
+	c.Set("channel_type", 1)
+	c.Set(common.RequestIdKey, "req-error-attribution")
+	common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
+
+	apiErr := types.NewError(errors.New("dial tcp: lookup api.example.com: i/o timeout"), types.ErrorCodeDoRequestFailed,
+		types.ErrOptionWithTransportCause("dns"))
+	channelError := types.NewChannelError(30, 1, "baidu-gpt", false, "", false)
+	processChannelError(c, *channelError, apiErr, nil)
+
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("request_id = ?", "req-error-attribution").First(&log).Error)
+	other, err := common.StrToMap(log.Other)
+	require.NoError(t, err)
+	require.Equal(t, "gateway", other["error_source"])
+	require.Equal(t, "transport", other["error_category"])
+	require.Equal(t, "dns", other["failure_cause"])
+}

@@ -23,6 +23,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -101,6 +102,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			middleware.SetRequestErrorAttribution(c, attributionForRelayError(newAPIError))
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			// 流错误出口(returnOpenAIStreamError)已幂等补过 request id 时跳过,
 			// 避免 message 尾部重复追加 "(request id: …)"。
@@ -442,6 +444,21 @@ func attachUpstreamErrorDiagnostics(c *gin.Context, other map[string]interface{}
 	}
 }
 
+func attributionForRelayError(err *types.NewAPIError) errattribution.Attribution {
+	if err == nil {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "unknown"}
+	}
+	input := errattribution.Input{
+		ErrorCode:    string(err.GetErrorCode()),
+		StatusCode:   err.StatusCode,
+		FailureCause: err.GetTransportCause(),
+	}
+	if err.Diagnostics != nil && err.Diagnostics.StatusCode > 0 {
+		input.UpstreamStatus = err.Diagnostics.StatusCode
+	}
+	return errattribution.Classify(input)
+}
+
 func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
 	// 不要使用context获取渠道信息，异步处理时可能会出现渠道信息不一致的情况
@@ -464,9 +481,15 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		if c.Request != nil && c.Request.URL != nil {
 			other["request_path"] = c.Request.URL.Path
 		}
+		attribution := attributionForRelayError(err)
 		other["error_type"] = err.GetErrorType()
 		other["error_code"] = err.GetErrorCode()
+		other["error_source"] = string(attribution.Source)
+		other["error_category"] = attribution.Category
 		other["status_code"] = err.StatusCode
+		if cause := err.GetTransportCause(); cause != "" {
+			other["failure_cause"] = cause
+		}
 		other["channel_id"] = channelId
 		other["channel_name"] = c.GetString("channel_name")
 		other["channel_type"] = c.GetInt("channel_type")
@@ -539,10 +562,13 @@ func RelayMidjourney(c *gin.Context) {
 	log.Println(mjErr)
 	if mjErr != nil {
 		statusCode := http.StatusBadRequest
+		attribution := errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: fmt.Sprintf("%d", statusCode)}
 		if mjErr.Code == 30 {
 			mjErr.Result = "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
 			statusCode = http.StatusTooManyRequests
+			attribution = errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: "429"}
 		}
+		middleware.SetRequestErrorAttribution(c, attribution)
 		c.JSON(statusCode, gin.H{
 			"description": fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result),
 			"type":        "upstream_error",
@@ -929,6 +955,9 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 }
 
 func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
+	if taskErr != nil {
+		middleware.SetRequestErrorAttribution(c, errattribution.ClassifyTaskError(taskErr.Code, taskErr.StatusCode, taskErr.LocalError))
+	}
 	newTaskPluginSubmitDiagnostics(c).presentError(taskErr)
 	if middleware.RespondTaskPluginError(c, taskErr) {
 		return
@@ -938,6 +967,9 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
+	if taskErr != nil {
+		middleware.SetRequestErrorAttribution(c, errattribution.ClassifyTaskError(taskErr.Code, taskErr.StatusCode, taskErr.LocalError))
+	}
 	if taskErr.StatusCode == http.StatusTooManyRequests {
 		taskErr.Message = "当前分组上游负载已饱和，请稍后再试"
 	}
