@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -393,7 +394,18 @@ func TestExecuteTaskSubmissionClampedSubmitPersistsNoExactAndRefundsWithoutExact
 	}
 
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(_ *gin.Context, ri *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		expression := `tier("base", u("seconds") * 1000000000000)`
 		ri.QuotaClamp = clamp
+		ri.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+			BillingMode:      "tiered_expr",
+			ExprString:       expression,
+			ExprHash:         billingexpr.ExprHashString(expression),
+			GroupRatio:       1,
+			QuotaPerUnit:     common.QuotaPerUnit,
+			EstimatedTier:    "base",
+			TaskUsageBilling: true,
+			UsageFacts:       map[string]any{"seconds": float64(5)},
+		}
 		ri.PriceData = types.PriceData{
 			ModelPrice:     10000,
 			Quota:          common.MaxQuota,
@@ -417,6 +429,8 @@ func TestExecuteTaskSubmissionClampedSubmitPersistsNoExactAndRefundsWithoutExact
 	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
 	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
 	assert.Equal(t, common.BillingRuleVersionA1, stored.PrivateData.BillingContext.BillingRuleVersion)
+	require.NotNil(t, stored.PrivateData.BillingContext.TieredSnapshot)
+	assert.Equal(t, "base", stored.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
 
 	var submitLog model.Log
 	require.NoError(t, database.Where("type = ?", model.LogTypeConsume).Order("id desc").First(&submitLog).Error)
@@ -424,6 +438,7 @@ func TestExecuteTaskSubmissionClampedSubmitPersistsNoExactAndRefundsWithoutExact
 	require.NoError(t, common.UnmarshalJsonStr(submitLog.Other, &submitOther))
 	assert.NotContains(t, submitOther, common.BillingExactQuotaKey)
 	assert.NotContains(t, submitOther, common.BillingRuleVersionKey)
+	assert.Equal(t, "tiered_expr", submitOther["billing_mode"])
 	adminInfo, ok := submitOther["admin_info"].(map[string]any)
 	require.True(t, ok)
 	assert.Contains(t, adminInfo, "quota_saturation")
