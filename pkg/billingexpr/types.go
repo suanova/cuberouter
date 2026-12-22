@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/shopspring/decimal"
 )
 
 type RequestInput struct {
@@ -66,11 +67,15 @@ type BillingSnapshot struct {
 
 // TieredResult holds everything needed after running tiered settlement.
 type TieredResult struct {
-	ActualQuotaBeforeGroup float64            `json:"actual_quota_before_group"`
-	ActualQuotaAfterGroup  int                `json:"actual_quota_after_group"`
-	MatchedTier            string             `json:"matched_tier"`
-	RequestRules           []RequestRuleTrace `json:"request_rules,omitempty"`
-	CrossedTier            bool               `json:"crossed_tier"`
+	ActualQuotaBeforeGroup float64 `json:"actual_quota_before_group"`
+	ActualQuotaAfterGroup  int     `json:"actual_quota_after_group"`
+	// ActualQuotaAfterGroupExact is the pre-round amount after applying the
+	// group ratio, so callers can settle and reconcile from the exact decimal.
+	// Zero when non-finite inputs clamped the conversion (see Clamp).
+	ActualQuotaAfterGroupExact decimal.Decimal    `json:"-"`
+	MatchedTier                string             `json:"matched_tier"`
+	RequestRules               []RequestRuleTrace `json:"request_rules,omitempty"`
+	CrossedTier                bool               `json:"crossed_tier"`
 	// Clamp records a single-request saturation event during quota conversion so the
 	// caller can surface it on the consume log for admin auditing. Nil when no
 	// clamping occurred. Not serialized: the marker is attached separately via

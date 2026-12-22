@@ -1,6 +1,11 @@
 package billingexpr
 
-import "github.com/QuantumNous/new-api/common"
+import (
+	"math"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/shopspring/decimal"
+)
 
 // quotaConversion converts raw expression output to quota based on the
 // expression version. This is the central dispatch point for future versions
@@ -28,15 +33,26 @@ func ComputeTieredQuotaWithRequest(snap *BillingSnapshot, params TokenParams, re
 	}
 
 	quotaBeforeGroup := quotaConversion(cost, snap)
-	afterGroup, clamp := common.QuotaRoundChecked(quotaBeforeGroup * snap.GroupRatio)
+	var exactAfterGroup decimal.Decimal
+	var afterGroup int
+	var clamp *common.QuotaClamp
+	if math.IsNaN(quotaBeforeGroup) || math.IsInf(quotaBeforeGroup, 0) ||
+		math.IsNaN(snap.GroupRatio) || math.IsInf(snap.GroupRatio, 0) {
+		// Decimal cannot represent NaN/Inf; keep the existing clamp semantics.
+		afterGroup, clamp = common.QuotaRoundChecked(quotaBeforeGroup * snap.GroupRatio)
+	} else {
+		exactAfterGroup = decimal.NewFromFloat(quotaBeforeGroup).Mul(decimal.NewFromFloat(snap.GroupRatio))
+		afterGroup, clamp = common.QuotaFromDecimalChecked(exactAfterGroup)
+	}
 	crossed := trace.MatchedTier != snap.EstimatedTier
 
 	return TieredResult{
-		ActualQuotaBeforeGroup: quotaBeforeGroup,
-		ActualQuotaAfterGroup:  afterGroup,
-		MatchedTier:            trace.MatchedTier,
-		RequestRules:           trace.RequestRules,
-		CrossedTier:            crossed,
-		Clamp:                  clamp,
+		ActualQuotaBeforeGroup:     quotaBeforeGroup,
+		ActualQuotaAfterGroup:      afterGroup,
+		ActualQuotaAfterGroupExact: exactAfterGroup,
+		MatchedTier:                trace.MatchedTier,
+		RequestRules:               trace.RequestRules,
+		CrossedTier:                crossed,
+		Clamp:                      clamp,
 	}, nil
 }
