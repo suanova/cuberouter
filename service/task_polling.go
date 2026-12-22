@@ -828,7 +828,9 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 	}
 	// 优先让 adaptor 决定最终额度。
 	if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {
-		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "adaptor计费调整")
+		// Adaptor 契约只返回整数 quota，不能还原取整前精确值；按未知 exact
+		// 结算，避免日志与任务状态伪造精确金额。
+		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, ExactUnavailable: true}, "adaptor计费调整")
 		return true
 	}
 	// 回退到 token 重算。

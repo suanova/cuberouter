@@ -206,6 +206,94 @@ func TestOrganizationTaskAdjustQuotaChargesOrganizationAndTokenOnly(t *testing.T
 	require.Equal(t, 150, storedToken.UsedQuota)
 }
 
+func TestOrganizationTaskRecalculateUpdatesExactQuotaState(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "org-task-recalc-exact", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "org-task-recalc-exact"
+	_, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+	require.Nil(t, apiErr)
+	task := &model.Task{
+		UserId:                        member.Id,
+		Quota:                         100,
+		TaskID:                        "org-task-recalc-exact",
+		TokenId:                       token.Id,
+		TokenKey:                      token.Key,
+		BillingAccountType:            model.AccountContextTypeOrganization,
+		BillingAccountId:              organization.Id,
+		OrganizationId:                organization.Id,
+		ScopeType:                     model.AccountContextTypeOrganization,
+		ScopeId:                       organization.Id,
+		CreatorUserId:                 token.CreatorUserId,
+		ResponsibleUserId:             member.Id,
+		RequestId:                     relayInfo.RequestId,
+		OrganizationBillingSessionId:  relayInfo.OrganizationBillingSessionId,
+		OrganizationBillingSessionKey: relayInfo.OrganizationBillingSessionKey,
+		PrivateData: model.TaskPrivateData{BillingContext: &model.TaskBillingContext{
+			ExactQuota:         "100.5",
+			BillingRuleVersion: common.BillingRuleVersionA1,
+		}},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	RecalculateTaskQuota(context.Background(), task, TaskQuotaCharge{
+		Quota: 140,
+		Exact: decimal.RequireFromString("140.25"),
+	}, "org exact update")
+
+	var stored model.Task
+	require.NoError(t, model.DB.First(&stored, task.ID).Error)
+	require.Equal(t, 140, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	require.Equal(t, "140.25", stored.PrivateData.BillingContext.ExactQuota)
+	require.False(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+}
+
+func TestOrganizationTaskRecalculateClearsExactWhenUnavailable(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "org-task-recalc-exact-unavailable", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "org-task-recalc-exact-unavailable"
+	_, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+	require.Nil(t, apiErr)
+	task := &model.Task{
+		UserId:                        member.Id,
+		Quota:                         100,
+		TaskID:                        "org-task-recalc-exact-unavailable",
+		TokenId:                       token.Id,
+		TokenKey:                      token.Key,
+		BillingAccountType:            model.AccountContextTypeOrganization,
+		BillingAccountId:              organization.Id,
+		OrganizationId:                organization.Id,
+		ScopeType:                     model.AccountContextTypeOrganization,
+		ScopeId:                       organization.Id,
+		CreatorUserId:                 token.CreatorUserId,
+		ResponsibleUserId:             member.Id,
+		RequestId:                     relayInfo.RequestId,
+		OrganizationBillingSessionId:  relayInfo.OrganizationBillingSessionId,
+		OrganizationBillingSessionKey: relayInfo.OrganizationBillingSessionKey,
+		PrivateData: model.TaskPrivateData{BillingContext: &model.TaskBillingContext{
+			ExactQuota:         "100.5",
+			BillingRuleVersion: common.BillingRuleVersionA1,
+		}},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	RecalculateTaskQuota(context.Background(), task, TaskQuotaCharge{
+		Quota:            140,
+		ExactUnavailable: true,
+	}, "org exact unavailable")
+
+	var stored model.Task
+	require.NoError(t, model.DB.First(&stored, task.ID).Error)
+	require.Equal(t, 140, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	require.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+	require.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+}
+
 func TestOrganizationMidjourneyRefundReturnsQuotaToOrganizationAndToken(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
 	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "org-mj-refund-key", ExpiredTime: -1, RemainQuota: 1000})

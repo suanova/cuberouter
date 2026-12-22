@@ -344,6 +344,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	if actualQuota < 0 {
 		return
 	}
+	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
 
 	// 组织计费没有「资金来源差额」这一步：预扣就是一个账本会话，按实际金额
 	// 结算即可，多退少补都发生在组织那个事务里。个人额度与渠道用量同理，
@@ -353,8 +354,16 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			logger.LogError(ctx, fmt.Sprintf("组织账本差额结算失败 task %s: %s", task.TaskID, err.Error()))
 			return
 		}
-		if err := task.UpdateQuota(); err != nil {
-			logger.LogError(ctx, fmt.Sprintf("组织差额结算回写 quota 失败 task %s: %s", task.TaskID, err.Error()))
+		if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
+			if exactUsable {
+				bc.ExactQuota = common.FormatExactQuotaState(charge.Exact)
+			} else {
+				bc.ExactQuota = ""
+				bc.ExactQuotaUnavailable = true
+			}
+		}
+		if err := task.UpdateQuotaAndPrivateData(); err != nil {
+			logger.LogError(ctx, fmt.Sprintf("组织差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
 		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 组织账本结算：%s（%s）", task.TaskID, logger.LogQuota(actualQuota), reason))
 		return
@@ -363,7 +372,6 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	preConsumedQuota := task.Quota
 	quotaDelta := actualQuota - preConsumedQuota
 	preExact, preExactOK := taskBillingPrechargeExact(task)
-	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
 
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
