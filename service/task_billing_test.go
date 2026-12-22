@@ -1597,6 +1597,57 @@ func TestSettle_PerCallAutoDurationUsesExactPrecharge(t *testing.T) {
 	assert.NotContains(t, other, common.BillingQuotaRuleVersionKey)
 }
 
+// 可重建快照的 legacy 自动时长任务：钱包差额仍按旧整数折算，重建的 a1 精确值
+// 只用于日志对账，并保留 legacy 标记；升级不改变在途任务的实际扣费。
+func TestSettle_PerCallAutoDurationLegacyWithReconstructableSnapshotKeepsIntegerWallet(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 76, 76, 76
+	const initQuota, preConsumed = 10000, 5000
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-auto-legacy-reconstructable", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_percall_auto_legacy_reconstructable"
+	task.PrivateData.BillingContext.ModelPrice = 0.0020002 // a1 预扣精确值 5000.5，旧整数预扣 5000
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	// 钱包：旧整数折算 round(5000×10/5)=10000，差额 5000。
+	require.True(t, settled)
+	assert.Equal(t, 10000, task.Quota)
+	assert.Equal(t, initQuota-preConsumed, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-preConsumed, getTokenRemainQuota(t, tokenID))
+
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 10000, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	// a1 精确值 5000.5×10/5=10001 仍作为任务最终精确值保留。
+	assert.Equal(t, "10001", stored.PrivateData.BillingContext.ExactQuota)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, preConsumed, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "5000.5", other[common.BillingExactQuotaKey])
+	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	assert.Equal(t, common.BillingRuleVersionLegacy, other[common.BillingQuotaRuleVersionKey])
+}
+
 // 旧任务缺少精确快照（ExactQuota 为空）时回退旧的整数折算，并保留 legacy 标记；
 // 不伪造 exact_quota。
 func TestSettle_PerCallAutoDurationLegacyWithoutExactSnapshotFallsBack(t *testing.T) {

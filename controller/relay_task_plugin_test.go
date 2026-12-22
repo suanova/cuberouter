@@ -353,6 +353,40 @@ func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testi
 	assert.False(t, c.Writer.Written())
 }
 
+func TestExecuteTaskSubmissionPersistsLosslessExactQuotaState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	events := make([]string, 0, 3)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+
+	c := taskSubmissionTestContext()
+	billing := &taskSubmissionTestBilling{events: &events}
+	info := taskSubmissionRelayInfo(billing)
+	info.PriceData = types.PriceData{
+		ModelPrice:     0.02,
+		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+		ExactQuota:     decimal.RequireFromString("0.4999999999996"),
+	}
+
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return &relay.TaskSubmitResult{
+			UpstreamTaskID: "upstream_exact_state",
+			Platform:       constant.TaskPlatform("plugin"),
+			Quota:          1,
+		}, nil
+	})
+
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	var stored model.Task
+	require.NoError(t, database.Where("task_id = ?", "task_public").First(&stored).Error)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "0.4999999999996", stored.PrivateData.BillingContext.ExactQuota)
+	assert.Equal(t, common.BillingRuleVersionA1, stored.PrivateData.BillingContext.BillingRuleVersion)
+}
+
 func TestExecuteTaskSubmissionClampedSubmitPersistsNoExactAndRefundsWithoutExact(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	previousDB, previousLogDB := model.DB, model.LOG_DB

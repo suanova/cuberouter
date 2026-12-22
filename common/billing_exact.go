@@ -40,3 +40,11 @@ const (
 func FormatExactQuota(d decimal.Decimal) string {
 	return d.Round(12).String()
 }
+
+// FormatExactQuotaState renders a pre-round quota amount for persisted billing
+// arithmetic state (TaskBillingContext.ExactQuota) without rounding, so later
+// settlements and refunds start from the same decimal value. Log output must
+// keep using FormatExactQuota.
+func FormatExactQuotaState(d decimal.Decimal) string {
+	return d.String()
+}

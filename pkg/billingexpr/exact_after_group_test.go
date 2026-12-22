@@ -42,6 +42,19 @@ func TestComputeTieredQuotaExactAfterGroup(t *testing.T) {
 	require.Nil(t, res.Clamp)
 }
 
+func TestComputeTieredQuotaExactAfterGroupAvoidsFloatConversionError(t *testing.T) {
+	expr := `tier("base", p * 1)`
+	snap := &billingexpr.BillingSnapshot{
+		BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+		GroupRatio: 1.3, QuotaPerUnit: 500000, ExprVersion: 1,
+	}
+	res, err := billingexpr.ComputeTieredQuota(snap, billingexpr.TokenParams{P: 3970})
+	require.NoError(t, err)
+	require.Equal(t, 2581, res.ActualQuotaAfterGroup)
+	require.Equal(t, "2580.5", res.ActualQuotaAfterGroupExact.String())
+	require.Nil(t, res.Clamp)
+}
+
 func TestComputeTieredQuotaExactAfterGroupNonFinite(t *testing.T) {
 	finiteExpr := `tier("base", p * 1)`
 	tests := []struct {

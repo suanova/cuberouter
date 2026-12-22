@@ -1365,3 +1365,27 @@ func TestUpdateVideoTasksChannelLookupFailureUsesPollFailureBudget(t *testing.T)
 		})
 	}
 }
+
+func TestAutoDurationAdjustedQuotaUsesUnroundedStoredExact(t *testing.T) {
+	bc := &model.TaskBillingContext{
+		AutoDuration:       true,
+		OtherRatios:        map[string]float64{"seconds": 5},
+		ExactQuota:         "0.4999999999996",
+		BillingRuleVersion: common.BillingRuleVersionA1,
+	}
+	task := &model.Task{
+		Quota:       0,
+		PrivateData: model.TaskPrivateData{BillingContext: bc},
+	}
+	taskResult := &relaycommon.TaskInfo{
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"seconds": float64(15)},
+	}
+
+	charge, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult)
+
+	require.True(t, ok)
+	require.Nil(t, clamp)
+	require.Equal(t, 1, charge.Quota)
+	require.Equal(t, "1.4999999999988", charge.Exact.String())
+}

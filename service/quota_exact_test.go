@@ -174,6 +174,40 @@ func TestAudioConsumeLogExactQuotaTiered(t *testing.T) {
 	require.Equal(t, "tiered_expr", other["billing_mode"])
 }
 
+func TestAudioConsumeLogExactQuotaTieredFallbackOmitted(t *testing.T) {
+	setupServiceTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	user := createServiceTestUser(t, "audio_exact_tiered_fallback", common.RoleCommonUser)
+	ctx, info := newSettleLogTestContext(t, user)
+	expr := `invalid +-+ expr`
+	info.OriginModelName = "audio-exact-tiered-fallback-model"
+	info.PriceData = hosttypes.PriceData{
+		ModelRatio:      1,
+		CompletionRatio: 1,
+		GroupRatioInfo:  hosttypes.GroupRatioInfo{GroupRatio: 1},
+	}
+	info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+		BillingMode:  "tiered_expr",
+		ExprString:   expr,
+		ExprHash:     billingexpr.ExprHashString(expr),
+		GroupRatio:   1,
+		QuotaPerUnit: common.QuotaPerUnit,
+	}
+	info.FinalPreConsumedQuota = 123
+
+	PostAudioConsumeQuota(ctx, info, &dto.Usage{
+		PromptTokens:        1000,
+		PromptTokensDetails: dto.InputTokenDetails{TextTokens: 1000},
+		TotalTokens:         1000,
+	}, "")
+
+	entry, other := loadLatestConsumeLogOther(t)
+	require.Equal(t, 123, entry.Quota)
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+}
+
 func TestAudioConsumeLogExactQuotaOmittedOnSaturation(t *testing.T) {
 	setupServiceTestDB(t)
 	gin.SetMode(gin.TestMode)
@@ -271,6 +305,42 @@ func TestWssConsumeLogExactQuotaTiered(t *testing.T) {
 	require.Equal(t, "100", other[common.BillingExactQuotaKey])
 	require.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
 	require.Equal(t, "tiered_expr", other["billing_mode"])
+}
+
+func TestWssConsumeLogExactQuotaTieredFallbackOmitted(t *testing.T) {
+	setupServiceTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	user := createServiceTestUser(t, "wss_exact_tiered_fallback", common.RoleCommonUser)
+	ctx, info := newSettleLogTestContext(t, user)
+	expr := `invalid +-+ expr`
+	info.OriginModelName = "wss-exact-tiered-fallback-model"
+	info.PriceData = hosttypes.PriceData{
+		ModelRatio:     1,
+		GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+	}
+	info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+		BillingMode:  "tiered_expr",
+		ExprString:   expr,
+		ExprHash:     billingexpr.ExprHashString(expr),
+		GroupRatio:   1,
+		QuotaPerUnit: common.QuotaPerUnit,
+	}
+	info.FinalPreConsumedQuota = 123
+
+	PostWssConsumeQuota(ctx, info, "wss-exact-tiered-fallback-model", &dto.RealtimeUsage{
+		TotalTokens:  1000,
+		InputTokens:  1000,
+		OutputTokens: 0,
+		InputTokenDetails: dto.InputTokenDetails{
+			TextTokens: 1000,
+		},
+	}, "")
+
+	entry, other := loadLatestConsumeLogOther(t)
+	require.Equal(t, 123, entry.Quota)
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
 }
 
 func TestWssConsumeLogExactQuotaOmittedOnTieredSaturation(t *testing.T) {

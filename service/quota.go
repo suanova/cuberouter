@@ -219,10 +219,12 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 
 	quota, exact, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
+	exactAvailable := true
 	if tieredOk {
 		quota = tieredQuota
-		exact = decimal.NewFromInt(int64(tieredQuota))
-		if tieredResult != nil {
+		exactAvailable = tieredResult != nil
+		exact = decimal.Zero
+		if exactAvailable {
 			exact = tieredResult.ActualQuotaAfterGroupExact
 		}
 	}
@@ -242,6 +244,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		// we cannot just return, because we may have to return the pre-consumed quota
 		quota = 0
 		exact = decimal.Zero
+		exactAvailable = true
 		logContent += "（可能是上游超时）"
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, modelName, relayInfo.FinalPreConsumedQuota))
@@ -267,7 +270,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
-	if relayInfo.QuotaClamp == nil && (tieredResult == nil || tieredResult.Clamp == nil) && !exact.IsNegative() {
+	if relayInfo.QuotaClamp == nil && exactAvailable && (tieredResult == nil || tieredResult.Clamp == nil) && !exact.IsNegative() {
 		AttachBillingExact(other, exact)
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
@@ -360,10 +363,12 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 
 	quota, exact, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
+	exactAvailable := true
 	if tieredOk {
 		quota = tieredQuota
-		exact = decimal.NewFromInt(int64(tieredQuota))
-		if tieredResult != nil {
+		exactAvailable = tieredResult != nil
+		exact = decimal.Zero
+		if exactAvailable {
 			exact = tieredResult.ActualQuotaAfterGroupExact
 		}
 	}
@@ -383,6 +388,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		// we cannot just return, because we may have to return the pre-consumed quota
 		quota = 0
 		exact = decimal.Zero
+		exactAvailable = true
 		logContent += "（可能是上游超时）"
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
@@ -408,7 +414,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
-	if relayInfo.QuotaClamp == nil && (tieredResult == nil || tieredResult.Clamp == nil) && !exact.IsNegative() {
+	if relayInfo.QuotaClamp == nil && exactAvailable && (tieredResult == nil || tieredResult.Clamp == nil) && !exact.IsNegative() {
 		AttachBillingExact(other, exact)
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)

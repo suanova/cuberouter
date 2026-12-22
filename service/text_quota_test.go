@@ -736,7 +736,7 @@ func TestComposeTieredTextQuotaKeepsToolCallSurcharges(t *testing.T) {
 	}
 
 	summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
-	quota, exact := composeTieredTextQuota(relayInfo, summary, 1000, &billingexpr.TieredResult{
+	quota, exact, exactUsable := composeTieredTextQuota(relayInfo, summary, 1000, &billingexpr.TieredResult{
 		ActualQuotaBeforeGroup:     1000,
 		ActualQuotaAfterGroup:      1000,
 		ActualQuotaAfterGroupExact: decimal.NewFromInt(1000),
@@ -744,6 +744,7 @@ func TestComposeTieredTextQuotaKeepsToolCallSurcharges(t *testing.T) {
 
 	require.Equal(t, int64(13000), summary.ToolCallSurchargeQuota.Round(0).IntPart())
 	require.Equal(t, 14000, quota)
+	require.True(t, exactUsable)
 	require.Equal(t, "14000", exact.String())
 }
 
@@ -775,11 +776,12 @@ func TestComposeTieredTextQuotaFallbackKeepsToolCallSurcharges(t *testing.T) {
 	}
 
 	summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
-	quota, exact := composeTieredTextQuota(relayInfo, summary, 1250, nil)
+	quota, exact, exactUsable := composeTieredTextQuota(relayInfo, summary, 1250, nil)
 
 	require.Equal(t, int64(12500), summary.ToolCallSurchargeQuota.Round(0).IntPart())
 	require.Equal(t, 13750, quota)
-	require.Equal(t, "13750", exact.String())
+	require.False(t, exactUsable)
+	require.True(t, exact.IsZero())
 }
 
 func TestComposeTieredTextQuotaErrorFallbackUsesPreConsumedQuota(t *testing.T) {
@@ -815,11 +817,12 @@ func TestComposeTieredTextQuotaErrorFallbackUsesPreConsumedQuota(t *testing.T) {
 	// falls back to FinalPreConsumedQuota (2000), which differs from
 	// EstimatedQuotaBeforeGroup * GroupRatio (1250).
 	preConsumedFallback := 2000
-	quota, exact := composeTieredTextQuota(relayInfo, summary, preConsumedFallback, nil)
+	quota, exact, exactUsable := composeTieredTextQuota(relayInfo, summary, preConsumedFallback, nil)
 
 	require.Equal(t, int64(12500), summary.ToolCallSurchargeQuota.Round(0).IntPart())
 	require.Equal(t, 14500, quota)
-	require.Equal(t, "14500", exact.String())
+	require.False(t, exactUsable)
+	require.True(t, exact.IsZero())
 }
 
 // TestTryTieredSettleRecordsClampOnOverflow guards that an oversized tiered
@@ -1238,12 +1241,13 @@ func TestComposeTieredTextQuotaUsesExactAfterGroup(t *testing.T) {
 	relayInfo := &relaycommon.RelayInfo{}
 	summary := textQuotaSummary{}
 
-	quota, exact := composeTieredTextQuota(relayInfo, summary, 101, &billingexpr.TieredResult{
+	quota, exact, exactUsable := composeTieredTextQuota(relayInfo, summary, 101, &billingexpr.TieredResult{
 		ActualQuotaAfterGroup:      101,
 		ActualQuotaAfterGroupExact: decimal.RequireFromString("100.6"),
 	})
 
 	require.Equal(t, 101, quota)
+	require.True(t, exactUsable)
 	require.Equal(t, "100.6", exact.String())
 }
 
@@ -1253,12 +1257,13 @@ func TestComposeTieredTextQuotaExactWithToolSurcharge(t *testing.T) {
 		ToolCallSurchargeQuota: decimal.NewFromInt(1),
 	}
 
-	quota, exact := composeTieredTextQuota(relayInfo, summary, 100, &billingexpr.TieredResult{
+	quota, exact, exactUsable := composeTieredTextQuota(relayInfo, summary, 100, &billingexpr.TieredResult{
 		ActualQuotaAfterGroup:      100,
 		ActualQuotaAfterGroupExact: decimal.NewFromInt(100),
 	})
 
 	require.Equal(t, 101, quota)
+	require.True(t, exactUsable)
 	require.Equal(t, "101", exact.String())
 }
 
@@ -1302,6 +1307,29 @@ func TestCalculateTextQuotaSummaryExactQuotaFixedRateFloor(t *testing.T) {
 	})
 
 	require.Equal(t, "0.3", summary.ExactQuota.String())
+	require.Equal(t, 1, summary.Quota)
+	require.True(t, summary.QuotaFloorApplied)
+}
+
+func TestCalculateTextQuotaSummaryExactQuotaFixedRateZeroFloor(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	relayInfo := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-4o",
+		PriceData: hosttypes.PriceData{
+			ModelRatio:     1,
+			GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+		StartTime: time.Now(),
+	}
+
+	summary := calculateTextQuotaSummary(ctx, relayInfo, &dto.Usage{
+		PromptTokens:        100,
+		TotalTokens:         100,
+		PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 100},
+	})
+
+	require.Equal(t, "0", summary.ExactQuota.String())
 	require.Equal(t, 1, summary.Quota)
 	require.True(t, summary.QuotaFloorApplied)
 }
@@ -1398,6 +1426,62 @@ func TestTextConsumeLogExactQuotaFixedRateFloor(t *testing.T) {
 	require.Equal(t, "0.3", other[common.BillingExactQuotaKey])
 	require.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
 	require.Equal(t, true, other[common.BillingQuotaFloorAppliedKey])
+}
+
+func TestTextConsumeLogExactQuotaFixedRateZeroFloor(t *testing.T) {
+	setupServiceTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	user := createServiceTestUser(t, "text_exact_zero_floor", common.RoleCommonUser)
+	ctx, info := newSettleLogTestContext(t, user)
+	info.PriceData = hosttypes.PriceData{
+		ModelRatio:     1,
+		GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+	}
+	info.FinalPreConsumedQuota = 1
+
+	PostTextConsumeQuota(ctx, info, &dto.Usage{
+		PromptTokens:        100,
+		TotalTokens:         100,
+		PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 100},
+	}, nil)
+
+	entry, other := loadLatestConsumeLogOther(t)
+	require.Equal(t, 1, entry.Quota)
+	require.Equal(t, "0", other[common.BillingExactQuotaKey])
+	require.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	require.Equal(t, true, other[common.BillingQuotaFloorAppliedKey])
+}
+
+func TestTextConsumeLogExactQuotaTieredFallbackOmitted(t *testing.T) {
+	setupServiceTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	user := createServiceTestUser(t, "text_exact_tiered_fallback", common.RoleCommonUser)
+	ctx, info := newSettleLogTestContext(t, user)
+	expr := `invalid +-+ expr`
+	info.OriginModelName = "o1"
+	info.PriceData = hosttypes.PriceData{
+		ModelRatio:      1,
+		CompletionRatio: 1,
+		GroupRatioInfo:  hosttypes.GroupRatioInfo{GroupRatio: 1},
+	}
+	info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+		BillingMode:  "tiered_expr",
+		ExprString:   expr,
+		ExprHash:     billingexpr.ExprHashString(expr),
+		GroupRatio:   1,
+		QuotaPerUnit: common.QuotaPerUnit,
+	}
+	info.FinalPreConsumedQuota = 123
+
+	PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 1000, TotalTokens: 1000}, nil)
+
+	entry, other := loadLatestConsumeLogOther(t)
+	require.Equal(t, 123, entry.Quota)
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+	assert.NotContains(t, other, common.BillingQuotaFloorAppliedKey)
 }
 
 func TestTextConsumeLogExactQuotaOmittedOnSaturation(t *testing.T) {

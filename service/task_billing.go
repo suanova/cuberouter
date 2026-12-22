@@ -370,13 +370,21 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			task.TaskID, logger.LogQuota(actualQuota), reason))
 		if exactUsable {
 			if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
-				formatted := common.FormatExactQuota(charge.Exact)
+				formatted := common.FormatExactQuotaState(charge.Exact)
 				if bc.ExactQuota != formatted {
 					bc.ExactQuota = formatted
 					if err := task.UpdateQuotaAndPrivateData(); err != nil {
 						logger.LogError(ctx, fmt.Sprintf("回写任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
 					}
 				}
+			}
+		} else if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
+			// 零差额但结算精确值不可用（钳制/缺失）：旧基线已不能代表
+			// 当前结算，清空并标记不可用，避免后续退款日志复用陈旧值。
+			bc.ExactQuota = ""
+			bc.ExactQuotaUnavailable = true
+			if err := task.UpdateQuotaAndPrivateData(); err != nil {
+				logger.LogError(ctx, fmt.Sprintf("清除任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
 			}
 		}
 		return
@@ -420,7 +428,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			// 提交时精确基线不可用：保持标记与空精确值，避免写入无法与
 			// 提交日志对账的精确值，也避免退款日志复用陈旧基线。
 		case exactUsable:
-			bc.ExactQuota = common.FormatExactQuota(charge.Exact)
+			bc.ExactQuota = common.FormatExactQuotaState(charge.Exact)
 		default:
 			// 结算精确值不可用（钳制/缺失）：旧的 ExactQuota 已与新 quota
 			// 不匹配，清空并标记不可用。
@@ -532,6 +540,9 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 
 	// 计算实际应扣费额度: totalTokens * modelRatio * groupRatio * discount * otherMultiplier
 	// 用十进制算精确值后单次 round（不再 truncate），饱和转换防止溢出成负数。
+	// 注意：最终实际额度的单次 round 对 legacy 任务同样生效（设计 A 覆盖全部
+	// token 重算路径）；legacy 仅表示预扣来自旧规则，日志由 taskBillingOther
+	// 标 quota_rule_version=legacy。
 	var actualQuota int
 	var clamp *common.QuotaClamp
 	var exact decimal.Decimal

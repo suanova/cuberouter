@@ -20,6 +20,17 @@ func quotaConversion(exprOutput float64, snap *BillingSnapshot) float64 {
 	}
 }
 
+// quotaConversionDecimal converts finite expression output to quota without
+// introducing float rounding before the group ratio is applied. Dividing by
+// 1e6 is an exact base-10 exponent shift.
+func quotaConversionDecimal(exprOutput float64, snap *BillingSnapshot) decimal.Decimal {
+	cost := decimal.NewFromFloat(exprOutput)
+	if snap.TaskUsageBilling {
+		return cost.Mul(decimal.NewFromFloat(snap.QuotaPerUnit))
+	}
+	return cost.Shift(-6).Mul(decimal.NewFromFloat(snap.QuotaPerUnit))
+}
+
 // ComputeTieredQuota runs the Expr from a frozen BillingSnapshot against
 // actual token counts and returns the settlement result.
 func ComputeTieredQuota(snap *BillingSnapshot, params TokenParams) (TieredResult, error) {
@@ -32,17 +43,24 @@ func ComputeTieredQuotaWithRequest(snap *BillingSnapshot, params TokenParams, re
 		return TieredResult{}, err
 	}
 
-	quotaBeforeGroup := quotaConversion(cost, snap)
+	var quotaBeforeGroup float64
 	var exactAfterGroup decimal.Decimal
 	var afterGroup int
 	var clamp *common.QuotaClamp
-	if math.IsNaN(quotaBeforeGroup) || math.IsInf(quotaBeforeGroup, 0) ||
-		math.IsNaN(snap.GroupRatio) || math.IsInf(snap.GroupRatio, 0) {
+	if math.IsNaN(cost) || math.IsInf(cost, 0) ||
+		math.IsNaN(snap.QuotaPerUnit) || math.IsInf(snap.QuotaPerUnit, 0) {
 		// Decimal cannot represent NaN/Inf; keep the existing clamp semantics.
+		quotaBeforeGroup = quotaConversion(cost, snap)
 		afterGroup, clamp = common.QuotaRoundChecked(quotaBeforeGroup * snap.GroupRatio)
 	} else {
-		exactAfterGroup = decimal.NewFromFloat(quotaBeforeGroup).Mul(decimal.NewFromFloat(snap.GroupRatio))
-		afterGroup, clamp = common.QuotaFromDecimalChecked(exactAfterGroup)
+		exactBeforeGroup := quotaConversionDecimal(cost, snap)
+		quotaBeforeGroup = exactBeforeGroup.InexactFloat64()
+		if math.IsNaN(snap.GroupRatio) || math.IsInf(snap.GroupRatio, 0) {
+			afterGroup, clamp = common.QuotaRoundChecked(quotaBeforeGroup * snap.GroupRatio)
+		} else {
+			exactAfterGroup = exactBeforeGroup.Mul(decimal.NewFromFloat(snap.GroupRatio))
+			afterGroup, clamp = common.QuotaFromDecimalChecked(exactAfterGroup)
+		}
 	}
 	crossed := trace.MatchedTier != snap.EstimatedTier
 

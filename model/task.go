@@ -774,13 +774,46 @@ func (t *Task) UpdateQuota() error {
 	return DB.Model(t).Update("quota", t.Quota).Error
 }
 
-// UpdateQuotaAndPrivateData persists quota and private_data in one UPDATE and
-// leaves status and other concurrently updated columns untouched.
+// UpdateQuotaAndPrivateData persists quota together with the caller's
+// BillingContext in one UPDATE, merging into the freshly loaded private_data
+// so concurrently written fields (such as ResponsesBackground) and status are
+// preserved.
 func (t *Task) UpdateQuotaAndPrivateData() error {
-	return DB.Model(t).Updates(map[string]any{
-		"quota":        t.Quota,
-		"private_data": t.PrivateData,
-	}).Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var current Task
+		if err := lockForUpdate(tx).First(&current, t.ID).Error; err != nil {
+			return err
+		}
+		if t.PrivateData.BillingContext != nil {
+			current.PrivateData.BillingContext = t.PrivateData.BillingContext
+		}
+		if err := tx.Model(&current).Updates(map[string]any{
+			"quota":        t.Quota,
+			"private_data": current.PrivateData,
+		}).Error; err != nil {
+			return err
+		}
+		t.PrivateData = current.PrivateData
+		return nil
+	})
+}
+
+// SetTaskResponsesBackground marks a task's private_data.responses_background
+// without overwriting concurrently updated BillingContext fields.
+func SetTaskResponsesBackground(id int64) error {
+	if id == 0 {
+		return nil
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var task Task
+		if err := lockForUpdate(tx).First(&task, id).Error; err != nil {
+			return err
+		}
+		task.PrivateData.ResponsesBackground = true
+		return tx.Model(&task).Updates(map[string]any{
+			"private_data": task.PrivateData,
+		}).Error
+	})
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).

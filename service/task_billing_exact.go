@@ -38,6 +38,24 @@ type TaskQuotaCharge struct {
 	Exact decimal.Decimal
 }
 
+// taskBillingStoredExact returns the persisted authoritative exact quota, if
+// any. It is the stored precharge/settlement exact value, never reconstructed.
+func taskBillingStoredExact(task *model.Task) (decimal.Decimal, bool) {
+	if task == nil || task.PrivateData.BillingContext == nil {
+		return decimal.Zero, false
+	}
+	bc := task.PrivateData.BillingContext
+	if bc.ExactQuotaUnavailable {
+		return decimal.Zero, false
+	}
+	if stored := strings.TrimSpace(bc.ExactQuota); stored != "" {
+		if exact, err := decimal.NewFromString(stored); err == nil && !exact.IsNegative() {
+			return exact, true
+		}
+	}
+	return decimal.Zero, false
+}
+
 // taskBillingPrechargeExact returns the task's exact precharge baseline.
 // A stored BillingContext.ExactQuota is authoritative; legacy tasks rebuild
 // the a1 precharge from the tiered before-group estimate or the per-call
@@ -52,10 +70,8 @@ func taskBillingPrechargeExact(task *model.Task) (decimal.Decimal, bool) {
 	if bc.ExactQuotaUnavailable {
 		return decimal.Zero, false
 	}
-	if stored := strings.TrimSpace(bc.ExactQuota); stored != "" {
-		if exact, err := decimal.NewFromString(stored); err == nil && !exact.IsNegative() {
-			return exact, true
-		}
+	if exact, ok := taskBillingStoredExact(task); ok {
+		return exact, true
 	}
 	if snap := bc.TieredSnapshot; snap != nil {
 		groupRatio := snap.GroupRatio

@@ -359,6 +359,86 @@ func TestRecalculateTaskQuotaLegacyBoundaryUsesReconstructedBaseline(t *testing.
 	assert.Equal(t, common.BillingRuleVersionLegacy, other[common.BillingQuotaRuleVersionKey])
 }
 
+func TestRecalculateTaskQuotaPersistsFullPrecisionExactState(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 80, 80, 80
+	const initQuota, preConsumed = 10000, 100
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-task-exact-full-state", 50000)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_exact_full_state"
+	task.PrivateData.BillingContext.ExactQuota = "100.4"
+	task.PrivateData.BillingContext.BillingRuleVersion = common.BillingRuleVersionA1
+	require.NoError(t, model.DB.Create(task).Error)
+
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{
+		Quota: 101,
+		Exact: decimal.RequireFromString("101.123456789012345"),
+	}, "full precision state")
+
+	assert.Equal(t, 101, task.Quota)
+	require.NotNil(t, task.PrivateData.BillingContext)
+	assert.Equal(t, "101.123456789012345", task.PrivateData.BillingContext.ExactQuota)
+
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 101, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "101.123456789012345", stored.PrivateData.BillingContext.ExactQuota)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	// 日志仍按 12 位小数格式输出取整前精确差额。
+	assert.Equal(t, "0.723456789012", other[common.BillingExactQuotaKey])
+}
+
+func TestRecalculateTaskQuotaZeroDeltaUnusableExactClearsStored(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, channelID = 82, 82
+	const initQuota, preConsumed = 10000, 100
+
+	seedUser(t, userID, initQuota)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, 0, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, 0, BillingSourceWallet, 0)
+	task.TaskID = "task_zero_delta_unusable_exact"
+	task.PrivateData.BillingContext.ExactQuota = "100.4"
+	task.PrivateData.BillingContext.BillingRuleVersion = common.BillingRuleVersionA1
+	require.NoError(t, model.DB.Create(task).Error)
+
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: 100}, "zero delta unusable exact")
+
+	assert.Equal(t, int64(0), countLogs(t))
+	assert.Equal(t, 100, task.Quota)
+	require.NotNil(t, task.PrivateData.BillingContext)
+	assert.Equal(t, "", task.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, task.PrivateData.BillingContext.ExactQuotaUnavailable)
+
+	stored := reloadTask(t, task.ID)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+
+	assert.True(t, RefundTaskQuota(ctx, task, "refund after unusable exact"))
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeRefund, log.Type)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+}
+
 func TestRecalculateTaskQuotaUnreconstructableBaselineOmitsExact(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()

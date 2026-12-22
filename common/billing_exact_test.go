@@ -42,6 +42,20 @@ func TestFormatExactQuota(t *testing.T) {
 	}
 }
 
+func TestFormatExactQuotaStatePreservesFullPrecision(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"0.4999999999996", "0.4999999999996"},
+		{"39364.383561643835616", "39364.383561643835616"},
+		{"0.500000", "0.5"},
+		{"0", "0"},
+	}
+	for _, tc := range cases {
+		d := decimal.RequireFromString(tc.in)
+		require.Equal(t, tc.want, FormatExactQuotaState(d))
+	}
+	require.Equal(t, "0.5", FormatExactQuota(decimal.RequireFromString("0.4999999999996")))
+}
+
 func TestBillingExactConstants(t *testing.T) {
 	require.Equal(t, "exact_quota", BillingExactQuotaKey)
 	require.Equal(t, "billing_rule_version", BillingRuleVersionKey)

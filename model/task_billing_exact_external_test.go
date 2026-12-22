@@ -68,6 +68,9 @@ func testTaskUpdateQuotaAndPrivateData(t *testing.T, db *gorm.DB) {
 		"status":   TaskStatusSuccess,
 		"progress": "100%",
 	}).Error)
+	// 模拟 Responses bridge 在结算快照之后写入 background 标志：结算回写不得
+	// 用旧快照把它覆盖回 false。
+	require.NoError(t, SetTaskResponsesBackground(task.ID))
 
 	task.Quota = 250
 	task.PrivateData.BillingContext.ExactQuota = "249.75"
@@ -78,6 +81,7 @@ func testTaskUpdateQuotaAndPrivateData(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, 250, stored.Quota)
 	assert.Equal(t, TaskStatus(TaskStatusSuccess), stored.Status)
 	assert.Equal(t, "100%", stored.Progress)
+	assert.True(t, stored.PrivateData.ResponsesBackground)
 	assert.Equal(t, "upstream-exact-1", stored.PrivateData.UpstreamTaskID)
 	require.NotNil(t, stored.PrivateData.BillingContext)
 	assert.Equal(t, "249.75", stored.PrivateData.BillingContext.ExactQuota)
@@ -85,6 +89,13 @@ func testTaskUpdateQuotaAndPrivateData(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, 0.02, stored.PrivateData.BillingContext.ModelPrice)
 	assert.Equal(t, 1.0, stored.PrivateData.BillingContext.GroupRatio)
 	assert.Equal(t, "test-model", stored.PrivateData.BillingContext.OriginModelName)
+
+	// 反向顺序：结算精确值已落库后，bridge 写 background 标志也不得覆盖它。
+	require.NoError(t, SetTaskResponsesBackground(task.ID))
+	require.NoError(t, db.First(&stored, task.ID).Error)
+	assert.True(t, stored.PrivateData.ResponsesBackground)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "249.75", stored.PrivateData.BillingContext.ExactQuota)
 }
 
 func TestUpdateQuotaAndPrivateDataSQLite(t *testing.T) {

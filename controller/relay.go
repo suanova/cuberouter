@@ -833,7 +833,7 @@ func executeTaskSubmissionWith(
 	}
 	exactQuota := relayInfo.PriceData.ExactQuota
 	if relayInfo.QuotaClamp == nil && !exactQuota.IsNegative() && (!exactQuota.IsZero() || result.Quota == 0) {
-		billingContext.ExactQuota = common.FormatExactQuota(exactQuota)
+		billingContext.ExactQuota = common.FormatExactQuotaState(exactQuota)
 	} else {
 		// 提交时精确值被钳制/非有限（或与正整数 quota 矛盾）：不得写入
 		// 饱和的 ExactQuota，也不得让后续从快照反推精确基线。

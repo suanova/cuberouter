@@ -716,8 +716,10 @@ func truncateBase64(s string) string {
 // 线性；上游实际秒数来自完成事实 UsageFacts["seconds"]。快照缺失、事实
 // 非法（≤0、超上限、非数值）或与快照相等时返回 false，保留预扣——宁可
 // 不动也不能拿不可信的值当乘数。
-// a1 任务（或带精确快照的任务）用提交时精确值乘实际秒数比例后单次 round；
-// 缺少精确快照的旧任务回退旧的整数折算，不伪造 exact。
+// a1 任务（或带已持久化精确值）用提交时精确值乘实际秒数比例后单次 round
+// 决定钱包额度；仅有快照可重建的 legacy 任务保持旧的整数折算（钱包不因
+// 升级改变），重建的 a1 精确值只用于日志对账并标 legacy；快照不足以重建
+// 时省略 exact。
 func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, taskResult *relaycommon.TaskInfo) (TaskQuotaCharge, *common.QuotaClamp, bool) {
 	if bc == nil || taskResult == nil {
 		return TaskQuotaCharge{}, nil, false
@@ -750,7 +752,14 @@ func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, t
 	}
 	if preExact, ok := taskBillingPrechargeExact(task); ok {
 		exact := preExact.Mul(decimal.NewFromFloat(actualSeconds)).Div(decimal.NewFromFloat(preSeconds))
-		quota, clamp := common.QuotaFromDecimalChecked(exact)
+		_, hasStoredExact := taskBillingStoredExact(task)
+		if taskBillingRuleVersion(task) == common.BillingRuleVersionA1 || hasStoredExact {
+			quota, clamp := common.QuotaFromDecimalChecked(exact)
+			return TaskQuotaCharge{Quota: quota, Exact: exact}, clamp, true
+		}
+		// 旧任务没有权威精确快照：钱包差额仍按旧整数折算，重建的 a1 精确值
+		// 仅作为日志对账元数据，避免升级改变在途任务的实际扣费。
+		quota, clamp := common.QuotaRoundChecked(float64(task.Quota) * actualSeconds / preSeconds)
 		return TaskQuotaCharge{Quota: quota, Exact: exact}, clamp, true
 	}
 	quota, clamp := common.QuotaRoundChecked(float64(task.Quota) * actualSeconds / preSeconds)
