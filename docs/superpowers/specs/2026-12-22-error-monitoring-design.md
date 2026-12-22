@@ -234,7 +234,7 @@
 - 本次只新增两张空表及唯一索引，不 `ALTER` 任何现有表（尤其不动 5.3GB 的 `logs` 与 `users`/`tokens` 等）；旧版本代码完全忽略新表，混合版本窗口安全。
 - 当前 3 节点均未设置 `NODE_TYPE`（`common.IsMasterNode` 为 true → 三节点启动都跑 `migrateDB`）；现网启动耗时 9.5~15s，**主要耗在既有 `prepareOrganizationScopeMigration` 对 `logs` 的全表扫描慢 SQL**（node-1 一条 `SELECT ... FROM logs` 8.97s + 585ms UPDATE），与本次无关；新增两模型的 AutoMigrate 只有 `HasTable` 探测 + 新建两张空表，毫秒级。
 - **建表方式**：直接用 Go AutoMigrate 建新表即可（ms 级，见 §4.3）；现网逐台升级，旧节点不感知新表，新节点启动后即可写入。无需停服。
-- **既有 logs 回填慢 SQL（非本次范围，可外部化）**：cn 现网 255 万行 `logs` 中只有 342 行仍命中回填条件（type 1/2/3/6/7，均为 `user_id=0` 的行，回填 SQL 更新后 `scope_id/actor_user_id/...` 仍为 0，属于永远“修不掉”的行），因此每次启动都白白全表扫一遍并重复 UPDATE 这几百行。可以把数据回填放到外面（psql 一次性修正/确认）并给 Go 的该回填加完成标记或移除 logs 项，启动可省掉约 9s；`RecordLog`/`RecordLoginLog`/`RecordOperationAuditLog`/`RecordTopupLog` 等入口未调用 `NormalizeLogScope`，新写入的这类日志会持续命中回填条件，顺手补上即可。是否并入本次改动待定（不并入则保持现状，不影响新功能）。
+- **既有 logs 回填慢 SQL 与作用域归一化缺失（拆分为独立 PR）**：cn 现网 255 万行 `logs` 中只有 342 行仍命中回填条件（type 1/2/3/6/7，为 12/18 重启后新写入但未做归一化的个人日志；其中 305 条退款日志缺 `actor_user_id`），加上 `tokens` 5~6 行（`AddToken`/`Token.Insert` 未调用 `NormalizeTokenScope`，新建个人 Key 缺 `scope_id`/`creator_user_id`/`responsible_user_id`）；其余 `tasks`/`midjourneys`/`quota_data` 为 0。旧回填每次启动都白白全表扫描并重复 UPDATE 这几百行。独立 PR 处理：① 补齐写入口归一化（`Token.Insert`/`AddToken` 调 `NormalizeTokenScope`；`NormalizeLogScope` 补 `ActorUserId`；`createLog`/`createConsumeLog` 统一调 `NormalizeLogScope` 覆盖所有日志入口）；② 现网缺失行用一次性 SQL 清理；③ 移除启动时的 `prepareOrganizationScopeMigration`。该 PR 与错误监控 PR 无代码/上线依赖，可同时合并后一次逐台滚动发布；清理 SQL 应在三节点全部升级完成后执行（滚动期间旧节点仍会写出未归一化行）。
 - 回滚：旧镜像不读写新表，直接回滚镜像即可；新表留存无副作用（可后续手工 drop）。
 
 ## 10. 测试与验证
