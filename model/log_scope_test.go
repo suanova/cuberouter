@@ -121,6 +121,18 @@ func TestRecordTaskBillingLogFillsActorUserId(t *testing.T) {
 	require.Equal(t, 42, log.ResponsibleUserId)
 }
 
+func TestRecordLogWithAdminInfoKeepsExplicitActor(t *testing.T) {
+	setupModelTestDB(t)
+	RecordLogWithAdminInfo(42, 9999, LogTypeManage, "admin reset subscription", map[string]interface{}{"admin_id": 9999})
+
+	var log Log
+	require.NoError(t, LOG_DB.Where("type = ? AND user_id = ?", LogTypeManage, 42).First(&log).Error)
+	require.Equal(t, 42, log.UserId)
+	require.Equal(t, 9999, log.ActorUserId)
+	require.Equal(t, 42, log.ScopeId)
+	require.Equal(t, 42, log.ResponsibleUserId)
+}
+
 func TestCreateConsumeLogBillingEventDuplicateIsReplay(t *testing.T) {
 	setupModelTestDB(t)
 	eventKey := "violation_fee:1"

@@ -288,17 +288,19 @@ func RecordLog(userId int, logType int, content string) {
 }
 
 // RecordLogWithAdminInfo 记录操作日志，并将管理员相关信息存入 Other.admin_info，
-func RecordLogWithAdminInfo(userId int, logType int, content string, adminInfo map[string]interface{}) {
+// actorUserId 是实际操作者；日志归属 userId 不变（例如管理员重置订阅时归属受影响用户）。
+func RecordLogWithAdminInfo(userId int, actorUserId int, logType int, content string, adminInfo map[string]interface{}) {
 	if logType == LogTypeConsume && !common.LogConsumeEnabled {
 		return
 	}
 	username, _ := GetUsernameById(userId, false)
 	log := &Log{
-		UserId:    userId,
-		Username:  username,
-		CreatedAt: common.GetTimestamp(),
-		Type:      logType,
-		Content:   content,
+		UserId:      userId,
+		ActorUserId: actorUserId,
+		Username:    username,
+		CreatedAt:   common.GetTimestamp(),
+		Type:        logType,
+		Content:     content,
 	}
 	if len(adminInfo) > 0 {
 		other := map[string]interface{}{
