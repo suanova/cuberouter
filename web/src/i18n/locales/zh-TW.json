@@ -6637,6 +6637,12 @@
     "Retry sending invitation?": "重新傳送邀請？",
     "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.": "重試會重新傳送邀請郵件並替換目前連結，現有連結將立即失效。",
     "Replace the existing invitation link?": "替換現有邀請連結？",
-    "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.": "該信箱已有待確認的邀請。產生新連結會替換對方收件匣中的現有連結。"
+    "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.": "該信箱已有待確認的邀請。產生新連結會替換對方收件匣中的現有連結。",
+    "Member Account Deleted": "成員帳號已刪除",
+    "Member Model Discounts Updated": "成員模型折扣已更新",
+    "Member Model Access Updated": "成員模型存取已更新",
+    "Member Quota Updated": "成員額度已更新",
+    "Exchange Rate Updated": "匯率已更新",
+    "Join Rule": "加入規則"
   }
 }

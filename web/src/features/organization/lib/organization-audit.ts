@@ -49,9 +49,14 @@ const ORGANIZATION_AUDIT_ACTION_LABELS: Record<string, string> = {
   'member.update': 'Member Updated',
   'member.remove': 'Member Removed',
   'member.exit': 'Member Exited',
+  'member.account_deleted': 'Member Account Deleted',
   'member.auto_join': 'Member Auto-Joined',
   'member.key_transfer': 'API Keys Transferred',
   'member.key_transfer_blocked': 'API Key Transfer Blocked',
+  'member.model_discounts.update': 'Member Model Discounts Updated',
+  'member.model_access.update': 'Member Model Access Updated',
+  'member.quota.update': 'Member Quota Updated',
+  'exchange_rate.update': 'Exchange Rate Updated',
   'owner.transfer': 'Ownership Transferred',
   'token.create': 'API Key Created',
   'token.update': 'API Key Updated',
@@ -132,7 +137,9 @@ export function normalizeOrganizationAuditAction(actionType: unknown): string {
  */
 export function organizationAuditActionLabelKey(actionType: unknown): string {
   const normalized = normalizeOrganizationAuditAction(actionType)
-  return ORGANIZATION_AUDIT_ACTION_LABELS[normalized] ?? String(actionType ?? '-')
+  return (
+    ORGANIZATION_AUDIT_ACTION_LABELS[normalized] ?? String(actionType ?? '-')
+  )
 }
 
 export function organizationAuditActionTone(
@@ -153,9 +160,7 @@ export function organizationAuditActionTone(
   ) {
     return 'green'
   }
-  if (
-    ['update', 'adjust', 'transfer'].some((word) => action.includes(word))
-  ) {
+  if (['update', 'adjust', 'transfer'].some((word) => action.includes(word))) {
     return 'orange'
   }
   return 'blue'
@@ -172,6 +177,7 @@ const ORGANIZATION_AUDIT_TARGET_TYPE_LABELS: Record<string, string> = {
   invite: 'Invitation',
   quota_adjustment: 'Quota Adjustment',
   billing_session: 'Billing Session',
+  join_rule: 'Join Rule',
 }
 
 const ORGANIZATION_AUDIT_TARGET_TONES: Record<string, OrganizationAuditTone> = {
@@ -184,7 +190,9 @@ const ORGANIZATION_AUDIT_TARGET_TONES: Record<string, OrganizationAuditTone> = {
 }
 
 /** Unknown types are shown as the backend spelled them, never as "Unknown". */
-export function organizationAuditTargetTypeLabelKey(targetType: unknown): string {
+export function organizationAuditTargetTypeLabelKey(
+  targetType: unknown
+): string {
   const type = String(targetType ?? '')
   return ORGANIZATION_AUDIT_TARGET_TYPE_LABELS[type] ?? (type || '-')
 }
@@ -311,7 +319,10 @@ export function buildOrganizationAuditTargetView(
       apiKeyPreview: '',
       details: [
         field(t('Email'), data.target_email, { nowrap: true }),
-        field(t('Role'), data.role ? t(capitalizeRole(String(data.role))) : null),
+        field(
+          t('Role'),
+          data.role ? t(capitalizeRole(String(data.role))) : null
+        ),
         field(t('Username'), data.target_username ?? data.target_display_name),
       ].filter((line): line is OrganizationAuditField => line !== null),
     }
@@ -328,8 +339,14 @@ export function buildOrganizationAuditTargetView(
         field(t('User ID'), data.user_id ?? targetId),
         field(t('Username'), data.username ?? data.display_name),
         field(t('Email'), data.email, { nowrap: true }),
-        field(t('Role'), data.role ? t(capitalizeRole(String(data.role))) : null),
-        field(t('Status'), data.status ? t(capitalizeStatus(String(data.status))) : null),
+        field(
+          t('Role'),
+          data.role ? t(capitalizeRole(String(data.role))) : null
+        ),
+        field(
+          t('Status'),
+          data.status ? t(capitalizeStatus(String(data.status))) : null
+        ),
       ].filter((line): line is OrganizationAuditField => line !== null),
     }
   }
@@ -356,8 +373,7 @@ export function buildOrganizationAuditTargetView(
     return { main, apiKeyPreview: '', details: [] }
   }
 
-  const main =
-    compactText(targetName, targetId ? `#${targetId}` : '') || '-'
+  const main = compactText(targetName, targetId ? `#${targetId}` : '') || '-'
   return { main, apiKeyPreview: '', details: [] }
 }
 
@@ -402,11 +418,9 @@ function buildOrganizationAuditTokenView(
       data.responsible_username ?? data.responsible_display_name,
       { nowrap: true }
     ),
-    field(
-      t('Creator'),
-      data.creator_username ?? data.creator_display_name,
-      { nowrap: true }
-    ),
+    field(t('Creator'), data.creator_username ?? data.creator_display_name, {
+      nowrap: true,
+    }),
     isAggregate ? field(t('Key Count'), tokenCountValue) : null,
     isAggregate ? field(t('From User ID'), data.from_user_id) : null,
     isAggregate ? field(t('To User ID'), data.to_user_id) : null,
