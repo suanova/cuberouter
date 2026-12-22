@@ -80,10 +80,12 @@ func TestRecordRelayOutcomeBucketsAndFlushes(t *testing.T) {
 	}
 	flushCompletedErrorBucketsUntil(240)
 	require.Len(t, pendingErrorBuckets, 2)
+	assert.Empty(t, inflightErrorBuckets)
 
 	errorMetricsUpsert = model.UpsertErrorMetricsBatch
 	flushCompletedErrorBucketsUntil(240)
 	require.Empty(t, pendingErrorBuckets)
+	assert.Empty(t, inflightErrorBuckets)
 
 	var rows []model.ErrorMetric
 	require.NoError(t, db.Order("bucket_ts").Find(&rows).Error)
@@ -162,6 +164,8 @@ func TestFlushQueryHandoffKeepsBucketVisibleOnce(t *testing.T) {
 
 	releaseFlush()
 	<-done
+	assert.Empty(t, inflightErrorBuckets)
+	assert.Empty(t, pendingErrorBuckets)
 
 	afterCommit, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
 	require.NoError(t, err)

@@ -171,15 +171,15 @@ func flushCompletedErrorBucketsUntil(current int64) {
 			failed = append(failed, bucket)
 		}
 	}
-	failedSet := make(map[*errorBucket]struct{}, len(failed))
-	for _, bucket := range failed {
-		failedSet[bucket] = struct{}{}
+	completedSet := make(map[*errorBucket]struct{}, len(toFlush))
+	for _, bucket := range toFlush {
+		completedSet[bucket] = struct{}{}
 	}
 
 	errorBucketMu.Lock()
 	keepInflight := inflightErrorBuckets[:0]
 	for _, bucket := range inflightErrorBuckets {
-		if _, isFailed := failedSet[bucket]; isFailed {
+		if _, completed := completedSet[bucket]; completed {
 			continue
 		}
 		keepInflight = append(keepInflight, bucket)

@@ -20,6 +20,8 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"database/sql"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -41,9 +43,9 @@ type ErrorMetric struct {
 
 func (ErrorMetric) TableName() string { return "error_metrics" }
 
-// ErrorMetricAttempts stores the denominator for a node-minute that had at
-// least one error. Rows are only written for minutes with errors to keep the
-// table sparse.
+// ErrorMetricAttempts stores the denominator (attempts) for every active
+// node-minute, including minutes with no errors, so error rate series can be
+// computed correctly.
 type ErrorMetricAttempts struct {
 	Id       int    `json:"id" gorm:"primaryKey"`
 	BucketTs int64  `json:"bucket_ts" gorm:"uniqueIndex:idx_error_attempts_key,priority:1;index:idx_error_attempts_bucket_ts"`
@@ -140,12 +142,10 @@ func GetErrorMetricAttempts(startTs, endTs int64, node string) ([]ErrorMetricAtt
 func GetErrorMetricsSnapshot(startTs, endTs int64, node string, channelId int64, modelName string) ([]ErrorMetric, []ErrorMetricAttempts, error) {
 	var metrics []ErrorMetric
 	var attempts []ErrorMetricAttempts
+	// SQLite transactions are serializable and its driver ignores
+	// TxOptions.Isolation, so the same option is safe for all three dialects.
+	txOptions := &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		if tx.Dialector.Name() == "postgres" {
-			if err := tx.Exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").Error; err != nil {
-				return err
-			}
-		}
 		var err error
 		metrics, err = getErrorMetricsWithDB(tx, startTs, endTs, node, channelId, modelName)
 		if err != nil {
@@ -153,7 +153,7 @@ func GetErrorMetricsSnapshot(startTs, endTs int64, node string, channelId int64,
 		}
 		attempts, err = getErrorMetricAttemptsWithDB(tx, startTs, endTs, node)
 		return err
-	})
+	}, txOptions)
 	return metrics, attempts, err
 }
 
