@@ -114,10 +114,10 @@ func classifyKnown(in Input) (Attribution, bool) {
 	case "stream_client_disconnected", "request_cancelled":
 		return Attribution{Source: SourceClient, Category: "cancelled", Code: code}, true
 	case "bad_response_status_code":
-		if status >= 400 {
-			return Attribution{Source: SourceUpstream, Category: "http", Code: strconv.Itoa(status)}, true
-		}
-		return Attribution{Source: SourceGateway, Category: "internal", Code: code}, true
+		// Some callers use this code for local failures without an upstream
+		// response (for example WebSocket dial errors). Real upstream HTTP
+		// responses are handled by the UpstreamStatus check in Classify.
+		return Attribution{Source: SourceGateway, Category: "transport", Code: TransportOther}, true
 	case "bad_response", "bad_response_body", "empty_response", "read_response_body_failed",
 		"prompt_blocked", "unmarshal_response_body_failed":
 		return Attribution{Source: SourceUpstream, Category: "response", Code: code}, true

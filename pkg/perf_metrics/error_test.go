@@ -161,6 +161,8 @@ func TestFlushQueryHandoffKeepsBucketVisibleOnce(t *testing.T) {
 	require.Len(t, inflight.Series, 2)
 	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 1, Attempts: 2}, inflight.Series[0])
 	assert.Equal(t, ErrorSeriesPoint{Ts: 180, Attempts: 1}, inflight.Series[1])
+	require.Len(t, inflight.Breakdown.ByChannel, 1)
+	assert.Equal(t, "up-7", inflight.Breakdown.ByChannel[0].ChannelName)
 
 	releaseFlush()
 	<-done
@@ -234,19 +236,24 @@ func TestQueryErrorsMergesDBAndHotBucketsAndAggregates(t *testing.T) {
 	assert.Equal(t, int64(7), result.Breakdown.ByChannel[0].ChannelId)
 	assert.Equal(t, int64(3), result.Breakdown.ByChannel[0].Count)
 	assert.Equal(t, int64(9), result.Breakdown.ByChannel[2].ChannelId)
-	assert.Equal(t, "", result.Breakdown.ByChannel[2].ChannelName)
+	assert.Equal(t, "up-9", result.Breakdown.ByChannel[2].ChannelName)
 
 	require.Len(t, result.Breakdown.ByModel, 3)
 
-	// Channel filter slices errors/breakdown but attempts stay untouched.
+	// Channel/model filters slice errors/breakdown and omit node-wide attempts
+	// so consumers cannot derive a misleading filtered error rate.
 	filtered, err := queryErrors(ErrorQueryParams{Hours: 24, ChannelId: 7}, 1200)
 	require.NoError(t, err)
-	require.Len(t, filtered.Series, 3)
-	assert.Equal(t, ErrorSeriesPoint{Ts: 960, Upstream: 1, Gateway: 2, Attempts: 14}, filtered.Series[0])
-	assert.Equal(t, ErrorSeriesPoint{Ts: 1020, Attempts: 20}, filtered.Series[1])
-	assert.Equal(t, ErrorSeriesPoint{Ts: 1080, Attempts: 2}, filtered.Series[2])
+	require.Len(t, filtered.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 960, Upstream: 1, Gateway: 2}, filtered.Series[0])
 	require.Len(t, filtered.Breakdown.ByCategory, 2)
 	require.Len(t, filtered.Breakdown.ByChannel, 1)
+
+	modelFiltered, err := queryErrors(ErrorQueryParams{Hours: 24, Model: "m1"}, 1200)
+	require.NoError(t, err)
+	require.Len(t, modelFiltered.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 960, Upstream: 1, Gateway: 2}, modelFiltered.Series[0])
+	require.Len(t, modelFiltered.Breakdown.ByModel, 1)
 
 	// Node filter narrows both counts and attempts.
 	node2, err := queryErrors(ErrorQueryParams{Hours: 24, Node: "node-2"}, 1200)

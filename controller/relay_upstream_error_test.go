@@ -66,9 +66,9 @@ func TestAttributionForRelayError(t *testing.T) {
 	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "429"},
 		attributionForRelayError(upstreamErr))
 
-	fallbackUpstream := types.NewOpenAIError(errors.New("bad gateway"), types.ErrorCodeBadResponseStatusCode, 502)
-	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "502"},
-		attributionForRelayError(fallbackUpstream))
+	noDiagnostics := types.NewOpenAIError(errors.New("bad gateway"), types.ErrorCodeBadResponseStatusCode, 502)
+	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: "other"},
+		attributionForRelayError(noDiagnostics))
 
 	transportErr := types.NewError(errors.New("dial tcp: lookup api.example.com: i/o timeout"), types.ErrorCodeDoRequestFailed,
 		types.ErrOptionWithTransportCause("dns"))
@@ -116,6 +116,16 @@ func TestAttributionForMidjourneyError(t *testing.T) {
 			name: "empty upstream response is upstream response",
 			err:  &taskdto.MidjourneyResponse{Code: 5, Description: "empty_response_body"},
 			want: errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: "empty_response_body"},
+		},
+		{
+			name: "unknown action with custom id normalizes code",
+			err:  &taskdto.MidjourneyResponse{Code: 4, Description: "unknown_action:MJ::JOB::weird::abc"},
+			want: errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: "unknown_action"},
+		},
+		{
+			name: "unknown action with long custom id normalizes code",
+			err:  &taskdto.MidjourneyResponse{Code: 4, Description: "unknown_action:MJ::JOB::upsample::2::3dbbd469-36af-4a0f-8f02-df6c579e7011"},
+			want: errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: "unknown_action"},
 		},
 		{
 			name: "overload code 30",

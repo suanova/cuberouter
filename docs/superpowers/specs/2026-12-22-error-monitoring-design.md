@@ -48,10 +48,10 @@
 | `client` | `auth` | 同左 | 鉴权/权限/模型白名单：`access_denied`、`model_not_found`（用户访问层）、组织成员/模型权限类、401/403 状态兜底 |
 | `client` | `quota` | 同左 | 个人/组织额度与预扣：`insufficient_user_quota`、`pre_consume_token_quota_failed`、`insufficient_organization_*` 等 |
 | `client` | `cancelled` | 同左 | 客户端断开/取消：`stream_client_disconnected`、`request_cancelled`、context canceled |
-| `upstream` | `http` | 上游 HTTP 状态码（如 `500`/`429`） | 收到上游错误响应：`bad_response_status_code` |
+| `upstream` | `http` | 上游 HTTP 状态码（如 `500`/`429`） | 收到上游错误响应（带 `Diagnostics`/`UpstreamStatus`）：`bad_response_status_code` |
 | `upstream` | `response` | error_code | 上游响应异常：`bad_response`、`bad_response_body`、`empty_response`、`read_response_body_failed`、`prompt_blocked` |
 | `upstream` | `stream` | error_code | 上游流中断/异常：`stream_idle_timeout`、`stream_incomplete`、`stream_scanner_error` |
-| `gateway` | `transport` | 出站原因：`dns`/`connect`/`timeout`/`tls`/`reset`/`other` | 出站请求失败（未收到上游响应）：`do_request_failed`、`channel:response_time_exceeded` 等 |
+| `gateway` | `transport` | 出站原因：`dns`/`connect`/`timeout`/`tls`/`reset`/`other` | 出站请求失败（未收到上游响应）：`do_request_failed`、`channel:response_time_exceeded`、无 `Diagnostics` 的 `bad_response_status_code`（如 WebSocket 握手失败）等 |
 | `gateway` | `channel` | error_code | 渠道选择/配置/密钥：`get_channel_failed`、`channel:*`（`model_not_found` 来自 distributor 无可用渠道时） |
 | `gateway` | `internal` | error_code | 网关内部：`count_token_failed`、`model_price_error`、`convert_request_failed`、`json_marshal_failed`、`invalid_api_type`、`query_data_error`、`update_data_error`、`stream_data_handler_error`、`stream_data_handler`、`aws_invoke_error` 等 |
 | `gateway` | `overload` | `503` | `SystemPerformanceCheck` 过载拒绝 |
@@ -60,7 +60,7 @@
 #### 分类判定顺序（必须按此顺序，避免上游错误被 provider 错误码覆盖）
 
 1. **上游响应优先判定**：`service.RelayErrorHandler` 解析上游错误体时会用 `WithOpenAIError` / `WithClaudeError` 把 `errorCode` 覆盖为上游 provider 的 code（如 `rate_limit_exceeded`、`invalid_request_error`、`unknown_error`），但同函数通过命名返回值 defer 总会把 `Diagnostics`（`StatusCode` = 上游 HTTP 状态码）挂到 `NewAPIError` 上，且 `Diagnostics` 只在该函数赋值（全仓已核实）。因此凡 `err.Diagnostics != nil && err.Diagnostics.StatusCode > 0` → `upstream/http`，`code` 取**上游**状态码（不受渠道 `status_code_mapping` 改写后的 `err.StatusCode` 影响）。本地用 `WithOpenAIError` 构造的错误（`relay/common/override.go`、`service/violation_fee.go`）没有 `Diagnostics`，不会误判为上游。
-2. **已知 ErrorCode 显式映射**：按上表 switch；映射可同时看 `code` 与最终 HTTP 状态（例如 `model_not_found` + 503 来自 distributor 无可用渠道 → `gateway/channel`，`model_not_found` + 4xx → 按客户端请求处理；`do_request_failed` 按 §3.2 的 `failure_cause` 细分，`canceled` 归 `client/cancelled`）。
+2. **已知 ErrorCode 显式映射**：按上表 switch；映射可同时看 `code` 与最终 HTTP 状态（例如 `model_not_found` + 503 来自 distributor 无可用渠道 → `gateway/channel`，`model_not_found` + 4xx → 按客户端请求处理；`do_request_failed` 按 §3.2 的 `failure_cause` 细分，`canceled` 归 `client/cancelled`）。`bad_response_status_code` 只有在 `UpstreamStatus`/`Diagnostics` 记录上游响应时才归 `upstream/http`；无诊断信息的本地失败（如 WebSocket dial 失败）归 `gateway/transport/other`。
 3. **未知/无 code 兜底**：按 HTTP 状态归类，保留原 code（没有则 `http_<status>`）：
    - 401/403 → `client/auth`；其余 4xx（429 除外：`gateway/rate_limit`）→ `client/request`；middleware 里临时的客户端原因 code（如 `origin_task_channel_disabled`、distributor filter kind、task-plugin intent 400）走此分支，不落入服务错误；
    - 503（既有显式 `system_overloaded` 映射之外）与其他 5xx → `gateway/internal`（过载拒绝由 `SystemPerformanceCheck` 显式写 `system_overloaded` context code，不依赖兜底）；
@@ -162,7 +162,7 @@
 - 过滤语义：
   - `node` / `channel_id` / `model` 过滤 `series` 的三源计数和各 `breakdown`；
   - 后端不区分来源过滤；来源过滤由前端切换（`series` 始终含三源计数）。
-  - `attempts` 只有分钟 × 节点维度且对所有活跃节点分钟落行，**只受 `hours` 与 `node` 过滤**（不随 `channel_id`/`model` 变化）；因此前端在选择了渠道或模型过滤时隐藏错误率折线（只显示错误数），仅无过滤或只按节点过滤时显示服务错误率 `(upstream + gateway) / attempts`（来源开关不影响折线，因为它用的是未隐藏的三源计数）。无错误的活跃桶服务错误率按 0% 绘制。
+  - `attempts` 只有分钟 × 节点维度且对所有活跃节点分钟落行，仅在有 `hours`、`node` 过滤时返回；当设置了 `channel_id` 或 `model` 过滤时，后端返回 `attempts=0`（无法按渠道/模型拆分分母，避免把节点级分母与过滤后的错误数混算成误导性错误率）；前端在选择了渠道或模型过滤时隐藏错误率折线（只显示错误数），仅无过滤或只按节点过滤时显示服务错误率 `(upstream + gateway) / attempts`（来源开关不影响折线，因为它用的是未隐藏的三源计数）。无错误的活跃桶服务错误率按 0% 绘制。
 - 响应：
 
 ```json

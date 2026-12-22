@@ -179,6 +179,10 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 	endTs := nowTs
 	startTs := endTs - int64(hours)*3600
 	step := errorStepSeconds(hours)
+	// Attempts are only stored per node-minute. When filtering by channel or
+	// model, omit them instead of exposing a node-wide denominator as if it
+	// matched the filtered error counts.
+	collectAttempts := params.ChannelId == 0 && params.Model == ""
 
 	// Snapshot hot buckets first, then read DB. A bucket that finishes flushing
 	// between the two reads stays visible in the hot snapshot; DB rows for the
@@ -219,18 +223,36 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 				Code: key.code, Count: count,
 			})
 		}
-		for node, attempts := range bucket.attempts {
-			hotAttemptKeys[bucketNodeKey{ts: bucket.ts, node: node}] = struct{}{}
-			if params.Node != "" && node != params.Node {
-				continue
+		if collectAttempts {
+			for node, attempts := range bucket.attempts {
+				hotAttemptKeys[bucketNodeKey{ts: bucket.ts, node: node}] = struct{}{}
+				if params.Node != "" && node != params.Node {
+					continue
+				}
+				if attempts <= 0 {
+					continue
+				}
+				rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: bucket.ts, Attempts: attempts})
 			}
-			if attempts <= 0 {
-				continue
-			}
-			rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: bucket.ts, Attempts: attempts})
 		}
 	}
 	errorBucketMu.Unlock()
+
+	// Hot rows have not gone through flush yet; resolve their channel names so
+	// the response matches the persisted path before and after flush.
+	channelNameCache := map[int64]string{}
+	for i := range rawCounts {
+		row := &rawCounts[i]
+		if row.ChannelName != "" || row.ChannelId <= 0 {
+			continue
+		}
+		name, ok := channelNameCache[row.ChannelId]
+		if !ok {
+			name = errorChannelNameLookup(row.ChannelId)
+			channelNameCache[row.ChannelId] = name
+		}
+		row.ChannelName = name
+	}
 
 	dbErrors, dbAttempts, err := model.GetErrorMetricsSnapshot(startTs, endTs, params.Node, params.ChannelId, params.Model)
 	if err != nil {
@@ -246,11 +268,13 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 			Source: row.Source, Category: row.Category, Code: row.Code, Count: row.ErrorCount,
 		})
 	}
-	for _, row := range dbAttempts {
-		if _, ok := hotAttemptKeys[bucketNodeKey{ts: row.BucketTs, node: row.NodeName}]; ok {
-			continue
+	if collectAttempts {
+		for _, row := range dbAttempts {
+			if _, ok := hotAttemptKeys[bucketNodeKey{ts: row.BucketTs, node: row.NodeName}]; ok {
+				continue
+			}
+			rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: row.BucketTs, Attempts: row.Attempts})
 		}
-		rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: row.BucketTs, Attempts: row.Attempts})
 	}
 
 	seriesByTs := map[int64]*ErrorSeriesPoint{}
