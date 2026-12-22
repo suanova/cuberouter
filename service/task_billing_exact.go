@@ -29,13 +29,14 @@ import (
 )
 
 // TaskQuotaCharge is one task settlement outcome: the integer wallet quota and
-// the pre-round exact amount it should be reconciled against. A zero Exact
-// paired with a positive Quota means the caller could not provide an exact
-// amount (for example an unreconstructable legacy fallback), so exact fields
-// are omitted instead of being fabricated.
+// the pre-round exact amount it should be reconciled against. ExactUnavailable
+// marks the case where the caller could not provide an exact amount (for
+// example an unreconstructable legacy fallback), so exact fields are omitted
+// instead of being fabricated—even when Quota is zero.
 type TaskQuotaCharge struct {
-	Quota int
-	Exact decimal.Decimal
+	Quota            int
+	Exact            decimal.Decimal
+	ExactUnavailable bool
 }
 
 // taskBillingStoredExact returns the persisted authoritative exact quota, if
@@ -76,16 +77,14 @@ func taskBillingPrechargeExact(task *model.Task) (decimal.Decimal, bool) {
 		return exact, true
 	}
 	if snap := bc.TieredSnapshot; snap != nil {
-		groupRatio := snap.GroupRatio
-		if groupRatio == 0 {
-			groupRatio = bc.GroupRatio
-		}
 		if math.IsNaN(snap.EstimatedQuotaBeforeGroup) || math.IsInf(snap.EstimatedQuotaBeforeGroup, 0) ||
-			math.IsNaN(groupRatio) || math.IsInf(groupRatio, 0) {
+			math.IsNaN(snap.GroupRatio) || math.IsInf(snap.GroupRatio, 0) {
 			return decimal.Zero, false
 		}
+		// GroupRatio is always frozen with the snapshot; zero is a valid
+		// configured free-model ratio and must not fall back to another ratio.
 		return decimal.NewFromFloat(snap.EstimatedQuotaBeforeGroup).
-			Mul(decimal.NewFromFloat(groupRatio)), true
+			Mul(decimal.NewFromFloat(snap.GroupRatio)), true
 	}
 	var unitPrice float64
 	switch {
@@ -123,7 +122,7 @@ func taskBillingRuleVersion(task *model.Task) string {
 // be persisted and logged. Clamped conversions and missing/negative exact
 // values must never reach exact_quota.
 func taskQuotaChargeExactUsable(charge TaskQuotaCharge, clamps []*common.QuotaClamp) bool {
-	if charge.Exact.IsNegative() {
+	if charge.ExactUnavailable || charge.Exact.IsNegative() {
 		return false
 	}
 	if charge.Exact.IsZero() && charge.Quota > 0 {

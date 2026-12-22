@@ -1366,6 +1366,29 @@ func TestUpdateVideoTasksChannelLookupFailureUsesPollFailureBudget(t *testing.T)
 	}
 }
 
+func TestAutoDurationAdjustedQuotaMarksUnavailableExactForFallback(t *testing.T) {
+	bc := &model.TaskBillingContext{
+		AutoDuration: true,
+		OtherRatios:  map[string]float64{"seconds": 5},
+	}
+	task := &model.Task{
+		Quota:       500,
+		PrivateData: model.TaskPrivateData{BillingContext: bc},
+	}
+	taskResult := &relaycommon.TaskInfo{
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"seconds": float64(10)},
+	}
+
+	charge, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult)
+
+	require.True(t, ok)
+	require.Nil(t, clamp)
+	require.Equal(t, 1000, charge.Quota)
+	require.True(t, charge.ExactUnavailable)
+	require.True(t, charge.Exact.IsZero())
+}
+
 func TestAutoDurationAdjustedQuotaUsesExactRationalRounding(t *testing.T) {
 	bc := &model.TaskBillingContext{
 		AutoDuration:       true,
@@ -1387,9 +1410,9 @@ func TestAutoDurationAdjustedQuotaUsesExactRationalRounding(t *testing.T) {
 	require.True(t, ok)
 	require.Nil(t, clamp)
 	// 0.83333333333333325 × 3 / 5 = 0.49999999999999995 -> 0；不能先按
-	// Div 16 位舍入成 0.5 再取整成 1。
+	// Div 16 位舍入成 0.5 再取整成 1，持久化元数据也不能跨过边界。
 	require.Equal(t, 0, charge.Quota)
-	require.Equal(t, "0.5", charge.Exact.String())
+	require.Equal(t, "0.49999999999999995", charge.Exact.String())
 }
 
 func TestAutoDurationAdjustedQuotaUsesUnroundedStoredExact(t *testing.T) {

@@ -35,14 +35,15 @@ import (
 )
 
 func TestCalculateAudioQuotaReturnsExact(t *testing.T) {
-	quota, exact, clamp := calculateAudioQuota(QuotaInfo{UsePrice: true, ModelPrice: 0.00035, GroupRatio: 1})
+	quota, exact, floorApplied, clamp := calculateAudioQuota(QuotaInfo{UsePrice: true, ModelPrice: 0.00035, GroupRatio: 1})
 	require.Nil(t, clamp)
 	require.Equal(t, 175, quota)
 	require.True(t, exact.Equal(decimal.RequireFromString("175")))
+	require.False(t, floorApplied)
 }
 
 func TestCalculateAudioQuotaRatioReturnsExact(t *testing.T) {
-	quota, exact, clamp := calculateAudioQuota(QuotaInfo{
+	quota, exact, floorApplied, clamp := calculateAudioQuota(QuotaInfo{
 		ModelName:    "audio-exact-ratio-model",
 		InputDetails: TokenDetails{TextTokens: 1001},
 		ModelRatio:   0.3,
@@ -51,14 +52,28 @@ func TestCalculateAudioQuotaRatioReturnsExact(t *testing.T) {
 	require.Nil(t, clamp)
 	require.Equal(t, 300, quota)
 	require.Equal(t, "300.3", exact.String())
+	require.False(t, floorApplied)
+}
+
+func TestCalculateAudioQuotaZeroFloorPreservesPreFloorExact(t *testing.T) {
+	quota, exact, floorApplied, clamp := calculateAudioQuota(QuotaInfo{
+		ModelName:  "audio-zero-floor-model",
+		ModelRatio: 1,
+		GroupRatio: 1,
+	})
+	require.Nil(t, clamp)
+	require.Equal(t, 1, quota)
+	require.Equal(t, "0", exact.String())
+	require.True(t, floorApplied)
 }
 
 func TestCalculateAudioQuotaSaturationClamp(t *testing.T) {
-	quota, exact, clamp := calculateAudioQuota(QuotaInfo{UsePrice: true, ModelPrice: 10000, GroupRatio: 1})
+	quota, exact, floorApplied, clamp := calculateAudioQuota(QuotaInfo{UsePrice: true, ModelPrice: 10000, GroupRatio: 1})
 	require.NotNil(t, clamp)
 	require.Equal(t, common.QuotaClampOverflow, clamp.Kind)
 	require.Equal(t, common.MaxQuota, quota)
 	require.Equal(t, "5000000000", exact.String())
+	require.False(t, floorApplied)
 }
 
 func TestAudioConsumeLogExactQuota(t *testing.T) {
@@ -206,6 +221,31 @@ func TestAudioConsumeLogExactQuotaTieredFallbackOmitted(t *testing.T) {
 	require.Equal(t, 123, entry.Quota)
 	assert.NotContains(t, other, common.BillingExactQuotaKey)
 	assert.NotContains(t, other, common.BillingRuleVersionKey)
+}
+
+func TestAudioConsumeLogExactQuotaZeroFloor(t *testing.T) {
+	setupServiceTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	user := createServiceTestUser(t, "audio_exact_zero_floor", common.RoleCommonUser)
+	ctx, info := newSettleLogTestContext(t, user)
+	info.OriginModelName = "audio-exact-zero-floor-model"
+	info.PriceData = hosttypes.PriceData{
+		ModelRatio:     1,
+		GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+	}
+	info.FinalPreConsumedQuota = 1
+
+	PostAudioConsumeQuota(ctx, info, &dto.Usage{
+		PromptTokens: 1000,
+		TotalTokens:  1000,
+	}, "")
+
+	entry, other := loadLatestConsumeLogOther(t)
+	require.Equal(t, 1, entry.Quota)
+	require.Equal(t, "0", other[common.BillingExactQuotaKey])
+	require.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	require.Equal(t, true, other[common.BillingQuotaFloorAppliedKey])
 }
 
 func TestAudioConsumeLogExactQuotaOmittedOnSaturation(t *testing.T) {

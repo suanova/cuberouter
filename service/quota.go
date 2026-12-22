@@ -45,7 +45,7 @@ func hasCustomModelRatio(modelName string, currentRatio float64) bool {
 	return currentRatio != defaultRatio
 }
 
-func calculateAudioQuota(info QuotaInfo) (int, decimal.Decimal, *common.QuotaClamp) {
+func calculateAudioQuota(info QuotaInfo) (int, decimal.Decimal, bool, *common.QuotaClamp) {
 	if info.UsePrice {
 		modelPrice := decimal.NewFromFloat(info.ModelPrice)
 		quotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
@@ -53,7 +53,7 @@ func calculateAudioQuota(info QuotaInfo) (int, decimal.Decimal, *common.QuotaCla
 
 		quota := modelPrice.Mul(quotaPerUnit).Mul(groupRatio)
 		rounded, clamp := common.QuotaFromDecimalChecked(quota)
-		return rounded, quota, clamp
+		return rounded, quota, false, clamp
 	}
 
 	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(info.ModelName))
@@ -77,13 +77,16 @@ func calculateAudioQuota(info QuotaInfo) (int, decimal.Decimal, *common.QuotaCla
 
 	quota = quota.Mul(ratio)
 
+	exact := quota
+	floorApplied := false
 	// If ratio is not zero and quota is less than or equal to zero, set quota to 1
 	if !ratio.IsZero() && quota.LessThanOrEqual(decimal.Zero) {
+		floorApplied = true
 		quota = decimal.NewFromInt(1)
 	}
 
 	rounded, clamp := common.QuotaFromDecimalChecked(quota)
-	return rounded, quota, clamp
+	return rounded, exact, floorApplied, clamp
 }
 
 func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) error {
@@ -153,7 +156,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 		GroupRatio: actualGroupRatio,
 	}
 
-	quota, _, clamp := calculateAudioQuota(quotaInfo)
+	quota, _, _, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
 
 	if userQuota < quota {
@@ -217,13 +220,14 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		GroupRatio: groupRatio,
 	}
 
-	quota, exact, clamp := calculateAudioQuota(quotaInfo)
+	quota, exact, floorApplied, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
 	exactAvailable := true
 	if tieredOk {
 		quota = tieredQuota
 		exactAvailable = tieredResult != nil
 		exact = decimal.Zero
+		floorApplied = false
 		if exactAvailable {
 			exact = tieredResult.ActualQuotaAfterGroupExact
 		}
@@ -245,6 +249,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		quota = 0
 		exact = decimal.Zero
 		exactAvailable = true
+		floorApplied = false
 		logContent += "（可能是上游超时）"
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, modelName, relayInfo.FinalPreConsumedQuota))
@@ -272,6 +277,9 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 	if relayInfo.QuotaClamp == nil && exactAvailable && (tieredResult == nil || tieredResult.Clamp == nil) && !exact.IsNegative() {
 		AttachBillingExact(other, exact)
+		if floorApplied {
+			other[common.BillingQuotaFloorAppliedKey] = true
+		}
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{
@@ -361,13 +369,14 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		GroupRatio: groupRatio,
 	}
 
-	quota, exact, clamp := calculateAudioQuota(quotaInfo)
+	quota, exact, floorApplied, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
 	exactAvailable := true
 	if tieredOk {
 		quota = tieredQuota
 		exactAvailable = tieredResult != nil
 		exact = decimal.Zero
+		floorApplied = false
 		if exactAvailable {
 			exact = tieredResult.ActualQuotaAfterGroupExact
 		}
@@ -389,6 +398,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		quota = 0
 		exact = decimal.Zero
 		exactAvailable = true
+		floorApplied = false
 		logContent += "（可能是上游超时）"
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
@@ -416,6 +426,9 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	}
 	if relayInfo.QuotaClamp == nil && exactAvailable && (tieredResult == nil || tieredResult.Clamp == nil) && !exact.IsNegative() {
 		AttachBillingExact(other, exact)
+		if floorApplied {
+			other[common.BillingQuotaFloorAppliedKey] = true
+		}
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{

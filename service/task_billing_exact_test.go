@@ -70,6 +70,18 @@ func TestTaskBillingPrechargeExact(t *testing.T) {
 			wantFound: true,
 		},
 		{
+			name: "tiered snapshot zero group ratio stays zero",
+			bc: &model.TaskBillingContext{
+				GroupRatio: 1.3,
+				TieredSnapshot: &billingexpr.BillingSnapshot{
+					EstimatedQuotaBeforeGroup: 1000,
+					GroupRatio:                0,
+				},
+			},
+			want:      "0",
+			wantFound: true,
+		},
+		{
 			name: "per-call price reconstruction applies other ratios",
 			bc: &model.TaskBillingContext{
 				ModelPrice:  0.1000012,
@@ -184,6 +196,36 @@ func TestTaskBillingContextExactFieldsPersistAdditively(t *testing.T) {
 	assert.Equal(t, "", storedLegacy.PrivateData.BillingContext.ExactQuota)
 	assert.Equal(t, "", storedLegacy.PrivateData.BillingContext.BillingRuleVersion)
 	assert.Equal(t, common.BillingRuleVersionLegacy, taskBillingRuleVersion(&storedLegacy))
+}
+
+func TestTaskQuotaChargeExactUsableDistinguishesUnknownZero(t *testing.T) {
+	require.True(t, taskQuotaChargeExactUsable(TaskQuotaCharge{Quota: 0, Exact: decimal.Zero}, nil))
+	require.False(t, taskQuotaChargeExactUsable(TaskQuotaCharge{Quota: 0, Exact: decimal.Zero, ExactUnavailable: true}, nil))
+	require.False(t, taskQuotaChargeExactUsable(TaskQuotaCharge{Quota: 1, Exact: decimal.Zero}, nil))
+}
+
+func TestRecalculateTaskQuotaExactUnavailableZeroDoesNotPersistFakeExact(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID = 84
+	seedUser(t, userID, 10000)
+
+	task := makeTask(userID, 0, 0, 0, BillingSourceWallet, 0)
+	task.TaskID = "task_unavailable_zero_exact"
+	task.PrivateData.BillingContext = &model.TaskBillingContext{
+		GroupRatio:      1,
+		OriginModelName: "test-model",
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: 0, Exact: decimal.Zero, ExactUnavailable: true}, "unknown zero exact")
+
+	assert.Equal(t, int64(0), countLogs(t))
+	stored := reloadTask(t, task.ID)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
 }
 
 func TestRecalculateTaskQuotaExactDeltaPersists(t *testing.T) {
@@ -416,7 +458,7 @@ func TestRecalculateTaskQuotaZeroDeltaUnusableExactClearsStored(t *testing.T) {
 	task.PrivateData.BillingContext.BillingRuleVersion = common.BillingRuleVersionA1
 	require.NoError(t, model.DB.Create(task).Error)
 
-	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: 100}, "zero delta unusable exact")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: 100, ExactUnavailable: true}, "zero delta unusable exact")
 
 	assert.Equal(t, int64(0), countLogs(t))
 	assert.Equal(t, 100, task.Quota)

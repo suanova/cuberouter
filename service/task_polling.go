@@ -753,7 +753,9 @@ func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, t
 	if preExact, ok := taskBillingPrechargeExact(task); ok {
 		numerator := preExact.Mul(decimal.NewFromFloat(actualSeconds))
 		denominator := decimal.NewFromFloat(preSeconds)
-		exact := numerator.Div(denominator)
+		// Keep the persisted exact metadata above the 12-place log format and
+		// away from Div's 16-place boundary before the integer conversion.
+		exact := numerator.DivRound(denominator, 30)
 		_, hasStoredExact := taskBillingStoredExact(task)
 		if taskBillingRuleVersion(task) == common.BillingRuleVersionA1 || hasStoredExact {
 			// 钱包额度直接从分子/分母做一次 half-away-from-zero，避免 Div
@@ -767,7 +769,7 @@ func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, t
 		return TaskQuotaCharge{Quota: quota, Exact: exact}, clamp, true
 	}
 	quota, clamp := common.QuotaRoundChecked(float64(task.Quota) * actualSeconds / preSeconds)
-	return TaskQuotaCharge{Quota: quota}, clamp, true
+	return TaskQuotaCharge{Quota: quota, ExactUnavailable: true}, clamp, true
 }
 
 // settleTaskBillingOnComplete 任务完成时的统一计费调整。
