@@ -238,6 +238,11 @@ type TaskBillingContext struct {
 	// 前提下，没有这个标记就会把自动时长请求变成系统性少收。
 	AutoDuration   bool                         `json:"auto_duration,omitempty"`
 	TieredSnapshot *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
+	// ExactQuota 是任务提交/结算后的精确额度（取整前十进制字符串），任务对账
+	// 以此为准；退款后清零。BillingRuleVersion 标记计费规则版本，新代码提交的
+	// 任务写 "a1"，旧任务为空视为 legacy。
+	ExactQuota         string `json:"exact_quota,omitempty"`
+	BillingRuleVersion string `json:"billing_rule_version,omitempty"`
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）
@@ -764,6 +769,15 @@ func (Task *Task) Update() error {
 
 func (t *Task) UpdateQuota() error {
 	return DB.Model(t).Update("quota", t.Quota).Error
+}
+
+// UpdateQuotaAndPrivateData persists quota and private_data in one UPDATE and
+// leaves status and other concurrently updated columns untouched.
+func (t *Task) UpdateQuotaAndPrivateData() error {
+	return DB.Model(t).Updates(map[string]any{
+		"quota":        t.Quota,
+		"private_data": t.PrivateData,
+	}).Error
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).

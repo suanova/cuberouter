@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/samber/lo"
+	"github.com/shopspring/decimal"
 )
 
 // TaskPollingAdaptor 定义轮询所需的最小适配器接口，避免 service -> relay 的循环依赖
@@ -714,14 +716,19 @@ func truncateBase64(s string) string {
 // 线性；上游实际秒数来自完成事实 UsageFacts["seconds"]。快照缺失、事实
 // 非法（≤0、超上限、非数值）或与快照相等时返回 false，保留预扣——宁可
 // 不动也不能拿不可信的值当乘数。
-func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, taskResult *relaycommon.TaskInfo) (int, *common.QuotaClamp, bool) {
+// a1 任务（或带精确快照的任务）用提交时精确值乘实际秒数比例后单次 round；
+// 缺少精确快照的旧任务回退旧的整数折算，不伪造 exact。
+func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, taskResult *relaycommon.TaskInfo) (TaskQuotaCharge, *common.QuotaClamp, bool) {
+	if bc == nil || taskResult == nil {
+		return TaskQuotaCharge{}, nil, false
+	}
 	preSeconds, ok := bc.OtherRatios["seconds"]
-	if !ok || preSeconds <= 0 || taskResult == nil {
-		return 0, nil, false
+	if !ok || math.IsNaN(preSeconds) || math.IsInf(preSeconds, 0) || preSeconds <= 0 {
+		return TaskQuotaCharge{}, nil, false
 	}
 	raw, ok := taskResult.UsageFacts["seconds"]
 	if !ok {
-		return 0, nil, false
+		return TaskQuotaCharge{}, nil, false
 	}
 	var actualSeconds float64
 	switch value := raw.(type) {
@@ -732,16 +739,22 @@ func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, t
 	case int64:
 		actualSeconds = float64(value)
 	default:
-		return 0, nil, false
+		return TaskQuotaCharge{}, nil, false
 	}
-	if actualSeconds <= 0 || actualSeconds > float64(relaycommon.MaxTaskDurationSeconds) {
-		return 0, nil, false
+	if math.IsNaN(actualSeconds) || math.IsInf(actualSeconds, 0) ||
+		actualSeconds <= 0 || actualSeconds > float64(relaycommon.MaxTaskDurationSeconds) {
+		return TaskQuotaCharge{}, nil, false
 	}
 	if actualSeconds == preSeconds {
-		return 0, nil, false
+		return TaskQuotaCharge{}, nil, false
+	}
+	if preExact, ok := taskBillingPrechargeExact(task); ok {
+		exact := preExact.Mul(decimal.NewFromFloat(actualSeconds)).Div(decimal.NewFromFloat(preSeconds))
+		quota, clamp := common.QuotaFromDecimalChecked(exact)
+		return TaskQuotaCharge{Quota: quota, Exact: exact}, clamp, true
 	}
 	quota, clamp := common.QuotaRoundChecked(float64(task.Quota) * actualSeconds / preSeconds)
-	return quota, clamp, true
+	return TaskQuotaCharge{Quota: quota}, clamp, true
 }
 
 // settleTaskBillingOnComplete 任务完成时的统一计费调整。
@@ -772,7 +785,7 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		}
 		bc.TieredSnapshot.UsageFacts = usageFacts
 		bc.TieredSnapshot.EstimatedTier = result.MatchedTier
-		RecalculateTaskQuota(ctx, task, result.ActualQuotaAfterGroup, "任务用量表达式结算", result.Clamp)
+		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: result.ActualQuotaAfterGroup, Exact: result.ActualQuotaAfterGroupExact}, "任务用量表达式结算", result.Clamp)
 		return true
 	}
 	// 按次计费的成功任务保持预扣；失败任务由调用方全额退款。
@@ -785,13 +798,13 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		// conflict——该约束同样存在于 tiered 表达式结算。这里保持组织任务
 		// 预扣（与改动前一致），不引入新的报错噪音。
 		if bc.AutoDuration && !IsOrganizationBilling(TaskBillingRelayInfo(task)) {
-			if actualQuota, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult); ok {
+			if charge, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult); ok {
 				// 饱和必须可审计：即使差额为 0（RecalculateTaskQuota 会提前
 				// 返回、不落 log 标记），也要发一条与请求关联的告警。
 				if clamp != nil {
 					logger.LogWarn(ctx, fmt.Sprintf("任务 %s 自动时长结算额度发生饱和: %+v", task.TaskID, clamp))
 				}
-				RecalculateTaskQuota(ctx, task, actualQuota, "自动时长按实际时长结算", clamp)
+				RecalculateTaskQuota(ctx, task, charge, "自动时长按实际时长结算", clamp)
 				return true
 			}
 		}
@@ -800,7 +813,7 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 	}
 	// 优先让 adaptor 决定最终额度。
 	if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {
-		RecalculateTaskQuota(ctx, task, actualQuota, "adaptor计费调整")
+		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "adaptor计费调整")
 		return true
 	}
 	// 回退到 token 重算。

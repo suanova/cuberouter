@@ -30,6 +30,7 @@ import (
 	relaykittypes "github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -189,7 +190,7 @@ func TestOrganizationTaskAdjustQuotaChargesOrganizationAndTokenOnly(t *testing.T
 	relayInfo := TaskBillingRelayInfo(task)
 	require.NoError(t, PostConsumeQuota(relayInfo, 100, 0, false))
 
-	RecalculateTaskQuota(context.Background(), task, 150, "test")
+	RecalculateTaskQuota(context.Background(), task, TaskQuotaCharge{Quota: 150, Exact: decimal.NewFromInt(150)}, "test")
 
 	var storedOrg model.Organization
 	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)

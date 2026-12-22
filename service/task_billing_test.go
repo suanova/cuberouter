@@ -1097,7 +1097,7 @@ func TestRecalculate_PositiveDelta(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 
-	RecalculateTaskQuota(ctx, task, actualQuota, "adaptor adjustment")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "adaptor adjustment")
 
 	// User quota should decrease by the delta (1000 additional charge)
 	assert.Equal(t, initQuota-(actualQuota-preConsumed), getUserQuota(t, userID))
@@ -1136,7 +1136,7 @@ func TestRecalculate_NegativeDelta(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 
-	RecalculateTaskQuota(ctx, task, actualQuota, "adaptor adjustment")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "adaptor adjustment")
 
 	// User quota should increase by abs(delta) = 2000 (refund overpayment)
 	assert.Equal(t, initQuota+(preConsumed-actualQuota), getUserQuota(t, userID))
@@ -1170,7 +1170,7 @@ func TestRecalculate_ZeroDelta(t *testing.T) {
 
 	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
 
-	RecalculateTaskQuota(ctx, task, preConsumed, "exact match")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: preConsumed, Exact: decimal.NewFromInt(int64(preConsumed))}, "exact match")
 
 	// No change to user quota
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -1191,7 +1191,7 @@ func TestRecalculate_ActualQuotaZero(t *testing.T) {
 	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	RecalculateTaskQuota(ctx, task, 0, "zero actual")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: 0, Exact: decimal.Zero}, "zero actual")
 
 	assert.Equal(t, initQuota+preConsumed, getUserQuota(t, userID))
 	assert.Zero(t, task.Quota)
@@ -1210,7 +1210,7 @@ func TestRecalculate_RejectsNegativeActualQuota(t *testing.T) {
 	seedUser(t, userID, initQuota)
 	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
 
-	RecalculateTaskQuota(ctx, task, -1, "invalid negative actual")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: -1, Exact: decimal.NewFromInt(-1)}, "invalid negative actual")
 
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
 	assert.Equal(t, preConsumed, task.Quota)
@@ -1235,7 +1235,7 @@ func TestRecalculate_Subscription_NegativeDelta(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceSubscription, subID)
 
-	RecalculateTaskQuota(ctx, task, actualQuota, "subscription over-charge")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "subscription over-charge")
 
 	// Subscription used should decrease by delta (refund 3000)
 	assert.Equal(t, subUsed-int64(preConsumed-actualQuota), getSubscriptionUsed(t, subID))
@@ -1302,7 +1302,7 @@ func simulatePollBilling(ctx context.Context, task *model.Task, newStatus model.
 	}
 
 	if shouldSettle && actualQuota > 0 {
-		RecalculateTaskQuota(ctx, task, actualQuota, "test settle")
+		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "test settle")
 	}
 	if shouldRefund {
 		RefundTaskQuota(ctx, task, task.FailReason)
@@ -1492,6 +1492,7 @@ func TestSettle_PerCallAutoDurationScalesByActualSeconds(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelPrice = 0.002
 	task.PrivateData.BillingContext.PerCallBilling = true
 	task.PrivateData.BillingContext.AutoDuration = true
 	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
@@ -1527,6 +1528,7 @@ func TestSettle_PerCallAutoDurationRefundsLongerEstimate(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelPrice = 0.001
 	task.PrivateData.BillingContext.PerCallBilling = true
 	task.PrivateData.BillingContext.AutoDuration = true
 	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 10}
@@ -1542,6 +1544,106 @@ func TestSettle_PerCallAutoDurationRefundsLongerEstimate(t *testing.T) {
 	log := getLastLog(t)
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeRefund, log.Type)
+}
+
+// 自动时长（a1 任务）按提交时精确值折算：exact = 精确预扣 × 实际秒数 / 预扣秒数，
+// 单次 round；不再从已取整的 task.Quota 反推。
+func TestSettle_PerCallAutoDurationUsesExactPrecharge(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 70, 70, 70
+	const initQuota, preConsumed = 10000, 5000
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-auto-exact", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_percall_auto_exact"
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+	task.PrivateData.BillingContext.ExactQuota = "5000.25"
+	task.PrivateData.BillingContext.BillingRuleVersion = common.BillingRuleVersionA1
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	// 5000.25 × 10 / 5 = 10000.5 → 单次 round 为 10001（旧实现 round(5000×2)=10000）。
+	require.True(t, settled)
+	assert.Equal(t, 10001, task.Quota)
+	assert.Equal(t, initQuota-5001, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-5001, getTokenRemainQuota(t, tokenID))
+
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 10001, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "10000.5", stored.PrivateData.BillingContext.ExactQuota)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, 5001, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "5000.25", other[common.BillingExactQuotaKey])
+	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	assert.NotContains(t, other, common.BillingQuotaRuleVersionKey)
+}
+
+// 旧任务缺少精确快照（ExactQuota 为空）时回退旧的整数折算，并保留 legacy 标记；
+// 不伪造 exact_quota。
+func TestSettle_PerCallAutoDurationLegacyWithoutExactSnapshotFallsBack(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 71, 71, 71
+	const initQuota, preConsumed = 10000, 5000
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-auto-legacy", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_percall_auto_legacy"
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+	// Legacy snapshot without any price input: precharge exact is unreconstructable.
+	task.PrivateData.BillingContext.ModelPrice = 0
+	task.PrivateData.BillingContext.ModelRatio = 0
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	require.True(t, settled)
+	assert.Equal(t, 2*preConsumed, task.Quota)
+	assert.Equal(t, initQuota-preConsumed, getUserQuota(t, userID))
+
+	stored := reloadTask(t, task.ID)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, preConsumed, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+	assert.Equal(t, common.BillingRuleVersionLegacy, other[common.BillingQuotaRuleVersionKey])
 }
 
 // 没有 AutoDuration 标记的按次任务保持原契约：即便完成事实带 seconds 也

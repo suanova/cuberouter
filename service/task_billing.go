@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 )
 
 // LogTaskConsumption 记录任务消费日志和统计信息（仅记录，不涉及实际扣费）。
@@ -146,6 +148,9 @@ func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
 // taskBillingOther 从 task 的 BillingContext 构建日志 Other 字段。
 func taskBillingOther(task *model.Task) map[string]interface{} {
 	other := make(map[string]interface{})
+	if taskBillingRuleVersion(task) == common.BillingRuleVersionLegacy {
+		other[common.BillingQuotaRuleVersionKey] = common.BillingRuleVersionLegacy
+	}
 	if bc := task.PrivateData.BillingContext; bc != nil {
 		other["model_price"] = bc.ModelPrice
 		if bc.ModelRatio > 0 {
@@ -259,22 +264,30 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	model.UpdateChannelUsedQuota(task.ChannelId, -quota)
 
 	// 4. 记录日志
-	recordTaskRefundLog(task, reason, quota)
+	recordTaskRefundLog(ctx, task, reason, quota)
 
-	// 5. 资金退款完成后再清除持久化标记。
+	// 5. 资金退款完成后再清除持久化标记（quota 与精确快照一起更新）。
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("退款成功但清除 task quota 失败 task %s: %s", task.TaskID, err.Error()))
+	if bc := task.PrivateData.BillingContext; bc != nil {
+		bc.ExactQuota = ""
+	}
+	if err := task.UpdateQuotaAndPrivateData(); err != nil {
+		logger.LogError(ctx, fmt.Sprintf("退款成功但清除 task quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
 	}
 	return true
 }
 
 // recordTaskRefundLog 记录一条异步任务退款日志。
-func recordTaskRefundLog(task *model.Task, reason string, quota int) {
+func recordTaskRefundLog(ctx context.Context, task *model.Task, reason string, quota int) {
 	other := taskBillingOther(task)
 	other["task_id"] = task.TaskID
 	other["reason"] = reason
+	if exact, ok := taskBillingPrechargeExact(task); ok {
+		AttachBillingExact(other, exact)
+	} else {
+		logger.LogWarn(ctx, fmt.Sprintf("任务 %s 无法重建精确退款额度，退款日志省略 exact_quota", task.TaskID))
+	}
 	params := model.RecordTaskBillingLogParams{
 		UserId:    task.UserId,
 		LogType:   model.LogTypeRefund,
@@ -321,10 +334,12 @@ func applyMidjourneyBillingScope(params *model.RecordTaskBillingLogParams, task 
 }
 
 // RecalculateTaskQuota 通用的异步差额结算。
-// actualQuota 是任务完成后的实际应扣额度，与预扣额度 (task.Quota) 做差额结算。
+// charge.Quota 是任务完成后的实际应扣整数额度，与预扣额度 (task.Quota) 做差额结算；
+// charge.Exact 是对应的取整前精确额度，写入任务快照与差额日志的 exact_quota。
 // reason 用于日志记录（例如 "token重算" 或 "adaptor调整"）。
 // clamps 可选：若计算 actualQuota 时发生额度饱和，将其记入日志 admin_info（仅管理员可见）。
-func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason string, clamps ...*common.QuotaClamp) {
+func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuotaCharge, reason string, clamps ...*common.QuotaClamp) {
+	actualQuota := charge.Quota
 	if actualQuota < 0 {
 		return
 	}
@@ -346,10 +361,23 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 
 	preConsumedQuota := task.Quota
 	quotaDelta := actualQuota - preConsumedQuota
+	preExact, preExactOK := taskBillingPrechargeExact(task)
+	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
 
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason))
+		if exactUsable {
+			if bc := task.PrivateData.BillingContext; bc != nil {
+				formatted := common.FormatExactQuota(charge.Exact)
+				if bc.ExactQuota != formatted {
+					bc.ExactQuota = formatted
+					if err := task.UpdateQuotaAndPrivateData(); err != nil {
+						logger.LogError(ctx, fmt.Sprintf("回写任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
+					}
+				}
+			}
+		}
 		return
 	}
 
@@ -385,8 +413,13 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	}
 
 	task.Quota = actualQuota
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota 失败 task %s: %s", task.TaskID, err.Error()))
+	if exactUsable {
+		if bc := task.PrivateData.BillingContext; bc != nil {
+			bc.ExactQuota = common.FormatExactQuota(charge.Exact)
+		}
+	}
+	if err := task.UpdateQuotaAndPrivateData(); err != nil {
+		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
 	}
 
 	model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta)
@@ -404,6 +437,14 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	other["task_id"] = task.TaskID
 	other["pre_consumed_quota"] = preConsumedQuota
 	other["actual_quota"] = actualQuota
+	if exactUsable && preExactOK {
+		exactDelta := charge.Exact.Sub(preExact).Abs()
+		AttachBillingExact(other, exactDelta)
+	} else if exactUsable {
+		logger.LogWarn(ctx, fmt.Sprintf("任务 %s 无法重建预扣精确额度，结算日志省略 exact_quota（%s）", task.TaskID, reason))
+	} else {
+		logger.LogWarn(ctx, fmt.Sprintf("任务 %s 精确额度不可用（钳制或缺失），结算日志省略 exact_quota（%s）", task.TaskID, reason))
+	}
 	for _, clamp := range clamps {
 		attachQuotaSaturationToOther(other, clamp)
 	}
@@ -463,8 +504,9 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	}
 
 	// 计算 OtherRatios 乘积（视频折扣、时长等）
+	priceData := taskBillingContextPriceData(task.PrivateData.BillingContext)
 	otherMultiplier := 1.0
-	if priceData := taskBillingContextPriceData(task.PrivateData.BillingContext); priceData != nil {
+	if priceData != nil {
 		otherMultiplier = priceData.OtherRatioMultiplier()
 	}
 
@@ -478,10 +520,30 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		discount = 1
 	}
 
-	// 计算实际应扣费额度: totalTokens * modelRatio * groupRatio * discount * otherMultiplier（饱和转换，防止溢出成负数）
-	actualQuota, clamp := common.QuotaFromFloatChecked(float64(totalTokens) * modelRatio * finalGroupRatio * discount * otherMultiplier)
+	// 计算实际应扣费额度: totalTokens * modelRatio * groupRatio * discount * otherMultiplier
+	// 用十进制算精确值后单次 round（不再 truncate），饱和转换防止溢出成负数。
+	var actualQuota int
+	var clamp *common.QuotaClamp
+	var exact decimal.Decimal
+	if math.IsNaN(modelRatio) || math.IsInf(modelRatio, 0) ||
+		math.IsNaN(finalGroupRatio) || math.IsInf(finalGroupRatio, 0) ||
+		math.IsNaN(discount) || math.IsInf(discount, 0) ||
+		math.IsNaN(otherMultiplier) || math.IsInf(otherMultiplier, 0) {
+		actualQuota, clamp = common.QuotaFromFloatChecked(float64(totalTokens) * modelRatio * finalGroupRatio * discount * otherMultiplier)
+	} else {
+		exact = decimal.NewFromInt(int64(totalTokens)).
+			Mul(decimal.NewFromFloat(modelRatio)).
+			Mul(decimal.NewFromFloat(finalGroupRatio)).
+			Mul(decimal.NewFromFloat(discount))
+		if priceData != nil {
+			exact = priceData.ApplyOtherRatiosToDecimal(exact)
+		} else if otherMultiplier != 1.0 {
+			exact = exact.Mul(decimal.NewFromFloat(otherMultiplier))
+		}
+		actualQuota, clamp = common.QuotaFromDecimalChecked(exact)
+	}
 
 	reason := fmt.Sprintf("token重算：tokens=%d, modelRatio=%.2f, groupRatio=%.2f, discount=%.4f, otherMultiplier=%.4f", totalTokens, modelRatio, finalGroupRatio, discount, otherMultiplier)
-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: exact}, reason, clamp)
 	return true
 }

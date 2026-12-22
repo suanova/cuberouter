@@ -820,15 +820,17 @@ func executeTaskSubmissionWith(
 		autoDuration = relaycommon.TaskRequestsAutoDuration(taskReq)
 	}
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
-		ModelPrice:        relayInfo.PriceData.ModelPrice,
-		GroupRatio:        relayInfo.PriceData.GroupRatioInfo.GroupRatio,
-		UserModelDiscount: relayInfo.PriceData.GroupRatioInfo.UserModelDiscount,
-		ModelRatio:        relayInfo.PriceData.ModelRatio,
-		OtherRatios:       relayInfo.PriceData.OtherRatios(),
-		OriginModelName:   relayInfo.OriginModelName,
-		PerCallBilling:    common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
-		AutoDuration:      autoDuration,
-		TieredSnapshot:    relayInfo.TieredBillingSnapshot,
+		ModelPrice:         relayInfo.PriceData.ModelPrice,
+		GroupRatio:         relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+		UserModelDiscount:  relayInfo.PriceData.GroupRatioInfo.UserModelDiscount,
+		ModelRatio:         relayInfo.PriceData.ModelRatio,
+		OtherRatios:        relayInfo.PriceData.OtherRatios(),
+		OriginModelName:    relayInfo.OriginModelName,
+		PerCallBilling:     common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
+		AutoDuration:       autoDuration,
+		TieredSnapshot:     relayInfo.TieredBillingSnapshot,
+		ExactQuota:         common.FormatExactQuota(relayInfo.PriceData.ExactQuota),
+		BillingRuleVersion: common.BillingRuleVersionA1,
 	}
 	task.Quota = result.Quota
 	task.Data = result.TaskData
