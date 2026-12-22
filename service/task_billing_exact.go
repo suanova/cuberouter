@@ -41,12 +41,17 @@ type TaskQuotaCharge struct {
 // taskBillingPrechargeExact returns the task's exact precharge baseline.
 // A stored BillingContext.ExactQuota is authoritative; legacy tasks rebuild
 // the a1 precharge from the tiered before-group estimate or the per-call
-// price/ratio snapshot. Returns false when no trustworthy baseline exists.
+// price/ratio snapshot. Returns false when no trustworthy baseline exists,
+// including clamp-at-submit tasks marked ExactQuotaUnavailable (their snapshot
+// must not be reconstructed into a bogus exact value).
 func taskBillingPrechargeExact(task *model.Task) (decimal.Decimal, bool) {
 	if task == nil || task.PrivateData.BillingContext == nil {
 		return decimal.Zero, false
 	}
 	bc := task.PrivateData.BillingContext
+	if bc.ExactQuotaUnavailable {
+		return decimal.Zero, false
+	}
 	if stored := strings.TrimSpace(bc.ExactQuota); stored != "" {
 		if exact, err := decimal.NewFromString(stored); err == nil && !exact.IsNegative() {
 			return exact, true

@@ -240,9 +240,12 @@ type TaskBillingContext struct {
 	TieredSnapshot *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
 	// ExactQuota 是任务提交/结算后的精确额度（取整前十进制字符串），任务对账
 	// 以此为准；退款后清零。BillingRuleVersion 标记计费规则版本，新代码提交的
-	// 任务写 "a1"，旧任务为空视为 legacy。
-	ExactQuota         string `json:"exact_quota,omitempty"`
-	BillingRuleVersion string `json:"billing_rule_version,omitempty"`
+	// 任务写 "a1"，旧任务为空视为 legacy。ExactQuotaUnavailable 标记提交时
+	// 精确值因钳制/非有限而不可用：此时不存在权威精确基线，任务不得从快照
+	// 反推精确值，结算/退款日志也省略 exact_quota/billing_rule_version。
+	ExactQuota            string `json:"exact_quota,omitempty"`
+	BillingRuleVersion    string `json:"billing_rule_version,omitempty"`
+	ExactQuotaUnavailable bool   `json:"exact_quota_unavailable,omitempty"`
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）

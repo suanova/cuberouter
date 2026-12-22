@@ -91,6 +91,17 @@ func TestTaskBillingPrechargeExact(t *testing.T) {
 			wantFound: true,
 		},
 		{
+			name: "clamped submit marker blocks stored exact and reconstruction",
+			bc: &model.TaskBillingContext{
+				ExactQuota:            "100",
+				ExactQuotaUnavailable: true,
+				ModelPrice:            0.02,
+				GroupRatio:            1,
+				OriginModelName:       "test-model",
+			},
+			wantFound: false,
+		},
+		{
 			name:      "missing billing context",
 			bc:        nil,
 			wantFound: false,
@@ -409,6 +420,17 @@ func TestRecalculateTaskQuotaClampOmitsExactAndKeepsAudit(t *testing.T) {
 		Exact: decimal.RequireFromString("5000.5"),
 	}, "clamped settle", clamp)
 
+	assert.Equal(t, 5000, task.Quota)
+	require.NotNil(t, task.PrivateData.BillingContext)
+	assert.Equal(t, "", task.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, task.PrivateData.BillingContext.ExactQuotaUnavailable)
+
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 5000, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+
 	log := getLastLog(t)
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeConsume, log.Type)
@@ -421,6 +443,90 @@ func TestRecalculateTaskQuotaClampOmitsExactAndKeepsAudit(t *testing.T) {
 	adminInfo, ok := other["admin_info"].(map[string]any)
 	require.True(t, ok)
 	assert.Contains(t, adminInfo, "quota_saturation")
+}
+
+func TestRecalculateTaskQuotaExactQuotaUnavailableOmitsExact(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, channelID = 73, 73
+	const initQuota, preConsumed = 10000, 5000
+
+	seedUser(t, userID, initQuota)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, 0, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, 0, BillingSourceWallet, 0)
+	task.TaskID = "task_clamped_submit_settle"
+	task.PrivateData.BillingContext = &model.TaskBillingContext{
+		ModelPrice:            0.02,
+		GroupRatio:            1,
+		OriginModelName:       "test-model",
+		BillingRuleVersion:    common.BillingRuleVersionA1,
+		ExactQuotaUnavailable: true,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{
+		Quota: 6000,
+		Exact: decimal.RequireFromString("6000.5"),
+	}, "clamped submit settle")
+
+	assert.Equal(t, 6000, task.Quota)
+	require.NotNil(t, task.PrivateData.BillingContext)
+	assert.Equal(t, "", task.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, task.PrivateData.BillingContext.ExactQuotaUnavailable)
+
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 6000, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, 1000, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+	assert.NotContains(t, other, common.BillingQuotaRuleVersionKey)
+}
+
+func TestRecalculateTaskQuotaExactQuotaUnavailableZeroDeltaKeepsNoExact(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, channelID = 74, 74
+	const initQuota, preConsumed = 10000, 100
+
+	seedUser(t, userID, initQuota)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, preConsumed, 0, BillingSourceWallet, 0)
+	task.TaskID = "task_clamped_submit_zero_delta"
+	task.PrivateData.BillingContext = &model.TaskBillingContext{
+		ModelPrice:            0.02,
+		GroupRatio:            1,
+		OriginModelName:       "test-model",
+		BillingRuleVersion:    common.BillingRuleVersionA1,
+		ExactQuotaUnavailable: true,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{
+		Quota: 100,
+		Exact: decimal.RequireFromString("100.4"),
+	}, "clamped submit zero delta")
+
+	assert.Equal(t, int64(0), countLogs(t))
+	assert.Equal(t, int64(0), getChannelUsedQuota(t, channelID))
+	assert.Equal(t, preConsumed, task.Quota)
+	stored := reloadTask(t, task.ID)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
 }
 
 func TestRecalculateTaskQuotaByTokensRoundsExactDecimalOnce(t *testing.T) {
@@ -562,6 +668,47 @@ func TestRefundTaskQuotaLegacyReconstructsExactAndMarksLegacy(t *testing.T) {
 	assert.Equal(t, "2000", other[common.BillingExactQuotaKey])
 	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
 	assert.Equal(t, common.BillingRuleVersionLegacy, other[common.BillingQuotaRuleVersionKey])
+}
+
+func TestRefundTaskQuotaExactQuotaUnavailableOmitsFields(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, channelID = 75, 75
+	const chargedQuota = 3000
+
+	seedUser(t, userID, 10000)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, 0, chargedQuota, 1)
+
+	task := makeTask(userID, channelID, chargedQuota, 0, BillingSourceWallet, 0)
+	task.TaskID = "task_refund_clamped_submit"
+	task.PrivateData.BillingContext = &model.TaskBillingContext{
+		ModelPrice:            0.02,
+		GroupRatio:            1,
+		OriginModelName:       "test-model",
+		ExactQuota:            "3000.4",
+		BillingRuleVersion:    common.BillingRuleVersionA1,
+		ExactQuotaUnavailable: true,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	assert.True(t, RefundTaskQuota(ctx, task, "clamped submit failed"))
+
+	stored := reloadTask(t, task.ID)
+	assert.Zero(t, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeRefund, log.Type)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+	assert.NotContains(t, other, common.BillingQuotaRuleVersionKey)
 }
 
 func TestRefundTaskQuotaUnreconstructableExactOmitsFields(t *testing.T) {

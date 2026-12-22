@@ -58,7 +58,8 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	if info.PriceData.GroupRatioInfo.HasUserModelDiscount {
 		other["user_model_discount"] = info.PriceData.GroupRatioInfo.UserModelDiscount
 	}
-	if info.QuotaClamp == nil && !info.PriceData.ExactQuota.IsNegative() {
+	if info.QuotaClamp == nil && !info.PriceData.ExactQuota.IsNegative() &&
+		(!info.PriceData.ExactQuota.IsZero() || info.PriceData.Quota == 0) {
 		AttachBillingExact(other, info.PriceData.ExactQuota)
 	}
 	if info.IsModelMapped {
@@ -368,7 +369,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason))
 		if exactUsable {
-			if bc := task.PrivateData.BillingContext; bc != nil {
+			if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
 				formatted := common.FormatExactQuota(charge.Exact)
 				if bc.ExactQuota != formatted {
 					bc.ExactQuota = formatted
@@ -413,9 +414,18 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	}
 
 	task.Quota = actualQuota
-	if exactUsable {
-		if bc := task.PrivateData.BillingContext; bc != nil {
+	if bc := task.PrivateData.BillingContext; bc != nil {
+		switch {
+		case bc.ExactQuotaUnavailable:
+			// 提交时精确基线不可用：保持标记与空精确值，避免写入无法与
+			// 提交日志对账的精确值，也避免退款日志复用陈旧基线。
+		case exactUsable:
 			bc.ExactQuota = common.FormatExactQuota(charge.Exact)
+		default:
+			// 结算精确值不可用（钳制/缺失）：旧的 ExactQuota 已与新 quota
+			// 不匹配，清空并标记不可用。
+			bc.ExactQuota = ""
+			bc.ExactQuotaUnavailable = true
 		}
 	}
 	if err := task.UpdateQuotaAndPrivateData(); err != nil {
