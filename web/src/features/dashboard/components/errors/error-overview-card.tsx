@@ -90,17 +90,15 @@ export function ErrorOverviewCard(): React.JSX.Element | null {
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all')
   const [node, setNode] = useState<string | null>(null)
   const [channelId, setChannelId] = useState<number | null>(null)
-  const [model, setModel] = useState<string | null>(null)
 
   const hoursNumber = Number(hours)
   const metricsQuery = useQuery({
-    queryKey: ['error-metrics', hoursNumber, node, channelId, model],
+    queryKey: ['error-metrics', hoursNumber, node, channelId],
     queryFn: () =>
       getErrorMetrics({
         hours: hoursNumber,
         node: node ?? undefined,
         channelId: channelId ?? undefined,
-        model: model ?? undefined,
       }),
     staleTime: 60 * 1000,
     retry: false,
@@ -111,7 +109,7 @@ export function ErrorOverviewCard(): React.JSX.Element | null {
     [metricsQuery.data]
   )
   const breakdown = metricsQuery.data?.data.breakdown
-  const showRate = canShowServiceErrorRate(node, channelId, model)
+  const showRate = canShowServiceErrorRate(node, channelId, null)
   const chartData = useMemo(
     () => buildErrorChartData(series, showRate),
     [series, showRate]
@@ -179,14 +177,6 @@ export function ErrorOverviewCard(): React.JSX.Element | null {
           label: t('Channel'),
           value: `#${channelId}`,
           clear: () => setChannelId(null),
-        }
-      : null,
-    model !== null
-      ? {
-          key: 'model',
-          label: t('Model'),
-          value: model,
-          clear: () => setModel(null),
         }
       : null,
   ].filter((item): item is NonNullable<typeof item> => item !== null)
