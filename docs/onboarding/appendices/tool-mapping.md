@@ -40,7 +40,7 @@
   - `diffs.csv`（E-4 整改表：用例 ID、协议/模态、基线/供应商结果、差异、P1/P2、业务影响、整改建议、验收条件、状态、证据路径）；
   - `evidence/`：`layers/`（脱敏输入报告与 scorecard）、`requests/`（逐用例脱敏请求/响应/流式证据）、`diffs/diffs.csv`、`manifest.json`（排序后的 path/bytes/sha256）；
   - `evidence.zip` + `evidence.zip.sha256`（确定性 ZIP：交付物 + `evidence/`，固定 mtime；打包前扫描凭据样模式，命中则拒绝；sidecar 为 `sha256sum` 兼容格式）。
-  - 脱敏：敏感 JSON key（`api_key`/`authorization`/`x-api-key`/`secret` 等）、`Bearer` token、`sk-...`、URL 凭据与敏感 query 参数递归替换；markdown/元数据同样脱敏。`semantics` 仅作观察项不产生差异行；cache TTL 非 `cache expired` 生成 `cache:ttl:<format>:<model>` P1 差异行。
+  - 脱敏：敏感 JSON key（`api_key`/`authorization`/`x-api-key`/`secret` 等）、`Bearer` token、`sk-...`、URL 凭据与敏感 query 参数递归替换；markdown/元数据同样脱敏。`semantics` 仅作观察项不产生差异行；cache TTL 的 `inconclusive` 须单列人工复核，不当作确认缺陷（不记入确认 P1）；其余非 `cache expired` 结果生成 `cache:ttl:<format>:<model>` P1 差异行。
   - E-1/E-2/E-3 声明、承诺核验、计费对账、例外豁免与最终签署仍由人工补齐；`INCONCLUSIVE` / `NOT_RUN` / `NO_BASELINE` 不得写成通过。
 
 ### 流程门禁与安全护栏
