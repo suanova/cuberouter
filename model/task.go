@@ -774,28 +774,40 @@ func (t *Task) UpdateQuota() error {
 	return DB.Model(t).Update("quota", t.Quota).Error
 }
 
+// taskPrivateDataFieldSetExpr builds a dialect-specific atomic JSON update for
+// one key in tasks.private_data. Field-level updates avoid read-modify-write
+// transactions on SQLite, where a plain SQLITE_PATH lacks BEGIN IMMEDIATE and a
+// concurrent writer can otherwise fail the transaction after funding moved.
+func taskPrivateDataFieldSetExpr(key, rawJSON string) any {
+	switch DB.Dialector.Name() {
+	case "postgres":
+		return gorm.Expr("jsonb_set(COALESCE(private_data::jsonb, '{}'::jsonb), '{"+key+"}', ?::jsonb, true)::json", rawJSON)
+	case "mysql":
+		return gorm.Expr("JSON_SET(COALESCE(private_data, JSON_OBJECT()), '$."+key+"', CAST(? AS JSON))", rawJSON)
+	default:
+		return gorm.Expr("json_set(COALESCE(NULLIF(private_data, ''), '{}'), '$."+key+"', json(?))", rawJSON)
+	}
+}
+
 // UpdateQuotaAndPrivateData persists quota together with the caller's
-// BillingContext in one UPDATE, merging into the freshly loaded private_data
-// so concurrently written fields (such as ResponsesBackground) and status are
-// preserved.
+// BillingContext in one UPDATE, atomically replacing only billing_context in
+// private_data so concurrently written fields (such as ResponsesBackground) and
+// status are preserved.
 func (t *Task) UpdateQuotaAndPrivateData() error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var current Task
-		if err := lockForUpdate(tx).First(&current, t.ID).Error; err != nil {
-			return err
-		}
-		if t.PrivateData.BillingContext != nil {
-			current.PrivateData.BillingContext = t.PrivateData.BillingContext
-		}
-		if err := tx.Model(&current).Updates(map[string]any{
-			"quota":        t.Quota,
-			"private_data": current.PrivateData,
-		}).Error; err != nil {
-			return err
-		}
-		t.PrivateData = current.PrivateData
+	if t.ID == 0 {
 		return nil
-	})
+	}
+	if t.PrivateData.BillingContext == nil {
+		return DB.Model(&Task{}).Where("id = ?", t.ID).Update("quota", t.Quota).Error
+	}
+	raw, err := common.Marshal(t.PrivateData.BillingContext)
+	if err != nil {
+		return err
+	}
+	return DB.Model(&Task{}).Where("id = ?", t.ID).Updates(map[string]any{
+		"quota":        t.Quota,
+		"private_data": taskPrivateDataFieldSetExpr("billing_context", string(raw)),
+	}).Error
 }
 
 // SetTaskResponsesBackground marks a task's private_data.responses_background
@@ -804,16 +816,8 @@ func SetTaskResponsesBackground(id int64) error {
 	if id == 0 {
 		return nil
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var task Task
-		if err := lockForUpdate(tx).First(&task, id).Error; err != nil {
-			return err
-		}
-		task.PrivateData.ResponsesBackground = true
-		return tx.Model(&task).Updates(map[string]any{
-			"private_data": task.PrivateData,
-		}).Error
-	})
+	return DB.Model(&Task{}).Where("id = ?", id).Update("private_data",
+		taskPrivateDataFieldSetExpr("responses_background", "true")).Error
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).

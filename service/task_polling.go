@@ -751,10 +751,14 @@ func autoDurationAdjustedQuota(bc *model.TaskBillingContext, task *model.Task, t
 		return TaskQuotaCharge{}, nil, false
 	}
 	if preExact, ok := taskBillingPrechargeExact(task); ok {
-		exact := preExact.Mul(decimal.NewFromFloat(actualSeconds)).Div(decimal.NewFromFloat(preSeconds))
+		numerator := preExact.Mul(decimal.NewFromFloat(actualSeconds))
+		denominator := decimal.NewFromFloat(preSeconds)
+		exact := numerator.Div(denominator)
 		_, hasStoredExact := taskBillingStoredExact(task)
 		if taskBillingRuleVersion(task) == common.BillingRuleVersionA1 || hasStoredExact {
-			quota, clamp := common.QuotaFromDecimalChecked(exact)
+			// 钱包额度直接从分子/分母做一次 half-away-from-zero，避免 Div
+			// 先按固定小数位舍入再取整导致边界多收 1 quota。
+			quota, clamp := common.QuotaFromDecimalRatioChecked(numerator, denominator)
 			return TaskQuotaCharge{Quota: quota, Exact: exact}, clamp, true
 		}
 		// 旧任务没有权威精确快照：钱包差额仍按旧整数折算，重建的 a1 精确值

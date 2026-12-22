@@ -59,9 +59,11 @@ func taskBillingStoredExact(task *model.Task) (decimal.Decimal, bool) {
 // taskBillingPrechargeExact returns the task's exact precharge baseline.
 // A stored BillingContext.ExactQuota is authoritative; legacy tasks rebuild
 // the a1 precharge from the tiered before-group estimate or the per-call
-// price/ratio snapshot. Returns false when no trustworthy baseline exists,
-// including clamp-at-submit tasks marked ExactQuotaUnavailable (their snapshot
-// must not be reconstructed into a bogus exact value).
+// price/ratio snapshot. The rebuilt value is an a1-normalized baseline for
+// reconciliation only (legacy logs carry quota_rule_version=legacy), not a
+// recovery of the legacy pre-round amount. Returns false when no trustworthy
+// baseline exists, including clamp-at-submit tasks marked ExactQuotaUnavailable
+// (their snapshot must not be reconstructed into a bogus exact value).
 func taskBillingPrechargeExact(task *model.Task) (decimal.Decimal, bool) {
 	if task == nil || task.PrivateData.BillingContext == nil {
 		return decimal.Zero, false

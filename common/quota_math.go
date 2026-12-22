@@ -41,7 +41,7 @@ const (
 // therefore clamped. It is surfaced to billing callers so the event can be
 // recorded on the related consume/task log for admin auditing.
 type QuotaClamp struct {
-	Op       string         `json:"op"`       // "QuotaFromFloat" | "QuotaRound" | "QuotaFromDecimal" | "WalletQuotaFromDecimal"
+	Op       string         `json:"op"`       // "QuotaFromFloat" | "QuotaRound" | "QuotaFromDecimal" | "QuotaFromDecimalRatio" | "WalletQuotaFromDecimal"
 	Kind     QuotaClampKind `json:"kind"`     // "overflow" | "underflow" | "nan"
 	Original float64        `json:"original"` // best-effort pre-clamp value (decimal -> float64 approx)
 	Clamped  int            `json:"clamped"`  // the saturated result actually used
@@ -159,6 +159,21 @@ func QuotaFromDecimal(d decimal.Decimal) int {
 func QuotaFromDecimalChecked(d decimal.Decimal) (int, *QuotaClamp) {
 	f, _ := d.Round(0).Float64()
 	return saturateQuota(f, "QuotaFromDecimal")
+}
+
+// QuotaFromDecimalRatioChecked converts numerator/denominator to int with a
+// single half-away-from-zero rounding decision on the exact rational quotient
+// and saturation. Use this when a billing computation scales by a duration
+// ratio: decimal.Div rounds the quotient at a fixed precision first, which can
+// push a value just below .5 up to .5 before the final rounding.
+func QuotaFromDecimalRatioChecked(numerator, denominator decimal.Decimal) (int, *QuotaClamp) {
+	if denominator.IsZero() {
+		clamp := &QuotaClamp{Op: "QuotaFromDecimalRatio", Kind: QuotaClampNaN, Original: math.NaN(), Clamped: 0}
+		SysError(clamp.Error())
+		return 0, clamp
+	}
+	f, _ := numerator.DivRound(denominator, 0).Float64()
+	return saturateQuota(f, "QuotaFromDecimalRatio")
 }
 
 // QuotaFromDecimalStrict converts an in-range single-request quota and rejects

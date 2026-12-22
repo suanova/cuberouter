@@ -439,6 +439,50 @@ func TestRecalculateTaskQuotaZeroDeltaUnusableExactClearsStored(t *testing.T) {
 	assert.NotContains(t, other, common.BillingRuleVersionKey)
 }
 
+func TestRecalculateTaskQuotaLegacyTieredReconstructionMarksLegacy(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 83, 83, 83
+	const initQuota, preConsumed = 10000, 1300
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-task-legacy-tiered", 50000)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_legacy_tiered_boundary"
+	task.PrivateData.BillingContext = &model.TaskBillingContext{
+		GroupRatio: 1.3,
+		TieredSnapshot: &billingexpr.BillingSnapshot{
+			EstimatedQuotaBeforeGroup: 1000,
+			GroupRatio:                1.3,
+		},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{
+		Quota: 2000,
+		Exact: decimal.RequireFromString("2000.5"),
+	}, "legacy tiered boundary settle")
+
+	assert.Equal(t, 2000, task.Quota)
+	stored := reloadTask(t, task.ID)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "2000.5", stored.PrivateData.BillingContext.ExactQuota)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, 700, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "700.5", other[common.BillingExactQuotaKey])
+	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	assert.Equal(t, common.BillingRuleVersionLegacy, other[common.BillingQuotaRuleVersionKey])
+}
+
 func TestRecalculateTaskQuotaUnreconstructableBaselineOmitsExact(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
