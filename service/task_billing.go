@@ -56,6 +56,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	if info.PriceData.GroupRatioInfo.HasUserModelDiscount {
 		other["user_model_discount"] = info.PriceData.GroupRatioInfo.UserModelDiscount
 	}
+	if info.QuotaClamp == nil && !info.PriceData.ExactQuota.IsNegative() {
+		AttachBillingExact(other, info.PriceData.ExactQuota)
+	}
 	if info.IsModelMapped {
 		other["is_model_mapped"] = true
 		other["upstream_model_name"] = info.UpstreamModelName

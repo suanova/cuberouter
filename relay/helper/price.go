@@ -2,6 +2,7 @@ package helper
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,6 +17,7 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 )
 
 func modelPriceNotConfiguredError(modelName string, userId int) error {
@@ -323,34 +325,40 @@ func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hostt
 		}
 	}
 
-	var quota int
-	freeModel := false
+	unitPrice := modelPrice
+	if !usePrice {
+		// 按量计费：以模型倍率的一半作为预扣额度
+		unitPrice = modelRatio / 2
+		modelPrice = -1
+	}
 
-	if usePrice {
+	var quota int
+	var exactBase decimal.Decimal
+	if math.IsNaN(unitPrice) || math.IsInf(unitPrice, 0) ||
+		math.IsNaN(groupRatioInfo.GroupRatio) || math.IsInf(groupRatioInfo.GroupRatio, 0) {
+		// Decimal cannot represent NaN/Inf; keep the previous strict float clamp error.
 		var err error
-		quota, err = common.QuotaFromFloatStrict(modelPrice * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
+		quota, err = common.QuotaFromFloatStrict(unitPrice * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
 		if err != nil {
 			return hosttypes.PriceData{}, err
-		}
-		if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
-			if groupRatioInfo.GroupRatio == 0 || modelPrice == 0 {
-				quota = 0
-				freeModel = true
-			}
 		}
 	} else {
-		// 按量计费：以模型倍率的一半作为预扣额度
+		exactBase = decimal.NewFromFloat(unitPrice).
+			Mul(decimal.NewFromFloat(common.QuotaPerUnit)).
+			Mul(decimal.NewFromFloat(groupRatioInfo.GroupRatio))
 		var err error
-		quota, err = common.QuotaFromFloatStrict(modelRatio / 2 * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
+		quota, err = common.QuotaFromDecimalStrict(exactBase)
 		if err != nil {
 			return hosttypes.PriceData{}, err
 		}
-		modelPrice = -1
-		if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
-			if groupRatioInfo.GroupRatio == 0 || modelRatio == 0 {
-				quota = 0
-				freeModel = true
-			}
+	}
+
+	freeModel := false
+	if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
+		if groupRatioInfo.GroupRatio == 0 || (usePrice && modelPrice == 0) || (!usePrice && modelRatio == 0) {
+			quota = 0
+			exactBase = decimal.Zero
+			freeModel = true
 		}
 	}
 
@@ -360,6 +368,8 @@ func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hostt
 		ModelRatio:     modelRatio,
 		UsePrice:       usePrice,
 		Quota:          quota,
+		BaseQuotaExact: exactBase,
+		ExactQuota:     exactBase,
 		GroupRatioInfo: groupRatioInfo,
 	}
 	return priceData, nil

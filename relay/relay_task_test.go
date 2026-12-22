@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -345,4 +346,156 @@ func TestRelayTaskSubmitAliasBillingIdentityAndExprFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+const exactQuotaVideoPlugin = `
+export const meta = {apiVersion:1,key:"exact-quota-video",name:"Exact Quota Video",version:"1.0.0",author:{name:"Test"},models:["video-exact-quota-model"],fetchMode:"per_task"};
+export function buildSubmitRequest(ctx) {
+  return {url: ctx.baseUrl + "/submit", method: "POST", body: {model: ctx.model}};
+}
+export function parseSubmitResponse(){return {taskId:"upstream-video-exact"};}
+export function buildQueryRequest(){return {url:"https://provider.example"};}
+export function parseTaskResult(){return {status:"SUCCESS"};}
+`
+
+func TestRelayTaskSubmitVideoPriceExactQuotaSingleRound(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"taskId":"upstream-video-exact"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	savedGroupRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(savedGroupRatios))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+	require.NoError(t, ratio_setting.UpdateVideoPriceByJSONString(`{
+		"video-exact-quota-model": {"rows": [
+			{"resolution":"1080p","normal_price":0.10273972602739727,"off_peak_price":0.10273972602739727},
+			{"resolution":"720p","normal_price":0.051369863013698635,"off_peak_price":0.051369863013698635}
+		]}
+	}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateVideoPriceByJSONString(`{}`))
+	})
+
+	c, info := newTaskSubmitContext(t, "video-exact-quota-model", "")
+	c.Set("task_request", map[string]any{"prompt": "p", "duration": 10, "size": "720p"})
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+	c.Set("group", "default")
+	info.OriginModelName = "video-exact-quota-model"
+	info.UserGroup = "default"
+	info.UsingGroup = "default"
+	info.Billing = &service.BillingSession{}
+	pinMappingOrderPlugin(t, c, exactQuotaVideoPlugin)
+
+	result, taskErr := RelayTaskSubmit(c, info)
+	require.Nil(t, taskErr)
+	require.NotNil(t, result)
+	assert.Equal(t, 256849, result.Quota)
+	assert.Equal(t, 256849, info.PriceData.Quota)
+	assert.Equal(t, map[string]float64{"seconds": 10, "size": 0.5}, info.PriceData.OtherRatios())
+	assert.Equal(t, "51369.863013698635", common.FormatExactQuota(info.PriceData.BaseQuotaExact))
+	assert.Equal(t, "256849.315068493175", common.FormatExactQuota(info.PriceData.ExactQuota))
+}
+
+const exactQuotaRatioPlugin = `
+export const meta = {apiVersion:1,key:"exact-quota-ratio",name:"Exact Quota Ratio",version:"1.0.0",author:{name:"Test"},models:["percall-exact-model"],fetchMode:"per_task"};
+export function buildSubmitRequest(ctx) {
+  return {url: ctx.baseUrl + "/submit", method: "POST", body: {model: ctx.model}};
+}
+export function extractUsage(ctx) {
+  return {seconds: 5, size: 0.5};
+}
+export function parseSubmitResponse(){return {taskId:"upstream-ratio-exact"};}
+export function buildQueryRequest(){return {url:"https://provider.example"};}
+export function parseTaskResult(){return {status:"SUCCESS"};}
+`
+
+func TestRelayTaskSubmitPerCallOtherRatiosExactQuotaSingleRound(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"taskId":"upstream-ratio-exact"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	savedModelPrices := ratio_setting.ModelPrice2JSONString()
+	savedGroupRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedModelPrices))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(savedGroupRatios))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"percall-exact-model":0.1000012}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+	c, info := newTaskSubmitContext(t, "percall-exact-model", "")
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+	c.Set("group", "default")
+	info.OriginModelName = "percall-exact-model"
+	info.UserGroup = "default"
+	info.UsingGroup = "default"
+	info.Billing = &service.BillingSession{}
+	pinMappingOrderPlugin(t, c, exactQuotaRatioPlugin)
+
+	result, taskErr := RelayTaskSubmit(c, info)
+	require.Nil(t, taskErr)
+	require.NotNil(t, result)
+	assert.Equal(t, 125002, result.Quota)
+	assert.Equal(t, 125002, info.PriceData.Quota)
+	assert.Equal(t, map[string]float64{"seconds": 5, "size": 0.5}, info.PriceData.OtherRatios())
+	assert.Equal(t, "50000.6", common.FormatExactQuota(info.PriceData.BaseQuotaExact))
+	// 50000.6 × 5 × 0.5 = 125001.5, rounded once to 125002.
+	assert.Equal(t, "125001.5", common.FormatExactQuota(info.PriceData.ExactQuota))
+}
+
+const exactQuotaTieredPlugin = `
+export const meta = {apiVersion:1,key:"exact-quota-tiered",name:"Exact Quota Tiered",version:"1.0.0",author:{name:"Test"},models:["tiered-exact-model"],fetchMode:"per_task",usageSchema:{seconds:{type:"number",unit:"second"}}};
+export function buildSubmitRequest(ctx) {
+  return {url: ctx.baseUrl + "/submit", method: "POST", body: {model: ctx.model}};
+}
+export function extractUsage() {
+  return {seconds: 5};
+}
+export function parseSubmitResponse(){return {taskId:"upstream-tiered-exact"};}
+export function buildQueryRequest(){return {url:"https://provider.example"};}
+export function parseTaskResult(){return {status:"SUCCESS"};}
+`
+
+func TestRelayTaskSubmitTieredExactQuota(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	saveBillingConfig(t)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":    `{"tiered-exact-model":"tiered_expr"}`,
+		"billing_setting.billing_expr":    `{"tiered-exact-model":"tier(\"base\", u(\"seconds\") * 0.0000007)"}`,
+		"group_ratio_setting.group_ratio": `{"default":1}`,
+	}))
+	require.Equal(t, billing_setting.BillingModeTieredExpr, billing_setting.GetBillingMode("tiered-exact-model"))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"taskId":"upstream-tiered-exact"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	c, info := newTaskSubmitContext(t, "tiered-exact-model", "")
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+	c.Set("group", "default")
+	info.OriginModelName = "tiered-exact-model"
+	info.UserGroup = "default"
+	info.UsingGroup = "default"
+	info.Billing = &service.BillingSession{}
+	pinMappingOrderPlugin(t, c, exactQuotaTieredPlugin)
+
+	result, taskErr := RelayTaskSubmit(c, info)
+	require.Nil(t, taskErr)
+	require.NotNil(t, result)
+	require.NotNil(t, info.TieredBillingSnapshot)
+	assert.Equal(t, "tiered-exact-model", info.TieredBillingSnapshot.ModelName)
+	// 5 seconds × 0.0000007 USD/s × 500000 = 1.75 quota, rounded once to 2.
+	assert.Equal(t, 2, result.Quota)
+	assert.Equal(t, 2, info.PriceData.Quota)
+	assert.Equal(t, "1.75", common.FormatExactQuota(info.PriceData.ExactQuota))
 }

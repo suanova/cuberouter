@@ -323,6 +323,8 @@ func TestLogTaskConsumptionIncludesTieredSnapshotUsageFacts(t *testing.T) {
 		PriceData: types.PriceData{
 			ModelPrice:     0.02,
 			Quota:          100,
+			BaseQuotaExact: decimal.NewFromInt(100),
+			ExactQuota:     decimal.NewFromInt(100),
 			GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
 		},
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
@@ -362,6 +364,8 @@ func TestLogTaskConsumptionWithoutSnapshotKeepsRatioMode(t *testing.T) {
 	priceData := types.PriceData{
 		ModelPrice:     0.02,
 		Quota:          100,
+		BaseQuotaExact: decimal.NewFromInt(50),
+		ExactQuota:     decimal.NewFromInt(100),
 		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
 	}
 	priceData.AddOtherRatio("size", 2)
@@ -388,6 +392,111 @@ func TestLogTaskConsumptionWithoutSnapshotKeepsRatioMode(t *testing.T) {
 	assert.NotContains(t, other, "usage_facts")
 	assert.Contains(t, log.Content, "计算参数：")
 	assert.Contains(t, log.Content, "size: 2.00")
+}
+
+func TestLogTaskConsumptionExactQuota(t *testing.T) {
+	truncate(t)
+	const userID, channelID = 42, 42
+	seedUser(t, userID, 10_000)
+	seedChannel(t, channelID)
+
+	exact := decimal.RequireFromString("125001.5")
+	task := makeTask(userID, channelID, 125002, 0, BillingSourceWallet, 0)
+	priceData := types.PriceData{
+		ModelPrice:     0.1000012,
+		Quota:          125002,
+		BaseQuotaExact: decimal.RequireFromString("50000.6"),
+		ExactQuota:     exact,
+		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+	}
+	priceData.AddOtherRatio("seconds", 5)
+	priceData.AddOtherRatio("size", 0.5)
+	info := &relaycommon.RelayInfo{
+		UserId:          userID,
+		TokenId:         0,
+		OriginModelName: "test-model",
+		UsingGroup:      "default",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channelID},
+		TaskRelayInfo:   &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+		PriceData:       priceData,
+	}
+
+	log := callLogTaskConsumption(t, info, task)
+
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, common.FormatExactQuota(exact), other[common.BillingExactQuotaKey])
+	assert.Equal(t, "125001.5", other[common.BillingExactQuotaKey])
+	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+}
+
+func TestLogTaskConsumptionOmitsExactQuotaOnClamp(t *testing.T) {
+	truncate(t)
+	const userID, channelID = 43, 43
+	seedUser(t, userID, 10_000)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, common.MaxQuota, 0, BillingSourceWallet, 0)
+	info := &relaycommon.RelayInfo{
+		UserId:          userID,
+		TokenId:         0,
+		OriginModelName: "test-model",
+		UsingGroup:      "default",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channelID},
+		TaskRelayInfo:   &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+		QuotaClamp: &common.QuotaClamp{
+			Op:       "QuotaFromDecimal",
+			Kind:     common.QuotaClampOverflow,
+			Original: 5_000_000_000,
+			Clamped:  common.MaxQuota,
+		},
+		PriceData: types.PriceData{
+			ModelPrice:     10000,
+			Quota:          common.MaxQuota,
+			ExactQuota:     decimal.NewFromFloat(5_000_000_000),
+			GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+
+	log := callLogTaskConsumption(t, info, task)
+
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+	adminInfo, ok := other["admin_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, adminInfo, "quota_saturation")
+}
+
+func TestGenerateMjOtherInfoExactQuota(t *testing.T) {
+	exact := decimal.RequireFromString("125001.5")
+	priceData := types.PriceData{
+		ModelPrice:     0.1000012,
+		ExactQuota:     exact,
+		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+	}
+
+	t.Run("attaches exact quota and rule version", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{PriceData: priceData}
+		other := GenerateMjOtherInfo(info, priceData)
+		assert.Equal(t, common.FormatExactQuota(exact), other[common.BillingExactQuotaKey])
+		assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	})
+
+	t.Run("omits exact quota on clamp", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			PriceData: priceData,
+			QuotaClamp: &common.QuotaClamp{
+				Op:      "QuotaFromDecimal",
+				Kind:    common.QuotaClampOverflow,
+				Clamped: common.MaxQuota,
+			},
+		}
+		other := GenerateMjOtherInfo(info, priceData)
+		assert.NotContains(t, other, common.BillingExactQuotaKey)
+		assert.NotContains(t, other, common.BillingRuleVersionKey)
+	})
 }
 
 func TestTaskBillingOtherSeparatesPluginAndRootDiagnostics(t *testing.T) {

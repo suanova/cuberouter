@@ -330,6 +330,9 @@ func GenerateMjOtherInfo(relayInfo *relaycommon.RelayInfo, priceData hosttypes.P
 		other["user_group_ratio"] = priceData.GroupRatioInfo.GroupSpecialRatio
 	}
 	appendRequestPath(nil, relayInfo, other)
+	if (relayInfo == nil || relayInfo.QuotaClamp == nil) && !priceData.ExactQuota.IsNegative() {
+		AttachBillingExact(other, priceData.ExactQuota)
+	}
 	return other
 }
 

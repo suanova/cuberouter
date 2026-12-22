@@ -16,6 +16,7 @@ import (
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -42,7 +43,9 @@ func TestIsResponsesEventStreamContentType(t *testing.T) {
 func TestRecalcQuotaFromRatiosIgnoresInvalidMultipliers(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		PriceData: hosttypes.PriceData{
-			Quota: 100,
+			Quota:          100,
+			BaseQuotaExact: decimal.NewFromInt(50),
+			ExactQuota:     decimal.NewFromInt(100),
 		},
 	}
 	info.PriceData.AddOtherRatio("duration", 2)
@@ -57,13 +60,16 @@ func TestRecalcQuotaFromRatiosIgnoresInvalidMultipliers(t *testing.T) {
 
 	require.True(t, ok)
 	assert.Equal(t, 150, quota)
+	assert.Equal(t, "150", info.PriceData.ExactQuota.String())
 	assert.True(t, info.PriceData.HasOtherRatio("duration"))
 }
 
 func TestRecalcQuotaFromRatiosRejectsAllInvalidAdjustedRatios(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		PriceData: hosttypes.PriceData{
-			Quota: 100,
+			Quota:          100,
+			BaseQuotaExact: decimal.NewFromInt(50),
+			ExactQuota:     decimal.NewFromInt(100),
 		},
 	}
 	info.PriceData.AddOtherRatio("duration", 2)
@@ -77,6 +83,7 @@ func TestRecalcQuotaFromRatiosRejectsAllInvalidAdjustedRatios(t *testing.T) {
 
 	require.False(t, ok)
 	assert.Equal(t, 0, quota)
+	assert.Equal(t, "100", info.PriceData.ExactQuota.String())
 	assert.True(t, info.PriceData.HasOtherRatio("duration"))
 }
 
