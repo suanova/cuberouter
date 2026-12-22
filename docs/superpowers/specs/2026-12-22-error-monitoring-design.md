@@ -127,6 +127,8 @@
 
 唯一索引 `(bucket_ts, node_name)`。用于错误率分母；与 `capacity_metrics.attempts` 语义一致但粒度为 1 分钟 + 节点维度，不改动现有 capacity 表。
 
+**行数控制**：只在「该分钟该节点至少有 1 条错误」时才 flush 该 `(bucket_ts, node_name)` 的 attempts 行；无错误桶不落行（服务错误率为 0 不依赖分母）。这样常态下每天只有错误活跃分钟数 × 节点数的行（量级与错误数同阶），而不是 1440 × 节点数/天。该行在同一次 flush 事务中与错误桶一起写入，保证有错误时有分母。
+
 ### 4.3 迁移与保留
 
 - `model/main.go` 的两处表清单加入 `&ErrorMetric{}`、`&ErrorMetricAttempts{}`（照 `CapacityMetric` 的位置），AutoMigrate 建表与唯一索引；新表无历史数据，无旧索引兼容问题。
@@ -140,7 +142,7 @@
 
 - 固定 1 分钟桶，独立于 `perf_metrics_setting.bucket_time`（避免改动既有 perf/capacity 粒度与基数）。
 - 内存结构参照 `capacity.go`：互斥锁保护的当前分钟 map + 跨桶时滚入 pending 列表，避免跨界请求落入已 drain 桶丢失；键为 `(bucketTs, node, channelId, model, source, category, code)`，值为原子计数。
-- 独立 1 分钟 ticker flush 已完结桶（不受 `flush_interval` 5 分钟默认值影响）：drain 后在单个事务里批量 upsert（只写非空桶），成功后清零；DB 失败保留原值下轮重试（不丢不重，同 `drainCapacityBucket` 语义）。attempts 桶同样处理。
+- 独立 1 分钟 ticker flush 已完结桶（不受 `flush_interval` 5 分钟默认值影响）：drain 后在单个事务里批量 upsert（只写非空桶），成功后清零；DB 失败保留原值下轮重试（不丢不重，同 `drainCapacityBucket` 语义）。attempts 按节点在内存中始终累计，flush 时仅对当分钟有错误桶的节点写入 attempts 行（见 §4.2）。
 - 查询时合并 DB 行 + 本进程内存桶（含已完结待 flush 的桶），本节点数据实时可见；其他节点最多滞后一个 1 分钟 flush 周期。
 - 不增加 Redis 活跃桶镜像（与 capacity 一致）；进程崩溃最多丢失当前未 flush 的 1 分钟内数据，在文档注明。
 
@@ -160,7 +162,7 @@
 - 过滤语义：
   - `node` / `channel_id` / `model` 过滤 `series` 的三源计数和各 `breakdown`；
   - 后端不区分来源过滤；来源过滤由前端切换（`series` 始终含三源计数）。
-  - `attempts` 只有分钟 × 节点维度，**只受 `hours` 与 `node` 过滤**（不随 `channel_id`/`model` 变化）；因此前端在选择了渠道或模型过滤时隐藏错误率折线（只显示错误数），仅无过滤或只按节点过滤时显示服务错误率 `(upstream + gateway) / attempts`（来源开关不影响折线，因为它用的是未隐藏的三源计数）。
+  - `attempts` 只有分钟 × 节点维度且仅存在于有错误的桶，**只受 `hours` 与 `node` 过滤**（不随 `channel_id`/`model` 变化）；因此前端在选择了渠道或模型过滤时隐藏错误率折线（只显示错误数），仅无过滤或只按节点过滤时显示服务错误率 `(upstream + gateway) / attempts`（来源开关不影响折线，因为它用的是未隐藏的三源计数）。无错误桶服务错误率按 0% 绘制（有错误时才保证有 attempts）。
 - 响应：
 
 ```json
@@ -191,7 +193,7 @@
 - 位置：管理端仪表盘「模型调用分析」页（`web/src/features/dashboard/index.tsx`），容量/渠道卡片旁新增管理端卡片 `ErrorOverviewCard`（lazy 加载，`user.role >= ROLE.ADMIN` 才渲染）。
 - 卡片内容：
   - 头部：标题「错误监控」、时间范围切换（1 小时 / 6 小时 / 24 小时 / 7 天，默认 24 小时）、来源过滤（全部 / 上游 / 网关 / 客户端）。
-  - 主图：按来源堆叠的分钟级柱/面积图（客户端 / 上游 / 网关），叠加服务错误率折线（(上游 + 网关) / attempts，无 attempts 的桶断点；选择渠道/模型过滤时隐藏折线，因为 attempts 只有节点维度）；工具提示显示各来源次数、attempts、错误率。
+  - 主图：按来源堆叠的分钟级柱/面积图（客户端 / 上游 / 网关），叠加服务错误率折线（(上游 + 网关) / attempts；无错误桶按 0%，有错误必有 attempts；选择渠道/模型过滤时隐藏折线，因为 attempts 只有节点维度）；工具提示显示各来源次数、attempts、错误率。
   - 明细区：按维度切换（来源/类型、节点、渠道、模型）的表格或分组行，列为维度名、错误数、占比、首次出现时间、最近出现时间、主要错误类型（来自 API 的 `top_*` 字段）；节点/渠道行可点击切换过滤。
   - 口径提示文案：按请求最终结果计数；客户端错误单列，不计入服务错误率。
 - 状态：加载骨架、无数据空态、接口失败提示；全部文案走 i18n（en/zh 至少，遵循 `web/AGENTS.md` 与 flat JSON locale 约定）。
@@ -210,10 +212,35 @@
 - 部署检查：确认 cn/com 各节点 `NODE_NAME` 稳定且唯一（未配置时回退主机名，容器重建可能变化导致节点维度漂移）；system-info 页已有未配置提示。
 - 上线后指标从零开始，不回填历史；事故复盘可用错误日志（存量）+ 新指标（增量）。
 
+### 9.1 cn 生产实测与代价评估（2026-12-22 只读探测）
+
+**拓扑与数据规模**
+
+- 3 节点（`cuberouter-node-1/2/3`，`NODE_NAME` 均已设置且稳定），共享 PostgreSQL 16.2（192.168.16.129）与 Redis；无 `LOG_SQL_DSN`，`logs` 与主库同库。
+- 主库 7.6GB：`logs` 5.3GB / 2.55M 行（其中错误日志 type=5 约 218 条/天、7 天 1529 条），`perf_metrics` 5.8MB / 11,026 行（约 200 行/天，小时桶），`capacity_metrics` 272KB / 2,317 行。磁盘 77GB 空闲；容器 CPU 0.37%、内存 115MB；PG 活跃连接 8。
+- 流量：近 24h 消费日志 55,406 条 → 平均 38 请求/分钟（约 0.6 rps），峰值 404 请求/分钟（约 6.7 rps）。
+- 生产 `perf_metrics_setting` 未改配置，实际为默认：`enabled=true`、`bucket_time=hour`、`flush_interval=5`、`retention_days=0`（`perf_metrics` 桶确认为整点小时桶）→ 错误监控用固定 1 分钟桶、与现有设置解耦是必要的。
+
+**新表与写入代价**
+
+- `error_metrics`：按现有错误量（~218 次失败/天，事故时短期约数百~千次/分钟），分钟 × 维度聚合后常态每天几十~几百行，事故日数千行；保留 0 默认下约 10MB/年级别（类比 `perf_metrics` 11k 行 5.8MB）。
+- `error_metric_attempts`：只在有错误的分钟 × 节点落行（见 §4.2），常态每天约百行，最坏事故全天 1440×3=4,320 行/天；量级远小于现有 `logs`。
+- 写路径：每请求仅在 `RelayCapacity` defer 做一次内存原子计数（现有 `RelayRequestEnd` 已在做同类原子操作）；错误计数仅在失败出口；不引入请求内 DB 写。DB 只在 1 分钟 ticker 批量 upsert 非空桶，常态几分钟才 1 行，事故时每分钟几十~几百行，PG 16.2 空闲连接 8 个，余量充足。
+- 错误日志 `other` 增量字段只影响现有少量错误日志行（~218 行/天），不改日志表结构，不产生 DDL。
+- 查询：新表 + 热桶合并后聚合，24h 窗口数据量在千行以内；管理端仅打开「模型调用分析」页时请求一次。
+
+**迁移与不停服**
+
+- 本次只新增两张空表及唯一索引，不 `ALTER` 任何现有表（尤其不动 5.3GB 的 `logs` 与 `users`/`tokens` 等）；旧版本代码完全忽略新表，混合版本窗口安全。
+- 当前 3 节点均未设置 `NODE_TYPE`（`common.IsMasterNode` 为 true → 三节点启动都跑 `migrateDB`）；现网启动耗时 9.5~15s（主要耗在既有 logs 组织作用域回填等慢 SQL，与本次无关），新增两模型的 AutoMigrate 只有 `HasTable` 探测 + 空表 `CREATE TABLE`/建索引，毫秒级。
+- 风险点：GORM v1.25.12 的 `CreateTable` 是裸 `CREATE TABLE`（无 `IF NOT EXISTS`），若三节点同时启动且都看不到新表，可能有一节点建表冲突导致启动失败（容器 `restart: always` 会自愈，但会短暂少一个可用节点）。规避：**逐节点滚动发布**——每次只更新一台，确认 `/api/status` 健康（或 compose healthy）后再下一台，其余两台继续服务，既无停机也消除了并发建表竞争；也可在发布前用幂等 SQL 预建两表（需与 GORM schema/索引一致）。
+- 从 2026-12-18 上次发布日志看，现网三节点在 14 秒内先后重启、各自 9.5~15s ready，期间互有重叠但未全停；本次按上述逐节点方式执行更稳。
+- 回滚：旧镜像不读写新表，直接回滚镜像即可；新表留存无副作用（可后续手工 drop）。
+
 ## 10. 测试与验证
 
 - 分类器表驱动单测：全部 ErrorCode 映射、上游响应优先（provider 错误体覆盖 errorCode 的 `WithOpenAIError` + `Diagnostics` 仍判 `upstream/http`，code 取上游状态码而非映射后状态码）、本地 `WithOpenAIError` 不误判、状态兜底（含未知 4xx 归 client、未知 5xx 归 gateway、`model_not_found`+503 归 gateway/channel）、传输原因分类（用 `net.DNSError`、`context.DeadlineExceeded`、`net.OpError` 等包装错误验证 `errors.As/Is` 路径，含客户端取消 → `client/cancelled`）、未知 code 兜底。
-- 内存桶：跨界滚桶、并发累加、flush 失败保留原值重试、DB+热桶合并、attempts 分母。
+- 内存桶：跨界滚桶、并发累加、flush 失败保留原值重试、DB+热桶合并、attempts 仅在有错误分钟落行。
 - 中间件/出口：`RelayCapacity` 兜底归因、panic 记录后仍 re-panic、attempts 与错误同集合、MJ/task 响应显式归因。
 - model 层：冲突累加 upsert（含并发/幂等）、按时间范围查询、清理。
 - 迁移与三库：SQLite/MySQL/PostgreSQL 全新库建表、从最新发布库升级、重复启动两次幂等；记录版本与命令结果到 PR。
