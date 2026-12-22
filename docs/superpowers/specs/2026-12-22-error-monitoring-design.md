@@ -131,9 +131,7 @@
 
 ### 4.3 迁移与保留
 
-- `model/main.go` 的两处表清单加入 `&ErrorMetric{}`、`&ErrorMetricAttempts{}`（照 `CapacityMetric` 的位置），AutoMigrate 建表与唯一索引；新表无历史数据，无旧索引兼容问题。
-- **生产不依赖 Go 在启动时建表**：随改动提供独立 DDL 脚本（PostgreSQL / MySQL / SQLite 三方言，放 `bin/` 与现有 SQL 迁移脚本同目录），发布前先用脚本（cn 用 psql）预建两张表和唯一索引。Go 侧仍保留 GORM 模型定义与 AutoMigrate 注册，供新部署/本地/测试环境自动建表；生产表已存在时 AutoMigrate 只做 schema 校验（毫秒级），不再产生 DDL。
-- 这样生产发布只需逐台滚动重启新镜像：表在重启前已建好，旧版本代码忽略新表；单台重启期间其余节点继续服务（现有逐台升级方式）。
+- `model/main.go` 的两处表清单加入 `&ErrorMetric{}`、`&ErrorMetricAttempts{}`（照 `CapacityMetric` 的位置），由 Go 启动时 AutoMigrate 建两表与唯一索引：只建两张空表，不 `ALTER` 任何现有表，耗时毫秒级；旧版本代码忽略新表。生产现网是逐台升级，不存在三节点并发建表问题，无需停服，也不需要外部预建脚本。
 - 保留清理：`cleanupExpiredMetrics` 同时删除两张新表；沿用 `perf_metrics_setting.retention_days`（默认 0 = 不清理，运维需配置；文档注明）。
 - `perf_metrics_setting.Enabled=false` 时与现有 perf/capacity 一致：记录入口直接跳过、flush 与清理暂停。
 - 需在 SQLite / MySQL / PostgreSQL 验证全新库建表、从最新发布库升级、重复启动幂等、冲突累加与并发写。
@@ -234,10 +232,9 @@
 **迁移与不停服**
 
 - 本次只新增两张空表及唯一索引，不 `ALTER` 任何现有表（尤其不动 5.3GB 的 `logs` 与 `users`/`tokens` 等）；旧版本代码完全忽略新表，混合版本窗口安全。
-- 当前 3 节点均未设置 `NODE_TYPE`（`common.IsMasterNode` 为 true → 三节点启动都跑 `migrateDB`）；现网启动耗时 9.5~15s（主要耗在既有 `prepareOrganizationScopeMigration` 对 `logs` 的全表扫描慢 SQL：node-1 一条 `SELECT ... FROM logs` 8.97s，与本次无关）；新增两模型的 AutoMigrate 只有 `HasTable` 探测 + 空表建表，毫秒级。
-- **建表方式**：按 §4.3，发布前用独立 SQL 脚本在 PG 预建两表 + 唯一索引，新镜像启动时 AutoMigrate 仅校验（毫秒级），既不依赖 Go 建表也不需要改现有启动流程；新部署/测试仍由 AutoMigrate 建。
-- 现网本身就是逐台升级（三节点先后重启，互有重叠但未全停）；逐台操作下旧节点不感知新表，新节点启动后即可写入。无需停服。
-- 若还想缩短这 9.5~15s 的既有启动耗时，可另开任务优化 `logs` 组织作用域回填扫描（加完成标记或索引），不在本次范围。
+- 当前 3 节点均未设置 `NODE_TYPE`（`common.IsMasterNode` 为 true → 三节点启动都跑 `migrateDB`）；现网启动耗时 9.5~15s，**主要耗在既有 `prepareOrganizationScopeMigration` 对 `logs` 的全表扫描慢 SQL**（node-1 一条 `SELECT ... FROM logs` 8.97s + 585ms UPDATE），与本次无关；新增两模型的 AutoMigrate 只有 `HasTable` 探测 + 新建两张空表，毫秒级。
+- **建表方式**：直接用 Go AutoMigrate 建新表即可（ms 级，见 §4.3）；现网逐台升级，旧节点不感知新表，新节点启动后即可写入。无需停服。
+- **既有 logs 回填慢 SQL（非本次范围，可外部化）**：cn 现网 255 万行 `logs` 中只有 342 行仍命中回填条件（type 1/2/3/6/7，均为 `user_id=0` 的行，回填 SQL 更新后 `scope_id/actor_user_id/...` 仍为 0，属于永远“修不掉”的行），因此每次启动都白白全表扫一遍并重复 UPDATE 这几百行。可以把数据回填放到外面（psql 一次性修正/确认）并给 Go 的该回填加完成标记或移除 logs 项，启动可省掉约 9s；`RecordLog`/`RecordLoginLog`/`RecordOperationAuditLog`/`RecordTopupLog` 等入口未调用 `NormalizeLogScope`，新写入的这类日志会持续命中回填条件，顺手补上即可。是否并入本次改动待定（不并入则保持现状，不影响新功能）。
 - 回滚：旧镜像不读写新表，直接回滚镜像即可；新表留存无副作用（可后续手工 drop）。
 
 ## 10. 测试与验证
