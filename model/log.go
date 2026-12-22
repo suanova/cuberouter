@@ -145,6 +145,9 @@ func NormalizeLogScope(log *Log) {
 	if log.CreatorUserId == 0 && log.ScopeType == AccountContextTypePersonal {
 		log.CreatorUserId = log.UserId
 	}
+	if log.ActorUserId == 0 && log.ScopeType == AccountContextTypePersonal {
+		log.ActorUserId = log.UserId
+	}
 	if log.ResponsibleUserId == 0 && log.ScopeType == AccountContextTypePersonal {
 		log.ResponsibleUserId = log.UserId
 	}
@@ -205,6 +208,7 @@ func ensureLogRequestId(log *Log) {
 }
 
 func createLog(log *Log) error {
+	NormalizeLogScope(log)
 	ensureLogRequestId(log)
 	return LOG_DB.Create(log).Error
 }
@@ -538,6 +542,9 @@ func NormalizeRecordConsumeLogParams(userId int, params *RecordConsumeLogParams)
 	if params.CreatorUserId == 0 && params.ScopeType == AccountContextTypePersonal {
 		params.CreatorUserId = userId
 	}
+	if params.ActorUserId == 0 && params.ScopeType == AccountContextTypePersonal {
+		params.ActorUserId = userId
+	}
 	if params.ResponsibleUserId == 0 && params.ScopeType == AccountContextTypePersonal {
 		params.ResponsibleUserId = userId
 	}
@@ -690,6 +697,7 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 // billing_event_key 唯一索引挡住了这次写入——说明同一笔账已经记过，
 // 调用方应当静默跳过而不是当成错误。
 func createConsumeLog(log *Log) (bool, error) {
+	NormalizeLogScope(log)
 	result := LOG_DB.Create(log)
 	if result.Error == nil {
 		return true, nil
