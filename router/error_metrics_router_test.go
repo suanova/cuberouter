@@ -105,7 +105,7 @@ func TestErrorMetricsRequiresAdmin(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
-			request := httptest.NewRequest(http.MethodGet, "/api/error-metrics?hours=1", nil)
+			request := httptest.NewRequest(http.MethodGet, "/api/error-metrics?hours=1&node=router-error-metrics-empty-node", nil)
 			if tc.authHeader != "" {
 				request.Header.Set("Authorization", tc.authHeader)
 			}
