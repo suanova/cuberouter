@@ -71,7 +71,8 @@ type TieredResult struct {
 	ActualQuotaAfterGroup  int     `json:"actual_quota_after_group"`
 	// ActualQuotaAfterGroupExact is the pre-round amount after applying the
 	// group ratio, so callers can settle and reconcile from the exact decimal.
-	// Zero when non-finite inputs clamped the conversion (see Clamp).
+	// Callers must omit it whenever Clamp != nil: finite overflow clamps and
+	// still populates this value, while non-finite inputs clamp and leave it zero.
 	ActualQuotaAfterGroupExact decimal.Decimal    `json:"-"`
 	MatchedTier                string             `json:"matched_tier"`
 	RequestRules               []RequestRuleTrace `json:"request_rules,omitempty"`
