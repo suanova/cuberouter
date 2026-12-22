@@ -340,11 +340,6 @@ func migrateDB() error {
 	if err := migrateTokenModelLimitsToText(); err != nil {
 		return err
 	}
-	// 组织作用域列必须在 AutoMigrate 之前补齐并回填：AutoMigrate 会为新列建索引，
-	// 而回填依赖列已存在且旧行为个人作用域。
-	if err := prepareOrganizationScopeMigration(DB); err != nil {
-		return err
-	}
 	if err := prepareLogBillingEventKeyMigration(DB); err != nil {
 		return err
 	}
@@ -461,9 +456,6 @@ func migrateDB() error {
 
 func migrateDBFast() error {
 
-	if err := prepareOrganizationScopeMigration(DB); err != nil {
-		return err
-	}
 	if err := prepareLogBillingEventKeyMigration(DB); err != nil {
 		return err
 	}
@@ -638,9 +630,6 @@ func dropLegacyPerfUniqueIndex() error {
 func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
-	}
-	if err := prepareOrganizationScopeMigration(LOG_DB); err != nil {
-		return err
 	}
 	if err := prepareLogBillingEventKeyMigration(LOG_DB); err != nil {
 		return err
