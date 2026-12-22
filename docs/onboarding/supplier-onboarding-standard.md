@@ -1,8 +1,8 @@
-# CubeRouter 供应商接入准入验收标准
+# CubeRouter 供应商准入验收标准
 
 | 项目 | 内容 |
 |---|---|
-| 文档名称 | CubeRouter 供应商接入准入验收标准 |
+| 文档名称 | CubeRouter 供应商准入验收标准 |
 | 版本 | v0.2（草案） |
 | 状态 | 草案（待评审校准） |
 | 适用范围 | 文本三协议（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages）、图像生成与编辑、视频生成任务、语音/音频（TTS、ASR 及声明支持的音频多模态入口）的供应商接入准入验收 |

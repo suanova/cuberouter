@@ -1,6 +1,6 @@
 # 附录 A：文本三协议
 
-> 规范主文见 [供应商接入准入验收标准](../supplier-onboarding-standard.md)。本附录只展开文本三协议（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages）的端点、必测项、事件、usage/缓存语义与性能档位。
+> 规范主文见 [供应商准入验收标准](../supplier-onboarding-standard.md)。本附录只展开文本三协议（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages）的端点、必测项、事件、usage/缓存语义与性能档位。
 
 ## A.1 端点与鉴权
 

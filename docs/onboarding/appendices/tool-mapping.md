@@ -1,6 +1,6 @@
 # 附录 IA：工具映射（内部）
 
-> 规范主文见 [供应商接入准入验收标准](../supplier-onboarding-standard.md)。本附录描述工具映射为 CubeRouter 内部测试工具，本附录仅供 cuberouter 内部使用，不随主标准分发。
+> 规范主文见 [供应商准入验收标准](../supplier-onboarding-standard.md)。本附录描述工具映射为 CubeRouter 内部测试工具，本附录仅供 cuberouter 内部使用，不随主标准分发。
 
 ## IA.1 当前工具覆盖
 
