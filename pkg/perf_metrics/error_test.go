@@ -1,0 +1,206 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package perfmetrics
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+func setupErrorMetricsTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.ErrorMetric{}, &model.ErrorMetricAttempts{}))
+
+	previousDB := model.DB
+	model.DB = db
+	previousNode := common.NodeName
+	previousUpsert := errorMetricsUpsert
+	previousLookup := errorChannelNameLookup
+	resetErrorBucketsForTest()
+	errorMetricsUpsert = model.UpsertErrorMetricsBatch
+	errorChannelNameLookup = func(id int64) string {
+		if id == 0 {
+			return ""
+		}
+		return fmt.Sprintf("up-%d", id)
+	}
+	t.Cleanup(func() {
+		resetErrorBucketsForTest()
+		model.DB = previousDB
+		common.NodeName = previousNode
+		errorMetricsUpsert = previousUpsert
+		errorChannelNameLookup = previousLookup
+	})
+	return db
+}
+
+func TestRecordRelayOutcomeBucketsAndFlushes(t *testing.T) {
+	db := setupErrorMetricsTestDB(t)
+	common.NodeName = "node-1"
+	attr := &errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: "dns"}
+
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, 120)
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7}, 120)
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7}, 180) // rollover, success-only minute
+
+	require.Len(t, pendingErrorBuckets, 1)
+
+	// Failure keeps the bucket pending for a retry.
+	errorMetricsUpsert = func([]*model.ErrorMetric, []*model.ErrorMetricAttempts) error {
+		return errors.New("db down")
+	}
+	flushCompletedErrorBucketsUntil(240)
+	require.Len(t, pendingErrorBuckets, 1)
+
+	errorMetricsUpsert = model.UpsertErrorMetricsBatch
+	flushCompletedErrorBucketsUntil(240)
+	require.Empty(t, pendingErrorBuckets)
+
+	var rows []model.ErrorMetric
+	require.NoError(t, db.Order("bucket_ts").Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, int64(120), rows[0].BucketTs)
+	assert.Equal(t, "node-1", rows[0].NodeName)
+	assert.Equal(t, int64(7), rows[0].ChannelId)
+	assert.Equal(t, "up-7", rows[0].ChannelName)
+	assert.Equal(t, "m1", rows[0].ModelName)
+	assert.Equal(t, "gateway", rows[0].Source)
+	assert.Equal(t, "transport", rows[0].Category)
+	assert.Equal(t, "dns", rows[0].Code)
+	assert.Equal(t, int64(1), rows[0].ErrorCount)
+
+	var attempts []model.ErrorMetricAttempts
+	require.NoError(t, db.Find(&attempts).Error)
+	require.Len(t, attempts, 1)
+	assert.Equal(t, int64(120), attempts[0].BucketTs)
+	assert.Equal(t, int64(2), attempts[0].Attempts)
+}
+
+func TestFlushAttemptsOnlyForNodesWithErrors(t *testing.T) {
+	db := setupErrorMetricsTestDB(t)
+	attr := &errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "500"}
+
+	common.NodeName = "node-1"
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, 300)
+	common.NodeName = "node-2"
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7}, 300)
+
+	flushCompletedErrorBucketsUntil(360)
+
+	var attempts []model.ErrorMetricAttempts
+	require.NoError(t, db.Order("node_name").Find(&attempts).Error)
+	require.Len(t, attempts, 1)
+	assert.Equal(t, "node-1", attempts[0].NodeName)
+	assert.Equal(t, int64(1), attempts[0].Attempts)
+}
+
+func TestQueryErrorsMergesDBAndHotBucketsAndAggregates(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	require.NoError(t, model.UpsertErrorMetricsBatch([]*model.ErrorMetric{
+		{BucketTs: 960, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 2},
+		{BucketTs: 960, NodeName: "node-2", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", ErrorCount: 1},
+		{BucketTs: 1020, NodeName: "node-1", ChannelId: 8, ChannelName: "up-8", ModelName: "m2", Source: "client", Category: "request", Code: "400", ErrorCount: 3},
+	}, []*model.ErrorMetricAttempts{
+		{BucketTs: 960, NodeName: "node-1", Attempts: 10},
+		{BucketTs: 960, NodeName: "node-2", Attempts: 4},
+		{BucketTs: 1020, NodeName: "node-1", Attempts: 20},
+	}))
+
+	// Hot (unflushed) bucket at ts=1080.
+	common.NodeName = "node-1"
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m3", ChannelId: 9, Attribution: &errattribution.Attribution{
+		Source: errattribution.SourceUpstream, Category: "http", Code: "429",
+	}}, 1080)
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m3", ChannelId: 9}, 1080)
+
+	result, err := queryErrors(ErrorQueryParams{Hours: 24}, 1200)
+	require.NoError(t, err)
+	require.Equal(t, int64(60), result.StepSeconds)
+	require.Len(t, result.Series, 3)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 960, Upstream: 1, Gateway: 2, Attempts: 14}, result.Series[0])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 1020, Client: 3, Attempts: 20}, result.Series[1])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 1080, Upstream: 1, Attempts: 2}, result.Series[2])
+
+	require.Len(t, result.Breakdown.ByCategory, 4)
+	assert.Equal(t, "client", result.Breakdown.ByCategory[0].Source)
+	assert.Equal(t, int64(3), result.Breakdown.ByCategory[0].Count)
+
+	require.Len(t, result.Breakdown.ByNode, 2)
+	node1 := result.Breakdown.ByNode[0]
+	assert.Equal(t, "node-1", node1.NodeName)
+	assert.Equal(t, int64(6), node1.Count)
+	assert.Equal(t, int64(960), node1.FirstTs)
+	assert.Equal(t, int64(1080), node1.LastTs)
+	assert.Equal(t, "client", node1.TopSource)
+	assert.Equal(t, "request", node1.TopCategory)
+	assert.Equal(t, "400", node1.TopCode)
+
+	require.Len(t, result.Breakdown.ByChannel, 3)
+	assert.Equal(t, int64(7), result.Breakdown.ByChannel[0].ChannelId)
+	assert.Equal(t, int64(3), result.Breakdown.ByChannel[0].Count)
+	assert.Equal(t, int64(9), result.Breakdown.ByChannel[2].ChannelId)
+	assert.Equal(t, "", result.Breakdown.ByChannel[2].ChannelName)
+
+	require.Len(t, result.Breakdown.ByModel, 3)
+
+	// Channel filter slices errors/breakdown but attempts stay untouched.
+	filtered, err := queryErrors(ErrorQueryParams{Hours: 24, ChannelId: 7}, 1200)
+	require.NoError(t, err)
+	require.Len(t, filtered.Series, 3)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 960, Upstream: 1, Gateway: 2, Attempts: 14}, filtered.Series[0])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 1020, Attempts: 20}, filtered.Series[1])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 1080, Attempts: 2}, filtered.Series[2])
+	require.Len(t, filtered.Breakdown.ByCategory, 2)
+	require.Len(t, filtered.Breakdown.ByChannel, 1)
+
+	// Node filter narrows both counts and attempts.
+	node2, err := queryErrors(ErrorQueryParams{Hours: 24, Node: "node-2"}, 1200)
+	require.NoError(t, err)
+	require.Len(t, node2.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 960, Upstream: 1, Attempts: 4}, node2.Series[0])
+	require.Len(t, node2.Breakdown.ByNode, 1)
+}
+
+func TestErrorStepSeconds(t *testing.T) {
+	assert.Equal(t, int64(60), errorStepSeconds(1))
+	assert.Equal(t, int64(60), errorStepSeconds(24))
+	assert.Equal(t, int64(420), errorStepSeconds(168))
+	assert.Equal(t, int64(1800), errorStepSeconds(720))
+}
+
+// Keep time import used for helper verification below.
+func TestErrorBucketStart(t *testing.T) {
+	assert.Equal(t, int64(60), errorBucketStart(119))
+	assert.Equal(t, int64(3600), errorBucketStart(3600))
+	assert.Equal(t, int64(3600), errorBucketStart(3659))
+	_ = time.Now()
+}

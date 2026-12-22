@@ -1,0 +1,208 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package perfmetrics
+
+import (
+	"sync"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
+)
+
+const errorBucketSeconds = int64(60)
+
+// ErrorOutcome is one finished relay request observed at the middleware exit.
+// Attribution nil means the request succeeded; non-nil records one error.
+type ErrorOutcome struct {
+	ModelName   string
+	ChannelId   int64
+	Attribution *errattribution.Attribution
+}
+
+type errorBucketKey struct {
+	node      string
+	channelId int64
+	modelName string
+	source    string
+	category  string
+	code      string
+}
+
+type errorBucket struct {
+	ts       int64
+	counts   map[errorBucketKey]int64
+	attempts map[string]int64
+}
+
+var (
+	errorBucketMu       sync.Mutex
+	currentErrorBucket  *errorBucket
+	pendingErrorBuckets []*errorBucket
+
+	errorMetricsUpsert     = model.UpsertErrorMetricsBatch
+	errorChannelNameLookup = func(id int64) string {
+		if id <= 0 {
+			return ""
+		}
+		channel, err := model.CacheGetChannel(int(id))
+		if err != nil || channel == nil {
+			return ""
+		}
+		return channel.Name
+	}
+)
+
+func errorBucketStart(ts int64) int64 {
+	return ts - ts%errorBucketSeconds
+}
+
+func rolloverErrorBucketLocked(now int64) *errorBucket {
+	if currentErrorBucket == nil || currentErrorBucket.ts != now {
+		if currentErrorBucket != nil {
+			pendingErrorBuckets = append(pendingErrorBuckets, currentErrorBucket)
+		}
+		currentErrorBucket = &errorBucket{
+			ts:       now,
+			counts:   map[errorBucketKey]int64{},
+			attempts: map[string]int64{},
+		}
+	}
+	return currentErrorBucket
+}
+
+func recordRelayOutcomeAt(outcome ErrorOutcome, bucketTs int64) {
+	if !perf_metrics_setting.GetSetting().Enabled {
+		return
+	}
+	node := common.NodeName
+	errorBucketMu.Lock()
+	bucket := rolloverErrorBucketLocked(errorBucketStart(bucketTs))
+	bucket.attempts[node]++
+	if outcome.Attribution != nil {
+		key := errorBucketKey{
+			node:      node,
+			channelId: outcome.ChannelId,
+			modelName: outcome.ModelName,
+			source:    string(outcome.Attribution.Source),
+			category:  outcome.Attribution.Category,
+			code:      outcome.Attribution.Code,
+		}
+		bucket.counts[key]++
+	}
+	errorBucketMu.Unlock()
+}
+
+// RecordRelayOutcome records one relay request (attempts always; error when
+// Attribution is non-nil) into the current 1-minute bucket.
+func RecordRelayOutcome(outcome ErrorOutcome) {
+	if !perf_metrics_setting.GetSetting().Enabled {
+		return
+	}
+	recordRelayOutcomeAt(outcome, time.Now().Unix())
+}
+
+func errorFlushLoop() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		if !perf_metrics_setting.GetSetting().Enabled {
+			continue
+		}
+		flushCompletedErrorBucketsUntil(errorBucketStart(time.Now().Unix()))
+	}
+}
+
+func flushCompletedErrorBucketsUntil(current int64) {
+	errorBucketMu.Lock()
+	var toFlush []*errorBucket
+	keep := pendingErrorBuckets[:0]
+	for _, bucket := range pendingErrorBuckets {
+		if bucket.ts < current {
+			toFlush = append(toFlush, bucket)
+		} else {
+			keep = append(keep, bucket)
+		}
+	}
+	pendingErrorBuckets = keep
+	if currentErrorBucket != nil && currentErrorBucket.ts < current {
+		toFlush = append(toFlush, currentErrorBucket)
+		currentErrorBucket = nil
+	}
+	errorBucketMu.Unlock()
+
+	for _, bucket := range toFlush {
+		if !flushErrorBucket(bucket) {
+			errorBucketMu.Lock()
+			pendingErrorBuckets = append(pendingErrorBuckets, bucket)
+			errorBucketMu.Unlock()
+		}
+	}
+}
+
+func flushErrorBucket(bucket *errorBucket) bool {
+	if bucket == nil || len(bucket.counts) == 0 {
+		return true
+	}
+	channelNames := map[int64]string{}
+	metrics := make([]*model.ErrorMetric, 0, len(bucket.counts))
+	errorNodes := map[string]struct{}{}
+	for key, count := range bucket.counts {
+		errorNodes[key.node] = struct{}{}
+		name, ok := channelNames[key.channelId]
+		if !ok {
+			name = errorChannelNameLookup(key.channelId)
+			channelNames[key.channelId] = name
+		}
+		metrics = append(metrics, &model.ErrorMetric{
+			BucketTs:    bucket.ts,
+			NodeName:    key.node,
+			ChannelId:   key.channelId,
+			ChannelName: name,
+			ModelName:   key.modelName,
+			Source:      key.source,
+			Category:    key.category,
+			Code:        key.code,
+			ErrorCount:  count,
+		})
+	}
+	attempts := make([]*model.ErrorMetricAttempts, 0, len(errorNodes))
+	for node := range errorNodes {
+		attempts = append(attempts, &model.ErrorMetricAttempts{
+			BucketTs: bucket.ts,
+			NodeName: node,
+			Attempts: bucket.attempts[node],
+		})
+	}
+	if err := errorMetricsUpsert(metrics, attempts); err != nil {
+		common.SysError("failed to flush error metric bucket: " + err.Error())
+		return false
+	}
+	return true
+}
+
+func resetErrorBucketsForTest() {
+	errorBucketMu.Lock()
+	currentErrorBucket = nil
+	pendingErrorBuckets = nil
+	errorBucketMu.Unlock()
+}

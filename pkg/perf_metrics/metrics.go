@@ -24,6 +24,7 @@ const seriesSchema = "dbcd0a3c01b55203"
 func Init() {
 	go flushLoop()
 	go sampleInflightLoop()
+	go errorFlushLoop()
 }
 
 func RecordRelaySample(info *relaycommon.RelayInfo, success bool, outputTokens int64) {
