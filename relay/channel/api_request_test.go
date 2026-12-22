@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -242,4 +243,25 @@ func TestDoRequestCapturesUpstreamRequestId(t *testing.T) {
 			require.Equal(t, tt.value, ctx.GetString(common.UpstreamRequestIdKey))
 		})
 	}
+}
+
+func TestDoRequestAttachesTransportCause(t *testing.T) {
+	service.InitHttpClient()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	upstreamURL := upstream.URL
+	upstream.Close()
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/relay", nil)
+	req, err := http.NewRequest(http.MethodPost, upstreamURL, nil)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+
+	_, err = doRequest(ctx, req, info)
+	var apiErr *types.NewAPIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, types.ErrorCodeDoRequestFailed, apiErr.GetErrorCode())
+	require.NotEmpty(t, apiErr.GetTransportCause())
+	require.NotEqual(t, "other", apiErr.GetTransportCause())
 }
