@@ -55,9 +55,11 @@ type errorBucket struct {
 }
 
 var (
-	errorBucketMu       sync.Mutex
-	currentErrorBucket  *errorBucket
-	pendingErrorBuckets []*errorBucket
+	errorBucketMu        sync.Mutex
+	errorFlushMu         sync.Mutex
+	currentErrorBucket   *errorBucket
+	pendingErrorBuckets  []*errorBucket
+	inflightErrorBuckets []*errorBucket
 
 	errorMetricsUpsert     = model.UpsertErrorMetricsBatch
 	errorChannelNameLookup = func(id int64) string {
@@ -133,6 +135,9 @@ func errorFlushLoop() {
 }
 
 func flushCompletedErrorBucketsUntil(current int64) {
+	errorFlushMu.Lock()
+	defer errorFlushMu.Unlock()
+
 	errorBucketMu.Lock()
 	var toFlush []*errorBucket
 	keep := pendingErrorBuckets[:0]
@@ -143,31 +148,59 @@ func flushCompletedErrorBucketsUntil(current int64) {
 			keep = append(keep, bucket)
 		}
 	}
+	for i := len(keep); i < len(pendingErrorBuckets); i++ {
+		pendingErrorBuckets[i] = nil
+	}
 	pendingErrorBuckets = keep
 	if currentErrorBucket != nil && currentErrorBucket.ts < current {
 		toFlush = append(toFlush, currentErrorBucket)
 		currentErrorBucket = nil
 	}
+	if len(toFlush) == 0 {
+		errorBucketMu.Unlock()
+		return
+	}
+	// Keep flushed buckets visible to queries until persistence succeeds so a
+	// query never observes a gap between hot buckets and DB rows.
+	inflightErrorBuckets = append(inflightErrorBuckets, toFlush...)
 	errorBucketMu.Unlock()
 
+	var failed []*errorBucket
 	for _, bucket := range toFlush {
 		if !flushErrorBucket(bucket) {
-			errorBucketMu.Lock()
-			pendingErrorBuckets = append(pendingErrorBuckets, bucket)
-			errorBucketMu.Unlock()
+			failed = append(failed, bucket)
 		}
 	}
+	failedSet := make(map[*errorBucket]struct{}, len(failed))
+	for _, bucket := range failed {
+		failedSet[bucket] = struct{}{}
+	}
+
+	errorBucketMu.Lock()
+	keepInflight := inflightErrorBuckets[:0]
+	for _, bucket := range inflightErrorBuckets {
+		if _, isFailed := failedSet[bucket]; isFailed {
+			continue
+		}
+		keepInflight = append(keepInflight, bucket)
+	}
+	for i := len(keepInflight); i < len(inflightErrorBuckets); i++ {
+		inflightErrorBuckets[i] = nil
+	}
+	inflightErrorBuckets = keepInflight
+	if len(failed) > 0 {
+		pendingErrorBuckets = append(pendingErrorBuckets, failed...)
+	}
+	errorBucketMu.Unlock()
 }
 
 func flushErrorBucket(bucket *errorBucket) bool {
-	if bucket == nil || len(bucket.counts) == 0 {
+	if bucket == nil {
 		return true
 	}
 	channelNames := map[int64]string{}
 	metrics := make([]*model.ErrorMetric, 0, len(bucket.counts))
-	errorNodes := map[string]struct{}{}
 	for key, count := range bucket.counts {
-		errorNodes[key.node] = struct{}{}
 		name, ok := channelNames[key.channelId]
 		if !ok {
 			name = errorChannelNameLookup(key.channelId)
@@ -185,13 +218,19 @@ func flushErrorBucket(bucket *errorBucket) bool {
 			ErrorCount:  count,
 		})
 	}
-	attempts := make([]*model.ErrorMetricAttempts, 0, len(errorNodes))
-	for node := range errorNodes {
+	attempts := make([]*model.ErrorMetricAttempts, 0, len(bucket.attempts))
+	for node, count := range bucket.attempts {
+		if count <= 0 {
+			continue
+		}
 		attempts = append(attempts, &model.ErrorMetricAttempts{
 			BucketTs: bucket.ts,
 			NodeName: node,
-			Attempts: bucket.attempts[node],
+			Attempts: count,
 		})
+	}
+	if len(metrics) == 0 && len(attempts) == 0 {
+		return true
 	}
 	if err := errorMetricsUpsert(metrics, attempts); err != nil {
 		common.SysError("failed to flush error metric bucket: " + err.Error())
@@ -204,5 +243,6 @@ func resetErrorBucketsForTest() {
 	errorBucketMu.Lock()
 	currentErrorBucket = nil
 	pendingErrorBuckets = nil
+	inflightErrorBuckets = nil
 	errorBucketMu.Unlock()
 }

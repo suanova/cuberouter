@@ -24,6 +24,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -71,23 +72,29 @@ type Input struct {
 // significant: upstream diagnostics win over provider error codes that
 // RelayErrorHandler may have copied into error_code.
 func Classify(in Input) Attribution {
-	code := strings.TrimSpace(in.ErrorCode)
-	status := in.StatusCode
-
 	if in.UpstreamStatus > 0 {
 		return Attribution{Source: SourceUpstream, Category: "http", Code: strconv.Itoa(in.UpstreamStatus)}
 	}
+	if attr, ok := classifyKnown(in); ok {
+		return attr
+	}
+	return classifyByStatus(in)
+}
+
+func classifyKnown(in Input) (Attribution, bool) {
+	code := strings.TrimSpace(in.ErrorCode)
+	status := in.StatusCode
 
 	switch code {
 	case "invalid_request", "bad_request_body", "read_request_body_failed", "sensitive_words_detected":
-		return Attribution{Source: SourceClient, Category: "request", Code: code}
+		return Attribution{Source: SourceClient, Category: "request", Code: code}, true
 	case "access_denied":
-		return Attribution{Source: SourceClient, Category: "auth", Code: code}
+		return Attribution{Source: SourceClient, Category: "auth", Code: code}, true
 	case "model_not_found":
 		if status == 503 {
-			return Attribution{Source: SourceGateway, Category: "channel", Code: code}
+			return Attribution{Source: SourceGateway, Category: "channel", Code: code}, true
 		}
-		return Attribution{Source: SourceClient, Category: "auth", Code: code}
+		return Attribution{Source: SourceClient, Category: "auth", Code: code}, true
 	case "organization_billing_session_conflict", "organization_confirmation_mismatch",
 		"organization_idempotency_conflict", "organization_idempotency_key_required",
 		"organization_name_conflict", "organization_limit_exceeded",
@@ -95,53 +102,62 @@ func Classify(in Input) Attribution {
 		"organization_invite_delivery_in_progress", "organization_invite_recipient_rejected",
 		"organization_invite_already_sent", "organization_join_rule_invalid",
 		"organization_join_rule_email_verification_disabled":
-		return Attribution{Source: SourceClient, Category: "request", Code: code}
+		return Attribution{Source: SourceClient, Category: "request", Code: code}, true
 	case "organization_context_mismatch", "organization_access_denied", "organization_disabled",
 		"organization_dissolved", "organization_member_operation_forbidden",
 		"organization_operation_blocked", "organization_token_responsible_member_disabled",
 		"organization_token_responsible_user_disabled", "organization_token_enable_forbidden":
-		return Attribution{Source: SourceClient, Category: "auth", Code: code}
+		return Attribution{Source: SourceClient, Category: "auth", Code: code}, true
 	case "insufficient_user_quota", "pre_consume_token_quota_failed",
 		"insufficient_organization_quota", "insufficient_organization_member_quota":
-		return Attribution{Source: SourceClient, Category: "quota", Code: code}
+		return Attribution{Source: SourceClient, Category: "quota", Code: code}, true
 	case "stream_client_disconnected", "request_cancelled":
-		return Attribution{Source: SourceClient, Category: "cancelled", Code: code}
+		return Attribution{Source: SourceClient, Category: "cancelled", Code: code}, true
 	case "bad_response_status_code":
 		if status >= 400 {
-			return Attribution{Source: SourceUpstream, Category: "http", Code: strconv.Itoa(status)}
+			return Attribution{Source: SourceUpstream, Category: "http", Code: strconv.Itoa(status)}, true
 		}
-		return Attribution{Source: SourceGateway, Category: "internal", Code: code}
-	case "bad_response", "bad_response_body", "empty_response", "read_response_body_failed", "prompt_blocked":
-		return Attribution{Source: SourceUpstream, Category: "response", Code: code}
+		return Attribution{Source: SourceGateway, Category: "internal", Code: code}, true
+	case "bad_response", "bad_response_body", "empty_response", "read_response_body_failed",
+		"prompt_blocked", "unmarshal_response_body_failed":
+		return Attribution{Source: SourceUpstream, Category: "response", Code: code}, true
 	case "stream_idle_timeout", "stream_incomplete", "stream_scanner_error":
-		return Attribution{Source: SourceUpstream, Category: "stream", Code: code}
+		return Attribution{Source: SourceUpstream, Category: "stream", Code: code}, true
 	case "do_request_failed":
 		if in.FailureCause == TransportCanceled {
-			return Attribution{Source: SourceClient, Category: "cancelled", Code: "request_cancelled"}
+			return Attribution{Source: SourceClient, Category: "cancelled", Code: "request_cancelled"}, true
 		}
 		cause := in.FailureCause
 		if cause == "" {
 			cause = TransportOther
 		}
-		return Attribution{Source: SourceGateway, Category: "transport", Code: cause}
+		return Attribution{Source: SourceGateway, Category: "transport", Code: cause}, true
 	case "channel:response_time_exceeded":
-		return Attribution{Source: SourceGateway, Category: "transport", Code: TransportTimeout}
-	case "get_channel_failed":
-		return Attribution{Source: SourceGateway, Category: "channel", Code: code}
+		return Attribution{Source: SourceGateway, Category: "transport", Code: TransportTimeout}, true
+	case "get_channel_failed", "channel_no_available_key":
+		return Attribution{Source: SourceGateway, Category: "channel", Code: code}, true
 	case "count_token_failed", "model_price_error", "invalid_api_type", "json_marshal_failed",
 		"gen_relay_info_failed", "convert_request_failed", "query_data_error", "update_data_error",
-		"stream_data_handler_error", "stream_data_handler", "aws_invoke_error":
-		return Attribution{Source: SourceGateway, Category: "internal", Code: code}
+		"stream_data_handler_error", "stream_data_handler", "aws_invoke_error",
+		"get_origin_task_failed", "build_request_failed", "get_task_failed",
+		"convert_to_ark_video_failed", "convert_to_openai_video_failed",
+		"marshal_response_failed", "copy_response_body_failed",
+		"insert_midjourney_task_failed", "update_midjourney_task_failed":
+		return Attribution{Source: SourceGateway, Category: "internal", Code: code}, true
 	case "system_overloaded":
-		return Attribution{Source: SourceGateway, Category: "overload", Code: "503"}
+		return Attribution{Source: SourceGateway, Category: "overload", Code: "503"}, true
 	case "rate_limit_exceeded":
-		return Attribution{Source: SourceGateway, Category: "rate_limit", Code: "429"}
+		return Attribution{Source: SourceGateway, Category: "rate_limit", Code: "429"}, true
 	}
 	if strings.HasPrefix(code, "channel:") {
-		return Attribution{Source: SourceGateway, Category: "channel", Code: code}
+		return Attribution{Source: SourceGateway, Category: "channel", Code: code}, true
 	}
+	return Attribution{}, false
+}
 
-	// Unknown or missing error code: fall back to the HTTP status class.
+func classifyByStatus(in Input) Attribution {
+	code := strings.TrimSpace(in.ErrorCode)
+	status := in.StatusCode
 	fallbackCode := code
 	if fallbackCode == "" {
 		fallbackCode = "http_" + strconv.Itoa(status)
@@ -163,25 +179,37 @@ func Classify(in Input) Attribution {
 }
 
 // ClassifyTransportError classifies an outbound request failure that never got
-// an upstream HTTP response. ctxErr is req.Context().Err() at failure time.
+// an upstream HTTP response. ctxErr is the incoming request context error at
+// failure time (req.Context().Err() on the client request, which may differ
+// from the outbound request's own context).
 func ClassifyTransportError(err error, ctxErr error) string {
-	if ctxErr != nil || errors.Is(err, context.Canceled) {
+	if errors.Is(ctxErr, context.Canceled) || errors.Is(err, context.Canceled) {
 		return TransportCanceled
 	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return TransportTimeout
+	}
+	if ctxErr != nil {
+		return TransportCanceled
+	}
+	underlying := err
+	var urlErr *url.Error
+	if errors.As(underlying, &urlErr) && urlErr.Err != nil {
+		underlying = urlErr.Err
+	}
 	text := ""
-	if err != nil {
-		text = strings.ToLower(err.Error())
+	if underlying != nil {
+		text = strings.ToLower(underlying.Error())
 	}
 	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) || strings.Contains(text, "lookup ") || strings.Contains(text, "no such host") {
+	if errors.As(underlying, &dnsErr) || strings.Contains(text, "lookup ") || strings.Contains(text, "no such host") {
 		return TransportDNS
 	}
-	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(text, "i/o timeout") ||
-		strings.Contains(text, "client.timeout") {
+	if strings.Contains(text, "i/o timeout") || strings.Contains(text, "client.timeout") {
 		return TransportTimeout
 	}
 	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	if errors.As(underlying, &netErr) && netErr.Timeout() {
 		return TransportTimeout
 	}
 	if strings.Contains(text, "tls:") || strings.Contains(text, "x509") {
@@ -190,7 +218,7 @@ func ClassifyTransportError(err error, ctxErr error) string {
 	if strings.Contains(text, "connection refused") {
 		return TransportConnect
 	}
-	if errors.Is(err, io.EOF) || strings.Contains(text, "connection reset") ||
+	if errors.Is(underlying, io.EOF) || strings.Contains(text, "connection reset") ||
 		strings.Contains(text, "broken pipe") || strings.Contains(text, "eof") {
 		return TransportReset
 	}
@@ -198,9 +226,13 @@ func ClassifyTransportError(err error, ctxErr error) string {
 }
 
 // ClassifyTaskError reuses the shared classifier for task submission/fetch
-// errors. TaskError.LocalError=false means the failure was returned by an
-// upstream response, so it is classified as upstream/http by status code.
-func ClassifyTaskError(code string, statusCode int, localError bool) Attribution {
+// errors. Known gateway/client codes take precedence over LocalError; only
+// unknown non-local task errors are treated as upstream/http by status.
+func ClassifyTaskError(code string, statusCode int, localError bool, transportCause string) Attribution {
+	in := Input{ErrorCode: code, StatusCode: statusCode, FailureCause: transportCause}
+	if attr, ok := classifyKnown(in); ok {
+		return attr
+	}
 	if !localError {
 		codeStr := "unknown"
 		if statusCode > 0 {
@@ -208,5 +240,5 @@ func ClassifyTaskError(code string, statusCode int, localError bool) Attribution
 		}
 		return Attribution{Source: SourceUpstream, Category: "http", Code: codeStr}
 	}
-	return Classify(Input{ErrorCode: code, StatusCode: statusCode})
+	return classifyByStatus(in)
 }

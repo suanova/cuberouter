@@ -180,38 +180,30 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 	startTs := endTs - int64(hours)*3600
 	step := errorStepSeconds(hours)
 
-	dbErrors, err := model.GetErrorMetrics(startTs, endTs, params.Node, params.ChannelId, params.Model)
-	if err != nil {
-		return ErrorQueryResult{}, err
+	// Snapshot hot buckets first, then read DB. A bucket that finishes flushing
+	// between the two reads stays visible in the hot snapshot; DB rows for the
+	// same (bucket_ts, node) are skipped to avoid double counting.
+	type bucketNodeKey struct {
+		ts   int64
+		node string
 	}
-	rawCounts := make([]errorAggRow, 0, len(dbErrors))
-	for _, row := range dbErrors {
-		rawCounts = append(rawCounts, errorAggRow{
-			BucketTs: row.BucketTs, NodeName: row.NodeName, ChannelId: row.ChannelId,
-			ChannelName: row.ChannelName, ModelName: row.ModelName,
-			Source: row.Source, Category: row.Category, Code: row.Code, Count: row.ErrorCount,
-		})
-	}
-	dbAttempts, err := model.GetErrorMetricAttempts(startTs, endTs, params.Node)
-	if err != nil {
-		return ErrorQueryResult{}, err
-	}
-	rawAttempts := make([]errorAttemptRow, 0, len(dbAttempts))
-	for _, row := range dbAttempts {
-		rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: row.BucketTs, Attempts: row.Attempts})
-	}
-
+	hotErrorKeys := map[bucketNodeKey]struct{}{}
+	hotAttemptKeys := map[bucketNodeKey]struct{}{}
+	rawCounts := make([]errorAggRow, 0)
+	rawAttempts := make([]errorAttemptRow, 0)
 	errorBucketMu.Lock()
-	hotBuckets := make([]*errorBucket, 0, len(pendingErrorBuckets)+1)
+	hotBuckets := make([]*errorBucket, 0, len(pendingErrorBuckets)+len(inflightErrorBuckets)+1)
 	if currentErrorBucket != nil {
 		hotBuckets = append(hotBuckets, currentErrorBucket)
 	}
 	hotBuckets = append(hotBuckets, pendingErrorBuckets...)
+	hotBuckets = append(hotBuckets, inflightErrorBuckets...)
 	for _, bucket := range hotBuckets {
 		if bucket == nil || bucket.ts < startTs || bucket.ts > endTs {
 			continue
 		}
 		for key, count := range bucket.counts {
+			hotErrorKeys[bucketNodeKey{ts: bucket.ts, node: key.node}] = struct{}{}
 			if params.Node != "" && key.node != params.Node {
 				continue
 			}
@@ -227,21 +219,39 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 				Code: key.code, Count: count,
 			})
 		}
-		errorNodes := map[string]struct{}{}
-		for key := range bucket.counts {
-			errorNodes[key.node] = struct{}{}
-		}
 		for node, attempts := range bucket.attempts {
-			if _, ok := errorNodes[node]; !ok {
+			hotAttemptKeys[bucketNodeKey{ts: bucket.ts, node: node}] = struct{}{}
+			if params.Node != "" && node != params.Node {
 				continue
 			}
-			if params.Node != "" && node != params.Node {
+			if attempts <= 0 {
 				continue
 			}
 			rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: bucket.ts, Attempts: attempts})
 		}
 	}
 	errorBucketMu.Unlock()
+
+	dbErrors, dbAttempts, err := model.GetErrorMetricsSnapshot(startTs, endTs, params.Node, params.ChannelId, params.Model)
+	if err != nil {
+		return ErrorQueryResult{}, err
+	}
+	for _, row := range dbErrors {
+		if _, ok := hotErrorKeys[bucketNodeKey{ts: row.BucketTs, node: row.NodeName}]; ok {
+			continue
+		}
+		rawCounts = append(rawCounts, errorAggRow{
+			BucketTs: row.BucketTs, NodeName: row.NodeName, ChannelId: row.ChannelId,
+			ChannelName: row.ChannelName, ModelName: row.ModelName,
+			Source: row.Source, Category: row.Category, Code: row.Code, Count: row.ErrorCount,
+		})
+	}
+	for _, row := range dbAttempts {
+		if _, ok := hotAttemptKeys[bucketNodeKey{ts: row.BucketTs, node: row.NodeName}]; ok {
+			continue
+		}
+		rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: row.BucketTs, Attempts: row.Attempts})
+	}
 
 	seriesByTs := map[int64]*ErrorSeriesPoint{}
 	getSeries := func(ts int64) *ErrorSeriesPoint {

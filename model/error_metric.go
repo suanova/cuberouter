@@ -32,7 +32,7 @@ type ErrorMetric struct {
 	NodeName    string `json:"node_name" gorm:"size:64;default:'';uniqueIndex:idx_error_metric_key,priority:2"`
 	ChannelId   int64  `json:"channel_id" gorm:"not null;default:0;uniqueIndex:idx_error_metric_key,priority:3"`
 	ChannelName string `json:"channel_name" gorm:"size:128"`
-	ModelName   string `json:"model_name" gorm:"size:128;default:'';uniqueIndex:idx_error_metric_key,priority:4"`
+	ModelName   string `json:"model_name" gorm:"size:255;default:'';uniqueIndex:idx_error_metric_key,priority:4"`
 	Source      string `json:"source" gorm:"size:16;uniqueIndex:idx_error_metric_key,priority:5"`
 	Category    string `json:"category" gorm:"size:32;uniqueIndex:idx_error_metric_key,priority:6"`
 	Code        string `json:"code" gorm:"size:64;uniqueIndex:idx_error_metric_key,priority:7"`
@@ -99,8 +99,8 @@ func UpsertErrorMetricsBatch(metrics []*ErrorMetric, attempts []*ErrorMetricAtte
 	})
 }
 
-func GetErrorMetrics(startTs, endTs int64, node string, channelId int64, modelName string) ([]ErrorMetric, error) {
-	query := DB.Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
+func getErrorMetricsWithDB(db *gorm.DB, startTs, endTs int64, node string, channelId int64, modelName string) ([]ErrorMetric, error) {
+	query := db.Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
 	if node != "" {
 		query = query.Where("node_name = ?", node)
 	}
@@ -116,14 +116,45 @@ func GetErrorMetrics(startTs, endTs int64, node string, channelId int64, modelNa
 	return rows, err
 }
 
-func GetErrorMetricAttempts(startTs, endTs int64, node string) ([]ErrorMetricAttempts, error) {
-	query := DB.Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
+func getErrorMetricAttemptsWithDB(db *gorm.DB, startTs, endTs int64, node string) ([]ErrorMetricAttempts, error) {
+	query := db.Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
 	if node != "" {
 		query = query.Where("node_name = ?", node)
 	}
 	var rows []ErrorMetricAttempts
 	err := query.Order("bucket_ts ASC, node_name ASC").Find(&rows).Error
 	return rows, err
+}
+
+func GetErrorMetrics(startTs, endTs int64, node string, channelId int64, modelName string) ([]ErrorMetric, error) {
+	return getErrorMetricsWithDB(DB, startTs, endTs, node, channelId, modelName)
+}
+
+func GetErrorMetricAttempts(startTs, endTs int64, node string) ([]ErrorMetricAttempts, error) {
+	return getErrorMetricAttemptsWithDB(DB, startTs, endTs, node)
+}
+
+// GetErrorMetricsSnapshot reads error rows and attempts rows from one
+// consistent database snapshot so a concurrent multi-node flush cannot expose
+// attempts from one committed bucket without its matching error rows.
+func GetErrorMetricsSnapshot(startTs, endTs int64, node string, channelId int64, modelName string) ([]ErrorMetric, []ErrorMetricAttempts, error) {
+	var metrics []ErrorMetric
+	var attempts []ErrorMetricAttempts
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").Error; err != nil {
+				return err
+			}
+		}
+		var err error
+		metrics, err = getErrorMetricsWithDB(tx, startTs, endTs, node, channelId, modelName)
+		if err != nil {
+			return err
+		}
+		attempts, err = getErrorMetricAttemptsWithDB(tx, startTs, endTs, node)
+		return err
+	})
+	return metrics, attempts, err
 }
 
 func DeleteErrorMetricsBefore(cutoffTs int64) error {

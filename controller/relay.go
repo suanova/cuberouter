@@ -444,6 +444,84 @@ func attachUpstreamErrorDiagnostics(c *gin.Context, other map[string]interface{}
 	}
 }
 
+func attributionForMidjourneyError(mjErr *taskdto.MidjourneyResponse) errattribution.Attribution {
+	if mjErr == nil {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "midjourney_error"}
+	}
+	if mjErr.Code == 30 {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: "429"}
+	}
+	code := midjourneyErrorCode(mjErr.Description)
+	if mjErr.Code == constant.MjErrorUnknown {
+		switch mjErr.Description {
+		case "do_request_failed":
+			if mjErr.TransportCause == errattribution.TransportCanceled {
+				return errattribution.Attribution{Source: errattribution.SourceClient, Category: "cancelled", Code: "request_cancelled"}
+			}
+			cause := mjErr.TransportCause
+			if cause == "" {
+				cause = errattribution.TransportOther
+			}
+			return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: cause}
+		case "read_request_body_failed":
+			return errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: code}
+		case "read_response_body_failed", "unmarshal_response_body_failed", "empty_response_body", "bad_response_status_code":
+			return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: code}
+		default:
+			return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}
+		}
+	}
+	switch mjErr.Description {
+	case "quota_not_enough":
+		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "quota", Code: code}
+	case "get_channel_info_failed", "该任务所属渠道已被禁用":
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "channel", Code: code}
+	case "insert_midjourney_task_failed", "update_midjourney_task_failed",
+		"copy_response_body_failed", "close_response_body_failed",
+		"marshal_request_body_failed", "create_request_failed", "model_price_error":
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}
+	case "bind_request_body_failed", "sour_base64_and_target_base64_is_required",
+		"prompt_is_required", "task_id_is_required", "action_is_required",
+		"index_is_required", "content_is_required", "content_parse_failed",
+		"task_not_found", "task_no_found", "task_status_not_success",
+		"invalid_request", "unknown_relay_action", "custom_id_is_required",
+		"unknown_action", "index_parse_failed", "midjourney_task_not_found":
+		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: code}
+	}
+	if strings.HasPrefix(mjErr.Description, "unknown_action:") {
+		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: code}
+	}
+	return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}
+}
+
+func midjourneyErrorCode(description string) string {
+	description = strings.TrimSpace(description)
+	if description == "" {
+		return "midjourney_error"
+	}
+	if len([]rune(description)) > 64 {
+		return "midjourney_error"
+	}
+	return description
+}
+
+func taskErrorAttribution(taskErr *taskdto.TaskError) errattribution.Attribution {
+	if taskErr == nil {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "task_error"}
+	}
+	cause := ""
+	if taskErr.Error != nil {
+		var apiErr *types.NewAPIError
+		if errors.As(taskErr.Error, &apiErr) {
+			cause = apiErr.GetTransportCause()
+		}
+		if cause == "" && taskErr.Code == "do_request_failed" {
+			cause = errattribution.ClassifyTransportError(taskErr.Error, nil)
+		}
+	}
+	return errattribution.ClassifyTaskError(taskErr.Code, taskErr.StatusCode, taskErr.LocalError, cause)
+}
+
 func attributionForRelayError(err *types.NewAPIError) errattribution.Attribution {
 	if err == nil {
 		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "unknown"}
@@ -562,13 +640,11 @@ func RelayMidjourney(c *gin.Context) {
 	log.Println(mjErr)
 	if mjErr != nil {
 		statusCode := http.StatusBadRequest
-		attribution := errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: fmt.Sprintf("%d", statusCode)}
 		if mjErr.Code == 30 {
 			mjErr.Result = "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
 			statusCode = http.StatusTooManyRequests
-			attribution = errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: "429"}
 		}
-		middleware.SetRequestErrorAttribution(c, attribution)
+		middleware.SetRequestErrorAttribution(c, attributionForMidjourneyError(mjErr))
 		c.JSON(statusCode, gin.H{
 			"description": fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result),
 			"type":        "upstream_error",
@@ -956,7 +1032,7 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 
 func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	if taskErr != nil {
-		middleware.SetRequestErrorAttribution(c, errattribution.ClassifyTaskError(taskErr.Code, taskErr.StatusCode, taskErr.LocalError))
+		middleware.SetRequestErrorAttribution(c, taskErrorAttribution(taskErr))
 	}
 	newTaskPluginSubmitDiagnostics(c).presentError(taskErr)
 	if middleware.RespondTaskPluginError(c, taskErr) {
@@ -968,7 +1044,7 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 	if taskErr != nil {
-		middleware.SetRequestErrorAttribution(c, errattribution.ClassifyTaskError(taskErr.Code, taskErr.StatusCode, taskErr.LocalError))
+		middleware.SetRequestErrorAttribution(c, taskErrorAttribution(taskErr))
 	}
 	if taskErr.StatusCode == http.StatusTooManyRequests {
 		taskErr.Message = "当前分组上游负载已饱和，请稍后再试"

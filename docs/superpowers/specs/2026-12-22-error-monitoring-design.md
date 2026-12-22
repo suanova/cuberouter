@@ -50,7 +50,7 @@
 | `client` | `cancelled` | 同左 | 客户端断开/取消：`stream_client_disconnected`、`request_cancelled`、context canceled |
 | `upstream` | `http` | 上游 HTTP 状态码（如 `500`/`429`） | 收到上游错误响应：`bad_response_status_code` |
 | `upstream` | `response` | error_code | 上游响应异常：`bad_response`、`bad_response_body`、`empty_response`、`read_response_body_failed`、`prompt_blocked` |
-| `upstream` | `stream` | error_code | 上游流中断/异常：`stream_idle_timeout`、`stream_incomplete`、`stream_scanner_failed` |
+| `upstream` | `stream` | error_code | 上游流中断/异常：`stream_idle_timeout`、`stream_incomplete`、`stream_scanner_error` |
 | `gateway` | `transport` | 出站原因：`dns`/`connect`/`timeout`/`tls`/`reset`/`other` | 出站请求失败（未收到上游响应）：`do_request_failed`、`channel:response_time_exceeded` 等 |
 | `gateway` | `channel` | error_code | 渠道选择/配置/密钥：`get_channel_failed`、`channel:*`（`model_not_found` 来自 distributor 无可用渠道时） |
 | `gateway` | `internal` | error_code | 网关内部：`count_token_failed`、`model_price_error`、`convert_request_failed`、`json_marshal_failed`、`invalid_api_type`、`query_data_error`、`update_data_error`、`stream_data_handler_error`、`stream_data_handler`、`aws_invoke_error` 等 |
@@ -108,7 +108,7 @@
 | `node_name` | varchar(64), default '' | `common.NodeName` |
 | `channel_id` | int64, default 0 | 选中的渠道（未选为 0） |
 | `channel_name` | varchar(128) | flush 时经渠道缓存反查，改名不追溯 |
-| `model_name` | varchar(128), default '' | 请求模型（未解析为空） |
+| `model_name` | varchar(255), default '' | 请求模型（未解析为空；与模型名 255 字节上限一致） |
 | `source` | varchar(16) | `client` / `upstream` / `gateway` |
 | `category` | varchar(32) | 见 §3.1 |
 | `code` | varchar(64) | 上游状态码 / error_code / 出站原因 |
@@ -127,7 +127,7 @@
 
 唯一索引 `(bucket_ts, node_name)`。用于错误率分母；与 `capacity_metrics.attempts` 语义一致但粒度为 1 分钟 + 节点维度，不改动现有 capacity 表。
 
-**行数控制**：只在「该分钟该节点至少有 1 条错误」时才 flush 该 `(bucket_ts, node_name)` 的 attempts 行；无错误桶不落行（服务错误率为 0 不依赖分母）。这样常态下每天只有错误活跃分钟数 × 节点数的行（量级与错误数同阶），而不是 1440 × 节点数/天。该行在同一次 flush 事务中与错误桶一起写入，保证有错误时有分母。
+**行数**：每个活跃节点分钟都落 attempts 行（包括无错误的分钟），与错误桶在同一次 flush 事务中写入。跨分钟/跨节点按 step 聚合时，零错误分钟的成功请求仍计入分母，错误率才能按区间准确计算（不能只保留有错误的分钟，否则区间错误率会被放大）。
 
 ### 4.3 迁移与保留
 
@@ -142,9 +142,9 @@
 
 - 固定 1 分钟桶，独立于 `perf_metrics_setting.bucket_time`（避免改动既有 perf/capacity 粒度与基数）。
 - 内存结构参照 `capacity.go`：互斥锁保护的当前分钟 map + 跨桶时滚入 pending 列表，避免跨界请求落入已 drain 桶丢失；键为 `(bucketTs, node, channelId, model, source, category, code)`，值为原子计数。
-- 独立 1 分钟 ticker flush 已完结桶（不受 `flush_interval` 5 分钟默认值影响）：drain 后在单个事务里批量 upsert（只写非空桶），成功后清零；DB 失败保留原值下轮重试（不丢不重，同 `drainCapacityBucket` 语义）。attempts 按节点在内存中始终累计，flush 时仅对当分钟有错误桶的节点写入 attempts 行（见 §4.2）。
-- 查询时合并 DB 行 + 本进程内存桶（含已完结待 flush 的桶），本节点数据实时可见；其他节点最多滞后一个 1 分钟 flush 周期。
-- 不增加 Redis 活跃桶镜像（与 capacity 一致）；进程崩溃最多丢失当前未 flush 的 1 分钟内数据，在文档注明。
+- 独立 1 分钟 ticker flush 已完结桶（不受 `flush_interval` 5 分钟默认值影响）：drain 后在单个事务里批量 upsert（只写非空桶），成功后清零；DB 失败保留原值下轮重试（不丢不重，同 `drainCapacityBucket` 语义）。attempts 按节点在内存中始终累计，flush 时对所有活跃节点（attempts > 0）写入 attempts 行（见 §4.2）。
+- 查询时合并 DB 行 + 本进程内存桶（含待 flush 与正在 flush 的桶），flush 成功前桶仍对查询可见、成功后移除；查询先快照热桶再读 DB 一致性快照，并按 `(bucket_ts, node)` 跳过已被热桶覆盖的 DB 行，避免 flush 期间出现空窗或重复计数。本节点数据实时可见；其他节点最多滞后一个 1 分钟 flush 周期。
+- 不增加 Redis 活跃桶镜像（与 capacity 一致）；进程崩溃会丢失所有尚未成功落库的桶，包括因 DB 失败在 pending 中重试积压的旧桶（一分钟 flush 周期不限定该丢失窗口）。
 
 ### 5.2 记录点
 
@@ -162,7 +162,7 @@
 - 过滤语义：
   - `node` / `channel_id` / `model` 过滤 `series` 的三源计数和各 `breakdown`；
   - 后端不区分来源过滤；来源过滤由前端切换（`series` 始终含三源计数）。
-  - `attempts` 只有分钟 × 节点维度且仅存在于有错误的桶，**只受 `hours` 与 `node` 过滤**（不随 `channel_id`/`model` 变化）；因此前端在选择了渠道或模型过滤时隐藏错误率折线（只显示错误数），仅无过滤或只按节点过滤时显示服务错误率 `(upstream + gateway) / attempts`（来源开关不影响折线，因为它用的是未隐藏的三源计数）。无错误桶服务错误率按 0% 绘制（有错误时才保证有 attempts）。
+  - `attempts` 只有分钟 × 节点维度且对所有活跃节点分钟落行，**只受 `hours` 与 `node` 过滤**（不随 `channel_id`/`model` 变化）；因此前端在选择了渠道或模型过滤时隐藏错误率折线（只显示错误数），仅无过滤或只按节点过滤时显示服务错误率 `(upstream + gateway) / attempts`（来源开关不影响折线，因为它用的是未隐藏的三源计数）。无错误的活跃桶服务错误率按 0% 绘制。
 - 响应：
 
 ```json
@@ -224,7 +224,7 @@
 **新表与写入代价**
 
 - `error_metrics`：按现有错误量（~218 次失败/天，事故时短期约数百~千次/分钟），分钟 × 维度聚合后常态每天几十~几百行，事故日数千行；保留 0 默认下约 10MB/年级别（类比 `perf_metrics` 11k 行 5.8MB）。
-- `error_metric_attempts`：只在有错误的分钟 × 节点落行（见 §4.2），常态每天约百行，最坏事故全天 1440×3=4,320 行/天；量级远小于现有 `logs`。
+- `error_metric_attempts`：每个活跃分钟 × 节点一行（见 §4.2），最坏 1440×3=4,320 行/天（约 1.5M 行/年、百 MB 级），仍远小于现有 5.3GB `logs`；建议配置 `retention_days`。
 - 写路径：每请求仅在 `RelayCapacity` defer 做一次内存原子计数（现有 `RelayRequestEnd` 已在做同类原子操作）；错误计数仅在失败出口；不引入请求内 DB 写。DB 只在 1 分钟 ticker 批量 upsert 非空桶，常态几分钟才 1 行，事故时每分钟几十~几百行，PG 16.2 空闲连接 8 个，余量充足。
 - 错误日志 `other` 增量字段只影响现有少量错误日志行（~218 行/天），不改日志表结构，不产生 DDL。
 - 查询：新表 + 热桶合并后聚合，24h 窗口数据量在千行以内；管理端仅打开「模型调用分析」页时请求一次。
@@ -240,7 +240,7 @@
 ## 10. 测试与验证
 
 - 分类器表驱动单测：全部 ErrorCode 映射、上游响应优先（provider 错误体覆盖 errorCode 的 `WithOpenAIError` + `Diagnostics` 仍判 `upstream/http`，code 取上游状态码而非映射后状态码）、本地 `WithOpenAIError` 不误判、状态兜底（含未知 4xx 归 client、未知 5xx 归 gateway、`model_not_found`+503 归 gateway/channel）、传输原因分类（用 `net.DNSError`、`context.DeadlineExceeded`、`net.OpError` 等包装错误验证 `errors.As/Is` 路径，含客户端取消 → `client/cancelled`）、未知 code 兜底。
-- 内存桶：跨界滚桶、并发累加、flush 失败保留原值重试、DB+热桶合并、attempts 仅在有错误分钟落行。
+- 内存桶：跨界滚桶、并发累加、flush 失败保留原值重试、flush/查询交接无空窗无重复、DB+热桶合并、attempts 覆盖所有活跃节点分钟（含零错误分钟）。
 - 中间件/出口：`RelayCapacity` 兜底归因、panic 记录后仍 re-panic、attempts 与错误同集合、MJ/task 响应显式归因。
 - model 层：冲突累加 upsert（含并发/幂等）、按时间范围查询、清理。
 - 迁移与三库：SQLite/MySQL/PostgreSQL 全新库建表、从最新发布库升级、重复启动两次幂等；记录版本与命令结果到 PR。

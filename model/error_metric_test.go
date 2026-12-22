@@ -84,3 +84,19 @@ func TestErrorMetricUpsertAccumulatesAndFilters(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, attempts)
 }
+
+func TestGetErrorMetricsSnapshotReturnsBothTables(t *testing.T) {
+	newErrorMetricTestDB(t)
+	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
+		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 2},
+	}, []*ErrorMetricAttempts{
+		{BucketTs: 60, NodeName: "node-1", Attempts: 9},
+	}))
+
+	metrics, attempts, err := GetErrorMetricsSnapshot(0, 120, "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, metrics, 1)
+	require.Equal(t, int64(2), metrics[0].ErrorCount)
+	require.Len(t, attempts, 1)
+	require.Equal(t, int64(9), attempts[0].Attempts)
+}

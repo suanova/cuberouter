@@ -22,8 +22,8 @@ package perfmetrics
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -79,7 +79,7 @@ func TestRecordRelayOutcomeBucketsAndFlushes(t *testing.T) {
 		return errors.New("db down")
 	}
 	flushCompletedErrorBucketsUntil(240)
-	require.Len(t, pendingErrorBuckets, 1)
+	require.Len(t, pendingErrorBuckets, 2)
 
 	errorMetricsUpsert = model.UpsertErrorMetricsBatch
 	flushCompletedErrorBucketsUntil(240)
@@ -99,13 +99,15 @@ func TestRecordRelayOutcomeBucketsAndFlushes(t *testing.T) {
 	assert.Equal(t, int64(1), rows[0].ErrorCount)
 
 	var attempts []model.ErrorMetricAttempts
-	require.NoError(t, db.Find(&attempts).Error)
-	require.Len(t, attempts, 1)
+	require.NoError(t, db.Order("bucket_ts").Find(&attempts).Error)
+	require.Len(t, attempts, 2)
 	assert.Equal(t, int64(120), attempts[0].BucketTs)
 	assert.Equal(t, int64(2), attempts[0].Attempts)
+	assert.Equal(t, int64(180), attempts[1].BucketTs)
+	assert.Equal(t, int64(1), attempts[1].Attempts)
 }
 
-func TestFlushAttemptsOnlyForNodesWithErrors(t *testing.T) {
+func TestFlushAttemptsForAllActiveNodes(t *testing.T) {
 	db := setupErrorMetricsTestDB(t)
 	attr := &errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "500"}
 
@@ -118,9 +120,69 @@ func TestFlushAttemptsOnlyForNodesWithErrors(t *testing.T) {
 
 	var attempts []model.ErrorMetricAttempts
 	require.NoError(t, db.Order("node_name").Find(&attempts).Error)
-	require.Len(t, attempts, 1)
+	require.Len(t, attempts, 2)
 	assert.Equal(t, "node-1", attempts[0].NodeName)
 	assert.Equal(t, int64(1), attempts[0].Attempts)
+	assert.Equal(t, "node-2", attempts[1].NodeName)
+	assert.Equal(t, int64(1), attempts[1].Attempts)
+}
+
+func TestFlushQueryHandoffKeepsBucketVisibleOnce(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	common.NodeName = "handoff-node"
+	attr := &errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "500"}
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, 120)
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7}, 120)
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7}, 180)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	var releaseOnce sync.Once
+	releaseFlush := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFlush()
+	errorMetricsUpsert = func(metrics []*model.ErrorMetric, attempts []*model.ErrorMetricAttempts) error {
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return model.UpsertErrorMetricsBatch(metrics, attempts)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		flushCompletedErrorBucketsUntil(240)
+		close(done)
+	}()
+	<-entered
+
+	inflight, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
+	require.NoError(t, err)
+	require.Len(t, inflight.Series, 2)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 1, Attempts: 2}, inflight.Series[0])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 180, Attempts: 1}, inflight.Series[1])
+
+	releaseFlush()
+	<-done
+
+	afterCommit, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
+	require.NoError(t, err)
+	require.Len(t, afterCommit.Series, 2)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 1, Attempts: 2}, afterCommit.Series[0])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 180, Attempts: 1}, afterCommit.Series[1])
+}
+
+func TestQueryErrorsIncludesSuccessOnlyAttempts(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	common.NodeName = "success-only-node"
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1"}, 120)
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1"}, 180)
+	flushCompletedErrorBucketsUntil(240)
+
+	result, err := queryErrors(ErrorQueryParams{Hours: 24, Node: "success-only-node"}, 300)
+	require.NoError(t, err)
+	require.Len(t, result.Series, 2)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Attempts: 1}, result.Series[0])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 180, Attempts: 1}, result.Series[1])
+	assert.Empty(t, result.Breakdown.ByCategory)
 }
 
 func TestQueryErrorsMergesDBAndHotBucketsAndAggregates(t *testing.T) {
@@ -197,10 +259,8 @@ func TestErrorStepSeconds(t *testing.T) {
 	assert.Equal(t, int64(1800), errorStepSeconds(720))
 }
 
-// Keep time import used for helper verification below.
 func TestErrorBucketStart(t *testing.T) {
 	assert.Equal(t, int64(60), errorBucketStart(119))
 	assert.Equal(t, int64(3600), errorBucketStart(3600))
 	assert.Equal(t, int64(3600), errorBucketStart(3659))
-	_ = time.Now()
 }

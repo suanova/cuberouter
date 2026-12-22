@@ -533,7 +533,13 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	resp, err := relayClient.Do(req)
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
-		cause := errattribution.ClassifyTransportError(err, req.Context().Err())
+		ctxErr := req.Context().Err()
+		if c != nil && c.Request != nil {
+			if incomingErr := c.Request.Context().Err(); incomingErr != nil {
+				ctxErr = incomingErr
+			}
+		}
+		cause := errattribution.ClassifyTransportError(err, ctxErr)
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed,
 			types.ErrOptionWithHideErrMsg("upstream error: do request failed"),
 			types.ErrOptionWithTransportCause(cause))

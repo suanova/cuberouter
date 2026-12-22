@@ -20,9 +20,11 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -44,7 +46,8 @@ func TestGetErrorMetricsReturnsSeriesAndBreakdown(t *testing.T) {
 	previousDB := model.DB
 	previousNode := common.NodeName
 	model.DB = db
-	common.NodeName = "controller-error-metrics-node"
+	node := fmt.Sprintf("controller-error-metrics-node-%d", time.Now().UnixNano())
+	common.NodeName = node
 	t.Cleanup(func() {
 		model.DB = previousDB
 		common.NodeName = previousNode
@@ -56,7 +59,7 @@ func TestGetErrorMetricsReturnsSeriesAndBreakdown(t *testing.T) {
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodGet, "/api/error-metrics?hours=1&node=controller-error-metrics-node", nil)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/error-metrics?hours=1&node="+node, nil)
 	GetErrorMetrics(c)
 
 	require.Equal(t, http.StatusOK, recorder.Code)

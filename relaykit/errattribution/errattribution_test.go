@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -184,6 +185,7 @@ func TestClassifyTransportError(t *testing.T) {
 	}{
 		{name: "client context canceled", err: errors.New("dial failed"), ctxErr: context.Canceled, want: TransportCanceled},
 		{name: "wrapped cancel error", err: fmt.Errorf("do: %w", context.Canceled), want: TransportCanceled},
+		{name: "client context deadline is timeout", err: errors.New("dial failed"), ctxErr: context.DeadlineExceeded, want: TransportTimeout},
 		{name: "dns error type", err: &net.DNSError{Err: "no such host", Name: "api.example.com"}, want: TransportDNS},
 		{name: "dns error string", err: errors.New("dial tcp: lookup api.example.com: i/o timeout"), want: TransportDNS},
 		{name: "context deadline exceeded", err: fmt.Errorf("request failed: %w", context.DeadlineExceeded), want: TransportTimeout},
@@ -196,6 +198,24 @@ func TestClassifyTransportError(t *testing.T) {
 		{name: "connection reset", err: errors.New("read tcp: connection reset by peer"), want: TransportReset},
 		{name: "broken pipe", err: errors.New("write: broken pipe"), want: TransportReset},
 		{name: "other", err: errors.New("something unexpected"), want: TransportOther},
+		{
+			name: "url text does not override transport error",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "http://example.test/x509/lookup/eof",
+				Err: errors.New("dial tcp 127.0.0.1:1: connection refused"),
+			},
+			want: TransportConnect,
+		},
+		{
+			name: "url error wrapping dns error",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "http://example.test/",
+				Err: &net.DNSError{Err: "no such host", Name: "example.test"},
+			},
+			want: TransportDNS,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -206,13 +226,27 @@ func TestClassifyTransportError(t *testing.T) {
 
 func TestClassifyTaskError(t *testing.T) {
 	assert.Equal(t, Attribution{Source: SourceUpstream, Category: "http", Code: "500"},
-		ClassifyTaskError("task_submit_failed", 500, false))
+		ClassifyTaskError("task_submit_failed", 500, false, ""))
+	assert.Equal(t, Attribution{Source: SourceUpstream, Category: "http", Code: "502"},
+		ClassifyTaskError("fail_to_fetch_task", 502, false, ""))
 	assert.Equal(t, Attribution{Source: SourceClient, Category: "request", Code: "invalid_request"},
-		ClassifyTaskError("invalid_request", 400, true))
+		ClassifyTaskError("invalid_request", 400, true, ""))
+	assert.Equal(t, Attribution{Source: SourceClient, Category: "request", Code: "invalid_request"},
+		ClassifyTaskError("invalid_request", 400, false, ""))
 	assert.Equal(t, Attribution{Source: SourceClient, Category: "cancelled", Code: "request_cancelled"},
-		ClassifyTaskError("request_cancelled", 408, true))
+		ClassifyTaskError("request_cancelled", 408, true, ""))
 	assert.Equal(t, Attribution{Source: SourceClient, Category: "quota", Code: "insufficient_user_quota"},
-		ClassifyTaskError("insufficient_user_quota", 403, true))
+		ClassifyTaskError("insufficient_user_quota", 403, true, ""))
 	assert.Equal(t, Attribution{Source: SourceGateway, Category: "channel", Code: "get_channel_failed"},
-		ClassifyTaskError("get_channel_failed", 500, true))
+		ClassifyTaskError("get_channel_failed", 500, true, ""))
+	assert.Equal(t, Attribution{Source: SourceGateway, Category: "channel", Code: "channel_no_available_key"},
+		ClassifyTaskError("channel_no_available_key", 500, false, ""))
+	assert.Equal(t, Attribution{Source: SourceGateway, Category: "transport", Code: "dns"},
+		ClassifyTaskError("do_request_failed", 500, false, "dns"))
+	assert.Equal(t, Attribution{Source: SourceGateway, Category: "internal", Code: "model_price_error"},
+		ClassifyTaskError("model_price_error", 400, false, ""))
+	assert.Equal(t, Attribution{Source: SourceGateway, Category: "internal", Code: "get_task_failed"},
+		ClassifyTaskError("get_task_failed", 500, false, ""))
+	assert.Equal(t, Attribution{Source: SourceGateway, Category: "internal", Code: "unknown_local_code"},
+		ClassifyTaskError("unknown_local_code", 500, true, ""))
 }

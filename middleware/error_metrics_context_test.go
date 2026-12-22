@@ -20,9 +20,11 @@ For commercial licensing, please contact support@quantumnous.com
 package middleware
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -50,6 +52,11 @@ func setupErrorMetricsMiddlewareTestDB(t *testing.T) {
 	})
 }
 
+func uniqueErrorMetricsNode(t *testing.T, prefix string) string {
+	t.Helper()
+	return fmt.Sprintf("%s-%s-%d", prefix, t.Name(), time.Now().UnixNano())
+}
+
 func queryNodeErrors(t *testing.T, node string) perfmetrics.ErrorQueryResult {
 	t.Helper()
 	result, err := perfmetrics.QueryErrors(perfmetrics.ErrorQueryParams{Hours: 1, Node: node})
@@ -59,7 +66,8 @@ func queryNodeErrors(t *testing.T, node string) perfmetrics.ErrorQueryResult {
 
 func TestRelayCapacityRecordsExplicitAttributionAndAttempts(t *testing.T) {
 	setupErrorMetricsMiddlewareTestDB(t)
-	common.NodeName = "mw-explicit-node"
+	node := uniqueErrorMetricsNode(t, "mw-explicit")
+	common.NodeName = node
 	engine := gin.New()
 	engine.Use(RelayCapacity())
 	engine.GET("/fail", func(c *gin.Context) {
@@ -75,7 +83,7 @@ func TestRelayCapacityRecordsExplicitAttributionAndAttempts(t *testing.T) {
 	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/fail", nil))
 	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/ok", nil))
 
-	result := queryNodeErrors(t, "mw-explicit-node")
+	result := queryNodeErrors(t, node)
 	require.Len(t, result.Series, 1)
 	assert.Equal(t, int64(1), result.Series[0].Upstream)
 	assert.Equal(t, int64(2), result.Series[0].Attempts)
@@ -87,7 +95,8 @@ func TestRelayCapacityRecordsExplicitAttributionAndAttempts(t *testing.T) {
 
 func TestRelayCapacityFallbackContextCodeAndStatus(t *testing.T) {
 	setupErrorMetricsMiddlewareTestDB(t)
-	common.NodeName = "mw-fallback-node"
+	node := uniqueErrorMetricsNode(t, "mw-fallback")
+	common.NodeName = node
 	engine := gin.New()
 	engine.Use(RelayCapacity())
 	engine.GET("/bad-request", func(c *gin.Context) {
@@ -101,7 +110,7 @@ func TestRelayCapacityFallbackContextCodeAndStatus(t *testing.T) {
 	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/bad-request", nil))
 	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/overloaded", nil))
 
-	result := queryNodeErrors(t, "mw-fallback-node")
+	result := queryNodeErrors(t, node)
 	require.Len(t, result.Series, 1)
 	assert.Equal(t, int64(1), result.Series[0].Client)
 	assert.Equal(t, int64(1), result.Series[0].Gateway)
@@ -122,7 +131,8 @@ func TestRelayCapacityFallbackContextCodeAndStatus(t *testing.T) {
 
 func TestRelayCapacityRecordsPanicAndRepanics(t *testing.T) {
 	setupErrorMetricsMiddlewareTestDB(t)
-	common.NodeName = "mw-panic-node"
+	node := uniqueErrorMetricsNode(t, "mw-panic")
+	common.NodeName = node
 	engine := gin.New()
 	engine.Use(gin.Recovery(), RelayCapacity())
 	engine.GET("/panic", func(c *gin.Context) {
@@ -133,7 +143,7 @@ func TestRelayCapacityRecordsPanicAndRepanics(t *testing.T) {
 	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/panic", nil))
 	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
 
-	result := queryNodeErrors(t, "mw-panic-node")
+	result := queryNodeErrors(t, node)
 	require.Len(t, result.Series, 1)
 	assert.Equal(t, int64(1), result.Series[0].Gateway)
 	assert.Equal(t, int64(1), result.Series[0].Attempts)
