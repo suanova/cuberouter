@@ -113,3 +113,50 @@ func TestPersonalTokenDeletionCannotTouchOrganizationTokens(t *testing.T) {
 	require.NoError(t, DB.First(&stored, organization.Id).Error)
 	require.False(t, stored.DeletedAt.Valid)
 }
+
+func TestTokenInsertNormalizesPersonalScope(t *testing.T) {
+	setupModelTestDB(t)
+	token := &Token{
+		UserId:      42,
+		Key:         "555555555555555555555555555555555555555555555555",
+		Name:        "insert-personal",
+		Status:      common.TokenStatusEnabled,
+		ExpiredTime: -1,
+	}
+	require.NoError(t, token.Insert())
+
+	var stored Token
+	require.NoError(t, DB.First(&stored, token.Id).Error)
+	require.Equal(t, TokenScopePersonal, stored.ScopeType)
+	require.Equal(t, 42, stored.ScopeId)
+	require.Equal(t, 42, stored.CreatorUserId)
+	require.Equal(t, 42, stored.ResponsibleUserId)
+	require.Equal(t, TokenVisibilityPrivate, stored.Visibility)
+}
+
+func TestTokenInsertKeepsOrganizationScope(t *testing.T) {
+	setupModelTestDB(t)
+	token := &Token{
+		UserId:            42,
+		Key:               "666666666666666666666666666666666666666666666666",
+		Name:              "insert-organization",
+		Status:            common.TokenStatusEnabled,
+		ExpiredTime:       -1,
+		ScopeType:         TokenScopeOrganization,
+		ScopeId:           7,
+		OrganizationId:    7,
+		CreatorUserId:     2,
+		ResponsibleUserId: 3,
+		Visibility:        TokenVisibilityPublic,
+	}
+	require.NoError(t, token.Insert())
+
+	var stored Token
+	require.NoError(t, DB.First(&stored, token.Id).Error)
+	require.Equal(t, TokenScopeOrganization, stored.ScopeType)
+	require.Equal(t, 7, stored.ScopeId)
+	require.Equal(t, 7, stored.OrganizationId)
+	require.Equal(t, 2, stored.CreatorUserId)
+	require.Equal(t, 3, stored.ResponsibleUserId)
+	require.Equal(t, TokenVisibilityPublic, stored.Visibility)
+}
