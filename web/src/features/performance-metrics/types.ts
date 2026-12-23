@@ -99,3 +99,67 @@ export type CapacityMetricsData = {
     series: CapacityPoint[]
   }
 }
+
+export type ErrorSeriesPoint = {
+  ts: number
+  client: number
+  upstream: number
+  gateway: number
+  attempts: number
+}
+
+export type ErrorCategoryBreakdown = {
+  source: string
+  category: string
+  code: string
+  count: number
+  first_ts: number
+  last_ts: number
+}
+
+export type ErrorNodeBreakdown = {
+  node_name: string
+  count: number
+  first_ts: number
+  last_ts: number
+  top_source: string
+  top_category: string
+  top_code: string
+}
+
+export type ErrorChannelBreakdown = {
+  channel_id: number
+  channel_name: string
+  count: number
+  first_ts: number
+  last_ts: number
+  top_source: string
+  top_category: string
+  top_code: string
+}
+
+export type ErrorModelBreakdown = {
+  model_name: string
+  count: number
+  first_ts: number
+  last_ts: number
+  top_source: string
+  top_category: string
+  top_code: string
+}
+
+export type ErrorMetricsData = {
+  success: boolean
+  message?: string
+  data: {
+    hours: number
+    step_seconds: number
+    series: ErrorSeriesPoint[]
+    breakdown: {
+      by_category: ErrorCategoryBreakdown[]
+      by_node: ErrorNodeBreakdown[]
+      by_channel: ErrorChannelBreakdown[]
+      by_model: ErrorModelBreakdown[]
+    }
+  }
+}

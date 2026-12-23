@@ -82,7 +82,8 @@ const queryClient = new QueryClient({
     },
   },
   queryCache: new QueryCache({
-    onError: (error) => {
+    onError: (error, query) => {
+      if (query.meta?.errorPolicy === 'local') return
       if (error instanceof AxiosError) {
         if (error.response?.status === 500) {
           toast.error(i18next.t('Internal Server Error!'))

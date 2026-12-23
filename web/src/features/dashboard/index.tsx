@@ -112,6 +112,12 @@ const LazyChannelBreakdownCard = lazy(() =>
   }))
 )
 
+const LazyErrorOverviewCard = lazy(() =>
+  import('./components/errors/error-overview-card').then((m) => ({
+    default: m.ErrorOverviewCard,
+  }))
+)
+
 const LazyUserCharts = lazy(() =>
   import('./components/users/user-charts').then((m) => ({
     default: m.UserCharts,
@@ -400,6 +406,13 @@ export function Dashboard() {
                       <LazyChannelBreakdownCard />
                     </Suspense>
                   </div>
+                </FadeIn>
+              )}
+              {isAdmin && (
+                <FadeIn delay={0.15}>
+                  <Suspense fallback={<CapacityCardFallback />}>
+                    <LazyErrorOverviewCard />
+                  </Suspense>
                 </FadeIn>
               )}
               <FadeIn delay={0.1}>

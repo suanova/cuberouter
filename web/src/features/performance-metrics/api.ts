@@ -20,6 +20,7 @@ import { api } from '@/lib/api'
 
 import type {
   CapacityMetricsData,
+  ErrorMetricsData,
   PerformanceMetricsData,
   PerfSummaryAllData,
 } from './types'
@@ -52,6 +53,28 @@ export async function getCapacityMetrics(
 ): Promise<CapacityMetricsData> {
   const res = await api.get<CapacityMetricsData>('/api/capacity-metrics', {
     params: { hours },
+  })
+  return res.data
+}
+
+export type ErrorMetricsQuery = {
+  hours?: number
+  node?: string
+  channelId?: number
+  model?: string
+}
+
+/** Admin-only error monitoring series and breakdown. */
+export async function getErrorMetrics(
+  query: ErrorMetricsQuery = {}
+): Promise<ErrorMetricsData> {
+  const res = await api.get<ErrorMetricsData>('/api/error-metrics', {
+    params: {
+      hours: query.hours ?? 24,
+      node: query.node || undefined,
+      channel_id: query.channelId || undefined,
+      model: query.model || undefined,
+    },
   })
   return res.data
 }
