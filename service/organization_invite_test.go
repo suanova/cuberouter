@@ -29,6 +29,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -265,6 +266,10 @@ func TestOrganizationInviteEmailSendFailurePersistsFailedDelivery(t *testing.T) 
 	require.Equal(t, model.OrganizationInviteDeliveryFailed, deliveryErr.DeliveryStatus)
 	require.NotContains(t, err.Error(), "smtp down")
 	require.Nil(t, invite)
+	_, failedToken, found := strings.Cut(deliveryErr.InviteURL, "/organization/invite/")
+	require.True(t, found)
+	require.NotEmpty(t, failedToken)
+	require.NotZero(t, deliveryErr.ExpiredAt)
 
 	var stored model.OrganizationInvite
 	require.NoError(t, model.DB.Where("organization_id = ?", organization.Id).First(&stored).Error)
@@ -273,6 +278,8 @@ func TestOrganizationInviteEmailSendFailurePersistsFailedDelivery(t *testing.T) 
 	require.Equal(t, 1, stored.DeliveryAttempts)
 	require.Equal(t, "connect:failed", stored.LastDeliveryError)
 	require.Zero(t, stored.DeliveredAt)
+	require.Equal(t, model.HashOrganizationInviteToken(failedToken), stored.TokenHash)
+	require.Equal(t, stored.ExpiredAt, deliveryErr.ExpiredAt)
 }
 
 func TestOrganizationInviteRecipientRejectionPersistsRejectedDelivery(t *testing.T) {
@@ -529,18 +536,70 @@ func TestOrganizationInviteListRepairsOnlyStalePendingDelivery(t *testing.T) {
 	now := common.GetTimestamp()
 	stale := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "stale@example.com", Role: model.OrganizationRoleMember, Token: "stale-token", Status: model.OrganizationInviteStatusPending, DeliveryStatus: model.OrganizationInviteDeliveryPending, DeliveryAttempts: 1, InviterUserId: admin.Id, CreatedAt: now - 600, UpdatedAt: now - organizationInviteDeliveryLeaseSeconds - 1}
 	accepted := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "accepted@example.com", Role: model.OrganizationRoleMember, Token: "accepted-token", Status: model.OrganizationInviteStatusAccepted, DeliveryStatus: model.OrganizationInviteDeliveryPending, DeliveryAttempts: 1, InviterUserId: admin.Id, CreatedAt: now - 600, UpdatedAt: now - organizationInviteDeliveryLeaseSeconds - 1}
+	expiredStale := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "expired-stale@example.com", Role: model.OrganizationRoleMember, Token: "expired-stale-token", Status: model.OrganizationInviteStatusExpired, DeliveryStatus: model.OrganizationInviteDeliveryPending, DeliveryAttempts: 1, InviterUserId: admin.Id, CreatedAt: now - 600, UpdatedAt: now - organizationInviteDeliveryLeaseSeconds - 1}
 	require.NoError(t, model.DB.Create(&stale).Error)
 	require.NoError(t, model.DB.Create(&accepted).Error)
+	require.NoError(t, model.DB.Create(&expiredStale).Error)
 
 	invites, _, err := ListOrganizationInvitesPaged(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationInviteListRequest{Limit: 10})
 
 	require.NoError(t, err)
-	require.Len(t, invites, 2)
+	require.Len(t, invites, 3)
 	require.NoError(t, model.DB.First(&stale, stale.Id).Error)
 	require.Equal(t, model.OrganizationInviteDeliveryUnknown, stale.DeliveryStatus)
 	require.Equal(t, "lease_expired:unknown", stale.LastDeliveryError)
 	require.NoError(t, model.DB.First(&accepted, accepted.Id).Error)
 	require.Equal(t, model.OrganizationInviteDeliveryPending, accepted.DeliveryStatus)
+	require.NoError(t, model.DB.First(&expiredStale, expiredStale.Id).Error)
+	require.Equal(t, model.OrganizationInviteDeliveryUnknown, expiredStale.DeliveryStatus)
+	require.Equal(t, "lease_expired:unknown", expiredStale.LastDeliveryError)
+}
+
+func TestOrganizationInviteListMarksOverduePendingInvitesExpired(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	buildInvite := func(email string, status string, expiredAt int64) model.OrganizationInvite {
+		return model.OrganizationInvite{
+			OrganizationId: organization.Id,
+			Type:           model.OrganizationInviteTypeEmail,
+			TargetEmail:    email,
+			Role:           model.OrganizationRoleMember,
+			Token:          email + "-token",
+			Status:         status,
+			DeliveryStatus: model.OrganizationInviteDeliverySent,
+			InviterUserId:  admin.Id,
+			CreatedAt:      now - 600,
+			UpdatedAt:      now - 300,
+			ExpiredAt:      expiredAt,
+		}
+	}
+	overdue := buildInvite("overdue@example.com", model.OrganizationInviteStatusPending, now-1)
+	future := buildInvite("future@example.com", model.OrganizationInviteStatusPending, now+3600)
+	noExpiry := buildInvite("no-expiry@example.com", model.OrganizationInviteStatusPending, 0)
+	accepted := buildInvite("accepted@example.com", model.OrganizationInviteStatusAccepted, now-1)
+	revoked := buildInvite("revoked@example.com", model.OrganizationInviteStatusRevoked, now-1)
+	for _, invite := range []*model.OrganizationInvite{&overdue, &future, &noExpiry, &accepted, &revoked} {
+		require.NoError(t, model.DB.Create(invite).Error)
+	}
+
+	invites, total, err := ListOrganizationInvitesPaged(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationInviteListRequest{Limit: 10})
+
+	require.NoError(t, err)
+	require.EqualValues(t, 5, total)
+	require.Len(t, invites, 5)
+	statuses := make(map[int]string, len(invites))
+	for _, invite := range invites {
+		statuses[invite.Id] = invite.Status
+	}
+	require.Equal(t, model.OrganizationInviteStatusExpired, statuses[overdue.Id])
+	require.Equal(t, model.OrganizationInviteStatusPending, statuses[future.Id])
+	require.Equal(t, model.OrganizationInviteStatusPending, statuses[noExpiry.Id])
+	require.Equal(t, model.OrganizationInviteStatusAccepted, statuses[accepted.Id])
+	require.Equal(t, model.OrganizationInviteStatusRevoked, statuses[revoked.Id])
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, overdue.Id).Error)
+	require.Equal(t, model.OrganizationInviteStatusExpired, stored.Status)
+	require.GreaterOrEqual(t, stored.UpdatedAt, now)
 }
 
 func TestOrganizationInviteForceRotateFailedDeliveryResumesSameIdempotency(t *testing.T) {
@@ -811,12 +870,332 @@ func TestOrganizationInviteCreateSuccessCreatesPendingInvite(t *testing.T) {
 	require.Greater(t, invite.ExpiredAt, common.GetTimestamp())
 	require.Equal(t, "target@example.com", sentReceiver)
 	require.True(t, strings.Contains(sentContent, "/organization/invite/"+invite.Token))
+	require.True(t, strings.HasSuffix(invite.InviteURL, "/organization/invite/"+invite.Token))
+	payload, err := common.Marshal(invite)
+	require.NoError(t, err)
+	require.Contains(t, string(payload), `"invite_url":"`)
+	require.Contains(t, string(payload), `"target_email":"target@example.com"`)
+	require.NotContains(t, string(payload), `"token"`)
 
 	var storedInvite model.OrganizationInvite
 	require.NoError(t, model.DB.First(&storedInvite, invite.Id).Error)
 	require.Empty(t, storedInvite.Token)
 	require.Equal(t, model.HashOrganizationInviteToken(invite.Token), storedInvite.TokenHash)
 	require.NotEqual(t, invite.Token, storedInvite.TokenHash)
+}
+
+func TestOrganizationInviteLinkOnlySkipsEmailAndReturnsLink(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	previousServerAddress := system_setting.ServerAddress
+	system_setting.ServerAddress = "https://router.example/"
+	t.Cleanup(func() { system_setting.ServerAddress = previousServerAddress })
+	sentCount := 0
+	withInviteEmailSender(t, func(subject string, receiver string, content string) error {
+		sentCount++
+		return nil
+	})
+	sendEmail := false
+
+	invite, err := CreateEmailInvite(admin.Id, organization.Id, OrganizationAccessModeWorkspace, CreateInviteRequest{Email: "Link@Example.com", Role: model.OrganizationRoleMember, SendEmail: &sendEmail})
+
+	require.NoError(t, err)
+	require.NotNil(t, invite)
+	require.Zero(t, sentCount)
+	require.Equal(t, "link@example.com", invite.TargetEmail)
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, invite.DeliveryStatus)
+	require.Zero(t, invite.DeliveryAttempts)
+	require.NotEmpty(t, invite.Token)
+	require.True(t, strings.HasSuffix(invite.InviteURL, "/organization/invite/"+invite.Token))
+	require.Greater(t, invite.ExpiredAt, common.GetTimestamp())
+
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, stored.DeliveryStatus)
+	require.Zero(t, stored.DeliveryAttempts)
+	require.Zero(t, stored.DeliveredAt)
+	require.Equal(t, model.HashOrganizationInviteToken(invite.Token), stored.TokenHash)
+	view, err := GetInviteByToken(invite.Token, 0)
+	require.NoError(t, err)
+	require.Equal(t, invite.Id, view.Id)
+	var audit model.OrganizationAuditLog
+	require.NoError(t, model.DB.Where("organization_id = ? AND target_id = ? AND action_type = ?", organization.Id, invite.Id, organizationAuditActionInviteLinkCreate).First(&audit).Error)
+}
+
+func TestOrganizationInviteLinkOnlyRequiresForceRotateForSentInvite(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	existing := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "target@example.com", Role: model.OrganizationRoleMember, Token: "existing-sent-token", Status: model.OrganizationInviteStatusPending, DeliveryStatus: model.OrganizationInviteDeliverySent, DeliveryAttempts: 1, InviterUserId: admin.Id, CreatedAt: now - 60, UpdatedAt: now - 30, ExpiredAt: now + 3600}
+	require.NoError(t, model.DB.Create(&existing).Error)
+	sentCount := 0
+	withInviteEmailSender(t, func(subject string, receiver string, content string) error {
+		sentCount++
+		return nil
+	})
+	sendEmail := false
+	originalHash := model.HashOrganizationInviteToken(existing.Token)
+
+	created, err := CreateEmailInvite(admin.Id, organization.Id, OrganizationAccessModeWorkspace, CreateInviteRequest{Email: "target@example.com", Role: model.OrganizationRoleMember, SendEmail: &sendEmail})
+
+	require.ErrorIs(t, err, ErrOrganizationInviteAlreadySent)
+	require.Nil(t, created)
+	var blocked model.OrganizationInvite
+	require.NoError(t, model.DB.First(&blocked, existing.Id).Error)
+	require.Equal(t, originalHash, blocked.TokenHash)
+	require.Equal(t, model.OrganizationInviteDeliverySent, blocked.DeliveryStatus)
+
+	rotated, err := CreateEmailInvite(admin.Id, organization.Id, OrganizationAccessModeWorkspace, CreateInviteRequest{Email: "target@example.com", Role: model.OrganizationRoleMember, ForceRotate: true, IdempotencyKey: "link-only-replace-sent", SendEmail: &sendEmail})
+
+	require.NoError(t, err)
+	require.Zero(t, sentCount)
+	require.Equal(t, existing.Id, rotated.Id)
+	require.NotEmpty(t, rotated.Token)
+	require.NotEqual(t, originalHash, model.HashOrganizationInviteToken(rotated.Token))
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, rotated.DeliveryStatus)
+	require.Equal(t, 1, rotated.DeliveryAttempts)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, existing.Id).Error)
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, stored.DeliveryStatus)
+	require.Equal(t, model.HashOrganizationInviteToken(rotated.Token), stored.TokenHash)
+}
+
+func TestOrganizationInviteLinkOnlyReplacesRejectedInviteWithoutConfirming(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	existing := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "target@example.com", Role: model.OrganizationRoleMember, Token: "existing-rejected-token", Status: model.OrganizationInviteStatusPending, DeliveryStatus: model.OrganizationInviteDeliveryRejected, DeliveryAttempts: 1, InviterUserId: admin.Id, CreatedAt: now - 60, UpdatedAt: now - 30, ExpiredAt: now + 3600}
+	require.NoError(t, model.DB.Create(&existing).Error)
+	sentCount := 0
+	withInviteEmailSender(t, func(subject string, receiver string, content string) error {
+		sentCount++
+		return nil
+	})
+	sendEmail := false
+
+	created, err := CreateEmailInvite(admin.Id, organization.Id, OrganizationAccessModeWorkspace, CreateInviteRequest{Email: "target@example.com", Role: model.OrganizationRoleMember, SendEmail: &sendEmail})
+
+	require.NoError(t, err)
+	require.Zero(t, sentCount)
+	require.Equal(t, existing.Id, created.Id)
+	require.NotEmpty(t, created.Token)
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, created.DeliveryStatus)
+	require.Equal(t, 1, created.DeliveryAttempts)
+}
+
+func TestOrganizationInviteEmailModeReplacesLinkOnlyInvite(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	existing := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "target@example.com", Role: model.OrganizationRoleMember, Token: "existing-link-only-token", Status: model.OrganizationInviteStatusPending, DeliveryStatus: model.OrganizationInviteDeliveryLinkOnly, DeliveryAttempts: 0, InviterUserId: admin.Id, CreatedAt: now - 60, UpdatedAt: now - 30, ExpiredAt: now + 3600}
+	require.NoError(t, model.DB.Create(&existing).Error)
+	var sentContent string
+	withInviteEmailSender(t, func(subject string, receiver string, content string) error {
+		sentContent = content
+		return nil
+	})
+
+	created, err := CreateEmailInvite(admin.Id, organization.Id, OrganizationAccessModeWorkspace, CreateInviteRequest{Email: "target@example.com", Role: model.OrganizationRoleMember})
+
+	require.NoError(t, err)
+	require.Equal(t, existing.Id, created.Id)
+	require.Equal(t, model.OrganizationInviteDeliverySent, created.DeliveryStatus)
+	require.Equal(t, 1, created.DeliveryAttempts)
+	require.Contains(t, sentContent, "/organization/invite/"+created.Token)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, existing.Id).Error)
+	require.Equal(t, model.OrganizationInviteDeliverySent, stored.DeliveryStatus)
+	require.Equal(t, model.HashOrganizationInviteToken(created.Token), stored.TokenHash)
+}
+
+func TestRegenerateInviteLinkRotatesTokenRefreshesExpiryAndAudits(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	previousServerAddress := system_setting.ServerAddress
+	system_setting.ServerAddress = "https://router.example/"
+	t.Cleanup(func() { system_setting.ServerAddress = previousServerAddress })
+	now := common.GetTimestamp()
+	invite := model.OrganizationInvite{
+		OrganizationId:    organization.Id,
+		Type:              model.OrganizationInviteTypeEmail,
+		TargetEmail:       "target@example.com",
+		Role:              model.OrganizationRoleAdmin,
+		Token:             "old-link-token",
+		Status:            model.OrganizationInviteStatusPending,
+		InviterUserId:     admin.Id,
+		DeliveryStatus:    model.OrganizationInviteDeliveryFailed,
+		LastDeliveryError: "connect:failed",
+		DeliveredAt:       now - 50,
+		ExpiredAt:         now + 60,
+		UpdatedAt:         now - 100,
+	}
+	require.NoError(t, model.DB.Create(&invite).Error)
+
+	regenerated, err := RegenerateInviteLink(admin.Id, organization.Id, OrganizationAccessModeWorkspace, invite.Id)
+
+	require.NoError(t, err)
+	require.NotNil(t, regenerated)
+	require.Equal(t, invite.Id, regenerated.InviteId)
+	require.Equal(t, "target@example.com", regenerated.TargetEmail)
+	require.Equal(t, model.OrganizationRoleAdmin, regenerated.Role)
+	require.Greater(t, regenerated.ExpiredAt, invite.ExpiredAt)
+	require.True(t, strings.HasPrefix(regenerated.InviteURL, "https://router.example/organization/invite/"))
+	newToken := strings.TrimPrefix(regenerated.InviteURL, "https://router.example/organization/invite/")
+	require.Len(t, newToken, 43)
+	require.NotEqual(t, invite.Token, newToken)
+	_, err = GetInviteByToken(invite.Token, 0)
+	require.Error(t, err)
+	view, err := GetInviteByToken(newToken, 0)
+	require.NoError(t, err)
+	require.Equal(t, invite.Id, view.Id)
+
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	require.Empty(t, stored.Token)
+	require.Equal(t, model.HashOrganizationInviteToken(newToken), stored.TokenHash)
+	require.Equal(t, model.OrganizationInviteStatusPending, stored.Status)
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, stored.DeliveryStatus)
+	require.Empty(t, stored.LastDeliveryError)
+	require.Zero(t, stored.DeliveredAt)
+	require.Equal(t, regenerated.ExpiredAt, stored.ExpiredAt)
+
+	var audit model.OrganizationAuditLog
+	require.NoError(t, model.DB.Where("organization_id = ? AND target_id = ? AND action_type = ?", organization.Id, invite.Id, organizationAuditActionInviteRegenerateLink).First(&audit).Error)
+	require.Equal(t, "regenerated link", audit.Reason)
+}
+
+func TestRegenerateInviteLinkReopensExpiredInvite(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	invite := model.OrganizationInvite{
+		OrganizationId: organization.Id,
+		Type:           model.OrganizationInviteTypeEmail,
+		TargetEmail:    "expired@example.com",
+		Role:           model.OrganizationRoleMember,
+		Token:          "expired-link-token",
+		Status:         model.OrganizationInviteStatusExpired,
+		InviterUserId:  admin.Id,
+		DeliveryStatus: model.OrganizationInviteDeliverySent,
+		ExpiredAt:      now - 60,
+		UpdatedAt:      now - 60,
+	}
+	require.NoError(t, model.DB.Create(&invite).Error)
+
+	regenerated, err := RegenerateInviteLink(admin.Id, organization.Id, OrganizationAccessModeWorkspace, invite.Id)
+
+	require.NoError(t, err)
+	require.NotNil(t, regenerated)
+	require.Greater(t, regenerated.ExpiredAt, now)
+	_, newToken, found := strings.Cut(regenerated.InviteURL, "/organization/invite/")
+	require.True(t, found)
+	require.NotEmpty(t, newToken)
+	view, err := GetInviteByToken(newToken, 0)
+	require.NoError(t, err)
+	require.Equal(t, invite.Id, view.Id)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	require.Equal(t, model.OrganizationInviteStatusPending, stored.Status)
+	require.Equal(t, regenerated.ExpiredAt, stored.ExpiredAt)
+}
+
+func TestRegenerateInviteLinkRejectsUnavailableInvitesAndInFlightDelivery(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	testCases := []struct {
+		name           string
+		status         string
+		deliveryStatus string
+		expectedError  string
+	}{
+		{name: "accepted", status: model.OrganizationInviteStatusAccepted, deliveryStatus: model.OrganizationInviteDeliverySent, expectedError: "invite is not pending"},
+		{name: "revoked", status: model.OrganizationInviteStatusRevoked, deliveryStatus: model.OrganizationInviteDeliverySent, expectedError: "invite is not pending"},
+		{name: "delivery in flight", status: model.OrganizationInviteStatusPending, deliveryStatus: model.OrganizationInviteDeliveryPending, expectedError: ErrOrganizationInviteDeliveryInProgress.Error()},
+		{name: "expired delivery in flight", status: model.OrganizationInviteStatusExpired, deliveryStatus: model.OrganizationInviteDeliveryPending, expectedError: ErrOrganizationInviteDeliveryInProgress.Error()},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			invite := model.OrganizationInvite{
+				OrganizationId: organization.Id,
+				Type:           model.OrganizationInviteTypeEmail,
+				TargetEmail:    strings.ReplaceAll(tc.name, " ", "-") + "@example.com",
+				Role:           model.OrganizationRoleMember,
+				Token:          tc.name + "-link-token",
+				Status:         tc.status,
+				InviterUserId:  admin.Id,
+				DeliveryStatus: tc.deliveryStatus,
+				ExpiredAt:      now + 60,
+				UpdatedAt:      now,
+			}
+			require.NoError(t, model.DB.Create(&invite).Error)
+
+			regenerated, err := RegenerateInviteLink(admin.Id, organization.Id, OrganizationAccessModeWorkspace, invite.Id)
+
+			require.ErrorContains(t, err, tc.expectedError)
+			require.Nil(t, regenerated)
+			var stored model.OrganizationInvite
+			require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+			require.Equal(t, model.HashOrganizationInviteToken(invite.Token), stored.TokenHash)
+		})
+	}
+}
+
+func TestRegenerateInviteLinkRepairsStalePendingDelivery(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	now := common.GetTimestamp()
+	invite := model.OrganizationInvite{
+		OrganizationId: organization.Id,
+		Type:           model.OrganizationInviteTypeEmail,
+		TargetEmail:    "stale@example.com",
+		Role:           model.OrganizationRoleMember,
+		Token:          "stale-link-token",
+		Status:         model.OrganizationInviteStatusPending,
+		InviterUserId:  admin.Id,
+		DeliveryStatus: model.OrganizationInviteDeliveryPending,
+		ExpiredAt:      now + 60,
+		UpdatedAt:      now - organizationInviteDeliveryLeaseSeconds - 1,
+	}
+	require.NoError(t, model.DB.Create(&invite).Error)
+
+	regenerated, err := RegenerateInviteLink(admin.Id, organization.Id, OrganizationAccessModeWorkspace, invite.Id)
+
+	require.NoError(t, err)
+	require.NotNil(t, regenerated)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, stored.DeliveryStatus)
+	require.Equal(t, model.OrganizationInviteStatusPending, stored.Status)
+}
+
+func TestRegenerateInviteLinkRequiresOrganizationInviteManagement(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	invite := model.OrganizationInvite{
+		OrganizationId: organization.Id,
+		Type:           model.OrganizationInviteTypeEmail,
+		TargetEmail:    "permission@example.com",
+		Role:           model.OrganizationRoleMember,
+		Token:          "permission-link-token",
+		Status:         model.OrganizationInviteStatusPending,
+		InviterUserId:  admin.Id,
+		DeliveryStatus: model.OrganizationInviteDeliverySent,
+	}
+	require.NoError(t, model.DB.Create(&invite).Error)
+	member := createServiceTestUser(t, "regenerate-member", common.RoleCommonUser)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: member.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+	platformAdmin := createServiceTestUser(t, "regenerate-platform-admin", common.RoleAdminUser)
+
+	testCases := []struct {
+		name       string
+		operatorId int
+		accessMode string
+	}{
+		{name: "member", operatorId: member.Id, accessMode: OrganizationAccessModeWorkspace},
+		{name: "platform admin", operatorId: platformAdmin.Id, accessMode: OrganizationAccessModeAdmin},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			regenerated, err := RegenerateInviteLink(tc.operatorId, organization.Id, tc.accessMode, invite.Id)
+			require.ErrorContains(t, err, "permission denied")
+			require.Nil(t, regenerated)
+			var stored model.OrganizationInvite
+			require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+			require.Equal(t, model.HashOrganizationInviteToken(invite.Token), stored.TokenHash)
+		})
+	}
 }
 
 func TestOrganizationInviteCreateRejectsExistingActiveMemberEmail(t *testing.T) {
@@ -944,6 +1323,73 @@ func TestOrganizationInviteForceRotateUpdatesExistingPendingInvite(t *testing.T)
 	require.EqualValues(t, 1, inviteCount)
 }
 
+func TestOrganizationInviteLinkOnlyReusesPendingQuotaBudgetException(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", organization.Id).Update("quota", 100).Error)
+	filler := createServiceTestUser(t, "invite-link-budget-filler", common.RoleCommonUser)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: filler.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive, QuotaLimit: 100}).Error)
+	quota := 50
+	existing := createOrganizationInviteRestrictionFixture(t, organization.Id, admin.Id, "link-budget@example.com", model.OrganizationInviteDeliveryFailed, nil, &quota)
+	sendEmail := false
+	lower := 40
+
+	invite, err := CreateEmailInvite(admin.Id, organization.Id, OrganizationAccessModeWorkspace, CreateInviteRequest{
+		Email:      existing.TargetEmail,
+		Role:       model.OrganizationRoleMember,
+		QuotaLimit: &lower,
+		SendEmail:  &sendEmail,
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, existing.Id, invite.Id)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, existing.Id).Error)
+	require.NotNil(t, stored.QuotaLimit)
+	require.Equal(t, 40, *stored.QuotaLimit)
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, stored.DeliveryStatus)
+}
+
+func TestOrganizationInviteForceRotateLinkOnlyCompletesIdempotency(t *testing.T) {
+	admin, organization := createOrganizationInviteTestOrg(t)
+	sentCount := 0
+	withInviteEmailSender(t, func(string, string, string) error {
+		sentCount++
+		return nil
+	})
+	sendEmail := false
+	req := CreateInviteRequest{
+		Email:          "link-replay@example.com",
+		Role:           model.OrganizationRoleMember,
+		ForceRotate:    true,
+		IdempotencyKey: "link-only-rotate-idempotency",
+		SendEmail:      &sendEmail,
+	}
+
+	invite, err := CreateEmailInvite(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+
+	require.NoError(t, err)
+	require.Zero(t, sentCount)
+	require.NotEmpty(t, invite.Token)
+	require.NotEmpty(t, invite.InviteURL)
+	require.Equal(t, model.OrganizationInviteDeliveryLinkOnly, invite.DeliveryStatus)
+	var record model.OrganizationIdempotencyRecord
+	require.NoError(t, model.DB.Where("idempotency_key = ?", req.IdempotencyKey).First(&record).Error)
+	require.Equal(t, model.OrganizationIdempotencyStatusSucceeded, record.Status)
+	var stored model.OrganizationInvite
+	require.NoError(t, model.DB.First(&stored, invite.Id).Error)
+	originalHash := stored.TokenHash
+	require.Equal(t, model.HashOrganizationInviteToken(invite.Token), originalHash)
+
+	replayed, err := CreateEmailInvite(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+
+	require.ErrorIs(t, err, ErrOrganizationInviteLinkReplay)
+	require.Nil(t, replayed)
+	require.Zero(t, sentCount)
+	var storedAfter model.OrganizationInvite
+	require.NoError(t, model.DB.First(&storedAfter, invite.Id).Error)
+	require.Equal(t, originalHash, storedAfter.TokenHash)
+}
+
 func TestOrganizationInviteForceRotateWithIdempotencyKeyReplaysWithoutRawToken(t *testing.T) {
 	admin, organization := createOrganizationInviteTestOrg(t)
 	now := common.GetTimestamp()
@@ -974,6 +1420,7 @@ func TestOrganizationInviteForceRotateWithIdempotencyKeyReplaysWithoutRawToken(t
 	require.NoError(t, err)
 	require.Equal(t, invite.Id, replayed.Id)
 	require.Empty(t, replayed.Token)
+	require.Empty(t, replayed.InviteURL)
 	require.Equal(t, 1, sentCount)
 }
 
@@ -1440,21 +1887,23 @@ func TestOrganizationInviteForceRotateRequestHashIncludesMemberRestrictions(t *t
 	modelsA := []string{"a"}
 	modelsB := []string{"b"}
 	quota50, quota60 := 50, 60
-	base, err := organizationInviteForceRotateRequestHash(1, 2, "a@example.com", "member", &modelsA, &quota50)
+	base, err := organizationInviteForceRotateRequestHash(1, 2, "a@example.com", "member", true, &modelsA, &quota50)
 	require.NoError(t, err)
-	same, err := organizationInviteForceRotateRequestHash(1, 2, "a@example.com", "member", &modelsA, &quota50)
+	same, err := organizationInviteForceRotateRequestHash(1, 2, "a@example.com", "member", true, &modelsA, &quota50)
 	require.NoError(t, err)
 	require.Equal(t, base, same)
 	for _, changed := range []struct {
-		models *[]string
-		quota  *int
+		sendEmail bool
+		models    *[]string
+		quota     *int
 	}{
-		{&modelsB, &quota50},
-		{&modelsA, &quota60},
-		{nil, &quota50},
-		{&modelsA, nil},
+		{true, &modelsB, &quota50},
+		{true, &modelsA, &quota60},
+		{true, nil, &quota50},
+		{true, &modelsA, nil},
+		{false, &modelsA, &quota50},
 	} {
-		h, err := organizationInviteForceRotateRequestHash(1, 2, "a@example.com", "member", changed.models, changed.quota)
+		h, err := organizationInviteForceRotateRequestHash(1, 2, "a@example.com", "member", changed.sendEmail, changed.models, changed.quota)
 		require.NoError(t, err)
 		require.NotEqual(t, base, h)
 	}
@@ -1883,6 +2332,56 @@ func TestOrganizationInviteMemberRestrictionsExternalDatabase(t *testing.T) {
 	require.NoError(t, db.Where("organization_id = ? AND user_id = ?", organization.Id, target.Id).First(&member).Error)
 	require.ElementsMatch(t, models, model.ParseMemberModelAccess(member.ModelAccess))
 	require.Equal(t, 300, member.QuotaLimit)
+}
+
+// TestOrganizationInviteListExpiryExternalDatabase 在真实 MySQL / PostgreSQL 上
+// 验证列表读取把逾期 pending 邀请标记为 expired，且不为其它状态误伤。
+// 需要 TEST_MYSQL_DSN 或 TEST_POSTGRES_DSN 且 ORGANIZATION_TEST_ALLOW_DESTRUCTIVE=1。
+func TestOrganizationInviteListExpiryExternalDatabase(t *testing.T) {
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.User{},
+		&model.Organization{},
+		&model.OrganizationMember{},
+		&model.OrganizationDisableRecord{},
+		&model.OrganizationAuditLog{},
+		&model.OrganizationInvite{},
+	))
+
+	suffix := strings.ReplaceAll(common.GetUUID(), "-", "")[:8]
+	owner := model.User{Username: "external-invite-list-owner-" + suffix, Password: "password", DisplayName: "external-invite-list-owner", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "eil-o-" + suffix}
+	require.NoError(t, db.Create(&owner).Error)
+	organization, err := CreateOrganization(owner.Id, CreateOrganizationRequest{Name: "External Invite List " + suffix})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationAuditLog{}).Error)
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationInvite{}).Error)
+		require.NoError(t, db.Where("organization_id = ?", organization.Id).Delete(&model.OrganizationMember{}).Error)
+		require.NoError(t, db.Where("id = ?", organization.Id).Delete(&model.Organization{}).Error)
+		require.NoError(t, db.Unscoped().Delete(&model.User{}, []int{owner.Id}).Error)
+	})
+
+	now := common.GetTimestamp()
+	overdue := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "overdue-" + suffix + "@example.com", Role: model.OrganizationRoleMember, Token: "external-overdue-" + suffix, Status: model.OrganizationInviteStatusPending, DeliveryStatus: model.OrganizationInviteDeliverySent, InviterUserId: owner.Id, CreatedAt: now - 600, UpdatedAt: now - 300, ExpiredAt: now - 60}
+	future := model.OrganizationInvite{OrganizationId: organization.Id, Type: model.OrganizationInviteTypeEmail, TargetEmail: "future-" + suffix + "@example.com", Role: model.OrganizationRoleMember, Token: "external-future-" + suffix, Status: model.OrganizationInviteStatusPending, DeliveryStatus: model.OrganizationInviteDeliverySent, InviterUserId: owner.Id, CreatedAt: now - 600, UpdatedAt: now - 300, ExpiredAt: now + 3600}
+	require.NoError(t, db.Create(&overdue).Error)
+	require.NoError(t, db.Create(&future).Error)
+
+	invites, total, err := ListOrganizationInvitesPaged(owner.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationInviteListRequest{Limit: 10})
+
+	require.NoError(t, err)
+	require.EqualValues(t, 2, total)
+	require.Len(t, invites, 2)
+	statuses := make(map[int]string, len(invites))
+	for _, invite := range invites {
+		statuses[invite.Id] = invite.Status
+	}
+	require.Equal(t, model.OrganizationInviteStatusExpired, statuses[overdue.Id])
+	require.Equal(t, model.OrganizationInviteStatusPending, statuses[future.Id])
+	var stored model.OrganizationInvite
+	require.NoError(t, db.First(&stored, overdue.Id).Error)
+	require.Equal(t, model.OrganizationInviteStatusExpired, stored.Status)
+	require.GreaterOrEqual(t, stored.UpdatedAt, now)
 }
 
 func TestOrganizationInviteReopenOfAcceptedInviteChecksQuotaBudget(t *testing.T) {

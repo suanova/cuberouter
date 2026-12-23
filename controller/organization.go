@@ -277,6 +277,12 @@ func writeOrganizationError(c *gin.Context, err error) {
 		response["message"] = "organization invite email delivery failed"
 		response["invite_id"] = deliveryErr.InviteID
 		response["delivery_status"] = deliveryErr.DeliveryStatus
+		if deliveryErr.InviteURL != "" {
+			response["invite_url"] = deliveryErr.InviteURL
+		}
+		if deliveryErr.ExpiredAt > 0 {
+			response["expired_at"] = deliveryErr.ExpiredAt
+		}
 	} else if errors.Is(err, service.ErrOrganizationInviteDeliveryInProgress) {
 		status = http.StatusConflict
 		code = types.ErrorCodeOrganizationInviteDeliveryInProgress
@@ -286,6 +292,9 @@ func writeOrganizationError(c *gin.Context, err error) {
 	} else if errors.Is(err, service.ErrOrganizationInviteAlreadySent) {
 		status = http.StatusConflict
 		code = types.ErrorCodeOrganizationInviteAlreadySent
+	} else if errors.Is(err, service.ErrOrganizationInviteLinkReplay) {
+		status = http.StatusConflict
+		code = types.ErrorCodeOrganizationInviteLinkReplay
 	} else if errors.As(err, &blockedErr) {
 		status = http.StatusConflict
 		code = types.ErrorCodeOrganizationOperationBlocked

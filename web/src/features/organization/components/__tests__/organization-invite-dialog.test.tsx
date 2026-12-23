@@ -316,4 +316,228 @@ describe('organization invite dialog member restrictions', () => {
       })
     )
   })
+
+  test('closes without a link result after a successful email send', async () => {
+    createInviteMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        id: 12,
+        organization_id: ORGANIZATION_ID,
+        target_email: 'a@example.com',
+        role: 'member',
+        status: 'pending',
+        invite_url: 'https://router.example/organization/invite/new-token',
+        expired_at: 1_800_000_000,
+      },
+    })
+    const { onCreated, onOpenChange } = renderDialog()
+
+    fillEmail()
+    await submitInvite()
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(onCreated).toHaveBeenCalled()
+    expect(
+      screen.queryByRole('textbox', { name: 'Invitation link' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('shows the generated link inline in link-only mode', async () => {
+    createInviteMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        id: 12,
+        organization_id: ORGANIZATION_ID,
+        target_email: 'a@example.com',
+        role: 'member',
+        status: 'pending',
+        invite_url: 'https://router.example/organization/invite/new-token',
+        expired_at: 1_800_000_000,
+      },
+    })
+    const { onCreated, onOpenChange } = renderDialog()
+
+    expect(
+      screen.getByRole('radiogroup', { name: 'Delivery method' })
+    ).toBeInTheDocument()
+    fillEmail()
+    await userEvent.click(
+      screen.getByRole('radio', {
+        name: 'Generate invitation link only (no email)',
+      })
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Generate invitation link' })
+    )
+
+    expect(createInviteMock).toHaveBeenCalledWith(ORGANIZATION_ID, {
+      email: 'a@example.com',
+      role: 'member',
+      force_rotate: false,
+      send_email: false,
+      models: [],
+      quota_limit: 0,
+    })
+    const input = await screen.findByRole('textbox', {
+      name: 'Invitation link',
+    })
+    expect(input).toHaveValue(
+      'https://router.example/organization/invite/new-token'
+    )
+    expect(screen.queryByRole('textbox', { name: 'Email' })).toBeNull()
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+    expect(onCreated).toHaveBeenCalled()
+  })
+
+  test('shows the generated link inline when the email delivery fails', async () => {
+    createInviteMock.mockRejectedValueOnce({
+      response: {
+        data: {
+          code: 'organization_invite_delivery_failed',
+          delivery_status: 'failed',
+          invite_id: 12,
+          invite_url: 'https://router.example/organization/invite/failed-token',
+          expired_at: 1_800_000_000,
+        },
+      },
+    })
+    const { onCreated, onOpenChange } = renderDialog()
+
+    fillEmail()
+    await submitInvite()
+
+    const input = await screen.findByRole('textbox', {
+      name: 'Invitation link',
+    })
+    expect(input).toHaveValue(
+      'https://router.example/organization/invite/failed-token'
+    )
+    expect(toastError).toHaveBeenCalled()
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+    expect(onCreated).toHaveBeenCalled()
+  })
+
+  test('closes and refreshes when a replayed link-only response has no link', async () => {
+    createInviteMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        id: 12,
+        organization_id: ORGANIZATION_ID,
+        target_email: 'a@example.com',
+        role: 'member',
+        status: 'pending',
+      },
+    })
+    const { onCreated, onOpenChange } = renderDialog()
+
+    fillEmail()
+    await userEvent.click(
+      screen.getByRole('radio', {
+        name: 'Generate invitation link only (no email)',
+      })
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Generate invitation link' })
+    )
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(toastError).toHaveBeenCalled()
+    expect(onCreated).toHaveBeenCalled()
+    expect(
+      screen.queryByRole('textbox', { name: 'Invitation link' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('closes and refreshes when a replayed link-only response reports no link', async () => {
+    createInviteMock.mockRejectedValueOnce({
+      response: {
+        data: { code: 'organization_invite_link_replay' },
+      },
+    })
+    const { onCreated, onOpenChange } = renderDialog()
+
+    fillEmail()
+    await userEvent.click(
+      screen.getByRole('radio', {
+        name: 'Generate invitation link only (no email)',
+      })
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Generate invitation link' })
+    )
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(toastError).toHaveBeenCalled()
+    expect(onCreated).toHaveBeenCalled()
+    expect(
+      screen.queryByRole('textbox', { name: 'Invitation link' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('confirms before a link-only create replaces an already-sent invitation', async () => {
+    createInviteMock
+      .mockRejectedValueOnce({
+        response: { data: { code: 'organization_invite_already_sent' } },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          id: 12,
+          organization_id: ORGANIZATION_ID,
+          target_email: 'a@example.com',
+          role: 'member',
+          status: 'pending',
+          invite_url:
+            'https://router.example/organization/invite/replaced-token',
+          expired_at: 1_800_000_000,
+        },
+      })
+    renderDialog()
+
+    fillEmail()
+    await userEvent.click(
+      screen.getByRole('radio', {
+        name: 'Generate invitation link only (no email)',
+      })
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Generate invitation link' })
+    )
+
+    const confirm = await screen.findByRole('alertdialog')
+    expect(
+      within(confirm).getByText('Replace the existing invitation link?')
+    ).toBeInTheDocument()
+    await userEvent.click(
+      within(confirm).getByRole('button', { name: 'Generate invitation link' })
+    )
+
+    await waitFor(() =>
+      expect(createInviteMock).toHaveBeenLastCalledWith(ORGANIZATION_ID, {
+        email: 'a@example.com',
+        role: 'member',
+        force_rotate: true,
+        send_email: false,
+        models: [],
+        quota_limit: 0,
+      })
+    )
+    expect(
+      await screen.findByRole('textbox', { name: 'Invitation link' })
+    ).toHaveValue('https://router.example/organization/invite/replaced-token')
+  })
+
+  test('ignores close requests while the invitation request is pending', async () => {
+    createInviteMock.mockImplementationOnce(() => new Promise(() => undefined))
+    const { onOpenChange } = renderDialog()
+
+    fillEmail()
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Send invitation' })
+    )
+    await waitFor(() => expect(createInviteMock).toHaveBeenCalled())
+    await userEvent.click(screen.getByRole('button', { name: 'Close' }))
+
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+  })
 })

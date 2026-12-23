@@ -44,6 +44,8 @@ import type {
   OrganizationDetailResponse,
   OrganizationExchangeRateView,
   OrganizationGroupsResponse,
+  OrganizationInviteCreateResult,
+  OrganizationInviteLink,
   OrganizationInvitePublicView,
   OrganizationInviteRow,
   OrganizationListResponse,
@@ -700,8 +702,9 @@ export async function createOrganizationInvite(
     force_rotate?: boolean
     models?: string[]
     quota_limit?: number
+    send_email?: boolean
   }
-): Promise<OrganizationApiResponse<OrganizationInviteRow>> {
+): Promise<OrganizationApiResponse<OrganizationInviteCreateResult>> {
   if (data.force_rotate !== true) {
     const res = await api.post(
       `/api/organizations/${organizationId}/invitations`,
@@ -727,6 +730,18 @@ export async function createOrganizationInvite(
       return res.data
     }
   )
+}
+
+export async function regenerateOrganizationInviteLink(
+  organizationId: number,
+  inviteId: number
+): Promise<OrganizationApiResponse<OrganizationInviteLink>> {
+  const res = await api.post(
+    `/api/organizations/${organizationId}/invitations/${inviteId}/regenerate-link`,
+    {},
+    { skipErrorHandler: true }
+  )
+  return res.data
 }
 
 export async function revokeOrganizationInvite(

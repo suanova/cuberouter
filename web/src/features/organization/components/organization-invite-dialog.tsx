@@ -45,6 +45,8 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import {
   Select,
   SelectContent,
@@ -62,13 +64,20 @@ import {
   ORGANIZATION_ASSIGNABLE_ROLES,
   organizationRoleLabelKey,
 } from '../constants'
-import { organizationInviteCreateFailureAction } from '../lib'
+import {
+  organizationInviteCreateFailureAction,
+  organizationInviteLinkFromCreateError,
+  organizationInviteLinkFromCreateResult,
+} from '../lib'
+import type { OrganizationInviteLink } from '../types'
+import { OrganizationInviteLinkPanel } from './organization-invite-link-dialog'
 
 const CREATE_INVITE_FORM_ID = 'organization-create-invite-form'
 
 const inviteSchema = z.object({
   email: z.email({ error: 'Enter an email address.' }),
   role: z.enum(['admin', 'member']),
+  send_email: z.boolean(),
   models: z.array(z.string()),
   quota_amount: z.string(),
 })
@@ -89,12 +98,26 @@ type PendingResend = {
  * to send another". Collapsing them into a message would lose that difference.
  */
 type SendOutcome =
-  | { kind: 'sent' }
+  | { kind: 'sent'; sendEmail: boolean; link: OrganizationInviteLink | null }
   | { kind: 'confirmResend' }
-  | { kind: 'deliveryFailure'; messageKey: string }
-  | { kind: 'knownDeliveryFailure'; messageKey: string }
+  | {
+      kind: 'deliveryFailure'
+      messageKey: string
+      link: OrganizationInviteLink | null
+    }
+  | {
+      kind: 'knownDeliveryFailure'
+      messageKey: string
+      link: OrganizationInviteLink | null
+    }
   | { kind: 'userAlreadyJoined' }
+  | { kind: 'linkReplay' }
   | { kind: 'failed'; message: string }
+
+type InviteResult = {
+  kind: 'link_only' | 'email_failed'
+  link: OrganizationInviteLink
+}
 
 type OrganizationInviteDialogProps = {
   organizationId: number
@@ -121,10 +144,17 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
   const [isResending, setIsResending] = useState(false)
   const [pendingResend, setPendingResend] = useState<PendingResend | null>(null)
   const [quotaAmountError, setQuotaAmountError] = useState<string | null>(null)
+  const [inviteResult, setInviteResult] = useState<InviteResult | null>(null)
 
   const form = useForm<InviteValues>({
     resolver: zodResolver(inviteSchema),
-    defaultValues: { email: '', role: 'member', models: [], quota_amount: '' },
+    defaultValues: {
+      email: '',
+      role: 'member',
+      send_email: true,
+      models: [],
+      quota_amount: '',
+    },
   })
 
   // The parent opens the dialog by flipping `open`, not by calling
@@ -133,9 +163,16 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
   // restrictions.
   useEffect(() => {
     if (!props.open) return
-    form.reset({ email: '', role: 'member', models: [], quota_amount: '' })
+    form.reset({
+      email: '',
+      role: 'member',
+      send_email: true,
+      models: [],
+      quota_amount: '',
+    })
     setQuotaAmountError(null)
     setPendingResend(null)
+    setInviteResult(null)
   }, [props.open, form])
 
   const restrictionOptionsQuery = useQuery({
@@ -199,6 +236,7 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
         email: values.email.trim(),
         role: values.role,
         force_rotate: forceRotate,
+        ...(values.send_email ? {} : { send_email: false }),
         ...(props.canManageMemberModels ? { models: values.models } : {}),
         ...(props.canManageMemberQuotas && quotaLimit !== undefined
           ? { quota_limit: quotaLimit }
@@ -212,19 +250,34 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
           message: result.message || t('Failed to create the invitation'),
         }
       }
-      return { kind: 'sent' }
+      return {
+        kind: 'sent',
+        sendEmail: values.send_email,
+        link: organizationInviteLinkFromCreateResult(result.data),
+      }
     } catch (error) {
       const failure = organizationInviteCreateFailureAction(error)
+      const link = organizationInviteLinkFromCreateError(error, {
+        target_email: values.email.trim(),
+        role: values.role,
+      })
       switch (failure.action) {
         case 'deliveryFailure':
-          return { kind: 'deliveryFailure', messageKey: failure.messageKey }
+          return {
+            kind: 'deliveryFailure',
+            messageKey: failure.messageKey,
+            link,
+          }
         case 'knownDeliveryFailure':
           return {
             kind: 'knownDeliveryFailure',
             messageKey: failure.messageKey,
+            link,
           }
         case 'userAlreadyJoined':
           return { kind: 'userAlreadyJoined' }
+        case 'linkReplay':
+          return { kind: 'linkReplay' }
         case 'confirmResend':
           return { kind: 'confirmResend' }
         default:
@@ -239,6 +292,21 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
   const handleOutcome = async (outcome: SendOutcome, resend: PendingResend) => {
     switch (outcome.kind) {
       case 'sent':
+        if (!outcome.sendEmail) {
+          if (outcome.link) {
+            setInviteResult({ kind: 'link_only', link: outcome.link })
+            await props.onCreated()
+            return
+          }
+          toast.error(
+            t(
+              'The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.'
+            )
+          )
+          props.onOpenChange(false)
+          await props.onCreated()
+          return
+        }
         toast.success(t('Invitation sent'))
         props.onOpenChange(false)
         await props.onCreated()
@@ -247,17 +315,33 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
         setPendingResend(resend)
         return
       case 'deliveryFailure':
-        // The invitation was recorded and the mail did not go out, so the
-        // dialog closes onto a list that has to be re-read.
-        props.onOpenChange(false)
         toast.error(t(outcome.messageKey))
+        if (outcome.link) {
+          setInviteResult({ kind: 'email_failed', link: outcome.link })
+          await props.onCreated()
+          return
+        }
+        props.onOpenChange(false)
         await props.onCreated()
         return
       case 'knownDeliveryFailure':
         toast.error(t(outcome.messageKey))
+        if (outcome.link) {
+          setInviteResult({ kind: 'email_failed', link: outcome.link })
+          await props.onCreated()
+        }
         return
       case 'userAlreadyJoined':
         toast.error(t('The user has already joined this organization'))
+        return
+      case 'linkReplay':
+        toast.error(
+          t(
+            'The invitation was created, but its link is no longer available. Regenerate the link from the invitations list.'
+          )
+        )
+        props.onOpenChange(false)
+        await props.onCreated()
         return
       default:
         toast.error(outcome.message)
@@ -304,18 +388,84 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
     value: role,
     label: t(organizationRoleLabelKey(role)),
   }))
+  const sendEmailSelected = form.watch('send_email')
+  const resendIsLinkOnly = pendingResend?.values.send_email === false
+  const resendTitle = resendIsLinkOnly
+    ? t('Replace the existing invitation link?')
+    : t('Send another invitation?')
+  const resendDescription = resendIsLinkOnly
+    ? t(
+        'An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.'
+      )
+    : t(
+        'An invitation for this address is already pending. Sending another one replaces the link that is already in their inbox.'
+      )
+  const resendConfirmText = resendIsLinkOnly
+    ? t('Generate invitation link')
+    : t('Send invitation')
+  let submitLabel = t('Send invitation')
+  let submittingLabel = t('Sending...')
+  if (!sendEmailSelected) {
+    submitLabel = t('Generate invitation link')
+    submittingLabel = t('Generating...')
+  }
+  const handleOpenChange = (open: boolean) => {
+    if (!open && (isSubmitting || isResending)) return
+    props.onOpenChange(open)
+  }
+
+  if (inviteResult) {
+    const isLinkOnly = inviteResult.kind === 'link_only'
+    return (
+      <Dialog
+        open={props.open}
+        onOpenChange={handleOpenChange}
+        title={
+          isLinkOnly
+            ? t('Invitation link generated')
+            : t('Email delivery failed')
+        }
+        description={
+          isLinkOnly
+            ? t(
+                'No email was sent. Copy the link and send it to the recipient yourself.'
+              )
+            : t(
+                'The invitation was created, but the email could not be sent. Copy the link and send it to the recipient yourself.'
+              )
+        }
+        contentClassName='sm:max-w-xl'
+        bodyClassName='space-y-4'
+        footer={
+          <Button
+            type='button'
+            variant='outline'
+            onClick={() => props.onOpenChange(false)}
+          >
+            {t('Close')}
+          </Button>
+        }
+      >
+        <OrganizationInviteLinkPanel link={inviteResult.link} />
+      </Dialog>
+    )
+  }
 
   return (
     <>
       <Dialog
         open={props.open}
-        onOpenChange={(open) => {
-          props.onOpenChange(open)
-        }}
+        onOpenChange={handleOpenChange}
         title={t('Invite member')}
-        description={t(
-          'The recipient joins this organization by following the link in the email. The link expires on its own.'
-        )}
+        description={
+          sendEmailSelected
+            ? t(
+                'The recipient joins this organization by following the link in the email. The link expires on its own.'
+              )
+            : t(
+                'The recipient joins this organization by following the invitation link. The link expires on its own.'
+              )
+        }
         bodyClassName='space-y-4'
         footer={
           <>
@@ -333,7 +483,7 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
               disabled={isSubmitting}
             >
               {isSubmitting ? <Loader2 className='animate-spin' /> : null}
-              {isSubmitting ? t('Sending...') : t('Send invitation')}
+              {isSubmitting ? submittingLabel : submitLabel}
             </Button>
           </>
         }
@@ -389,6 +539,64 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
                       ))}
                     </SelectContent>
                   </Select>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+
+            <FormField
+              control={form.control}
+              name='send_email'
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel id='organization-invite-delivery-label'>
+                    {t('Delivery method')}
+                  </FormLabel>
+                  <FormControl>
+                    <RadioGroup
+                      aria-labelledby='organization-invite-delivery-label'
+                      value={field.value ? 'email' : 'link'}
+                      onValueChange={(value) =>
+                        field.onChange(value === 'email')
+                      }
+                      className='gap-3'
+                      disabled={isSubmitting || isResending}
+                    >
+                      <div className='flex items-center gap-2'>
+                        <RadioGroupItem
+                          value='email'
+                          id='organization-invite-delivery-email'
+                        />
+                        <Label
+                          htmlFor='organization-invite-delivery-email'
+                          className='cursor-pointer font-normal'
+                        >
+                          {t('Send invitation email')}
+                        </Label>
+                      </div>
+                      <div className='flex items-center gap-2'>
+                        <RadioGroupItem
+                          value='link'
+                          id='organization-invite-delivery-link'
+                        />
+                        <Label
+                          htmlFor='organization-invite-delivery-link'
+                          className='cursor-pointer font-normal'
+                        >
+                          {t('Generate invitation link only (no email)')}
+                        </Label>
+                      </div>
+                    </RadioGroup>
+                  </FormControl>
+                  <FormDescription>
+                    {field.value
+                      ? t(
+                          'The recipient receives an invitation email with the link.'
+                        )
+                      : t(
+                          'No email is sent. Copy the link after generating it and send it to the recipient yourself.'
+                        )}
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}
@@ -498,11 +706,9 @@ export function OrganizationInviteDialog(props: OrganizationInviteDialogProps) {
       <ConfirmDialog
         open={pendingResend !== null}
         onOpenChange={(open) => !open && setPendingResend(null)}
-        title={t('Send another invitation?')}
-        desc={t(
-          'An invitation for this address is already pending. Sending another one replaces the link that is already in their inbox.'
-        )}
-        confirmText={t('Send invitation')}
+        title={resendTitle}
+        desc={resendDescription}
+        confirmText={resendConfirmText}
         isLoading={isResending}
         handleConfirm={() => void handleResend()}
       />

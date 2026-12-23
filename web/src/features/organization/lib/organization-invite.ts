@@ -19,6 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { StatusVariant } from '@/components/status-badge'
 
+import type { OrganizationInviteLink, OrganizationInviteRow } from '../types'
+
 /**
  * What an invitation is actually doing, once delivery is taken into account.
  *
@@ -34,6 +36,7 @@ export type OrganizationInviteDisplayStatus =
   | 'failed'
   | 'rejected'
   | 'deliveryUnknown'
+  | 'linkOnly'
   | 'accepted'
   | 'expired'
   | 'revoked'
@@ -55,6 +58,8 @@ export function organizationInviteDisplayStatus(
       return 'rejected'
     case 'unknown':
       return 'deliveryUnknown'
+    case 'link_only':
+      return 'linkOnly'
     default:
       // A pending invitation with no successful send is a failed one; the
       // record survives so the address can be retried.
@@ -78,6 +83,7 @@ export const ORGANIZATION_INVITE_STATUS_META: Record<
   failed: { labelKey: 'Email delivery failed', variant: 'danger' },
   rejected: { labelKey: 'Email undeliverable', variant: 'danger' },
   deliveryUnknown: { labelKey: 'Delivery status unknown', variant: 'warning' },
+  linkOnly: { labelKey: 'Link generated', variant: 'cyan' },
   expired: { labelKey: 'Expired', variant: 'warning' },
   revoked: { labelKey: 'Revoked', variant: 'neutral' },
   unknown: { labelKey: 'Unknown status', variant: 'neutral' },
@@ -113,6 +119,30 @@ export function organizationInviteCanRetry(
 }
 
 /**
+ * Whether a fresh link can be generated for the invitation.
+ *
+ * A pending invitation still in flight cannot be rotated without racing the
+ * send, and accepted or revoked invitations must not be reopened by a link.
+ * Expired invitations can: regenerating gives the recipient a new chance to
+ * join without the administrator sending another email.
+ */
+export function organizationInviteCanRegenerateLink(
+  invite: { status?: string; delivery_status?: string } | null | undefined,
+  canCreateInvites: boolean,
+  readOnly: boolean
+): boolean {
+  if (!canCreateInvites || readOnly || !invite) return false
+  if (invite.status === 'expired') {
+    return invite.delivery_status !== 'pending'
+  }
+  if (invite.status !== 'pending') return false
+  return (
+    organizationInviteDisplayStatus(invite.status, invite.delivery_status) !==
+    'sending'
+  )
+}
+
+/**
  * The error body `writeOrganizationError` builds for an invitation failure.
  *
  * `delivery_status` only accompanies a delivery failure; the other codes are
@@ -122,6 +152,9 @@ export type OrganizationInviteErrorBody = {
   code?: string
   delivery_status?: string
   message?: string
+  invite_id?: number
+  invite_url?: string
+  expired_at?: number
 }
 
 /** The shape an axios rejection carries; only the server's body is read. */
@@ -139,7 +172,51 @@ export type OrganizationInviteApiError = {
 export function organizationInviteErrorBody(
   error: unknown
 ): OrganizationInviteErrorBody | undefined {
-  return (error as OrganizationInviteApiError | null | undefined)?.response?.data
+  return (error as OrganizationInviteApiError | null | undefined)?.response
+    ?.data
+}
+
+type OrganizationInviteLinkSource = {
+  id: number
+  target_email: string
+  role: OrganizationInviteRow['role']
+  invite_url?: string
+  expired_at?: number
+}
+
+/** Builds the copyable link from a create/resend response that carries one. */
+export function organizationInviteLinkFromCreateResult(
+  invite: OrganizationInviteLinkSource | null | undefined
+): OrganizationInviteLink | null {
+  if (!invite?.invite_url) return null
+  return {
+    invite_id: invite.id,
+    target_email: invite.target_email,
+    role: invite.role,
+    invite_url: invite.invite_url,
+    expired_at: invite.expired_at ?? 0,
+  }
+}
+
+/**
+ * Builds the copyable link from a delivery-failure response.
+ *
+ * The backend still returns the link when the mail could not be sent: the
+ * invitation record exists, so the administrator can share it out of band.
+ */
+export function organizationInviteLinkFromCreateError(
+  error: unknown,
+  fallback: Pick<OrganizationInviteRow, 'target_email' | 'role'>
+): OrganizationInviteLink | null {
+  const data = organizationInviteErrorBody(error)
+  if (!data?.invite_url) return null
+  return {
+    invite_id: data.invite_id ?? 0,
+    target_email: fallback.target_email,
+    role: fallback.role,
+    invite_url: data.invite_url,
+    expired_at: data.expired_at ?? 0,
+  }
 }
 
 /**
@@ -181,6 +258,7 @@ export type OrganizationInviteCreateFailure =
   | { action: 'deliveryFailure'; messageKey: string }
   | { action: 'confirmResend' }
   | { action: 'knownDeliveryFailure'; messageKey: string }
+  | { action: 'linkReplay' }
   | { action: 'userAlreadyJoined' }
   | { action: 'generic' }
 
@@ -191,6 +269,9 @@ export function organizationInviteCreateFailureAction(
   const data = organizationInviteErrorBody(error)
   const code = data?.code
 
+  if (code === 'organization_invite_link_replay') {
+    return { action: 'linkReplay' }
+  }
   if (code === 'organization_invite_delivery_failed' && messageKey) {
     return { action: 'deliveryFailure', messageKey }
   }

@@ -35,6 +35,7 @@ const (
 	OrganizationInviteDeliveryFailed   = "failed"
 	OrganizationInviteDeliveryRejected = "rejected"
 	OrganizationInviteDeliveryUnknown  = "unknown"
+	OrganizationInviteDeliveryLinkOnly = "link_only"
 )
 
 type OrganizationInvite struct {

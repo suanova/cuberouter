@@ -70,6 +70,7 @@ func TestOrganizationCanonicalRestfulRoutesAreRegistered(t *testing.T) {
 	require.Contains(t, routes, "DELETE /api/organizations/:id/members/:userId")
 	require.Contains(t, routes, "GET /api/organizations/:id/invitations")
 	require.Contains(t, routes, "POST /api/organizations/:id/invitations")
+	require.Contains(t, routes, "POST /api/organizations/:id/invitations/:invitationId/regenerate-link")
 	require.Contains(t, routes, "DELETE /api/organizations/:id/invitations/:invitationId")
 	require.Contains(t, routes, "GET /api/organization-invitations/:token")
 	require.Contains(t, routes, "PATCH /api/organization-invitations/:token")

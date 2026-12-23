@@ -79,13 +79,15 @@ func TestCreateOrganizationInviteRequestBindsForceRotate(t *testing.T) {
 	t.Parallel()
 
 	var req createOrganizationInviteRequest
-	err := common.Unmarshal([]byte(`{"target_email":"Target@Example.com","email":"legacy@example.com","role":"admin","force_rotate":true}`), &req)
+	err := common.Unmarshal([]byte(`{"target_email":"Target@Example.com","email":"legacy@example.com","role":"admin","force_rotate":true,"send_email":false}`), &req)
 
 	require.NoError(t, err)
 	require.Equal(t, "Target@Example.com", req.TargetEmail)
 	require.Equal(t, "Target@Example.com", req.inviteEmail())
 	require.Equal(t, "admin", req.Role)
 	require.True(t, req.ForceRotate)
+	require.NotNil(t, req.SendEmail)
+	require.False(t, *req.SendEmail)
 }
 
 // TestCreateOrganizationInviteRequestFallsBackToLegacyEmail 守住老字段 email：

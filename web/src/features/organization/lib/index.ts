@@ -120,11 +120,14 @@ export {
 // Invitations
 // ============================================================================
 export {
+  organizationInviteCanRegenerateLink,
   organizationInviteCanRetry,
   organizationInviteCreateFailureAction,
   organizationInviteDeliveryErrorMessageKey,
   organizationInviteDisplayStatus,
   organizationInviteErrorBody,
+  organizationInviteLinkFromCreateError,
+  organizationInviteLinkFromCreateResult,
   organizationInviteStatusMeta,
   ORGANIZATION_INVITE_STATUS_META,
   type OrganizationInviteApiError,

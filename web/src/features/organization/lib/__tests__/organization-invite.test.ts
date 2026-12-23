@@ -20,22 +20,30 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import {
+  organizationInviteCanRegenerateLink,
   organizationInviteCanRetry,
   organizationInviteCreateFailureAction,
   organizationInviteDeliveryErrorMessageKey,
   organizationInviteDisplayStatus,
+  organizationInviteLinkFromCreateError,
+  organizationInviteLinkFromCreateResult,
   organizationInviteStatusMeta,
 } from '../organization-invite'
 
 describe('organizationInviteDisplayStatus', () => {
   test('a pending invite is described by how its delivery went', () => {
     expect(organizationInviteDisplayStatus('pending', 'sent')).toBe('pending')
-    expect(organizationInviteDisplayStatus('pending', 'pending')).toBe('sending')
+    expect(organizationInviteDisplayStatus('pending', 'pending')).toBe(
+      'sending'
+    )
     expect(organizationInviteDisplayStatus('pending', 'rejected')).toBe(
       'rejected'
     )
     expect(organizationInviteDisplayStatus('pending', 'unknown')).toBe(
       'deliveryUnknown'
+    )
+    expect(organizationInviteDisplayStatus('pending', 'link_only')).toBe(
+      'linkOnly'
     )
     expect(organizationInviteDisplayStatus('pending', 'failed')).toBe('failed')
   })
@@ -58,9 +66,7 @@ describe('organizationInviteDisplayStatus', () => {
 
 describe('organizationInviteStatusMeta', () => {
   test('only the states the recipient cannot act on are errors', () => {
-    expect(
-      organizationInviteStatusMeta('pending', 'sent').variant
-    ).toBe('info')
+    expect(organizationInviteStatusMeta('pending', 'sent').variant).toBe('info')
     expect(organizationInviteStatusMeta('pending', 'pending').variant).toBe(
       'cyan'
     )
@@ -73,6 +79,10 @@ describe('organizationInviteStatusMeta', () => {
     expect(organizationInviteStatusMeta('pending', 'failed').variant).toBe(
       'danger'
     )
+    expect(organizationInviteStatusMeta('pending', 'link_only')).toEqual({
+      labelKey: 'Link generated',
+      variant: 'cyan',
+    })
   })
 
   test('every display status has a label', () => {
@@ -127,7 +137,11 @@ describe('organizationInviteCanRetry', () => {
       )
     ).toBe(false)
     expect(
-      organizationInviteCanRetry({ status: 'accepted', delivery_status: 'sent' }, true, false)
+      organizationInviteCanRetry(
+        { status: 'accepted', delivery_status: 'sent' },
+        true,
+        false
+      )
     ).toBe(false)
   })
 
@@ -136,6 +150,76 @@ describe('organizationInviteCanRetry', () => {
     expect(organizationInviteCanRetry(failed, false, false)).toBe(false)
     expect(organizationInviteCanRetry(failed, true, true)).toBe(false)
     expect(organizationInviteCanRetry(null, true, false)).toBe(false)
+  })
+})
+
+describe('organizationInviteCanRegenerateLink', () => {
+  test('offers a fresh link for pending invitations once delivery is settled', () => {
+    for (const deliveryStatus of ['sent', 'failed', 'rejected', 'unknown']) {
+      expect(
+        organizationInviteCanRegenerateLink(
+          { status: 'pending', delivery_status: deliveryStatus },
+          true,
+          false
+        )
+      ).toBe(true)
+    }
+  })
+
+  test('does not rotate a link while the email is still being sent', () => {
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'pending', delivery_status: 'pending' },
+        true,
+        false
+      )
+    ).toBe(false)
+  })
+
+  test('offers a fresh link for expired invitations', () => {
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'expired', delivery_status: 'sent' },
+        true,
+        false
+      )
+    ).toBe(true)
+  })
+
+  test('does not rotate an expired invitation while delivery is in flight', () => {
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'expired', delivery_status: 'pending' },
+        true,
+        false
+      )
+    ).toBe(false)
+  })
+
+  test('does not reopen accepted or revoked invitations', () => {
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'accepted', delivery_status: 'sent' },
+        true,
+        false
+      )
+    ).toBe(false)
+    expect(
+      organizationInviteCanRegenerateLink(
+        { status: 'revoked', delivery_status: 'sent' },
+        true,
+        false
+      )
+    ).toBe(false)
+  })
+
+  test('requires the create capability and a writable organization', () => {
+    const pending = { status: 'pending', delivery_status: 'failed' }
+    expect(organizationInviteCanRegenerateLink(pending, false, false)).toBe(
+      false
+    )
+    expect(organizationInviteCanRegenerateLink(pending, true, true)).toBe(false)
+    expect(organizationInviteCanRegenerateLink(null, true, false)).toBe(false)
   })
 })
 
@@ -217,9 +301,97 @@ describe('organizationInviteCreateFailureAction', () => {
     ).toEqual({ action: 'userAlreadyJoined' })
   })
 
+  test('a link-only idempotent replay is reported as needing regeneration', () => {
+    expect(
+      organizationInviteCreateFailureAction({
+        response: {
+          data: { code: 'organization_invite_link_replay' },
+        },
+      })
+    ).toEqual({ action: 'linkReplay' })
+  })
+
   test('anything else is left to the generic message', () => {
     expect(organizationInviteCreateFailureAction(undefined)).toEqual({
       action: 'generic',
     })
+  })
+})
+
+describe('organizationInviteLinkFromCreateResult', () => {
+  test('builds the copyable link from a create or resend response', () => {
+    expect(
+      organizationInviteLinkFromCreateResult({
+        id: 12,
+        target_email: 'target@example.com',
+        role: 'admin',
+        invite_url: 'https://router.example/organization/invite/new-token',
+        expired_at: 1_800_000_000,
+      })
+    ).toEqual({
+      invite_id: 12,
+      target_email: 'target@example.com',
+      role: 'admin',
+      invite_url: 'https://router.example/organization/invite/new-token',
+      expired_at: 1_800_000_000,
+    })
+  })
+
+  test('returns null when the response carries no raw link', () => {
+    expect(
+      organizationInviteLinkFromCreateResult({
+        id: 12,
+        target_email: 'target@example.com',
+        role: 'member',
+      })
+    ).toBeNull()
+    expect(organizationInviteLinkFromCreateResult(undefined)).toBeNull()
+  })
+})
+
+describe('organizationInviteLinkFromCreateError', () => {
+  test('builds the fallback link from a delivery failure body', () => {
+    expect(
+      organizationInviteLinkFromCreateError(
+        {
+          response: {
+            data: {
+              code: 'organization_invite_delivery_failed',
+              delivery_status: 'failed',
+              invite_id: 12,
+              invite_url:
+                'https://router.example/organization/invite/new-token',
+              expired_at: 1_800_000_000,
+            },
+          },
+        },
+        { target_email: 'target@example.com', role: 'admin' }
+      )
+    ).toEqual({
+      invite_id: 12,
+      target_email: 'target@example.com',
+      role: 'admin',
+      invite_url: 'https://router.example/organization/invite/new-token',
+      expired_at: 1_800_000_000,
+    })
+  })
+
+  test('returns null when the failure carried no link', () => {
+    expect(
+      organizationInviteLinkFromCreateError(
+        {
+          response: {
+            data: { code: 'organization_invite_already_sent' },
+          },
+        },
+        { target_email: 'target@example.com', role: 'member' }
+      )
+    ).toBeNull()
+    expect(
+      organizationInviteLinkFromCreateError(undefined, {
+        target_email: 'target@example.com',
+        role: 'member',
+      })
+    ).toBeNull()
   })
 })

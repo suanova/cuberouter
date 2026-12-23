@@ -311,12 +311,34 @@ export interface OrganizationInviteRow {
   accepted_at?: number
   revoked_at?: number
   reason?: string
-  /** `pending` | `sent` | `rejected` | `unknown`. */
+  /** `pending` | `sent` | `rejected` | `unknown` | `link_only`. */
   delivery_status?: string
   delivery_attempts?: number
   delivered_at?: number
   inviter_username?: string
   inviter_display_name?: string
+}
+
+export interface OrganizationInviteCreateResult extends OrganizationInviteRow {
+  /**
+   * The invitation URL, returned only by this response so the administrator
+   * can copy it immediately. Absent on an idempotent replay.
+   */
+  invite_url?: string
+}
+
+/**
+ * A freshly generated invitation link.
+ *
+ * Only returned once, when the link is created: the database stores the
+ * token's hash, so the raw URL cannot be read back later.
+ */
+export interface OrganizationInviteLink {
+  invite_id: number
+  target_email: string
+  role: OrganizationRole
+  invite_url: string
+  expired_at: number
 }
 
 /**

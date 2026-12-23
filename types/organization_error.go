@@ -42,6 +42,7 @@ const (
 	ErrorCodeOrganizationInviteDeliveryInProgress          ErrorCode = "organization_invite_delivery_in_progress"
 	ErrorCodeOrganizationInviteRecipientRejected           ErrorCode = "organization_invite_recipient_rejected"
 	ErrorCodeOrganizationInviteAlreadySent                 ErrorCode = "organization_invite_already_sent"
+	ErrorCodeOrganizationInviteLinkReplay                  ErrorCode = "organization_invite_link_replay"
 	ErrorCodeOrganizationJoinRuleInvalid                   ErrorCode = "organization_join_rule_invalid"
 	ErrorCodeOrganizationJoinRuleEmailVerificationDisabled ErrorCode = "organization_join_rule_email_verification_disabled"
 )

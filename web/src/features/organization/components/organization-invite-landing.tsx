@@ -110,16 +110,18 @@ export function OrganizationInviteLanding() {
       // Membership is what puts the organization into the account-context list,
       // and the organization's own endpoints answer only to a request that
       // carries that context — so the list is refreshed and the context aligned
-      // before navigating, or the workspace would load in the personal context
-      // and be refused.
+      // before navigating, or the organization overview on the usage page would
+      // load in the personal context and be refused. Members land on their
+      // personal usage page rather than the organization center, which is the
+      // administrator's surface.
       await refreshAccountContexts()
       await alignOrganizationAccountContext(invite.organization_id, queryClient)
       toast.success(t('Invitation accepted'))
       await navigate({
-        to: '/organizations/$organizationId/$section',
-        params: {
-          organizationId: String(invite.organization_id),
-          section: 'overview',
+        to: '/usage',
+        search: {
+          scope: 'self',
+          overviewOrganizationId: String(invite.organization_id),
         },
       })
     } catch (error) {
@@ -208,7 +210,7 @@ export function OrganizationInviteLanding() {
             <Button
               className='w-full sm:w-auto'
               variant='outline'
-              onClick={() => void navigate({ to: '/organizations' })}
+              onClick={() => void navigate({ to: '/usage' })}
             >
               {t('Cancel')}
             </Button>
