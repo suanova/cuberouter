@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package perfmetrics
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -29,7 +30,12 @@ import (
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 )
 
-const errorBucketSeconds = int64(60)
+const (
+	errorBucketSeconds = int64(60)
+	// maxPendingErrorBuckets bounds retry memory during a prolonged database
+	// outage (720 minutes = 12 hours); older buckets are dropped with a log.
+	maxPendingErrorBuckets = 720
+)
 
 // ErrorOutcome is one finished relay request observed at the middleware exit.
 // Attribution nil means the request succeeded; non-nil records one error.
@@ -78,10 +84,26 @@ func errorBucketStart(ts int64) int64 {
 	return ts - ts%errorBucketSeconds
 }
 
+func appendPendingErrorBucketsLocked(buckets ...*errorBucket) {
+	if len(buckets) == 0 {
+		return
+	}
+	pendingErrorBuckets = append(pendingErrorBuckets, buckets...)
+	overflow := len(pendingErrorBuckets) - maxPendingErrorBuckets
+	if overflow <= 0 {
+		return
+	}
+	for i := 0; i < overflow; i++ {
+		pendingErrorBuckets[i] = nil
+	}
+	pendingErrorBuckets = pendingErrorBuckets[overflow:]
+	common.SysError(fmt.Sprintf("dropped %d pending error metric buckets exceeding limit %d", overflow, maxPendingErrorBuckets))
+}
+
 func rolloverErrorBucketLocked(now int64) *errorBucket {
 	if currentErrorBucket == nil || currentErrorBucket.ts != now {
 		if currentErrorBucket != nil {
-			pendingErrorBuckets = append(pendingErrorBuckets, currentErrorBucket)
+			appendPendingErrorBucketsLocked(currentErrorBucket)
 		}
 		currentErrorBucket = &errorBucket{
 			ts:       now,
@@ -189,7 +211,7 @@ func flushCompletedErrorBucketsUntil(current int64) {
 	}
 	inflightErrorBuckets = keepInflight
 	if len(failed) > 0 {
-		pendingErrorBuckets = append(pendingErrorBuckets, failed...)
+		appendPendingErrorBucketsLocked(failed...)
 	}
 	errorBucketMu.Unlock()
 }

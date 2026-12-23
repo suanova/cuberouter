@@ -32,6 +32,10 @@ type MidjourneyResponse struct {
 	Properties     interface{} `json:"properties"`
 	Result         string      `json:"result"`
 	TransportCause string      `json:"-"`
+	// FromUpstream marks a response parsed from an upstream HTTP body so
+	// attribution does not classify provider errors as local gateway errors.
+	FromUpstream       bool `json:"-"`
+	UpstreamStatusCode int  `json:"-"`
 }
 
 type MidjourneyUploadResponse struct {

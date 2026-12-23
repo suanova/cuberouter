@@ -263,6 +263,71 @@ func TestQueryErrorsMergesDBAndHotBucketsAndAggregates(t *testing.T) {
 	require.Len(t, node2.Breakdown.ByNode, 1)
 }
 
+func TestQueryErrorsDeduplicatesHotAndPersistedByExactKey(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	require.NoError(t, model.UpsertErrorMetricsBatch([]*model.ErrorMetric{
+		{BucketTs: 120, NodeName: "dedup-node", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", ErrorCount: 2},
+		{BucketTs: 120, NodeName: "dedup-node", ChannelId: 8, ChannelName: "up-8", ModelName: "m2", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 3},
+	}, nil))
+
+	common.NodeName = "dedup-node"
+	hotUpstream := &errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "500"}
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: hotUpstream}, 120)
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: hotUpstream}, 120)
+	hotClient := &errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: "400"}
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m3", ChannelId: 9, Attribution: hotClient}, 120)
+
+	result, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
+	require.NoError(t, err)
+	require.Len(t, result.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Client: 1, Upstream: 2, Gateway: 3, Attempts: 3}, result.Series[0])
+	require.Len(t, result.Breakdown.ByChannel, 3)
+	channelCounts := map[int64]int64{}
+	for _, row := range result.Breakdown.ByChannel {
+		channelCounts[row.ChannelId] = row.Count
+	}
+	assert.Equal(t, map[int64]int64{7: 2, 8: 3, 9: 1}, channelCounts)
+
+	// A hot bucket for other channels/models must not suppress persisted rows
+	// that match a channel/model filter.
+	byChannel, err := queryErrors(ErrorQueryParams{Hours: 24, ChannelId: 8}, 300)
+	require.NoError(t, err)
+	require.Len(t, byChannel.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Gateway: 3}, byChannel.Series[0])
+
+	byModel, err := queryErrors(ErrorQueryParams{Hours: 24, Model: "m2"}, 300)
+	require.NoError(t, err)
+	require.Len(t, byModel.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Gateway: 3}, byModel.Series[0])
+
+	// A hot row with the exact same metric key suppresses its persisted duplicate.
+	sameKey, err := queryErrors(ErrorQueryParams{Hours: 24, ChannelId: 7}, 300)
+	require.NoError(t, err)
+	require.Len(t, sameKey.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 2}, sameKey.Series[0])
+}
+
+func TestPendingErrorBucketsBounded(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	common.NodeName = "bounded-node"
+	attr := &errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: "dns"}
+	total := maxPendingErrorBuckets + 2
+	for i := 1; i <= total; i++ {
+		recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, int64(i*60))
+	}
+	errorMetricsUpsert = func([]*model.ErrorMetric, []*model.ErrorMetricAttempts) error {
+		return errors.New("db down")
+	}
+
+	flushCompletedErrorBucketsUntil(int64(total+2) * 60)
+
+	require.Len(t, pendingErrorBuckets, maxPendingErrorBuckets)
+	assert.Equal(t, int64(total-maxPendingErrorBuckets+1)*60, pendingErrorBuckets[0].ts)
+	for i, bucket := range pendingErrorBuckets {
+		require.NotNil(t, bucket, "bucket %d", i)
+	}
+}
+
 func TestErrorStepSeconds(t *testing.T) {
 	assert.Equal(t, int64(60), errorStepSeconds(1))
 	assert.Equal(t, int64(60), errorStepSeconds(24))

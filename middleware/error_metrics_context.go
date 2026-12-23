@@ -20,13 +20,9 @@ For commercial licensing, please contact support@quantumnous.com
 package middleware
 
 import (
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/gin-gonic/gin"
-)
-
-const (
-	contextKeyRequestErrorCode        = "perf_request_error_code"
-	contextKeyRequestErrorAttribution = "perf_request_error_attribution"
 )
 
 // SetRequestErrorCode stores an error code for the RelayCapacity fallback
@@ -35,7 +31,7 @@ func SetRequestErrorCode(c *gin.Context, code string) {
 	if c == nil || code == "" {
 		return
 	}
-	c.Set(contextKeyRequestErrorCode, code)
+	c.Set(string(constant.ContextKeyRequestErrorCode), code)
 }
 
 // SetRequestErrorAttribution marks the final error attribution for a failed
@@ -44,21 +40,21 @@ func SetRequestErrorAttribution(c *gin.Context, attr errattribution.Attribution)
 	if c == nil {
 		return
 	}
-	c.Set(contextKeyRequestErrorAttribution, attr)
+	c.Set(string(constant.ContextKeyRequestErrorAttribution), attr)
 }
 
 func requestErrorCode(c *gin.Context) string {
 	if c == nil {
 		return ""
 	}
-	return c.GetString(contextKeyRequestErrorCode)
+	return c.GetString(string(constant.ContextKeyRequestErrorCode))
 }
 
 func requestErrorAttribution(c *gin.Context) (errattribution.Attribution, bool) {
 	if c == nil {
 		return errattribution.Attribution{}, false
 	}
-	value, ok := c.Get(contextKeyRequestErrorAttribution)
+	value, ok := c.Get(string(constant.ContextKeyRequestErrorAttribution))
 	if !ok {
 		return errattribution.Attribution{}, false
 	}

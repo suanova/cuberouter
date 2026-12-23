@@ -128,6 +128,26 @@ func TestAttributionForMidjourneyError(t *testing.T) {
 			want: errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: "unknown_action"},
 		},
 		{
+			name: "unknown local description normalizes code",
+			err:  &taskdto.MidjourneyResponse{Code: 4, Description: "dial tcp 10.0.0.1:443: connect: connection refused"},
+			want: errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "midjourney_error"},
+		},
+		{
+			name: "upstream response with error status is upstream http",
+			err:  &taskdto.MidjourneyResponse{Code: 5, Description: "provider rejected prompt", FromUpstream: true, UpstreamStatusCode: 502},
+			want: errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "502"},
+		},
+		{
+			name: "upstream 200 error body with unknown description is upstream response",
+			err:  &taskdto.MidjourneyResponse{Code: 5, Description: "provider rejected prompt", FromUpstream: true, UpstreamStatusCode: 200},
+			want: errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: "midjourney_error"},
+		},
+		{
+			name: "upstream 200 error body keeps known description",
+			err:  &taskdto.MidjourneyResponse{Code: 4, Description: "prompt_is_required", FromUpstream: true, UpstreamStatusCode: 200},
+			want: errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: "prompt_is_required"},
+		},
+		{
 			name: "overload code 30",
 			err:  &taskdto.MidjourneyResponse{Code: 30, Description: "queue full"},
 			want: errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: "429"},

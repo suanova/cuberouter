@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -452,6 +453,12 @@ func attributionForMidjourneyError(mjErr *taskdto.MidjourneyResponse) errattribu
 		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: "429"}
 	}
 	code := midjourneyErrorCode(mjErr.Description)
+	if mjErr.FromUpstream {
+		if mjErr.UpstreamStatusCode >= 400 {
+			return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: strconv.Itoa(mjErr.UpstreamStatusCode)}
+		}
+		return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: code}
+	}
 	if mjErr.Code == constant.MjErrorUnknown {
 		switch mjErr.Description {
 		case "do_request_failed":
@@ -502,10 +509,36 @@ func midjourneyErrorCode(description string) string {
 	if strings.HasPrefix(description, "unknown_action:") {
 		return "unknown_action"
 	}
-	if len([]rune(description)) > 64 {
+	if !isKnownMidjourneyErrorDescription(description) {
 		return "midjourney_error"
 	}
 	return description
+}
+
+// isKnownMidjourneyErrorDescription keeps metric codes bounded to the
+// enumerated Midjourney error descriptions; callers also put raw err.Error()
+// strings into Description, which must not become metric keys.
+func isKnownMidjourneyErrorDescription(description string) bool {
+	switch description {
+	case "quota_not_enough",
+		"get_channel_info_failed", "该任务所属渠道已被禁用",
+		"insert_midjourney_task_failed", "update_midjourney_task_failed",
+		"copy_response_body_failed", "close_response_body_failed",
+		"close_request_body_failed", "marshal_request_body_failed",
+		"create_request_failed", "model_price_error",
+		"do_request_failed", "read_request_body_failed",
+		"read_response_body_failed", "unmarshal_response_body_failed",
+		"empty_response_body", "bad_response_status_code",
+		"bind_request_body_failed", "sour_base64_and_target_base64_is_required",
+		"prompt_is_required", "task_id_is_required", "action_is_required",
+		"index_is_required", "content_is_required", "content_parse_failed",
+		"task_not_found", "task_no_found", "task_status_not_success",
+		"invalid_request", "unknown_relay_action", "custom_id_is_required",
+		"unknown_action", "index_parse_failed", "midjourney_task_not_found":
+		return true
+	default:
+		return false
+	}
 }
 
 func taskErrorAttribution(taskErr *taskdto.TaskError) errattribution.Attribution {
