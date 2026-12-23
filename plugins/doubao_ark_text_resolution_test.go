@@ -178,3 +178,29 @@ func TestDoubaoExtractUsageSuffixTokens(t *testing.T) {
 	assert.Equal(t, float64(243000), facts["tokens"])
 	assert.Equal(t, "1080p", facts["resolution"])
 }
+
+// Seedance 2.6（doubao-seedance-2-6-261215 / 2-6-flash-261215）必须声明在
+// 插件 models 中，否则原生 Ark 提交会被 "not served by this plugin" 拒绝。
+// 2.6 标准版支持 4k 输出，extractUsage 需识别该档位并按 5 秒给出预扣事实。
+func TestDoubaoDeclaresSeedance26Models(t *testing.T) {
+	plugin := loadDoubaoPlugin(t)
+	for _, model := range []string{"doubao-seedance-2-6-261215", "doubao-seedance-2-6-flash-261215"} {
+		assert.Contains(t, plugin.Meta.Models, model)
+	}
+
+	const model = "doubao-seedance-2-6-261215"
+	value, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+		"model":         model,
+		"upstreamModel": model,
+		"requestBody": map[string]any{
+			"model":    model,
+			"prompt":   "p",
+			"metadata": map[string]any{"resolution": "4K", "duration": float64(5)},
+		},
+	})
+	require.NoError(t, err)
+	facts := decodeAny(t, value)
+	// 4k 5s = 5 × 3840 × 2160 × 24 / 1024 = 972000
+	assert.Equal(t, float64(972000), facts["tokens"])
+	assert.Equal(t, "4k", facts["resolution"])
+}

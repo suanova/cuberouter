@@ -7,7 +7,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
     zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
   },
-  version: "1.0.6",
+  version: "1.0.7",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: [
@@ -20,6 +20,8 @@ export const meta = {
     "doubao-seedance-2-0-mini-260615",
     "doubao-seedance-2-5-260628",
     "doubao-seedance-2-5-flash-261115",
+    "doubao-seedance-2-6-261215",
+    "doubao-seedance-2-6-flash-261215",
   ],
   fetchMode: "per_task",
   usageSchema: {
