@@ -59,7 +59,7 @@
 
 #### 分类判定顺序（必须按此顺序，避免上游错误被 provider 错误码覆盖）
 
-1. **上游响应优先判定**：`service.RelayErrorHandler` 解析上游错误体时会用 `WithOpenAIError` / `WithClaudeError` 把 `errorCode` 覆盖为上游 provider 的 code（如 `rate_limit_exceeded`、`invalid_request_error`、`unknown_error`），但同函数通过命名返回值 defer 总会把 `Diagnostics`（`StatusCode` = 上游 HTTP 状态码）挂到 `NewAPIError` 上。其他直接解析上游响应的路径（各渠道 adapter / 图片响应解析 / Claude 错误事件等）通过 `WithOpenAIError` / `WithClaudeError` 构造错误时默认携带 `UpstreamStatus=statusCode` 标记来源；本地构造的错误（`NewOpenAIError`/`InitOpenAIError`、`relay/common/override.go`、`service/violation_fee.go`）使用 `ErrOptionWithoutUpstreamStatus()` 退出该标记，避免误判为上游。归因按 `Diagnostics` 或 `UpstreamStatus` 优先：上游状态 >=400 → `upstream/http/<上游状态码>`，2xx 响应体错误 → `upstream/response/<error_code>`（`code` 不受渠道 `status_code_mapping` 改写后的 `err.StatusCode` 影响）。
+1. **上游响应优先判定**：`service.RelayErrorHandler` 解析上游错误体时会用 `WithOpenAIError` / `WithClaudeError` 把 `errorCode` 覆盖为上游 provider 的 code（如 `rate_limit_exceeded`、`invalid_request_error`、`unknown_error`），但同函数通过命名返回值 defer 总会把 `Diagnostics`（`StatusCode` = 上游 HTTP 状态码）挂到 `NewAPIError` 上。其他直接解析上游响应的路径（各渠道 adapter / 图片响应解析 / Claude 错误事件等）通过 `WithOpenAIError` / `WithClaudeError` 构造错误时默认携带 `UpstreamStatus=statusCode` 标记来源；上游 2xx 响应体内的错误事件（Claude/OpenAI Responses 流内 error 事件、Yike 任务失败载荷等）显式用 `ErrOptionWithUpstreamStatus(真实上游状态如 200)` 覆盖为真实上游状态，避免本地合成给客户端的 500 被记成 `upstream/http/500`；本地构造的错误（`NewOpenAIError`/`InitOpenAIError`、`relay/common/override.go`、`service/violation_fee.go`）使用 `ErrOptionWithoutUpstreamStatus()` 退出该标记，避免误判为上游。归因按 `Diagnostics` 或 `UpstreamStatus` 优先：上游状态 >=400 → `upstream/http/<上游状态码>`，2xx 响应体错误 → `upstream/response/<error_code>`（`code` 不受渠道 `status_code_mapping` 改写后的 `err.StatusCode` 影响）。
 2. **已知 ErrorCode 显式映射**：按上表 switch；映射可同时看 `code` 与最终 HTTP 状态（例如 `model_not_found` + 503 来自 distributor 无可用渠道 → `gateway/channel`，`model_not_found` + 4xx → 按客户端请求处理；`do_request_failed` 按 §3.2 的 `failure_cause` 细分，`canceled` 归 `client/cancelled`）。`bad_response_status_code` 只有在 `UpstreamStatus`/`Diagnostics` 记录上游响应时才归 `upstream/http`；无诊断信息的本地失败（如 WebSocket dial 失败）归 `gateway/transport/other`。
 3. **未知/无 code 兜底**：按 HTTP 状态归类，保留原 code（没有则 `http_<status>`）：
    - 401/403 → `client/auth`；其余 4xx（429 除外：`gateway/rate_limit`）→ `client/request`；middleware 里临时的客户端原因 code（如 `origin_task_channel_disabled`、distributor filter kind、task-plugin intent 400）走此分支，不落入服务错误；
@@ -87,12 +87,12 @@
 - **统计范围 = 所有经过 `RelayCapacity` 的请求**（attempts 与错误同一集合，保证错误率分母一致）：覆盖 `/v1/*`、`/v1beta/*`、`/pg`、`/pg/video`、`/mj`、`/:mode/mj`、plugin 动态路由、task-plugin 协议路由（`openai_responses.create`、`openai_video.create`）。未挂 `RelayCapacity` 的路由（如 `/v1/video/generations`、`/kling/v1/*`、`/jimeng`、`/v1/tasks/:key`）不进入 attempts 也不进入错误指标。任务异步轮询（后台 goroutine）不经 HTTP 路由，不计入。
 - 计入条件：最终失败（HTTP 状态 ≥400，或流已开始但 handler 返回非空 `NewAPIError`，如流中途失败）；panic 也计入（见 §3.4）。中间件拒绝（鉴权、distributor、过载 503、限流 429）计入，按 §3.4 兜底/显式归因。
 - 分母：`RelayCapacity` 观察到的请求数（按 1 分钟 × 节点单独计数），用于错误率 = 错误数 / attempts；**服务错误率 = (上游 + 网关) / attempts**，客户端错误单列不计入服务错误率。
-- 非 `controller.Relay` 的 RelayCapacity 路由显式打归因：`RelayMidjourney` 失败（`mjErr != nil`）按本地验证/配额/网关/传输/上游异常细分（`code==30` 的饱和 429 记 `gateway/overload`；带 `FromUpstream` 标记的解析上游响应记 `upstream/http/<上游状态码>` 或 `upstream/response/<归一化 code>`，上游错误状态下的 body 解析失败也保留该标记；`read_response_body_failed` 且 `TransportCause=canceled` 记 `client/cancelled`；已知描述枚举之外的 `Description` 归一化为 `midjourney_error`，避免动态错误字符串成为高基数聚合键）；直接写出上游响应的 MJ handler 对上游错误响应写入 `upstream/http` / `upstream/response` 归因；`respondTaskSubmissionError` / `respondTaskError` 用 `TaskError.LocalError` 与 code/status 走共享分类器（本地错误按 code/status 归 client/gateway，否则 `upstream/http`，code=status）。其余直接写响应的 handler 走状态兜底。Midjourney 出站 submit/swap-face 请求使用独立 timeout context（不随入站客户端断开取消），确保上游已受理的变更仍能完成本地落库与结算；上游响应中仅成功的 submit/queue（1/21/22）与 upload 的空 code 视作成功，其余归 `upstream/response`。
+- 非 `controller.Relay` 的 RelayCapacity 路由显式打归因：`RelayMidjourney` 失败（`mjErr != nil`）按本地验证/配额/网关/传输/上游异常细分（`code==30` 的饱和 429 记 `gateway/overload`；带 `FromUpstream` 标记的解析上游响应记 `upstream/http/<上游状态码>` 或 `upstream/response/<归一化 code>`，上游错误状态下的 body 读取/解析失败也保留该标记；无 `FromUpstream` 的本地 `read_response_body_failed` 且 `TransportCause=canceled` 记 `client/cancelled`；已知描述枚举之外的 `Description` 归一化为 `midjourney_error`，避免动态错误字符串成为高基数聚合键）；直接写出上游响应的 MJ handler 对上游错误响应写入 `upstream/http` / `upstream/response` 归因；`respondTaskSubmissionError` / `respondTaskError` 用 `TaskError.LocalError` 与 code/status 走共享分类器（本地错误按 code/status 归 client/gateway，否则 `upstream/http`，code=status）。其余直接写响应的 handler 走状态兜底。Midjourney 出站 submit/swap-face 请求使用独立 timeout context（不随入站客户端断开取消），确保上游已受理的变更仍能完成本地落库与结算；上游响应中仅成功的 submit/queue（1/21/22）与 upload 的空 code 视作成功，其余归 `upstream/response`。
 
 ### 3.4 中间件拒绝与 panic 的兜底
 
 - `abortWithOpenAiMessage` 把传入的 error code 写入 gin context（新增 context key）；`SystemPerformanceCheck`（过载 503，code `system_overloaded`）与 `ModelRequestRateLimit`（429，code `rate_limit_exceeded`）也写入该 context key。
-- 未设置归因的失败（中间件拒绝、未显式打点的 handler）由 `RelayCapacity` 的 defer 按 §3.1 规则 3 兜底：context error code → 分类器；无 code → HTTP 状态。此类请求 model 为空、channel=0（未解析/未选渠道）。响应头提交后的 stream 写失败（如图片 JSON-as-stream / SSE 写出失败）由 handler 显式写 context 归因（`client/cancelled/stream_client_disconnected`），不依赖状态码兜底。
+- 未设置归因的失败（中间件拒绝、未显式打点的 handler）由 `RelayCapacity` 的 defer 按 §3.1 规则 3 兜底：context error code → 分类器；无 code → HTTP 状态。此类请求 model 为空、channel=0（未解析/未选渠道）。响应头提交后的 stream 写失败（图片 JSON-as-stream / SSE 含末尾 `[DONE]` 写出失败、Responses 转换桥写出失败）由 handler 显式归因为 `client/cancelled/stream_client_disconnected`，不依赖状态码兜底；Responses 转换桥（chat→responses、claude→responses）写失败时先按已掌握 usage 做部分结算（`AbnormalStreamSettled`、`SkipRetry`）再返回错误，避免客户端断连被后端退款。图片 SSE 在正常 EOF/`[DONE]` 前收到上游 error 事件（`HasErrors`）时仍按正常结算，但显式记 `upstream/stream/stream_scanner_error`，不再被当成成功请求。
 - **panic**：`RelayCapacity` 的 defer 用 `recover()` 观察 panic，记 `gateway/internal`、`code=panic`，随后原样 re-panic，交给外层 gin Recovery 照常写 500（不改变现有恢复/500 行为）。否则 panic 展开时 writer 状态仍是 200，会漏记且只消耗 attempts。
 
 ## 4. 数据模型
@@ -115,7 +115,7 @@
 | `writer_id` | varchar(64), default '' | 进程级写入者 UUID（启动时生成），区分同名节点/截断碰撞的多个进程 |
 | `error_count` | int64, default 0 | 该桶错误计数（幂等替换） |
 
-唯一索引 `idx_error_metric_key (bucket_ts, node_name, channel_id, model_name, source, category, code, writer_id)`；写采用 `clause.OnConflict` 冲突时替换为该桶精确 `error_count`（每键单一桶写入者，重放幂等，避免提交结果不确定时重复累加；冲突列与唯一索引逐一对应）。
+唯一索引 `idx_error_metric_key (bucket_ts, node_name, channel_id, model_name, source, category, code, writer_id)`；写采用 `clause.OnConflict` 冲突时替换为该桶精确 `error_count`（每键单一桶写入者，重放幂等，避免提交结果不确定时重复累加；冲突列与唯一索引逐一对应）。MySQL 默认排序规则大小写不敏感，与 Go map key 的大小写敏感语义不一致，因此 MySQL 上两张表中参与唯一键/节点与模型过滤的字符串列（`node_name`/`model_name`/`source`/`category`/`code`/`writer_id`）在 AutoMigrate 后幂等迁移为 `utf8mb4_bin`，SQL 过滤在 MySQL 上使用 `CAST(... AS BINARY)` 精确匹配（SQLite/PostgreSQL 默认即区分大小写）。
 
 ### 4.2 `error_metric_attempts`（新表）
 
@@ -136,7 +136,8 @@
 - `model/main.go` 的两处表清单加入 `&ErrorMetric{}`、`&ErrorMetricAttempts{}`（照 `CapacityMetric` 的位置），由 Go 启动时 AutoMigrate 建两表与唯一索引：只建两张空表，不 `ALTER` 任何现有表，耗时毫秒级；旧版本代码忽略新表。生产现网是逐台升级，不存在三节点并发建表问题，无需停服，也不需要外部预建脚本。
 - 保留清理：`cleanupExpiredMetrics` 同时删除两张新表；沿用 `perf_metrics_setting.retention_days`（默认 0 = 不清理，运维需配置；文档注明）。
 - `perf_metrics_setting.Enabled=false` 时与现有 perf/capacity 一致：记录入口直接跳过、flush 与清理暂停。
-- 需在 SQLite / MySQL / PostgreSQL 验证全新库建表、从最新发布库升级、重复启动幂等、幂等替换 upsert 与并发写。
+- MySQL 排序规则：`ensureErrorMetricMySQLBinaryCollation` 在 `migrateDB`/`migrateDBFast` 的 AutoMigrate 之后执行，只对新建的两张表做幂等 `ALTER ... MODIFY COLUMN ... COLLATE utf8mb4_bin`，已为 `utf8mb4_bin` 时跳过；SQLite/PostgreSQL 为空操作。
+- 需在 SQLite / MySQL / PostgreSQL 验证全新库建表、从最新发布库升级、重复启动幂等、幂等替换 upsert、大小写敏感维度/过滤与并发写。
 
 ## 5. 采集管道
 

@@ -78,6 +78,15 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	streamErr := (*types.NewAPIError)(nil)
+	settleClientWriteFailure := func(usage *dto.Usage) {
+		if streamErr == nil || streamErr.GetErrorCode() != types.ErrorCodeStreamClientClosed {
+			return
+		}
+		if info.StreamStatus != nil {
+			info.StreamStatus.ForceEndReason(relaycommon.StreamEndReasonClientGone, streamErr)
+		}
+		service.SettleAbnormalStreamEnd(c, info, usage)
+	}
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
 		data, err := common.Marshal(event.Payload)
@@ -86,7 +95,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return false
 		}
 		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: event.Type}, string(data)); err != nil {
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			streamErr = types.NewOpenAIError(err, types.ErrorCodeStreamClientClosed, statusClientClosedRequest, types.ErrOptionWithSkipRetry())
 			return false
 		}
 		return true
@@ -165,6 +174,14 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	})
 
 	if streamErr != nil {
+		if streamErr.GetErrorCode() == types.ErrorCodeStreamClientClosed {
+			usage := state.Usage()
+			if usage == nil || usage.TotalTokens == 0 {
+				usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+				state.SetUsage(usage)
+			}
+			settleClientWriteFailure(usage)
+		}
 		return nil, streamErr
 	}
 
@@ -177,6 +194,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {
 		if failResponsesStream(err) {
+			settleClientWriteFailure(usage)
 			return usage, streamErr
 		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
@@ -187,6 +205,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return nil, types.NewOpenAIError(fmt.Errorf("expected OAI responses stream event, got %T", result.Value), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 		}
 		if !sendEvent(event) {
+			settleClientWriteFailure(usage)
 			return nil, streamErr
 		}
 	}

@@ -390,6 +390,8 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		respErr := MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "read_response_body_failed", statusCode)
+		respErr.Response.FromUpstream = true
+		respErr.Response.UpstreamStatusCode = statusCode
 		respErr.Response.TransportCause = errattribution.ClassifyTransportError(err, req.Context().Err())
 		return respErr, nullBytes, err
 	}

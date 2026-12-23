@@ -21,6 +21,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -92,6 +93,46 @@ func (t staticRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		Body:       io.NopCloser(strings.NewReader(t.body)),
 		Request:    req,
 	}, nil
+}
+
+type readErrorBody struct{}
+
+func (readErrorBody) Read([]byte) (int, error) {
+	return 0, errors.New("read tcp: connection reset by peer")
+}
+
+func (readErrorBody) Close() error { return nil }
+
+type statusWithReadErrorTransport struct {
+	status int
+}
+
+func (t statusWithReadErrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: t.status,
+		Header:     http.Header{},
+		Body:       readErrorBody{},
+		Request:    req,
+	}, nil
+}
+
+func TestDoMidjourneyHttpRequestBodyReadFailurePreservesUpstreamStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+
+	previousClient := httpClient
+	httpClient = &http.Client{Transport: statusWithReadErrorTransport{status: http.StatusServiceUnavailable}}
+	t.Cleanup(func() { httpClient = previousClient })
+
+	resp, _, err := DoMidjourneyHttpRequest(c, time.Second, "http://upstream.test/mj/submit/imagine")
+	require.Error(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, "read_response_body_failed", resp.Response.Description)
+	assert.True(t, resp.Response.FromUpstream)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.Response.UpstreamStatusCode)
+	assert.Equal(t, errattribution.TransportReset, resp.Response.TransportCause)
 }
 
 func TestDoMidjourneyHttpRequestDetachesFromClientCancellation(t *testing.T) {

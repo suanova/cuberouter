@@ -151,13 +151,16 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 			sr.Stop(err)
 		}
 	})
-	recordOpenAIImageStreamOutcome(c, info, writeErr)
 
 	// StreamScannerHandler consumes the upstream [DONE]; re-emit it so the
-	// client still receives a terminal data: [DONE].
+	// client still receives a terminal data: [DONE]. Record the outcome after
+	// this final write so a failure here is attributed too.
 	if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone {
-		helper.Done(c)
+		if err := writeOpenaiImageStreamDone(c); err != nil {
+			writeErr = err
+		}
 	}
+	recordOpenAIImageStreamOutcome(c, info, writeErr)
 
 	applyUsagePostProcessing(info, usage, lastStreamData)
 	// Only trust completedImages when upstream finished the stream (done/eof).
@@ -197,7 +200,10 @@ func recordOpenAIImageStreamOutcome(c *gin.Context, info *relaycommon.RelayInfo,
 		}
 		info.StreamStatus.ForceEndReason(relaycommon.StreamEndReasonClientGone, writeErr)
 	}
-	if info.StreamStatus == nil || info.StreamStatus.IsNormalEnd() || c == nil {
+	if info.StreamStatus == nil || c == nil {
+		return
+	}
+	if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
 		return
 	}
 	apiErr := openAIStreamResultError(info.StreamStatus)

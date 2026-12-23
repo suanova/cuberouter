@@ -448,6 +448,11 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	// is still forwarded in the data: payload (stream ID 77).
 	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
 	require.Contains(t, recorder.Body.String(), `stream ID 77`)
+	attr, ok := c.Get(string(constant.ContextKeyRequestErrorAttribution))
+	require.True(t, ok)
+	require.Equal(t, errattribution.Attribution{
+		Source: errattribution.SourceUpstream, Category: "stream", Code: "stream_scanner_error",
+	}, attr)
 }
 
 type failOnWriteWriter struct {
@@ -504,6 +509,37 @@ func TestOpenaiImageJSONAsStreamWriteFailureRecordsClientCancelAttribution(t *te
 	body := `{"created":1710000000,"data":[{"b64_json":"first"}]}`
 	c, _, resp, info := newImageTestContext(t, body, "application/json", true)
 	c.Writer = &failOnWriteWriter{ResponseWriter: c.Writer, failOn: "image_generation.completed", err: errors.New("write failed")}
+
+	usage, apiErr := OpenaiImageStreamHandler(c, info, resp)
+
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	require.NotNil(t, info.StreamStatus)
+	require.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	attr, ok := c.Get(string(constant.ContextKeyRequestErrorAttribution))
+	require.True(t, ok)
+	require.Equal(t, errattribution.Attribution{
+		Source: errattribution.SourceClient, Category: "cancelled", Code: "stream_client_disconnected",
+	}, attr)
+}
+
+func TestOpenaiImageStreamDoneWriteFailureRecordsClientCancelAttribution(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := strings.Join([]string{
+		`data: {"type":"image_generation.completed","b64_json":"first"}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	c, _, resp, info := newImageTestContext(t, body, "text/event-stream", true)
+	c.Writer = &failOnWriteWriter{ResponseWriter: c.Writer, failOn: "[DONE]", err: errors.New("write failed")}
 
 	usage, apiErr := OpenaiImageStreamHandler(c, info, resp)
 

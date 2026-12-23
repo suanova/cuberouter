@@ -421,6 +421,9 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	if err := ensureErrorMetricMySQLBinaryCollation(DB); err != nil {
+		return err
+	}
 	// AutoMigrate 之后重跑：此时唯一索引已建，负责校正 MySQL 排序规则并检测重名冲突。
 	if err := prepareOrganizationNameUniquenessMigration(DB); err != nil {
 		return err
@@ -561,6 +564,9 @@ func migrateDBFast() error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := ensureErrorMetricMySQLBinaryCollation(DB); err != nil {
+		return err
 	}
 	if err := prepareOrganizationNameUniquenessMigration(DB); err != nil {
 		return err

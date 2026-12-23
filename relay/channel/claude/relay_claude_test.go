@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -398,4 +400,26 @@ func TestOpenAIChatRequestToClaudeMessages_ClaudeOpus48ThinkingUsesAdaptiveHighE
 	require.Nil(t, claudeRequest.Temperature)
 	require.Nil(t, claudeRequest.TopP)
 	require.Nil(t, claudeRequest.TopK)
+}
+
+func TestClaudeErrorEventsPreserveUpstreamStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-test"},
+	}
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+	payload := []byte(`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+
+	httpResp := &http.Response{StatusCode: http.StatusOK}
+	err := HandleClaudeResponseData(c, info, claudeInfo, httpResp, payload)
+	require.NotNil(t, err)
+	assert.Equal(t, http.StatusInternalServerError, err.StatusCode)
+	assert.Equal(t, http.StatusOK, err.GetUpstreamStatus())
+
+	streamErr := HandleStreamResponseData(c, info, claudeInfo, string(payload))
+	require.NotNil(t, streamErr)
+	assert.Equal(t, http.StatusInternalServerError, streamErr.StatusCode)
+	assert.Equal(t, http.StatusOK, streamErr.GetUpstreamStatus())
 }

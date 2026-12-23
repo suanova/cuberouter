@@ -153,6 +153,11 @@ func TestAttributionForMidjourneyError(t *testing.T) {
 			want: errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: "prompt_is_required"},
 		},
 		{
+			name: "upstream body read failure with error status is upstream http",
+			err:  &taskdto.MidjourneyResponse{Code: 5, Description: "read_response_body_failed", FromUpstream: true, UpstreamStatusCode: 503},
+			want: errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "503"},
+		},
+		{
 			name: "body read cancellation is client cancelled",
 			err:  &taskdto.MidjourneyResponse{Code: 5, Description: "read_response_body_failed", TransportCause: errattribution.TransportCanceled},
 			want: errattribution.Attribution{Source: errattribution.SourceClient, Category: "cancelled", Code: "request_cancelled"},

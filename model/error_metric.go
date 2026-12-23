@@ -106,16 +106,27 @@ func UpsertErrorMetricsBatch(metrics []*ErrorMetric, attempts []*ErrorMetricAtte
 	})
 }
 
+// exactErrorMetricFilter applies case-sensitive equality so persisted filters
+// match the hot buckets' Go string comparison on every database. MySQL columns
+// are also migrated to a binary collation; the explicit cast keeps behavior
+// independent of schema state.
+func exactErrorMetricFilter(query *gorm.DB, column, value string) *gorm.DB {
+	if query.Dialector.Name() == "mysql" {
+		return query.Where("CAST("+column+" AS BINARY) = CAST(? AS BINARY)", value)
+	}
+	return query.Where(column+" = ?", value)
+}
+
 func getErrorMetricsWithDB(db *gorm.DB, startTs, endTs int64, node string, channelId int64, modelName string) ([]ErrorMetric, error) {
 	query := db.Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
 	if node != "" {
-		query = query.Where("node_name = ?", node)
+		query = exactErrorMetricFilter(query, "node_name", node)
 	}
 	if channelId > 0 {
 		query = query.Where("channel_id = ?", channelId)
 	}
 	if modelName != "" {
-		query = query.Where("model_name = ?", modelName)
+		query = exactErrorMetricFilter(query, "model_name", modelName)
 	}
 	var rows []ErrorMetric
 	err := query.Order("bucket_ts ASC, node_name ASC, channel_id ASC, model_name ASC, source ASC, category ASC, code ASC").
@@ -126,7 +137,7 @@ func getErrorMetricsWithDB(db *gorm.DB, startTs, endTs int64, node string, chann
 func getErrorMetricAttemptsWithDB(db *gorm.DB, startTs, endTs int64, node string) ([]ErrorMetricAttempts, error) {
 	query := db.Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
 	if node != "" {
-		query = query.Where("node_name = ?", node)
+		query = exactErrorMetricFilter(query, "node_name", node)
 	}
 	var rows []ErrorMetricAttempts
 	err := query.Order("bucket_ts ASC, node_name ASC").Find(&rows).Error

@@ -318,7 +318,7 @@ func yikeImageHandler(a *Adaptor, c *gin.Context, resp *http.Response, info *rel
 			Message: message,
 			Type:    "ali_error",
 			Code:    "yike_image_failed",
-		}, http.StatusBadGateway), nil
+		}, http.StatusBadGateway, types.ErrOptionWithUpstreamStatus(http.StatusOK)), nil
 	}
 
 	var output yikeJobOutput
