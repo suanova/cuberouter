@@ -102,6 +102,7 @@ export function ErrorOverviewCard(): React.JSX.Element | null {
       }),
     staleTime: 60 * 1000,
     retry: false,
+    meta: { errorPolicy: 'local' },
   })
 
   const series = useMemo(
@@ -244,7 +245,8 @@ export function ErrorOverviewCard(): React.JSX.Element | null {
                     point.rate === null
                       ? ''
                       : ` · ${t('Service error rate')}: ${point.rate}%`
-                  return `${formatTooltipTime(point.tsMs)} · ${t('Attempts')}: ${point.attempts}${rateText}`
+                  const attemptsText = showRate ? point.attempts : '-'
+                  return `${formatTooltipTime(point.tsMs)} · ${t('Attempts')}: ${attemptsText}${rateText}`
                 }}
               />
             }
@@ -387,10 +389,17 @@ export function ErrorOverviewCard(): React.JSX.Element | null {
           <span className='text-muted-foreground'>
             {t('Attempts')}:{' '}
             <span className='text-foreground font-mono font-semibold tabular-nums'>
-              {totals.attempts}
+              {showRate ? totals.attempts : '-'}
             </span>
           </span>
         </div>
+        {sourceFilter !== 'all' && (
+          <p className='text-muted-foreground text-[11px]'>
+            {t(
+              'Source filter affects chart bars only; rate, summary and breakdown cover all sources.'
+            )}
+          </p>
+        )}
         {chartContent}
         {breakdown && (
           <ErrorBreakdownTable

@@ -94,7 +94,7 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
         top_source: row.top_source,
         top_category: row.top_category,
         top_code: row.top_code,
-        clickable: true,
+        clickable: row.node_name !== '',
         selected: props.node === row.node_name,
       }))
     }
@@ -108,7 +108,7 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
         top_source: row.top_source,
         top_category: row.top_category,
         top_code: row.top_code,
-        clickable: true,
+        clickable: row.channel_id > 0,
         selected: props.channelId === row.channel_id,
       }))
     }

@@ -6675,6 +6675,7 @@
     "DNS": "DNS",
     "Timeout": "超时",
     "TLS": "TLS",
-    "Connection reset": "连接中断"
+    "Connection reset": "连接重置",
+    "Source filter affects chart bars only; rate, summary and breakdown cover all sources.": "来源筛选仅影响图表柱状；错误率、汇总与明细均统计全部来源。"
   }
 }

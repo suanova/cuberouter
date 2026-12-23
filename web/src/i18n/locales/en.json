@@ -6675,6 +6675,7 @@
     "DNS": "DNS",
     "Timeout": "Timeout",
     "TLS": "TLS",
-    "Connection reset": "Connection reset"
+    "Connection reset": "Connection reset",
+    "Source filter affects chart bars only; rate, summary and breakdown cover all sources.": "Source filter affects chart bars only; rate, summary and breakdown cover all sources."
   }
 }
