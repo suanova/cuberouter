@@ -92,7 +92,7 @@
 ### 3.4 中间件拒绝与 panic 的兜底
 
 - `abortWithOpenAiMessage` 把传入的 error code 写入 gin context（新增 context key）；`SystemPerformanceCheck`（过载 503，code `system_overloaded`）与 `ModelRequestRateLimit`（429，code `rate_limit_exceeded`）也写入该 context key。
-- 未设置归因的失败（中间件拒绝、未显式打点的 handler）由 `RelayCapacity` 的 defer 按 §3.1 规则 3 兜底：context error code → 分类器；无 code → HTTP 状态。此类请求 model 为空、channel=0（未解析/未选渠道）。响应头提交后的 stream 写失败（图片 JSON-as-stream / SSE 含末尾 `[DONE]` 写出失败、Responses 转换桥写出失败）由 handler 显式归因为 `client/cancelled/stream_client_disconnected`，不依赖状态码兜底；Responses 转换桥（chat→responses、claude→responses）写失败时先按已掌握 usage 做部分结算（`AbnormalStreamSettled`、`SkipRetry`）再返回错误，避免客户端断连被后端退款。图片 SSE 在正常 EOF/`[DONE]` 前收到上游 error 事件（`HasErrors`）时仍按正常结算，但显式记 `upstream/stream/stream_scanner_error`，不再被当成成功请求。
+- 未设置归因的失败（中间件拒绝、未显式打点的 handler）由 `RelayCapacity` 的 defer 按 §3.1 规则 3 兜底：context error code → 分类器；无 code → HTTP 状态。此类请求 model 为空、channel=0（未解析/未选渠道）。响应头提交后的 stream 写失败（图片 JSON-as-stream / SSE 含末尾 `[DONE]` 写出失败、Responses 转换桥写出失败）由 handler 显式归因为 `client/cancelled/stream_client_disconnected`，不依赖状态码兜底；Responses 转换桥（chat→responses、claude→responses）写失败时先按已掌握 usage 做部分结算（`AbnormalStreamSettled`、`SkipRetry`）再返回错误，避免客户端断连被后端退款。图片 SSE 在正常 EOF/`[DONE]` 前收到上游 error 事件（`HasErrors`）时仍按正常结算，但显式记 `upstream/stream/stream_scanner_error`，不再被当成成功请求；仅末尾 `[DONE]` 写失败时保留上游已完成状态用于图片计费（按已完成事件数而非请求 n），仅归因改为客户端断开。
 - **panic**：`RelayCapacity` 的 defer 用 `recover()` 观察 panic，记 `gateway/internal`、`code=panic`，随后原样 re-panic，交给外层 gin Recovery 照常写 500（不改变现有恢复/500 行为）。否则 panic 展开时 writer 状态仍是 200，会漏记且只消耗 attempts。
 
 ## 4. 数据模型
@@ -115,7 +115,7 @@
 | `writer_id` | varchar(64), default '' | 进程级写入者 UUID（启动时生成），区分同名节点/截断碰撞的多个进程 |
 | `error_count` | int64, default 0 | 该桶错误计数（幂等替换） |
 
-唯一索引 `idx_error_metric_key (bucket_ts, node_name, channel_id, model_name, source, category, code, writer_id)`；写采用 `clause.OnConflict` 冲突时替换为该桶精确 `error_count`（每键单一桶写入者，重放幂等，避免提交结果不确定时重复累加；冲突列与唯一索引逐一对应）。MySQL 默认排序规则大小写不敏感，与 Go map key 的大小写敏感语义不一致，因此 MySQL 上两张表中参与唯一键/节点与模型过滤的字符串列（`node_name`/`model_name`/`source`/`category`/`code`/`writer_id`）在 AutoMigrate 后幂等迁移为 `utf8mb4_bin`，SQL 过滤在 MySQL 上使用 `CAST(... AS BINARY)` 精确匹配（SQLite/PostgreSQL 默认即区分大小写）。
+唯一索引 `idx_error_metric_key (bucket_ts, node_name, channel_id, model_name, source, category, code, writer_id)`；写采用 `clause.OnConflict` 冲突时替换为该桶精确 `error_count`（每键单一桶写入者，重放幂等，避免提交结果不确定时重复累加；冲突列与唯一索引逐一对应）。MySQL 默认排序规则大小写不敏感，且 `_bin` 排序规则为 PAD SPACE（忽略末尾空格），与 Go map key 的字节精确语义不一致，因此 MySQL 上两张表中参与唯一键/节点与模型过滤的字符串列（`node_name`/`model_name`/`source`/`category`/`code`/`writer_id`）在 AutoMigrate 后幂等迁移为 NO PAD 二进制排序规则 `utf8mb4_0900_bin`（MySQL 8+；旧版无该排序规则时回退 `utf8mb4_bin`），SQL 过滤在 MySQL 上使用 `CAST(... AS BINARY)` 精确匹配（SQLite/PostgreSQL 默认即按字节区分大小写与末尾空格）。
 
 ### 4.2 `error_metric_attempts`（新表）
 
@@ -136,7 +136,7 @@
 - `model/main.go` 的两处表清单加入 `&ErrorMetric{}`、`&ErrorMetricAttempts{}`（照 `CapacityMetric` 的位置），由 Go 启动时 AutoMigrate 建两表与唯一索引：只建两张空表，不 `ALTER` 任何现有表，耗时毫秒级；旧版本代码忽略新表。生产现网是逐台升级，不存在三节点并发建表问题，无需停服，也不需要外部预建脚本。
 - 保留清理：`cleanupExpiredMetrics` 同时删除两张新表；沿用 `perf_metrics_setting.retention_days`（默认 0 = 不清理，运维需配置；文档注明）。
 - `perf_metrics_setting.Enabled=false` 时与现有 perf/capacity 一致：记录入口直接跳过、flush 与清理暂停。
-- MySQL 排序规则：`ensureErrorMetricMySQLBinaryCollation` 在 `migrateDB`/`migrateDBFast` 的 AutoMigrate 之后执行，只对新建的两张表做幂等 `ALTER ... MODIFY COLUMN ... COLLATE utf8mb4_bin`，已为 `utf8mb4_bin` 时跳过；SQLite/PostgreSQL 为空操作。
+- MySQL 排序规则：`ensureErrorMetricMySQLBinaryCollation` 在 `migrateDB`/`migrateDBFast` 的 AutoMigrate 之后执行，检测并选择 `utf8mb4_0900_bin`（NO PAD），只对新建的两张表做幂等 `ALTER ... MODIFY COLUMN ... COLLATE ...`，已为所选排序规则时跳过；SQLite/PostgreSQL 为空操作。
 - 需在 SQLite / MySQL / PostgreSQL 验证全新库建表、从最新发布库升级、重复启动幂等、幂等替换 upsert、大小写敏感维度/过滤与并发写。
 
 ## 5. 采集管道

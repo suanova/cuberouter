@@ -133,11 +133,12 @@ func TestGetErrorMetricsSnapshotReturnsBothTables(t *testing.T) {
 	require.Equal(t, int64(9), attempts[0].Attempts)
 }
 
-func TestErrorMetricKeepsCaseVariantDimensionsDistinct(t *testing.T) {
+func TestErrorMetricKeepsCaseAndTrailingSpaceDimensionsDistinct(t *testing.T) {
 	newErrorMetricTestDB(t)
 	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
 		{BucketTs: 60, NodeName: "Node-1", ChannelId: 7, ModelName: "m", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 2},
 		{BucketTs: 60, NodeName: "Node-1", ChannelId: 7, ModelName: "M", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 3},
+		{BucketTs: 60, NodeName: "Node-1", ChannelId: 7, ModelName: "m ", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 5},
 		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ModelName: "m", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 4},
 	}, []*ErrorMetricAttempts{
 		{BucketTs: 60, NodeName: "Node-1", WriterId: "writer-a", Attempts: 5},
@@ -146,12 +147,17 @@ func TestErrorMetricKeepsCaseVariantDimensionsDistinct(t *testing.T) {
 
 	rows, err := GetErrorMetrics(0, 120, "", 0, "")
 	require.NoError(t, err)
-	require.Len(t, rows, 3)
+	require.Len(t, rows, 4)
 
 	upperModel, err := GetErrorMetrics(0, 120, "", 0, "M")
 	require.NoError(t, err)
 	require.Len(t, upperModel, 1)
 	assert.Equal(t, int64(3), upperModel[0].ErrorCount)
+
+	trailingSpace, err := GetErrorMetrics(0, 120, "", 0, "m ")
+	require.NoError(t, err)
+	require.Len(t, trailingSpace, 1)
+	assert.Equal(t, int64(5), trailingSpace[0].ErrorCount)
 
 	lowerNode, err := GetErrorMetrics(0, 120, "node-1", 0, "m")
 	require.NoError(t, err)

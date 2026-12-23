@@ -46,10 +46,10 @@ func TestErrorMetricMySQLBinaryCollationMigration(t *testing.T) {
 			"SELECT COLLATION_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
 			spec.Table, spec.Column,
 		).Scan(&collation).Error)
-		assert.Equal(t, errorMetricMySQLBinaryCollation, collation, "%s.%s", spec.Table, spec.Column)
+		assert.Equal(t, errorMetricMySQLNoPadCollation, collation, "%s.%s", spec.Table, spec.Column)
 	}
 
-	// AutoMigrate on the next startup must not revert the binary collation.
+	// AutoMigrate on the next startup must not revert the NO PAD collation.
 	require.NoError(t, db.AutoMigrate(&ErrorMetric{}, &ErrorMetricAttempts{}))
 	for _, spec := range errorMetricMySQLBinaryColumns {
 		var collation string
@@ -57,7 +57,7 @@ func TestErrorMetricMySQLBinaryCollationMigration(t *testing.T) {
 			"SELECT COLLATION_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
 			spec.Table, spec.Column,
 		).Scan(&collation).Error)
-		assert.Equal(t, errorMetricMySQLBinaryCollation, collation, "%s.%s after AutoMigrate", spec.Table, spec.Column)
+		assert.Equal(t, errorMetricMySQLNoPadCollation, collation, "%s.%s after AutoMigrate", spec.Table, spec.Column)
 	}
 
 	oldDB := DB
@@ -67,6 +67,7 @@ func TestErrorMetricMySQLBinaryCollationMigration(t *testing.T) {
 	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
 		{BucketTs: 60, NodeName: "Node-1", ChannelId: 7, ModelName: "m", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 2},
 		{BucketTs: 60, NodeName: "Node-1", ChannelId: 7, ModelName: "M", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 3},
+		{BucketTs: 60, NodeName: "Node-1", ChannelId: 7, ModelName: "m ", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 5},
 		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ModelName: "m", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 4},
 	}, []*ErrorMetricAttempts{
 		{BucketTs: 60, NodeName: "Node-1", WriterId: "writer-a", Attempts: 5},
@@ -75,11 +76,15 @@ func TestErrorMetricMySQLBinaryCollationMigration(t *testing.T) {
 
 	rows, err := GetErrorMetrics(0, 120, "", 0, "")
 	require.NoError(t, err)
-	require.Len(t, rows, 3)
+	require.Len(t, rows, 4)
 	upperModel, err := GetErrorMetrics(0, 120, "", 0, "M")
 	require.NoError(t, err)
 	require.Len(t, upperModel, 1)
 	assert.Equal(t, int64(3), upperModel[0].ErrorCount)
+	trailingSpace, err := GetErrorMetrics(0, 120, "", 0, "m ")
+	require.NoError(t, err)
+	require.Len(t, trailingSpace, 1)
+	assert.Equal(t, int64(5), trailingSpace[0].ErrorCount)
 	lowerNode, err := GetErrorMetrics(0, 120, "node-1", 0, "m")
 	require.NoError(t, err)
 	require.Len(t, lowerNode, 1)

@@ -535,10 +535,14 @@ func TestOpenaiImageStreamDoneWriteFailureRecordsClientCancelAttribution(t *test
 	body := strings.Join([]string{
 		`data: {"type":"image_generation.completed","b64_json":"first"}`,
 		``,
+		`data: {"type":"image_generation.completed","b64_json":"second"}`,
+		``,
 		`data: [DONE]`,
 		``,
 	}, "\n")
 	c, _, resp, info := newImageTestContext(t, body, "text/event-stream", true)
+	info.PriceData.UsePrice = true
+	info.PriceData.AddOtherRatio("n", 3)
 	c.Writer = &failOnWriteWriter{ResponseWriter: c.Writer, failOn: "[DONE]", err: errors.New("write failed")}
 
 	usage, apiErr := OpenaiImageStreamHandler(c, info, resp)
@@ -547,6 +551,7 @@ func TestOpenaiImageStreamDoneWriteFailureRecordsClientCancelAttribution(t *test
 	require.NotNil(t, usage)
 	require.NotNil(t, info.StreamStatus)
 	require.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	require.Equal(t, 2.0, info.PriceData.OtherRatios()["n"], "upstream completed before the failed [DONE] write; bill completed events")
 	attr, ok := c.Get(string(constant.ContextKeyRequestErrorAttribution))
 	require.True(t, ok)
 	require.Equal(t, errattribution.Attribution{

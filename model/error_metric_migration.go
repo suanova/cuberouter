@@ -27,7 +27,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const errorMetricMySQLBinaryCollation = "utf8mb4_bin"
+const (
+	errorMetricMySQLNoPadCollation  = "utf8mb4_0900_bin"
+	errorMetricMySQLLegacyCollation = "utf8mb4_bin"
+)
 
 type errorMetricMySQLBinaryColumn struct {
 	Table      string
@@ -38,8 +41,10 @@ type errorMetricMySQLBinaryColumn struct {
 
 // errorMetricMySQLBinaryColumns lists the string columns that participate in
 // the unique metric keys or exact-match filters. Go treats their values as
-// case-sensitive keys; MySQL's default case-insensitive collation would merge
-// case variants on upsert and match them in filters.
+// case- and byte-exact keys; MySQL VARCHAR comparison can merge case variants
+// under its default collation and trailing spaces under PAD SPACE collations.
+// MySQL 8+ has the NO PAD binary collation utf8mb4_0900_bin; older versions
+// fall back to case-sensitive utf8mb4_bin.
 var errorMetricMySQLBinaryColumns = []errorMetricMySQLBinaryColumn{
 	{Table: "error_metrics", Column: "node_name", ColumnType: "varchar(64)", Default: "DEFAULT ''"},
 	{Table: "error_metrics", Column: "model_name", ColumnType: "varchar(255)", Default: "DEFAULT ''"},
@@ -51,10 +56,24 @@ var errorMetricMySQLBinaryColumns = []errorMetricMySQLBinaryColumn{
 	{Table: "error_metric_attempts", Column: "writer_id", ColumnType: "varchar(64)", Default: "DEFAULT ''"},
 }
 
+func errorMetricMySQLBinaryCollation(db *gorm.DB) (string, error) {
+	var count int64
+	if err := db.Raw(
+		"SELECT COUNT(*) FROM information_schema.collations WHERE collation_name = ?",
+		errorMetricMySQLNoPadCollation,
+	).Scan(&count).Error; err != nil {
+		return "", err
+	}
+	if count > 0 {
+		return errorMetricMySQLNoPadCollation, nil
+	}
+	return errorMetricMySQLLegacyCollation, nil
+}
+
 // ensureErrorMetricMySQLBinaryCollation aligns MySQL string column collations
-// with the Go map keys used for error metric buckets and filters. It is a
-// no-op on SQLite and PostgreSQL, whose equality comparisons are already
-// case-sensitive, and skips ALTERs once every column uses the binary collation.
+// with the Go map keys used for error metric buckets and filters. SQLite and
+// PostgreSQL already compare these columns byte-exactly. Columns already using
+// the selected binary collation are skipped, keeping restarts idempotent.
 func ensureErrorMetricMySQLBinaryCollation(db *gorm.DB) error {
 	if db == nil || db.Dialector.Name() != "mysql" {
 		return nil
@@ -62,21 +81,22 @@ func ensureErrorMetricMySQLBinaryCollation(db *gorm.DB) error {
 	if !db.Migrator().HasTable(&ErrorMetric{}) || !db.Migrator().HasTable(&ErrorMetricAttempts{}) {
 		return nil
 	}
+	collation, err := errorMetricMySQLBinaryCollation(db)
+	if err != nil {
+		return err
+	}
 	for _, spec := range errorMetricMySQLBinaryColumns {
-		var collation string
+		var current string
 		if err := db.Raw(
 			"SELECT COLLATION_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
 			spec.Table, spec.Column,
-		).Scan(&collation).Error; err != nil {
+		).Scan(&current).Error; err != nil {
 			return err
 		}
-		if collation == "" || strings.EqualFold(collation, errorMetricMySQLBinaryCollation) {
+		if current == "" || strings.EqualFold(current, collation) {
 			continue
 		}
-		statement := fmt.Sprintf("ALTER TABLE ? MODIFY COLUMN ? %s CHARACTER SET utf8mb4 COLLATE %s", spec.ColumnType, errorMetricMySQLBinaryCollation)
-		if spec.Default != "" {
-			statement += " " + spec.Default
-		}
+		statement := fmt.Sprintf("ALTER TABLE ? MODIFY COLUMN ? %s CHARACTER SET utf8mb4 COLLATE %s %s", spec.ColumnType, collation, spec.Default)
 		if err := db.Exec(statement, clause.Table{Name: spec.Table}, clause.Column{Name: spec.Column}).Error; err != nil {
 			return err
 		}
