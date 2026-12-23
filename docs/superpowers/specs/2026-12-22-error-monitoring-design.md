@@ -59,7 +59,7 @@
 
 #### 分类判定顺序（必须按此顺序，避免上游错误被 provider 错误码覆盖）
 
-1. **上游响应优先判定**：`service.RelayErrorHandler` 解析上游错误体时会用 `WithOpenAIError` / `WithClaudeError` 把 `errorCode` 覆盖为上游 provider 的 code（如 `rate_limit_exceeded`、`invalid_request_error`、`unknown_error`），但同函数通过命名返回值 defer 总会把 `Diagnostics`（`StatusCode` = 上游 HTTP 状态码）挂到 `NewAPIError` 上，且 `Diagnostics` 只在该函数赋值（全仓已核实）。因此凡 `err.Diagnostics != nil && err.Diagnostics.StatusCode > 0` → `upstream/http`，`code` 取**上游**状态码（不受渠道 `status_code_mapping` 改写后的 `err.StatusCode` 影响）。本地用 `WithOpenAIError` 构造的错误（`relay/common/override.go`、`service/violation_fee.go`）没有 `Diagnostics`，不会误判为上游。
+1. **上游响应优先判定**：`service.RelayErrorHandler` 解析上游错误体时会用 `WithOpenAIError` / `WithClaudeError` 把 `errorCode` 覆盖为上游 provider 的 code（如 `rate_limit_exceeded`、`invalid_request_error`、`unknown_error`），但同函数通过命名返回值 defer 总会把 `Diagnostics`（`StatusCode` = 上游 HTTP 状态码）挂到 `NewAPIError` 上。其他直接解析上游响应的路径（各渠道 adapter / 图片响应解析 / Claude 错误事件等）通过 `WithOpenAIError` / `WithClaudeError` 构造错误时默认携带 `UpstreamStatus=statusCode` 标记来源；本地构造的错误（`NewOpenAIError`/`InitOpenAIError`、`relay/common/override.go`、`service/violation_fee.go`）使用 `ErrOptionWithoutUpstreamStatus()` 退出该标记，避免误判为上游。归因按 `Diagnostics` 或 `UpstreamStatus` 优先：上游状态 >=400 → `upstream/http/<上游状态码>`，2xx 响应体错误 → `upstream/response/<error_code>`（`code` 不受渠道 `status_code_mapping` 改写后的 `err.StatusCode` 影响）。
 2. **已知 ErrorCode 显式映射**：按上表 switch；映射可同时看 `code` 与最终 HTTP 状态（例如 `model_not_found` + 503 来自 distributor 无可用渠道 → `gateway/channel`，`model_not_found` + 4xx → 按客户端请求处理；`do_request_failed` 按 §3.2 的 `failure_cause` 细分，`canceled` 归 `client/cancelled`）。`bad_response_status_code` 只有在 `UpstreamStatus`/`Diagnostics` 记录上游响应时才归 `upstream/http`；无诊断信息的本地失败（如 WebSocket dial 失败）归 `gateway/transport/other`。
 3. **未知/无 code 兜底**：按 HTTP 状态归类，保留原 code（没有则 `http_<status>`）：
    - 401/403 → `client/auth`；其余 4xx（429 除外：`gateway/rate_limit`）→ `client/request`；middleware 里临时的客户端原因 code（如 `origin_task_channel_disabled`、distributor filter kind、task-plugin intent 400）走此分支，不落入服务错误；
@@ -92,7 +92,7 @@
 ### 3.4 中间件拒绝与 panic 的兜底
 
 - `abortWithOpenAiMessage` 把传入的 error code 写入 gin context（新增 context key）；`SystemPerformanceCheck`（过载 503，code `system_overloaded`）与 `ModelRequestRateLimit`（429，code `rate_limit_exceeded`）也写入该 context key。
-- 未设置归因的失败（中间件拒绝、未显式打点的 handler）由 `RelayCapacity` 的 defer 按 §3.1 规则 3 兜底：context error code → 分类器；无 code → HTTP 状态。此类请求 model 为空、channel=0（未解析/未选渠道）。
+- 未设置归因的失败（中间件拒绝、未显式打点的 handler）由 `RelayCapacity` 的 defer 按 §3.1 规则 3 兜底：context error code → 分类器；无 code → HTTP 状态。此类请求 model 为空、channel=0（未解析/未选渠道）。响应头提交后的 stream 写失败（如图片 JSON-as-stream / SSE 写出失败）由 handler 显式写 context 归因（`client/cancelled/stream_client_disconnected`），不依赖状态码兜底。
 - **panic**：`RelayCapacity` 的 defer 用 `recover()` 观察 panic，记 `gateway/internal`、`code=panic`，随后原样 re-panic，交给外层 gin Recovery 照常写 500（不改变现有恢复/500 行为）。否则 panic 展开时 writer 状态仍是 200，会漏记且只消耗 attempts。
 
 ## 4. 数据模型
@@ -112,9 +112,10 @@
 | `source` | varchar(16) | `client` / `upstream` / `gateway` |
 | `category` | varchar(32) | 见 §3.1 |
 | `code` | varchar(64) | 上游状态码 / error_code / 出站原因 |
+| `writer_id` | varchar(64), default '' | 进程级写入者 UUID（启动时生成），区分同名节点/截断碰撞的多个进程 |
 | `error_count` | int64, default 0 | 该桶错误计数（幂等替换） |
 
-唯一索引 `idx_error_metric_key (bucket_ts, node_name, channel_id, model_name, source, category, code)`；写采用 `clause.OnConflict` 冲突时替换为该桶精确 `error_count`（每键单一桶写入者，重放幂等，避免提交结果不确定时重复累加；冲突列与唯一索引逐一对应）。
+唯一索引 `idx_error_metric_key (bucket_ts, node_name, channel_id, model_name, source, category, code, writer_id)`；写采用 `clause.OnConflict` 冲突时替换为该桶精确 `error_count`（每键单一桶写入者，重放幂等，避免提交结果不确定时重复累加；冲突列与唯一索引逐一对应）。
 
 ### 4.2 `error_metric_attempts`（新表）
 
@@ -122,10 +123,11 @@
 |---|---|
 | `id` | 自增主键 |
 | `bucket_ts` | 1 分钟桶 |
-| `node_name` | 节点 |
+| `node_name` | 节点（截断到 64 字符） |
+| `writer_id` | 进程级写入者 UUID |
 | `attempts` | 该分钟该节点进入 relay 路由组的请求数，冲突时幂等替换 |
 
-唯一索引 `(bucket_ts, node_name)`。用于错误率分母；与 `capacity_metrics.attempts` 语义一致但粒度为 1 分钟 + 节点维度，不改动现有 capacity 表。
+唯一索引 `(bucket_ts, node_name, writer_id)`；多进程同名节点各自落行，查询按 `(bucket_ts, node)` 聚合求和。用于错误率分母；与 `capacity_metrics.attempts` 语义一致但粒度为 1 分钟 + 节点维度，不改动现有 capacity 表。
 
 **行数**：每个活跃节点分钟都落 attempts 行（包括无错误的分钟），与错误桶在同一次 flush 事务中写入。跨分钟/跨节点按 step 聚合时，零错误分钟的成功请求仍计入分母，错误率才能按区间准确计算（不能只保留有错误的分钟，否则区间错误率会被放大）。
 
@@ -143,7 +145,7 @@
 - 固定 1 分钟桶，独立于 `perf_metrics_setting.bucket_time`（避免改动既有 perf/capacity 粒度与基数）。
 - 内存结构参照 `capacity.go`：互斥锁保护的当前分钟 map + 跨桶时滚入 pending 列表，避免跨界请求落入已 drain 桶丢失；键为 `(bucketTs, node, channelId, model, source, category, code)`，值为原子计数。记录/落库前按列宽截断维度标签（node 64、model 255、source 16、category 32、code 64、channel_name 128 字符），防止调用方超长模型名等无效维度使整分钟桶事务失败；另维护 `errorBucketFloorTs`，跨分钟延迟 record 会落到当前分钟，不会在 flush 后重新打开旧分钟桶。
 - 独立 1 分钟 ticker flush 已完结桶（不受 `flush_interval` 5 分钟默认值影响）：drain 后在单个事务里批量 upsert（只写非空桶），成功后清零；DB 失败保留原值下轮重试（同 `drainCapacityBucket` 语义；upsert 使用幂等替换语义，提交确认丢失后的重试不会重复计数）。attempts 按节点在内存中始终累计，flush 时对所有活跃节点（attempts > 0）写入 attempts 行（见 §4.2）。
-- 查询时合并 DB 行 + 本进程内存桶（当前分钟与 pending 待 flush 的桶）。查询与本地 flush 通过 `errorFlushMu` 串行化：持有该锁完成热桶快照与 DB 一致性快照读取，保证错误与 attempts 来自同一桶版本（flush 进行中查询等待其完成，commit 后走 DB、失败回 pending 后仍走热桶，无空窗）；热桶按精确错误键 `(bucket_ts, node, channel_id, model_name, source, category, code)` 跳过已被热桶覆盖的 DB 错误行（attempts 按 `(bucket_ts, node)`），不误伤同节点分钟的其他维度/过滤结果。本节点数据实时可见；其他节点最多滞后一个 1 分钟 flush 周期。
+- 查询时合并 DB 行 + 本进程内存桶（当前分钟与 pending 待 flush 的桶）。查询与本地 flush 通过 `errorFlushMu` 串行化：持有该锁完成热桶快照与 DB 一致性快照读取，保证错误与 attempts 来自同一桶版本（flush 进行中查询等待其完成，commit 后走 DB、失败回 pending 后仍走热桶，无空窗）；热桶按精确错误键含 `writer_id` 跳过已被本进程热桶覆盖的 DB 错误行（attempts 按 `(bucket_ts, node, writer_id)`），不误伤同节点分钟其他维度或其他进程的行；查询聚合时跨 writer 求和。本节点数据实时可见；其他节点最多滞后一个 1 分钟 flush 周期。
 - 不增加 Redis 活跃桶镜像（与 capacity 一致）；进程崩溃会丢失所有尚未成功落库的桶，包括因 DB 失败在 pending 中重试积压的旧桶（一分钟 flush 周期不限定该丢失窗口）。pending 重试桶按 `ts` 排序并只保留最新 720（12 小时），超出丢弃最旧桶并记录系统错误日志，防止长时 DB 故障耗尽内存且避免回队乱序误删新桶。
 
 ### 5.2 记录点
@@ -163,6 +165,7 @@
   - `node` / `channel_id` / `model` 过滤 `series` 的三源计数和各 `breakdown`；
   - 后端不区分来源过滤；来源过滤由前端切换（`series` 始终含三源计数）。
   - `attempts` 只有分钟 × 节点维度且对所有活跃节点分钟落行，仅在有 `hours`、`node` 过滤时返回；当设置了 `channel_id` 或 `model` 过滤时，后端返回 `attempts=0`（无法按渠道/模型拆分分母，避免把节点级分母与过滤后的错误数混算成误导性错误率）；前端在选择了渠道或模型过滤时隐藏错误率折线（只显示错误数），仅无过滤或只按节点过滤时显示服务错误率 `(upstream + gateway) / attempts`（来源开关不影响折线，因为它用的是未隐藏的三源计数）。无错误的活跃桶服务错误率按 0% 绘制。
+  - 查询为 AdminAuth 低频管理接口，`hours` 上限 720；按 `idx_error_bucket_ts` 范围读取后在 Go 聚合（保留跨三库一致的 `first_ts`/`last_ts`/`top_*` 语义，避免方言相关的 SQL GROUP BY/窗口函数）；原始行已是 1 分钟 × 维度聚合结果，生产错误量级下远小于 `logs`，暂不做 SQL 侧预聚合。
 - 响应：
 
 ```json

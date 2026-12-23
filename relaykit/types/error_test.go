@@ -39,3 +39,14 @@ func TestErrOptionWithTransportCauseSurvivesHideErrMsg(t *testing.T) {
 	var nilErr *NewAPIError
 	assert.Equal(t, "", nilErr.GetTransportCause())
 }
+
+func TestUpstreamStatusProvenance(t *testing.T) {
+	parsed := WithOpenAIError(OpenAIError{Message: "rate limited", Code: "rate_limit_exceeded"}, 429)
+	assert.Equal(t, 429, parsed.GetUpstreamStatus())
+	local := NewOpenAIError(errors.New("local"), ErrorCodeDoRequestFailed, 500)
+	assert.Equal(t, 0, local.GetUpstreamStatus())
+	cleared := WithOpenAIError(OpenAIError{Message: "local", Code: "bad_request"}, 400, ErrOptionWithoutUpstreamStatus())
+	assert.Equal(t, 0, cleared.GetUpstreamStatus())
+	claude := WithClaudeError(ClaudeError{Message: "overloaded", Type: "overloaded_error"}, 529)
+	assert.Equal(t, 529, claude.GetUpstreamStatus())
+}

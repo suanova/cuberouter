@@ -1225,7 +1225,7 @@ func TestApplyParamOverrideConditionFromRetryAndLastErrorContext(t *testing.T) {
 			Message: "invalid thinking signature",
 			Type:    "invalid_request_error",
 			Code:    "bad_thought_signature",
-		}, 400),
+		}, 400, types.ErrOptionWithoutUpstreamStatus()),
 	}
 	ctx := BuildParamOverrideContext(info)
 

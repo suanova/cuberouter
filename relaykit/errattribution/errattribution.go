@@ -73,7 +73,14 @@ type Input struct {
 // RelayErrorHandler may have copied into error_code.
 func Classify(in Input) Attribution {
 	if in.UpstreamStatus > 0 {
-		return Attribution{Source: SourceUpstream, Category: "http", Code: strconv.Itoa(in.UpstreamStatus)}
+		if in.UpstreamStatus >= 400 {
+			return Attribution{Source: SourceUpstream, Category: "http", Code: strconv.Itoa(in.UpstreamStatus)}
+		}
+		code := strings.TrimSpace(in.ErrorCode)
+		if code == "" {
+			code = "upstream_response_error"
+		}
+		return Attribution{Source: SourceUpstream, Category: "response", Code: code}
 	}
 	if attr, ok := classifyKnown(in); ok {
 		return attr

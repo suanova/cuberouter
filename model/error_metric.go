@@ -38,6 +38,7 @@ type ErrorMetric struct {
 	Source      string `json:"source" gorm:"size:16;uniqueIndex:idx_error_metric_key,priority:5"`
 	Category    string `json:"category" gorm:"size:32;uniqueIndex:idx_error_metric_key,priority:6"`
 	Code        string `json:"code" gorm:"size:64;uniqueIndex:idx_error_metric_key,priority:7"`
+	WriterId    string `json:"-" gorm:"size:64;default:'';uniqueIndex:idx_error_metric_key,priority:8"`
 	ErrorCount  int64  `json:"error_count" gorm:"default:0"`
 }
 
@@ -50,6 +51,7 @@ type ErrorMetricAttempts struct {
 	Id       int    `json:"id" gorm:"primaryKey"`
 	BucketTs int64  `json:"bucket_ts" gorm:"uniqueIndex:idx_error_attempts_key,priority:1;index:idx_error_attempts_bucket_ts"`
 	NodeName string `json:"node_name" gorm:"size:64;default:'';uniqueIndex:idx_error_attempts_key,priority:2"`
+	WriterId string `json:"-" gorm:"size:64;default:'';uniqueIndex:idx_error_attempts_key,priority:3"`
 	Attempts int64  `json:"attempts" gorm:"default:0"`
 }
 
@@ -58,7 +60,8 @@ func (ErrorMetricAttempts) TableName() string { return "error_metric_attempts" }
 // UpsertErrorMetricsBatch writes error rows and attempt rows in one
 // transaction with replacement semantics for each bucket key. Replaying the
 // same drained bucket after an unacknowledged commit is idempotent instead of
-// doubling counts; each key has a single bucket writer (node-minute).
+// doubling counts; writer_id identifies each process so same-node processes or
+// truncated node-name collisions keep distinct rows instead of overwriting.
 func UpsertErrorMetricsBatch(metrics []*ErrorMetric, attempts []*ErrorMetricAttempts) error {
 	if len(metrics) == 0 && len(attempts) == 0 {
 		return nil
@@ -77,6 +80,7 @@ func UpsertErrorMetricsBatch(metrics []*ErrorMetric, attempts []*ErrorMetricAtte
 					{Name: "source"},
 					{Name: "category"},
 					{Name: "code"},
+					{Name: "writer_id"},
 				},
 				DoUpdates: clause.Assignments(map[string]interface{}{
 					"error_count": metric.ErrorCount,
@@ -90,7 +94,7 @@ func UpsertErrorMetricsBatch(metrics []*ErrorMetric, attempts []*ErrorMetricAtte
 				continue
 			}
 			if err := tx.Clauses(clause.OnConflict{
-				Columns: []clause.Column{{Name: "bucket_ts"}, {Name: "node_name"}},
+				Columns: []clause.Column{{Name: "bucket_ts"}, {Name: "node_name"}, {Name: "writer_id"}},
 				DoUpdates: clause.Assignments(map[string]interface{}{
 					"attempts": attempt.Attempts,
 				}),

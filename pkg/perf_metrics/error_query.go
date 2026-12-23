@@ -195,8 +195,9 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 	// suppress their persisted duplicates without hiding other rows in the same
 	// node-minute.
 	type bucketNodeKey struct {
-		ts   int64
-		node string
+		ts       int64
+		node     string
+		writerId string
 	}
 	type hotErrorKey struct {
 		ts        int64
@@ -206,6 +207,7 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 		source    string
 		category  string
 		code      string
+		writerId  string
 	}
 	hotErrorKeys := map[hotErrorKey]struct{}{}
 	hotAttemptKeys := map[bucketNodeKey]struct{}{}
@@ -237,7 +239,7 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 			hotErrorKeys[hotErrorKey{
 				ts: bucket.ts, node: key.node, channelId: key.channelId,
 				modelName: key.modelName, source: key.source,
-				category: key.category, code: key.code,
+				category: key.category, code: key.code, writerId: errorMetricWriterId,
 			}] = struct{}{}
 			rawCounts = append(rawCounts, errorAggRow{
 				BucketTs: bucket.ts, NodeName: key.node, ChannelId: key.channelId,
@@ -253,7 +255,7 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 				if attempts <= 0 {
 					continue
 				}
-				hotAttemptKeys[bucketNodeKey{ts: bucket.ts, node: node}] = struct{}{}
+				hotAttemptKeys[bucketNodeKey{ts: bucket.ts, node: node, writerId: errorMetricWriterId}] = struct{}{}
 				rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: bucket.ts, Attempts: attempts})
 			}
 		}
@@ -284,7 +286,7 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 		key := hotErrorKey{
 			ts: row.BucketTs, node: row.NodeName, channelId: row.ChannelId,
 			modelName: row.ModelName, source: row.Source,
-			category: row.Category, code: row.Code,
+			category: row.Category, code: row.Code, writerId: row.WriterId,
 		}
 		if _, ok := hotErrorKeys[key]; ok {
 			continue
@@ -297,7 +299,7 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 	}
 	if collectAttempts {
 		for _, row := range dbAttempts {
-			if _, ok := hotAttemptKeys[bucketNodeKey{ts: row.BucketTs, node: row.NodeName}]; ok {
+			if _, ok := hotAttemptKeys[bucketNodeKey{ts: row.BucketTs, node: row.NodeName, writerId: row.WriterId}]; ok {
 				continue
 			}
 			rawAttempts = append(rawAttempts, errorAttemptRow{BucketTs: row.BucketTs, Attempts: row.Attempts})

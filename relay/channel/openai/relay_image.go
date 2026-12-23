@@ -10,10 +10,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
@@ -121,6 +123,7 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	usage := &dto.Usage{}
 	var lastStreamData []byte
 	var completedImages int64
+	var writeErr error
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		raw := common.StringToByteSlice(data)
@@ -144,9 +147,11 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 			}
 		}
 		if err := writeOpenaiImageStreamChunk(c, raw); err != nil {
+			writeErr = err
 			sr.Stop(err)
 		}
 	})
+	recordOpenAIImageStreamOutcome(c, info, writeErr)
 
 	// StreamScannerHandler consumes the upstream [DONE]; re-emit it so the
 	// client still receives a terminal data: [DONE].
@@ -174,6 +179,32 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 		}
 	}
 	return usage, nil
+}
+
+// recordOpenAIImageStreamOutcome records an explicit error outcome for image
+// stream failures that happen after response headers are committed (for
+// example a failed client write), where RelayCapacity's status-only fallback
+// would otherwise treat the request as successful. writeErr overrides the
+// stream end reason to client_gone and the attribution is recorded as a
+// client cancel without changing normal usage settlement.
+func recordOpenAIImageStreamOutcome(c *gin.Context, info *relaycommon.RelayInfo, writeErr error) {
+	if info == nil {
+		return
+	}
+	if writeErr != nil {
+		if info.StreamStatus == nil {
+			info.StreamStatus = relaycommon.NewStreamStatus()
+		}
+		info.StreamStatus.ForceEndReason(relaycommon.StreamEndReasonClientGone, writeErr)
+	}
+	if info.StreamStatus == nil || info.StreamStatus.IsNormalEnd() || c == nil {
+		return
+	}
+	apiErr := openAIStreamResultError(info.StreamStatus)
+	c.Set(string(constant.ContextKeyRequestErrorAttribution), errattribution.Classify(errattribution.Input{
+		ErrorCode:  string(apiErr.GetErrorCode()),
+		StatusCode: apiErr.StatusCode,
+	}))
 }
 
 // writeOpenaiImageStreamChunk rebuilds the SSE frame for an image stream chunk:
@@ -315,16 +346,12 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 			}
 		}
 		if writeErr := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "image_generation.completed"}, string(payload)); writeErr != nil {
-			if info != nil && info.StreamStatus != nil {
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, writeErr)
-			}
+			recordOpenAIImageStreamOutcome(c, info, writeErr)
 			return &usageResp.Usage, nil
 		}
 	}
 	if err := writeOpenaiImageStreamDone(c); err != nil {
-		if info != nil && info.StreamStatus != nil {
-			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
-		}
+		recordOpenAIImageStreamOutcome(c, info, err)
 		return &usageResp.Usage, nil
 	}
 	if info != nil {

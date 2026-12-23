@@ -42,10 +42,10 @@ func newErrorMetricTestDB(t *testing.T) *gorm.DB {
 func TestErrorMetricUpsertIsIdempotentAndFilters(t *testing.T) {
 	newErrorMetricTestDB(t)
 	firstBatch := []*ErrorMetric{
-		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 2},
-		{BucketTs: 60, NodeName: "node-2", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", ErrorCount: 1},
+		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", WriterId: "writer-a", ErrorCount: 2},
+		{BucketTs: 60, NodeName: "node-2", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 1},
 	}
-	firstAttempts := []*ErrorMetricAttempts{{BucketTs: 60, NodeName: "node-1", Attempts: 10}}
+	firstAttempts := []*ErrorMetricAttempts{{BucketTs: 60, NodeName: "node-1", WriterId: "writer-a", Attempts: 10}}
 	require.NoError(t, UpsertErrorMetricsBatch(firstBatch, firstAttempts))
 	// Replaying an already committed batch must not double counts.
 	require.NoError(t, UpsertErrorMetricsBatch(firstBatch, firstAttempts))
@@ -61,9 +61,9 @@ func TestErrorMetricUpsertIsIdempotentAndFilters(t *testing.T) {
 	assert.Equal(t, int64(10), attempts[0].Attempts)
 
 	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
-		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 3},
+		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", WriterId: "writer-a", ErrorCount: 3},
 	}, []*ErrorMetricAttempts{
-		{BucketTs: 60, NodeName: "node-1", Attempts: 5},
+		{BucketTs: 60, NodeName: "node-1", WriterId: "writer-a", Attempts: 5},
 	}))
 	rows, err = GetErrorMetrics(0, 120, "", 0, "")
 	require.NoError(t, err)
@@ -95,6 +95,26 @@ func TestErrorMetricUpsertIsIdempotentAndFilters(t *testing.T) {
 	attempts, err = GetErrorMetricAttempts(0, 120, "")
 	require.NoError(t, err)
 	assert.Empty(t, attempts)
+}
+
+func TestErrorMetricUpsertKeepsDistinctWriters(t *testing.T) {
+	newErrorMetricTestDB(t)
+	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
+		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ModelName: "m1", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 2},
+		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ModelName: "m1", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-b", ErrorCount: 3},
+	}, []*ErrorMetricAttempts{
+		{BucketTs: 60, NodeName: "node-1", WriterId: "writer-a", Attempts: 4},
+		{BucketTs: 60, NodeName: "node-1", WriterId: "writer-b", Attempts: 6},
+	}))
+
+	rows, err := GetErrorMetrics(0, 120, "node-1", 0, "")
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, int64(2)+int64(3), rows[0].ErrorCount+rows[1].ErrorCount)
+	attempts, err := GetErrorMetricAttempts(0, 120, "node-1")
+	require.NoError(t, err)
+	require.Len(t, attempts, 2)
+	assert.Equal(t, int64(10), attempts[0].Attempts+attempts[1].Attempts)
 }
 
 func TestGetErrorMetricsSnapshotReturnsBothTables(t *testing.T) {

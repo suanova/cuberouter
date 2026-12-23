@@ -70,6 +70,11 @@ func TestAttributionForRelayError(t *testing.T) {
 	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: "other"},
 		attributionForRelayError(noDiagnostics))
 
+	upstream429 := types.NewOpenAIError(errors.New("rate limited"), types.ErrorCode("rate_limit_exceeded"), 429,
+		types.ErrOptionWithUpstreamStatus(429))
+	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "429"},
+		attributionForRelayError(upstream429))
+
 	transportErr := types.NewError(errors.New("dial tcp: lookup api.example.com: i/o timeout"), types.ErrorCodeDoRequestFailed,
 		types.ErrOptionWithTransportCause("dns"))
 	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: "dns"},

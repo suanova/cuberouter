@@ -52,6 +52,17 @@ func (s *StreamStatus) SetEndReason(reason StreamEndReason, err error) {
 	})
 }
 
+// ForceEndReason overwrites the terminal reason after all stream workers have
+// stopped (for example a client write failure observed after the scanner
+// already recorded EOF).
+func (s *StreamStatus) ForceEndReason(reason StreamEndReason, err error) {
+	if s == nil {
+		return
+	}
+	s.EndReason = reason
+	s.EndError = err
+}
+
 func (s *StreamStatus) RecordError(msg string) {
 	if s == nil {
 		return

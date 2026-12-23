@@ -574,6 +574,8 @@ func attributionForRelayError(err *types.NewAPIError) errattribution.Attribution
 	}
 	if err.Diagnostics != nil && err.Diagnostics.StatusCode > 0 {
 		input.UpstreamStatus = err.Diagnostics.StatusCode
+	} else if status := err.GetUpstreamStatus(); status > 0 {
+		input.UpstreamStatus = status
 	}
 	return errattribution.Classify(input)
 }

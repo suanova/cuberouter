@@ -49,6 +49,16 @@ func TestClassify(t *testing.T) {
 			want: Attribution{Source: SourceUpstream, Category: "http", Code: "429"},
 		},
 		{
+			name: "upstream response with non-error status is upstream response",
+			in:   Input{ErrorCode: "provider_error_code", StatusCode: 200, UpstreamStatus: 200},
+			want: Attribution{Source: SourceUpstream, Category: "response", Code: "provider_error_code"},
+		},
+		{
+			name: "upstream response with non-error status and no code",
+			in:   Input{StatusCode: 200, UpstreamStatus: 200},
+			want: Attribution{Source: SourceUpstream, Category: "response", Code: "upstream_response_error"},
+		},
+		{
 			name: "bad response status without diagnostics is gateway transport",
 			in:   Input{ErrorCode: "bad_response_status_code", StatusCode: 502},
 			want: Attribution{Source: SourceGateway, Category: "transport", Code: TransportOther},

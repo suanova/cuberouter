@@ -48,9 +48,11 @@ func setupErrorMetricsTestDB(t *testing.T) *gorm.DB {
 	previousUpsert := errorMetricsUpsert
 	previousLookup := errorChannelNameLookup
 	previousSnapshot := errorMetricsSnapshot
+	previousWriterId := errorMetricWriterId
 	resetErrorBucketsForTest()
 	errorMetricsUpsert = model.UpsertErrorMetricsBatch
 	errorMetricsSnapshot = model.GetErrorMetricsSnapshot
+	errorMetricWriterId = "test-writer"
 	errorChannelNameLookup = func(id int64) string {
 		if id == 0 {
 			return ""
@@ -64,6 +66,7 @@ func setupErrorMetricsTestDB(t *testing.T) *gorm.DB {
 		errorMetricsUpsert = previousUpsert
 		errorChannelNameLookup = previousLookup
 		errorMetricsSnapshot = previousSnapshot
+		errorMetricWriterId = previousWriterId
 	})
 	return db
 }
@@ -327,8 +330,8 @@ func TestQueryErrorsMergesDBAndHotBucketsAndAggregates(t *testing.T) {
 func TestQueryErrorsDeduplicatesHotAndPersistedByExactKey(t *testing.T) {
 	setupErrorMetricsTestDB(t)
 	require.NoError(t, model.UpsertErrorMetricsBatch([]*model.ErrorMetric{
-		{BucketTs: 120, NodeName: "dedup-node", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", ErrorCount: 2},
-		{BucketTs: 120, NodeName: "dedup-node", ChannelId: 8, ChannelName: "up-8", ModelName: "m2", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 3},
+		{BucketTs: 120, NodeName: "dedup-node", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", WriterId: "test-writer", ErrorCount: 2},
+		{BucketTs: 120, NodeName: "dedup-node", ChannelId: 8, ChannelName: "up-8", ModelName: "m2", Source: "gateway", Category: "transport", Code: "dns", WriterId: "test-writer", ErrorCount: 3},
 	}, nil))
 
 	common.NodeName = "dedup-node"
@@ -424,6 +427,25 @@ func TestPendingErrorBucketsKeepsNewestWhenRequeueOutOfOrder(t *testing.T) {
 	require.Len(t, pendingErrorBuckets, maxPendingErrorBuckets)
 	assert.Equal(t, int64(120), pendingErrorBuckets[0].ts)
 	assert.Equal(t, int64(maxPendingErrorBuckets+1)*60, pendingErrorBuckets[len(pendingErrorBuckets)-1].ts)
+}
+
+func TestQueryErrorsPreservesMultipleWritersForSameNode(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	require.NoError(t, model.UpsertErrorMetricsBatch([]*model.ErrorMetric{
+		{BucketTs: 120, NodeName: "shared-node", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-a", ErrorCount: 2},
+		{BucketTs: 120, NodeName: "shared-node", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", WriterId: "writer-b", ErrorCount: 3},
+	}, []*model.ErrorMetricAttempts{
+		{BucketTs: 120, NodeName: "shared-node", WriterId: "writer-a", Attempts: 4},
+		{BucketTs: 120, NodeName: "shared-node", WriterId: "writer-b", Attempts: 6},
+	}))
+	common.NodeName = "shared-node"
+	hotAttr := &errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "500"}
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: hotAttr}, 120)
+
+	result, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
+	require.NoError(t, err)
+	require.Len(t, result.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 6, Attempts: 11}, result.Series[0])
 }
 
 func TestLateRecordDoesNotReopenFlushedBucket(t *testing.T) {

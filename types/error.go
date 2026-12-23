@@ -103,6 +103,9 @@ type NewAPIError struct {
 	Metadata       json.RawMessage
 	// transportCause is the classified outbound failure cause for do_request_failed errors.
 	transportCause string
+	// upstreamStatus records an upstream HTTP status for errors built directly
+	// from a parsed upstream response; see errattribution.
+	upstreamStatus int
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -132,6 +135,13 @@ func (e *NewAPIError) GetTransportCause() string {
 		return ""
 	}
 	return e.transportCause
+}
+
+func (e *NewAPIError) GetUpstreamStatus() int {
+	if e == nil {
+		return 0
+	}
+	return e.upstreamStatus
 }
 
 func (e *NewAPIError) Error() string {
@@ -299,7 +309,7 @@ func NewOpenAIError(err error, errorCode ErrorCode, statusCode int, ops ...NewAP
 		Type:    string(errorCode),
 		Code:    errorCode,
 	}
-	return WithOpenAIError(openaiError, statusCode, ops...)
+	return WithOpenAIError(openaiError, statusCode, append([]NewAPIErrorOptions{ErrOptionWithoutUpstreamStatus()}, ops...)...)
 }
 
 func InitOpenAIError(errorCode ErrorCode, statusCode int, ops ...NewAPIErrorOptions) *NewAPIError {
@@ -307,7 +317,7 @@ func InitOpenAIError(errorCode ErrorCode, statusCode int, ops ...NewAPIErrorOpti
 		Type: string(errorCode),
 		Code: errorCode,
 	}
-	return WithOpenAIError(openaiError, statusCode, ops...)
+	return WithOpenAIError(openaiError, statusCode, append([]NewAPIErrorOptions{ErrOptionWithoutUpstreamStatus()}, ops...)...)
 }
 
 func NewErrorWithStatusCode(err error, errorCode ErrorCode, statusCode int, ops ...NewAPIErrorOptions) *NewAPIError {
@@ -341,11 +351,12 @@ func WithOpenAIError(openAIError OpenAIError, statusCode int, ops ...NewAPIError
 		openAIError.Type = "upstream_error"
 	}
 	e := &NewAPIError{
-		RelayError: openAIError,
-		errorType:  ErrorTypeOpenAIError,
-		StatusCode: statusCode,
-		Err:        errors.New(openAIError.Message),
-		errorCode:  ErrorCode(code),
+		RelayError:     openAIError,
+		errorType:      ErrorTypeOpenAIError,
+		StatusCode:     statusCode,
+		Err:            errors.New(openAIError.Message),
+		errorCode:      ErrorCode(code),
+		upstreamStatus: statusCode,
 	}
 	// OpenRouter
 	if len(openAIError.Metadata) > 0 {
@@ -365,11 +376,12 @@ func WithClaudeError(claudeError ClaudeError, statusCode int, ops ...NewAPIError
 		claudeError.Type = "upstream_error"
 	}
 	e := &NewAPIError{
-		RelayError: claudeError,
-		errorType:  ErrorTypeClaudeError,
-		StatusCode: statusCode,
-		Err:        errors.New(claudeError.Message),
-		errorCode:  ErrorCode(claudeError.Type),
+		RelayError:     claudeError,
+		errorType:      ErrorTypeClaudeError,
+		StatusCode:     statusCode,
+		Err:            errors.New(claudeError.Message),
+		errorCode:      ErrorCode(claudeError.Type),
+		upstreamStatus: statusCode,
 	}
 	for _, op := range ops {
 		op(e)
@@ -422,6 +434,18 @@ func ErrOptionWithHideErrMsg(replaceStr string) NewAPIErrorOptions {
 func ErrOptionWithTransportCause(cause string) NewAPIErrorOptions {
 	return func(e *NewAPIError) {
 		e.transportCause = cause
+	}
+}
+
+func ErrOptionWithUpstreamStatus(statusCode int) NewAPIErrorOptions {
+	return func(e *NewAPIError) {
+		e.upstreamStatus = statusCode
+	}
+}
+
+func ErrOptionWithoutUpstreamStatus() NewAPIErrorOptions {
+	return func(e *NewAPIError) {
+		e.upstreamStatus = 0
 	}
 }
 

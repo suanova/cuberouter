@@ -80,6 +80,7 @@ var (
 	pendingErrorBuckets  []*errorBucket
 	inflightErrorBuckets []*errorBucket
 
+	errorMetricWriterId    = common.GetUUID()
 	errorMetricsUpsert     = model.UpsertErrorMetricsBatch
 	errorChannelNameLookup = func(id int64) string {
 		if id <= 0 {
@@ -273,6 +274,7 @@ func flushErrorBucket(bucket *errorBucket) bool {
 			Source:      truncateErrorMetricValue(key.source, errorMetricSourceMaxRunes),
 			Category:    truncateErrorMetricValue(key.category, errorMetricCategoryMaxRunes),
 			Code:        truncateErrorMetricValue(key.code, errorMetricCodeMaxRunes),
+			WriterId:    errorMetricWriterId,
 			ErrorCount:  count,
 		})
 	}
@@ -284,6 +286,7 @@ func flushErrorBucket(bucket *errorBucket) bool {
 		attempts = append(attempts, &model.ErrorMetricAttempts{
 			BucketTs: bucket.ts,
 			NodeName: truncateErrorMetricValue(node, errorMetricNodeMaxRunes),
+			WriterId: errorMetricWriterId,
 			Attempts: count,
 		})
 	}
