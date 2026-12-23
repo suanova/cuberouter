@@ -6637,6 +6637,12 @@
     "Retry sending invitation?": "Retry sending invitation?",
     "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.": "Retrying sends a new invitation email and replaces the current link. The existing link will stop working immediately.",
     "Replace the existing invitation link?": "Replace the existing invitation link?",
-    "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.": "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox."
+    "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.": "An invitation for this address is already pending. Generating a new link replaces the link that is already in their inbox.",
+    "Member Account Deleted": "Member Account Deleted",
+    "Member Model Discounts Updated": "Member Model Discounts Updated",
+    "Member Model Access Updated": "Member Model Access Updated",
+    "Member Quota Updated": "Member Quota Updated",
+    "Exchange Rate Updated": "Exchange Rate Updated",
+    "Join Rule": "Join Rule"
   }
 }
