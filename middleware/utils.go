@@ -29,6 +29,7 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 	if len(code) > 0 {
 		codeStr = string(code[0])
 	}
+	SetRequestErrorCode(c, codeStr)
 	userId := c.GetInt("id")
 	if c.GetBool(assetErrorEnvelopeContextKey) {
 		if codeStr == string(types.ErrorCodeAccessDenied) {

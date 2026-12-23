@@ -212,11 +212,13 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 	conn, resp, dialErr := websocket.DefaultDialer.DialContext(context.Background(), requestURL, header)
 	if dialErr != nil {
 		if resp != nil {
-			return nil, types.NewErrorWithStatusCode(
+			apiErr := types.NewErrorWithStatusCode(
 				fmt.Errorf("failed to connect to websocket: %w, status: %d", dialErr, resp.StatusCode),
 				types.ErrorCodeBadResponseStatusCode,
 				http.StatusBadGateway,
 			)
+			apiErr.Diagnostics = &types.UpstreamErrorDiagnostics{StatusCode: resp.StatusCode}
+			return nil, apiErr
 		}
 		return nil, types.NewErrorWithStatusCode(
 			fmt.Errorf("failed to connect to websocket: %w", dialErr),

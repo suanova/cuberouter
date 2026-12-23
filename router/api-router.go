@@ -58,6 +58,7 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 		apiRouter.GET("/models", middleware.UserAuth(), controller.DashboardListModels)
 		apiRouter.GET("/status/test", middleware.AdminAuth(), controller.TestStatus)
 		apiRouter.GET("/capacity-metrics", middleware.AdminAuth(), controller.GetCapacityMetrics)
+		apiRouter.GET("/error-metrics", middleware.AdminAuth(), controller.GetErrorMetrics)
 		apiRouter.GET("/notice", controller.GetNotice)
 		apiRouter.GET("/user-agreement", controller.GetUserAgreement)
 		apiRouter.GET("/privacy-policy", controller.GetPrivacyPolicy)

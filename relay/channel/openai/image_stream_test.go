@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -446,4 +448,113 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	// is still forwarded in the data: payload (stream ID 77).
 	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
 	require.Contains(t, recorder.Body.String(), `stream ID 77`)
+	attr, ok := c.Get(string(constant.ContextKeyRequestErrorAttribution))
+	require.True(t, ok)
+	require.Equal(t, errattribution.Attribution{
+		Source: errattribution.SourceUpstream, Category: "stream", Code: "stream_scanner_error",
+	}, attr)
+}
+
+type failOnWriteWriter struct {
+	gin.ResponseWriter
+	failOn string
+	err    error
+}
+
+func (w *failOnWriteWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.failOn) {
+		return 0, w.err
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *failOnWriteWriter) WriteString(s string) (int, error) {
+	if strings.Contains(s, w.failOn) {
+		return 0, w.err
+	}
+	return io.WriteString(w.ResponseWriter, s)
+}
+
+func TestOpenaiImageStreamWriteFailureRecordsClientCancelAttribution(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\n"
+	c, _, resp, info := newImageTestContext(t, body, "text/event-stream", true)
+	c.Writer = &failOnWriteWriter{ResponseWriter: c.Writer, failOn: "image_generation.completed", err: errors.New("write failed")}
+
+	usage, apiErr := OpenaiImageStreamHandler(c, info, resp)
+
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	require.NotNil(t, info.StreamStatus)
+	require.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	attr, ok := c.Get(string(constant.ContextKeyRequestErrorAttribution))
+	require.True(t, ok)
+	require.Equal(t, errattribution.Attribution{
+		Source: errattribution.SourceClient, Category: "cancelled", Code: "stream_client_disconnected",
+	}, attr)
+}
+
+func TestOpenaiImageJSONAsStreamWriteFailureRecordsClientCancelAttribution(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	body := `{"created":1710000000,"data":[{"b64_json":"first"}]}`
+	c, _, resp, info := newImageTestContext(t, body, "application/json", true)
+	c.Writer = &failOnWriteWriter{ResponseWriter: c.Writer, failOn: "image_generation.completed", err: errors.New("write failed")}
+
+	usage, apiErr := OpenaiImageStreamHandler(c, info, resp)
+
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	require.NotNil(t, info.StreamStatus)
+	require.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	attr, ok := c.Get(string(constant.ContextKeyRequestErrorAttribution))
+	require.True(t, ok)
+	require.Equal(t, errattribution.Attribution{
+		Source: errattribution.SourceClient, Category: "cancelled", Code: "stream_client_disconnected",
+	}, attr)
+}
+
+func TestOpenaiImageStreamDoneWriteFailureRecordsClientCancelAttribution(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := strings.Join([]string{
+		`data: {"type":"image_generation.completed","b64_json":"first"}`,
+		``,
+		`data: {"type":"image_generation.completed","b64_json":"second"}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	c, _, resp, info := newImageTestContext(t, body, "text/event-stream", true)
+	info.PriceData.UsePrice = true
+	info.PriceData.AddOtherRatio("n", 3)
+	c.Writer = &failOnWriteWriter{ResponseWriter: c.Writer, failOn: "[DONE]", err: errors.New("write failed")}
+
+	usage, apiErr := OpenaiImageStreamHandler(c, info, resp)
+
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	require.NotNil(t, info.StreamStatus)
+	require.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	require.Equal(t, 2.0, info.PriceData.OtherRatios()["n"], "upstream completed before the failed [DONE] write; bill completed events")
+	attr, ok := c.Get(string(constant.ContextKeyRequestErrorAttribution))
+	require.True(t, ok)
+	require.Equal(t, errattribution.Attribution{
+		Source: errattribution.SourceClient, Category: "cancelled", Code: "stream_client_disconnected",
+	}, attr)
 }

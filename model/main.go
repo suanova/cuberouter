@@ -384,6 +384,8 @@ func migrateDB() error {
 		&UserOAuthBinding{},
 		&PerfMetric{},
 		&CapacityMetric{},
+		&ErrorMetric{},
+		&ErrorMetricAttempts{},
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
@@ -412,6 +414,9 @@ func migrateDB() error {
 		&Asset{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := ensureErrorMetricMySQLBinaryCollation(DB); err != nil {
 		return err
 	}
 	// AutoMigrate 之后重跑：此时唯一索引已建，负责校正 MySQL 排序规则并检测重名冲突。
@@ -504,6 +509,8 @@ func migrateDBFast() error {
 		{&UserOAuthBinding{}, "UserOAuthBinding"},
 		{&PerfMetric{}, "PerfMetric"},
 		{&CapacityMetric{}, "CapacityMetric"},
+		{&ErrorMetric{}, "ErrorMetric"},
+		{&ErrorMetricAttempts{}, "ErrorMetricAttempts"},
 		{&SystemInstance{}, "SystemInstance"},
 		{&SystemTask{}, "SystemTask"},
 		{&SystemTaskLock{}, "SystemTaskLock"},
@@ -549,6 +556,9 @@ func migrateDBFast() error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := ensureErrorMetricMySQLBinaryCollation(DB); err != nil {
+		return err
 	}
 	if err := prepareOrganizationNameUniquenessMigration(DB); err != nil {
 		return err

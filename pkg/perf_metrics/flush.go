@@ -91,6 +91,9 @@ func cleanupExpiredMetrics(retentionDays int) {
 	if err := model.DeleteCapacityBefore(cutoff); err != nil {
 		common.SysError("failed to cleanup expired capacity metrics: " + err.Error())
 	}
+	if err := model.DeleteErrorMetricsBefore(cutoff); err != nil {
+		common.SysError("failed to cleanup expired error metrics: " + err.Error())
+	}
 }
 
 // redisCounters 解析 Redis 镜像 hash：直方图单元为字段 l{i}/t{i}（i=0..12）。

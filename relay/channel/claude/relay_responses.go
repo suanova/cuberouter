@@ -16,6 +16,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const statusClientClosedRequest = 499
+
 func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	responseID := helper.GetResponseID(c)
 	created := common.GetTimestamp()
@@ -37,11 +39,25 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		ResponseText: strings.Builder{},
 		Usage:        &dto.Usage{},
 	}
+	upstreamStatus := http.StatusOK
+	if resp != nil {
+		upstreamStatus = resp.StatusCode
+	}
 	var streamErr *types.NewAPIError
 	// streamFailed means a Responses-native terminal error was sent successfully.
 	// In that case the scanner stops without a transport error and the partial
 	// upstream usage remains billable.
 	streamFailed := false
+	settleClientWriteFailure := func() {
+		if streamErr == nil || streamErr.GetErrorCode() != types.ErrorCodeStreamClientClosed {
+			return
+		}
+		if info.StreamStatus != nil {
+			info.StreamStatus.ForceEndReason(relaycommon.StreamEndReasonClientGone, streamErr)
+		}
+		finalizeClaudeStreamUsage(c, info, claudeInfo)
+		service.SettleAbnormalStreamEnd(c, info, claudeInfo.Usage)
+	}
 
 	sendResponsesEvent := func(eventType string, payload dto.ResponsesStreamResponse) bool {
 		payload.Type = eventType
@@ -51,7 +67,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			return false
 		}
 		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: eventType}, string(data)); err != nil {
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			streamErr = types.NewOpenAIError(err, types.ErrorCodeStreamClientClosed, statusClientClosedRequest, types.ErrOptionWithSkipRetry())
 			return false
 		}
 		return true
@@ -101,7 +117,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 				sr.Stop(streamErr)
 				return
 			}
-			streamErr = types.WithClaudeError(*claudeError, http.StatusInternalServerError)
+			streamErr = types.WithClaudeError(*claudeError, http.StatusInternalServerError, types.ErrOptionWithUpstreamStatus(upstreamStatus))
 			sr.Stop(streamErr)
 			return
 		}
@@ -155,6 +171,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 	})
 	if streamErr != nil {
+		settleClientWriteFailure()
 		return nil, streamErr
 	}
 	if streamFailed {
@@ -167,12 +184,14 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {
 		if failResponsesStream(err) {
+			settleClientWriteFailure()
 			return claudeInfo.Usage, streamErr
 		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	for _, result := range finalResults {
 		if !sendResult(result) {
+			settleClientWriteFailure()
 			return nil, streamErr
 		}
 	}

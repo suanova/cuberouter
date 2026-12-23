@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -345,4 +346,88 @@ func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {
 		require.NotEqualf(t, -1, idx, "missing %q after byte offset %d", part, offset)
 		offset += idx + len(part)
 	}
+}
+
+func TestOaiResponsesToChatBufferedStreamHandlerErrorEventPreservesUpstreamStatus(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	body := `data: {"type":"response.failed","response":{"error":{"message":"boom","type":"upstream_error","code":"server_boom"}}}` + "\n\n"
+	c, _, resp, info := newResponsesChatTestContext(t, body, false)
+
+	usage, err := OaiResponsesToChatBufferedStreamHandler(c, info, resp)
+	require.Nil(t, usage)
+	require.NotNil(t, err)
+	assert.Equal(t, http.StatusInternalServerError, err.StatusCode)
+	assert.Equal(t, http.StatusOK, err.GetUpstreamStatus())
+}
+
+func TestOaiResponsesToChatStreamHandlerErrorEventPreservesUpstreamStatus(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := `data: {"type":"response.failed","response":{"error":{"message":"boom","type":"upstream_error","code":"server_boom"}}}` + "\n\n"
+	c, _, resp, info := newResponsesChatTestContext(t, body, true)
+
+	usage, err := OaiResponsesToChatStreamHandler(c, info, resp)
+	require.Nil(t, usage)
+	require.NotNil(t, err)
+	assert.Equal(t, http.StatusInternalServerError, err.StatusCode)
+	assert.Equal(t, http.StatusOK, err.GetUpstreamStatus())
+}
+
+func TestOaiChatToResponsesStreamHandlerWriteFailureSettlesUsageAndRecordsClientCancel(t *testing.T) {
+	setupOpenAIStreamSettleDB(t)
+	user := createOpenAIStreamSettleUser(t, 1_000_000)
+
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := strings.Join([]string{
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`,
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	c, _, resp, info := newResponsesChatTestContext(t, body, true)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Writer = &failOnWriteWriter{ResponseWriter: c.Writer, failOn: "response.completed", err: errors.New("client write failed")}
+	info.UserId = user.Id
+	info.ChannelId = 1
+	info.StartTime = time.Now()
+	info.FirstResponseTime = info.StartTime
+	info.SetEstimatePromptTokens(100)
+	info.PriceData = hosttypes.PriceData{
+		ModelRatio:      1,
+		CompletionRatio: 1,
+		GroupRatioInfo:  hosttypes.GroupRatioInfo{GroupRatio: 1},
+	}
+
+	usage, err := OaiChatToResponsesStreamHandler(c, info, resp)
+
+	require.NotNil(t, err)
+	assert.Equal(t, types.ErrorCodeStreamClientClosed, err.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(err), "partial settlement must not be retried")
+	assert.Zero(t, err.GetUpstreamStatus())
+	assert.Nil(t, usage)
+	assert.True(t, info.AbnormalStreamSettled)
+
+	entry := latestConsumeLog(t)
+	assert.Equal(t, 2, entry.PromptTokens)
+	assert.Equal(t, 3, entry.CompletionTokens)
+	assert.Greater(t, entry.Quota, 0)
+	assert.Contains(t, entry.Other, "partial_settled")
 }

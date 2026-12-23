@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -101,6 +103,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			middleware.SetRequestErrorAttribution(c, attributionForRelayError(newAPIError))
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			// 流错误出口(returnOpenAIStreamError)已幂等补过 request id 时跳过,
 			// 避免 message 尾部重复追加 "(request id: …)"。
@@ -442,7 +445,146 @@ func attachUpstreamErrorDiagnostics(c *gin.Context, other map[string]interface{}
 	}
 }
 
+func attributionForMidjourneyError(mjErr *taskdto.MidjourneyResponse) errattribution.Attribution {
+	if mjErr == nil {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "midjourney_error"}
+	}
+	if mjErr.Code == 30 {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: "429"}
+	}
+	code := midjourneyErrorCode(mjErr.Description)
+	if mjErr.FromUpstream {
+		if mjErr.UpstreamStatusCode >= 400 {
+			return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: strconv.Itoa(mjErr.UpstreamStatusCode)}
+		}
+		return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: code}
+	}
+	if mjErr.Code == constant.MjErrorUnknown {
+		switch mjErr.Description {
+		case "do_request_failed":
+			if mjErr.TransportCause == errattribution.TransportCanceled {
+				return errattribution.Attribution{Source: errattribution.SourceClient, Category: "cancelled", Code: "request_cancelled"}
+			}
+			cause := mjErr.TransportCause
+			if cause == "" {
+				cause = errattribution.TransportOther
+			}
+			return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: cause}
+		case "read_request_body_failed":
+			return errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: code}
+		case "read_response_body_failed":
+			if mjErr.TransportCause == errattribution.TransportCanceled {
+				return errattribution.Attribution{Source: errattribution.SourceClient, Category: "cancelled", Code: "request_cancelled"}
+			}
+			return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: code}
+		case "unmarshal_response_body_failed", "empty_response_body", "bad_response_status_code":
+			return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: code}
+		default:
+			return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}
+		}
+	}
+	switch mjErr.Description {
+	case "quota_not_enough":
+		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "quota", Code: code}
+	case "get_channel_info_failed", "该任务所属渠道已被禁用":
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "channel", Code: code}
+	case "insert_midjourney_task_failed", "update_midjourney_task_failed",
+		"copy_response_body_failed", "close_response_body_failed",
+		"marshal_request_body_failed", "create_request_failed", "model_price_error":
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}
+	case "bind_request_body_failed", "sour_base64_and_target_base64_is_required",
+		"prompt_is_required", "task_id_is_required", "action_is_required",
+		"index_is_required", "content_is_required", "content_parse_failed",
+		"task_not_found", "task_no_found", "task_status_not_success",
+		"invalid_request", "unknown_relay_action", "custom_id_is_required",
+		"unknown_action", "index_parse_failed", "midjourney_task_not_found":
+		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: code}
+	}
+	if strings.HasPrefix(mjErr.Description, "unknown_action:") {
+		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: code}
+	}
+	return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}
+}
+
+func midjourneyErrorCode(description string) string {
+	description = strings.TrimSpace(description)
+	if description == "" {
+		return "midjourney_error"
+	}
+	if strings.HasPrefix(description, "unknown_action:") {
+		return "unknown_action"
+	}
+	if !isKnownMidjourneyErrorDescription(description) {
+		return "midjourney_error"
+	}
+	return description
+}
+
+// isKnownMidjourneyErrorDescription keeps metric codes bounded to the
+// enumerated Midjourney error descriptions; callers also put raw err.Error()
+// strings into Description, which must not become metric keys.
+func isKnownMidjourneyErrorDescription(description string) bool {
+	switch description {
+	case "quota_not_enough",
+		"get_channel_info_failed", "该任务所属渠道已被禁用",
+		"insert_midjourney_task_failed", "update_midjourney_task_failed",
+		"copy_response_body_failed", "close_response_body_failed",
+		"close_request_body_failed", "marshal_request_body_failed",
+		"create_request_failed", "model_price_error",
+		"do_request_failed", "read_request_body_failed",
+		"read_response_body_failed", "unmarshal_response_body_failed",
+		"empty_response_body", "bad_response_status_code",
+		"bind_request_body_failed", "sour_base64_and_target_base64_is_required",
+		"prompt_is_required", "task_id_is_required", "action_is_required",
+		"index_is_required", "content_is_required", "content_parse_failed",
+		"task_not_found", "task_no_found", "task_status_not_success",
+		"invalid_request", "unknown_relay_action", "custom_id_is_required",
+		"unknown_action", "index_parse_failed", "midjourney_task_not_found":
+		return true
+	default:
+		return false
+	}
+}
+
+func taskErrorAttribution(taskErr *taskdto.TaskError) errattribution.Attribution {
+	if taskErr == nil {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "task_error"}
+	}
+	cause := ""
+	if taskErr.Error != nil {
+		var apiErr *types.NewAPIError
+		if errors.As(taskErr.Error, &apiErr) {
+			cause = apiErr.GetTransportCause()
+		}
+		if cause == "" && taskErr.Code == "do_request_failed" {
+			cause = errattribution.ClassifyTransportError(taskErr.Error, nil)
+		}
+	}
+	return errattribution.ClassifyTaskError(taskErr.Code, taskErr.StatusCode, taskErr.LocalError, cause)
+}
+
+func attributionForRelayError(err *types.NewAPIError) errattribution.Attribution {
+	if err == nil {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "unknown"}
+	}
+	input := errattribution.Input{
+		ErrorCode:    string(err.GetErrorCode()),
+		StatusCode:   err.StatusCode,
+		FailureCause: err.GetTransportCause(),
+	}
+	if err.Diagnostics != nil && err.Diagnostics.StatusCode > 0 {
+		input.UpstreamStatus = err.Diagnostics.StatusCode
+	} else if status := err.GetUpstreamStatus(); status > 0 {
+		input.UpstreamStatus = status
+	}
+	return errattribution.Classify(input)
+}
+
 func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
+	processChannelErrorWithAttribution(c, channelError, err, relayInfo, attributionForRelayError(err))
+}
+
+func processChannelErrorWithAttribution(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, attribution errattribution.Attribution) {
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
 	// 不要使用context获取渠道信息，异步处理时可能会出现渠道信息不一致的情况
 	// do not use context to get channel info, there may be inconsistent channel info when processing asynchronously
@@ -466,7 +608,12 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		}
 		other["error_type"] = err.GetErrorType()
 		other["error_code"] = err.GetErrorCode()
+		other["error_source"] = string(attribution.Source)
+		other["error_category"] = attribution.Category
 		other["status_code"] = err.StatusCode
+		if cause := err.GetTransportCause(); cause != "" {
+			other["failure_cause"] = cause
+		}
 		other["channel_id"] = channelId
 		other["channel_name"] = c.GetString("channel_name")
 		other["channel_type"] = c.GetInt("channel_type")
@@ -543,6 +690,7 @@ func RelayMidjourney(c *gin.Context) {
 			mjErr.Result = "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
 			statusCode = http.StatusTooManyRequests
 		}
+		middleware.SetRequestErrorAttribution(c, attributionForMidjourneyError(mjErr))
 		c.JSON(statusCode, gin.H{
 			"description": fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result),
 			"type":        "upstream_error",
@@ -752,11 +900,12 @@ func executeTaskSubmissionWith(
 		}
 
 		if !taskErr.LocalError {
-			processChannelError(c,
+			processChannelErrorWithAttribution(c,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
 				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode),
-				relayInfo)
+				relayInfo,
+				taskErrorAttribution(taskErr))
 		}
 
 		willRetry := shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry())
@@ -939,6 +1088,9 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 }
 
 func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
+	if taskErr != nil {
+		middleware.SetRequestErrorAttribution(c, taskErrorAttribution(taskErr))
+	}
 	newTaskPluginSubmitDiagnostics(c).presentError(taskErr)
 	if middleware.RespondTaskPluginError(c, taskErr) {
 		return
@@ -948,6 +1100,9 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
+	if taskErr != nil {
+		middleware.SetRequestErrorAttribution(c, taskErrorAttribution(taskErr))
+	}
 	if taskErr.StatusCode == http.StatusTooManyRequests {
 		taskErr.Message = "当前分组上游负载已饱和，请稍后再试"
 	}

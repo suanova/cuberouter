@@ -22,8 +22,12 @@ package service
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -64,4 +68,51 @@ func TestBillingSessionTokenQuotaTxHelpersRespectUnlimitedToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, storedUnlimited.RemainQuota)
 	require.Equal(t, 25, storedUnlimited.UsedQuota)
+}
+
+func TestPreConsumeTokenQuotaInsufficientReturnsSentinel(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Token{}))
+	previousDB := model.DB
+	previousRedis := common.RedisEnabled
+	model.DB = db
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.RedisEnabled = previousRedis
+	})
+	token := &model.Token{UserId: 1, Key: "insufficient-token-key", Name: "limited", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10, UnlimitedQuota: false}
+	require.NoError(t, db.Create(token).Error)
+
+	err = PreConsumeTokenQuota(&relaycommon.RelayInfo{TokenId: token.Id, TokenKey: token.Key}, 100)
+	require.ErrorIs(t, err, ErrInsufficientTokenQuota)
+	require.Contains(t, err.Error(), "token quota is not enough, token remain quota:")
+}
+
+func TestBillingSessionReserveTokenMapsGatewayErrors(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Token{}))
+	previousDB := model.DB
+	previousRedis := common.RedisEnabled
+	model.DB = db
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.RedisEnabled = previousRedis
+	})
+	token := &model.Token{UserId: 1, Key: "reserve-token-key", Name: "limited", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10}
+	require.NoError(t, db.Create(token).Error)
+	session := &BillingSession{relayInfo: &relaycommon.RelayInfo{TokenId: token.Id, TokenKey: token.Key}}
+
+	err = session.reserveToken(100)
+	var apiErr *types.NewAPIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, types.ErrorCodePreConsumeTokenQuotaFailed, apiErr.GetErrorCode())
+
+	require.NoError(t, db.Migrator().DropTable(&model.Token{}))
+	err = session.reserveToken(100)
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, types.ErrorCodeUpdateDataError, apiErr.GetErrorCode())
 }

@@ -423,3 +423,20 @@ func restoreYikePollTiming(t *testing.T) {
 		yikePollMaxAttempts = previousAttempts
 	})
 }
+
+func TestYikeImageFailedJobKeepsUpstreamBodyResponseAttribution(t *testing.T) {
+	restoreYikePollTiming(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"RequestId":"r","ImageGenerationJob":{"JobId":"job-1","Status":"Failed","ErrorMessage":"prompt rejected"}}`)
+	}))
+	defer server.Close()
+
+	adaptor := &Adaptor{isYike: true, yikeBaseURL: server.URL}
+	info := newYikeTestRelayInfo()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+
+	apiErr, _ := yikeImageHandler(adaptor, c, newYikeSubmitResponse(`{"RequestId":"sub","JobId":"job-1"}`), info)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+	assert.Equal(t, http.StatusOK, apiErr.GetUpstreamStatus())
+}

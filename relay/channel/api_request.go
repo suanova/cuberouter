@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -532,7 +533,16 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	resp, err := relayClient.Do(req)
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
-		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
+		ctxErr := req.Context().Err()
+		if c != nil && c.Request != nil {
+			if incomingErr := c.Request.Context().Err(); incomingErr != nil {
+				ctxErr = incomingErr
+			}
+		}
+		cause := errattribution.ClassifyTransportError(err, ctxErr)
+		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed,
+			types.ErrOptionWithHideErrMsg("upstream error: do request failed"),
+			types.ErrOptionWithTransportCause(cause))
 	}
 	if resp == nil {
 		return nil, errors.New("resp is nil")
