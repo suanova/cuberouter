@@ -193,9 +193,16 @@ crypto keys, but no `SQL_DSN` or `POSTGRES_PASSWORD`.
 **Upgrading an existing managed release:** switching an existing release from
 managed PostgreSQL to external mode removes the CNPG `Cluster` and can remove
 its PVCs. This is not an automatic data migration. The chart refuses that
-transition while a managed `Cluster` still exists; migrate the data first, then
-set `postgresql.external.allowManagedClusterRemoval=true` to confirm the
-removal. A fresh external-mode install needs no flag.
+transition while a managed `Cluster` for this release still exists; migrate the
+data first, then set `postgresql.external.allowManagedClusterRemoval=true` to
+confirm the removal. A fresh external-mode install needs no flag, and a
+Cluster owned by another release is not treated as this release's managed
+Cluster.
+
+The refusal relies on Helm's `lookup` and is only effective in a
+cluster-connected Helm operation. Offline `helm template` and GitOps renderers
+cannot query the cluster, so they do not get this guard; verify the migration
+and removal approval independently before applying those manifests.
 
 The `wait-for-postgres` init container uses `psql` (libpq), while the app uses
 pgx. A DSN with pgx-only parameters (for example `search_path`) may work in the

@@ -166,6 +166,15 @@ assert_render_rejected ext-pg-dsn-existing-secret \
   --set-string postgresql.external.dsn='postgresql://u:p@db.example.com:5432/cuberouter'
 echo "   ok (render correctly rejected)"
 
+echo "== negative: external Secret cannot be the chart-managed Secret =="
+assert_render_rejected ext-pg-chart-secret \
+  "postgresql.external.existingSecret must not name the chart-managed Secret" \
+  --set postgresql.enabled=false \
+  --set cloudnative-pg.enabled=false \
+  --set secret.create=true \
+  --set postgresql.external.existingSecret=cuberouter-secret
+echo "   ok (render correctly rejected)"
+
 echo "== negative: password with space must fail =="
 if render neg-pw --set "secrets.POSTGRES_PASSWORD=bad password" 2> /dev/null; then
   echo "   FAIL: expected render error" >&2; exit 1
