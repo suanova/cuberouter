@@ -92,6 +92,56 @@ if "${HELM_BIN}" template cuberouter "${CHART_DIR}" -n cuberouter \
 fi
 echo "   ok"
 
+echo "== external PostgreSQL mode: no CNPG Cluster/operator and SQL_DSN comes from the supplied Secret =="
+render_to_file external-pg \
+  --set postgresql.enabled=false \
+  --set cloudnative-pg.enabled=false \
+  --set postgresql.external.existingSecret=cuberouter-db
+if grep -q "apiVersion: postgresql.cnpg.io/v1" "${MS_MANIFEST}"; then
+  echo "   FAIL: external PostgreSQL mode must not render a CNPG Cluster" >&2; exit 1
+fi
+grep -q "name: cuberouter-db" "${MS_MANIFEST}" || {
+  echo "   FAIL: external PostgreSQL mode must reference the supplied SQL_DSN Secret" >&2; exit 1
+}
+echo "   ok"
+
+echo "== external PostgreSQL mode: inline DSN is stored in the app Secret =="
+render_to_file external-dsn \
+  --set postgresql.enabled=false \
+  --set cloudnative-pg.enabled=false \
+  --set-string postgresql.external.dsn='postgresql://u:p@db.example.com:5432/cuberouter?sslmode=require'
+grep -q "postgresql://u:p@db.example.com:5432/cuberouter" "${MS_MANIFEST}" || {
+  echo "   FAIL: inline external SQL_DSN missing" >&2; exit 1
+}
+echo "   ok"
+
+echo "== negative: external PostgreSQL requires external DSN source =="
+if render ext-pg-missing-dsn \
+  --set postgresql.enabled=false \
+  --set cloudnative-pg.enabled=false 2> /dev/null; then
+  echo "   FAIL: expected render error" >&2; exit 1
+fi
+echo "   ok (render correctly rejected)"
+
+echo "== negative: external PostgreSQL requires CNPG operator disabled =="
+if render ext-pg-with-cnpg \
+  --set postgresql.enabled=false \
+  --set postgresql.external.existingSecret=cuberouter-db 2> /dev/null; then
+  echo "   FAIL: expected render error" >&2; exit 1
+fi
+echo "   ok (render correctly rejected)"
+
+echo "== negative: inline external DSN needs secret.create=true =="
+if render ext-pg-dsn-existing-secret \
+  --set postgresql.enabled=false \
+  --set cloudnative-pg.enabled=false \
+  --set secret.create=false \
+  --set secret.existingSecret=legacy-app-secret \
+  --set-string postgresql.external.dsn='postgresql://u:p@db.example.com:5432/cuberouter' 2> /dev/null; then
+  echo "   FAIL: expected render error" >&2; exit 1
+fi
+echo "   ok (render correctly rejected)"
+
 echo "== negative: password with space must fail =="
 if render neg-pw --set "secrets.POSTGRES_PASSWORD=bad password" 2> /dev/null; then
   echo "   FAIL: expected render error" >&2; exit 1

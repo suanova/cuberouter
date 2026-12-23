@@ -187,3 +187,64 @@ redis-role label).
 {{- define "cuberouter.redisAddr" -}}
 {{- printf "%s-master:6379" (include "cuberouter.redisName" .) -}}
 {{- end -}}
+
+{{/*
+Validate the PostgreSQL operating mode and resolve the SQL_DSN source.
+
+Managed mode: postgresql.enabled=true; the chart renders the CNPG Cluster and
+computes SQL_DSN into its own app Secret.
+
+External mode: postgresql.enabled=false; cloudnative-pg.enabled must also be
+false, because this chart is not the CNPG operator owner. SQL_DSN comes from
+postgresql.external.existingSecret (preferred) or from an inline
+postgresql.external.dsn placed in the chart-created app Secret.
+*/}}
+{{- define "cuberouter.validatePostgresMode" -}}
+{{- $cnpg := index .Values "cloudnative-pg" | default (dict) -}}
+{{- $cnpgEnabled := true -}}
+{{- if hasKey $cnpg "enabled" -}}
+{{- $cnpgEnabled = get $cnpg "enabled" -}}
+{{- end -}}
+{{- $external := .Values.postgresql.external | default (dict) -}}
+{{- $dsn := get $external "dsn" | default "" | toString -}}
+{{- $existingSecret := get $external "existingSecret" | default "" | toString -}}
+{{- if .Values.postgresql.enabled -}}
+{{- if or $dsn $existingSecret -}}
+{{- fail "postgresql.external.dsn and postgresql.external.existingSecret are only valid when postgresql.enabled=false" -}}
+{{- end -}}
+{{- else -}}
+{{- if $cnpgEnabled -}}
+{{- fail "postgresql.enabled=false requires cloudnative-pg.enabled=false: this chart must not install a second CNPG operator when PostgreSQL is external" -}}
+{{- end -}}
+{{- if and $dsn $existingSecret -}}
+{{- fail "set only one of postgresql.external.existingSecret or postgresql.external.dsn" -}}
+{{- end -}}
+{{- if not (or $dsn $existingSecret) -}}
+{{- fail "postgresql.enabled=false requires postgresql.external.existingSecret or postgresql.external.dsn" -}}
+{{- end -}}
+{{- if and $dsn (not .Values.secret.create) -}}
+{{- fail "postgresql.external.dsn requires secret.create=true so the chart has a Secret to carry SQL_DSN; use postgresql.external.existingSecret with secret.create=false" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Secret name/key holding SQL_DSN. Managed mode and inline-external mode use the
+chart app Secret; external Secret mode points the app directly at the supplied
+Secret (nothing needs to be copied into the app Secret).
+*/}}
+{{- define "cuberouter.sqlDSNSecretName" -}}
+{{- if and (not .Values.postgresql.enabled) .Values.postgresql.external.existingSecret -}}
+{{- .Values.postgresql.external.existingSecret -}}
+{{- else -}}
+{{- include "cuberouter.secretName" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cuberouter.sqlDSNSecretKey" -}}
+{{- if and (not .Values.postgresql.enabled) .Values.postgresql.external.existingSecret -}}
+{{- default "SQL_DSN" .Values.postgresql.external.existingSecretKey -}}
+{{- else -}}
+SQL_DSN
+{{- end -}}
+{{- end -}}

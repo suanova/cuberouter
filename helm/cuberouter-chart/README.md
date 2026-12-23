@@ -1,14 +1,17 @@
 # cuberouter Helm Chart
 
 Installs **CubeRouter** (the AI gateway app) on Kubernetes together with its
-dependency stores (PostgreSQL and Redis). The chart is **self-contained**: the two operator
-subcharts are vendored under `charts/`, so it can be installed offline without `helm dependency update`.
+dependency stores (PostgreSQL and Redis). The chart is **self-contained** by default:
+the two operator subcharts are vendored under `charts/`, so it can be installed offline
+without `helm dependency update`. PostgreSQL can also be supplied externally through
+`postgresql.enabled=false` (used by the enterprise shared-PostgreSQL deployment) while
+the Redis stack stays chart-managed.
 
 | | |
 |---|---|
 | Chart | `cuberouter-chart` **2.1.0** |
 | App version | `latest` — CI overrides it at package time; a main build publishes `<version>-sha<7>` and `<version>-latest`, a release names its tag |
-| Components | CubeRouter app (user + admin docs bundled), PostgreSQL (CloudNativePG), Redis (OpsTree redis-operator) |
+| Components | CubeRouter app (user + admin docs bundled), PostgreSQL (CloudNativePG or external), Redis (OpsTree redis-operator) |
 
 ## Contents
 
@@ -28,16 +31,20 @@ subcharts are vendored under `charts/`, so it can be installed offline without `
 
 ## Deployment modes
 
-PostgreSQL and Redis are **required** and are always provisioned by the chart
+PostgreSQL and Redis are required. By default they are provisioned by the chart
 through their operators:
 
 | Component | What the chart installs |
 |---|---|
-| PostgreSQL | `Cluster` CR (CloudNativePG, built-in streaming replication + automatic failover, PostgreSQL 16, 2 instances) + CNPG control plane |
+| PostgreSQL (default) | `Cluster` CR (CloudNativePG, built-in streaming replication + automatic failover, PostgreSQL 16) + CNPG control plane |
+| PostgreSQL (external) | Nothing: the app reads `SQL_DSN` from `postgresql.external.*`; the CNPG subchart must be disabled |
 | Redis | `RedisReplication` CR (1 master + 1 replica, embedded 3-sentinel set) + OpsTree control plane |
 
-The operator subcharts (CRDs + control-plane Deployments) are always installed
-together with the stores.
+The operator subcharts (CRDs + control-plane Deployments) are installed by default
+along with the stores. For an external PostgreSQL deployment set both
+`postgresql.enabled=false` and `cloudnative-pg.enabled=false`. The chart rejects a
+render that leaves the CNPG subchart enabled in that mode, because a second
+cluster-wide CNPG operator must not be installed.
 
 `deployMode` is the replica-count preset: **high** (default) is the HA setup above;
 **base** runs a single replica everywhere (app 1, one PostgreSQL instance,
@@ -63,11 +70,11 @@ rolling updates).
 | Component | Default image | Values key |
 |---|---|---|
 | App | `harbor.isuanova.com/suanova/cuberouter:<appVersion>` (empty `.tag` follows the chart appVersion) | `cubeRouter.image.repository` / `.tag` |
-| PostgreSQL instances | `ghcr.io/cloudnative-pg/postgresql:16.14-system-trixie` (tag encodes the PG version) | `postgresql.image` |
+| PostgreSQL instances | `ghcr.io/cloudnative-pg/postgresql:16.14-system-trixie` (tag encodes the PG version; also used for the wait-for-postgres client in external mode) | `postgresql.image` |
 | Redis instances | `quay.io/opstree/redis:v7.0.15` | `redis.image.repository` / `.tag` |
 | Redis sentinel | `quay.io/opstree/redis-sentinel:v7.0.15` | `redis.sentinelImage.repository` / `.tag` |
 | Redis exporter | `quay.io/oliver006/redis_exporter:v1.97.0` (disabled by default, but a required CRD field) | `redis.redisExporter.image.repository` / `.tag` |
-| CloudNativePG operator | `ghcr.io/cloudnative-pg/cloudnative-pg:1.30.0` | `cloudnative-pg.image.*` |
+| CloudNativePG operator | `ghcr.io/cloudnative-pg/cloudnative-pg:1.30.0` (only when the CNPG subchart is enabled) | `cloudnative-pg.image.*` |
 | OpsTree redis-operator | `quay.io/opstree/redis-operator:v0.26.0` | `redis-operator.image.*` |
 
 All images are plain registry images; the chart does not manage image pull secrets — create one in
@@ -121,9 +128,11 @@ To manage all credentials yourself, set `secret.create=false` and point
 `secret.existingSecret` at a pre-created secret carrying **all six keys** (see
 [Secrets and credentials](#secrets-and-credentials)), plus the two Media Studio keys if you enable
 reference uploads. The chart still creates the
-operator-managed stores, so `SQL_DSN` / `REDIS_CONN_STRING` must target the services the
-chart renders (`<fullname>-postgres-rw:5432`, `<fullname>-redis-master:6379`) with the
-passwords you set.
+operator-managed stores in the default mode, so `SQL_DSN` / `REDIS_CONN_STRING` must target
+the services the chart renders (`<fullname>-postgres-rw:5432`, `<fullname>-redis-master:6379`)
+with the passwords you set. In external PostgreSQL mode, keep the other app keys in this
+Secret and point `postgresql.external.existingSecret` at a separate Secret carrying
+`SQL_DSN`.
 
 ```sh
 kubectl create secret generic cuberouter-secret -n cuberouter \
@@ -142,7 +151,52 @@ helm install cuberouter ./helm/cuberouter-chart -n cuberouter --create-namespace
   --set secret.existingSecret=cuberouter-secret
 ```
 
-### 3. Media Studio reference uploads
+### 3. External PostgreSQL (shared-PostgreSQL / enterprise mode)
+
+To use an existing PostgreSQL database without installing a CNPG Cluster or
+the CNPG operator, create a Secret carrying `SQL_DSN` and set:
+
+```yaml
+cloudnative-pg:
+  enabled: false
+postgresql:
+  enabled: false
+  external:
+    existingSecret: cuberouter-db
+    existingSecretKey: SQL_DSN
+```
+
+```sh
+kubectl create namespace cuberouter --dry-run=client -o yaml | kubectl apply -f -
+kubectl create secret generic cuberouter-db -n cuberouter \
+  --from-literal=SQL_DSN='postgresql://cuberouter:pass@shared-pg-rw.cubestack-data.svc.cluster.local:5432/cuberouter?sslmode=require'
+
+cat > external-pg-values.yaml <<'EOF'
+cloudnative-pg:
+  enabled: false
+postgresql:
+  enabled: false
+  external:
+    existingSecret: cuberouter-db
+    existingSecretKey: SQL_DSN
+EOF
+
+helm install cuberouter ./helm/cuberouter-chart -n cuberouter -f external-pg-values.yaml
+```
+
+In this mode the chart renders no CNPG `Cluster`, no CNPG operator/CRDs, and no
+`<fullname>-postgres-app-auth` Secret. `SQL_DSN` is read directly from the supplied
+Secret by both the app and the `wait-for-postgres` init container. With
+`secret.create=true` the chart's own app Secret still carries the Redis/session/
+crypto keys, but no `SQL_DSN` or `POSTGRES_PASSWORD`.
+
+`postgresql.external.dsn` is also accepted for local/test installs when
+`secret.create=true`; the chart stores that value as `SQL_DSN` in its own app
+Secret. Supplying both `existingSecret` and `dsn` is rejected. With
+`secret.create=false`, use `postgresql.external.existingSecret` and put the other
+app keys in `secret.existingSecret`.
+
+### 4. Media Studio reference uploads
 
 Media Studio's **Image to image** mode lets a user attach reference images. The browser asks the app
 for a presigned URL, uploads the bytes straight to your bucket, and the image provider fetches them
@@ -298,12 +352,12 @@ curl -i http://localhost:3000/api/status
 
 | Key | Meaning | Default |
 |---|---|---|
-| `SQL_DSN` | PostgreSQL connection string | always computed from the managed cluster |
+| `SQL_DSN` | PostgreSQL connection string | computed from the managed cluster; external mode reads `postgresql.external.*` (not copied into this Secret when `existingSecret` is used) |
 | `REDIS_CONN_STRING` | Redis connection string | always computed from the managed failover |
 | `SESSION_SECRET` | app session secret | random (32 chars) |
 | `CRYPTO_SECRET` | app crypto secret | random (32 chars) |
 | `REDIS_PASSWORD` | Redis password | random (24 chars) |
-| `POSTGRES_PASSWORD` | PostgreSQL app role password | random (24 chars) |
+| `POSTGRES_PASSWORD` | PostgreSQL app role password | random (24 chars); managed PostgreSQL mode only |
 | `MEDIA_STUDIO_S3_ACCESS_KEY` | Media Studio reference-upload object-store key | `mediaStudio.s3.access_key`; only when `mediaStudio.enabled` |
 | `MEDIA_STUDIO_S3_SECRET_KEY` | its secret | `mediaStudio.s3.secret_key`; only when `mediaStudio.enabled` |
 
@@ -327,9 +381,10 @@ Resolution order per key:
 > `[a-z0-9-]+` for the same reason.
 
 To fully manage the secret yourself (the 0.6.0 production pattern), set `secret.create=false` and
-point `secret.existingSecret` at a pre-created secret that carries the same six keys — plus
+point `secret.existingSecret` at a pre-created secret that carries the app keys — plus
 `MEDIA_STUDIO_S3_ACCESS_KEY` / `MEDIA_STUDIO_S3_SECRET_KEY` if you enable reference uploads — see the
-[existing secret example](#2-using-an-existing-secret-060-pattern).
+[existing secret example](#2-using-an-existing-secret-060-pattern). In external PostgreSQL mode
+`SQL_DSN` is read from `postgresql.external.existingSecret`; it need not be in the app secret.
 
 ## Resource names and endpoints
 
@@ -343,10 +398,10 @@ point `secret.existingSecret` at a pre-created secret that carries the same six 
 | App PDB | `<f>-app-pdb` (only in high mode) |
 | ConfigMap / Secret | `<f>-config`, `<f>-secret` |
 | App Ingress | `<f>-ingress` |
-| Cluster CR (CloudNativePG) | `<f>-postgres` |
-| PG primary service (app connection target) | `<f>-postgres-rw:5432` |
-| PG read services | `<f>-postgres-ro:5432` (replicas), `<f>-postgres-r:5432` (all ready), `<f>-postgres-any:5432` |
-| App role credentials secret (chart-managed) | `<f>-postgres-app-auth` |
+| Cluster CR (CloudNativePG) | `<f>-postgres` (managed PostgreSQL mode only) |
+| PG primary service (app connection target) | `<f>-postgres-rw:5432` (managed mode only) |
+| PG read services | `<f>-postgres-ro:5432` (replicas), `<f>-postgres-r:5432` (all ready), `<f>-postgres-any:5432` (managed mode only) |
+| App role credentials secret (chart-managed) | `<f>-postgres-app-auth` (managed mode only) |
 | Pooler CR / service (only when `pgBouncer.enabled`) | `<f>-postgres-pgbouncer` / `<f>-postgres-pgbouncer:5432` |
 | ScheduledBackup CR (only when `backups.enabled`) | `<f>-postgres-backup` |
 | RedisReplication CR | `<f>-redis` (derived service names must stay ≤ 63 chars) |
@@ -370,9 +425,9 @@ Computed connection strings:
 | `cubeRouter` | `replicaCount: 2`, image, `service.port: 80`, fully stateless (no volume mounts; logs go to stdout), `podAntiAffinity: true` (spreads replicas across nodes), probes on `/api/status`, `resources`, `envVars`, `extraVolumes` / `extraVolumeMounts`, `waitForPostgres` / `waitForRedis` (init containers), `nodeSelector` / `tolerations` |
 | `pdb` | `enabled: true`, `minAvailable: 1` for the app (not rendered in base mode) |
 | `ingress` | `enabled: true`, `className: nginx`, production hosts + TLS secrets — **override for your cluster** |
-| `postgresql` | `auth.database/username`, `image` (PostgreSQL 16.14), `replicas: 2`, `storage: 20Gi`, `resources`, `backups.*`, `pgBouncer.*` |
+| `postgresql` | `enabled: true`; `auth.database/username`, `image` (PostgreSQL 16.14), `replicas: 2`, `storage: 20Gi`, `resources`, `backups.*`, `pgBouncer.*`; `external.existingSecret` / `external.dsn` when `enabled=false` |
 | `redis` | `image` (redis instances), `replicas: 2` (1 master + 1 replica), `sentinelReplicas: 3`, `sentinelImage`, `redisCustomConfig` / `redisCustomConfigHA`, `podSecurityContext` (`fsGroup: 1000`, [details below](#redis-opstree-redis-operator)), `persistence.*` |
-| `cloudnative-pg` | CNPG control plane (always installed), image, `resources` |
+| `cloudnative-pg` | `enabled: true`; CNPG control plane (disabled with external PostgreSQL), image, `resources` |
 | `redis-operator` | OpsTree control plane (always installed), image |
 
 ## HA details
@@ -391,7 +446,10 @@ Computed connection strings:
   persistent store, and extend the chart with `cubeRouter.extraVolumes` /
   `cubeRouter.extraVolumeMounts` if you need a dedicated PVC for them.
 
-### PostgreSQL (CloudNativePG)
+### PostgreSQL (CloudNativePG or external)
+
+External mode (`postgresql.enabled=false`) skips this entire section and the CNPG
+subchart; configure `postgresql.external.existingSecret` or `.dsn` instead.
 
 - The `Cluster` CR declares the app role through `spec.bootstrap.initdb` (`database` + `owner` +
   `secret`): the operator creates the role (`CREATE ROLE <user> LOGIN`), creates the database with

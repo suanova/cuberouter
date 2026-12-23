@@ -1,9 +1,10 @@
 # Default values for cuberouter.
 #
-# PostgreSQL and Redis are required and always managed by operators (HA):
+# PostgreSQL and Redis are managed by operators (HA) by default:
 #   PostgreSQL : CloudNativePG Cluster (built-in streaming replication +
-#                automatic failover) + cloudnative-pg subchart (installed
-#                together)
+#                automatic failover) + cloudnative-pg subchart. Set
+#                postgresql.enabled=false and cloudnative-pg.enabled=false
+#                to connect to an external PostgreSQL via SQL_DSN instead.
 #   Redis      : OpsTree RedisReplication (embedded sentinel set)
 #                + redis-operator subchart (installed together)
 # See README.md.
@@ -174,6 +175,11 @@ ingress:
 # PostgreSQL — HA cluster via CloudNativePG (Cluster CR)
 # ---------------------------------------------------------------------------
 postgresql:
+  # Keep true for the self-contained (open-source/installer) chart mode.
+  # Enterprise deployments can disable the managed cluster and CNPG operator
+  # and point the app at a shared PostgreSQL via external.existingSecret or
+  # external.dsn (see README "External PostgreSQL").
+  enabled: true
   auth:
     database: cuberouter
     # [a-z0-9-] only (no underscores)
@@ -214,6 +220,15 @@ postgresql:
   pgBouncer:
     enabled: false
     replicas: 2
+  # Used only when postgresql.enabled=false. At least one source is required:
+  #   existingSecret: a pre-created Secret containing SQL_DSN (recommended)
+  #   dsn:            an inline SQL_DSN; only supported with secret.create=true
+  #                     (the chart puts it in its own app Secret)
+  # Supplying both is rejected.
+  external:
+    existingSecret: ""
+    existingSecretKey: "SQL_DSN"
+    dsn: ""
 
 # ---------------------------------------------------------------------------
 # Redis — HA failover via OpsTree redis-operator (RedisReplication CR with
@@ -277,10 +292,14 @@ redis:
 
 # ---------------------------------------------------------------------------
 # Operator subcharts (vendored under charts/, offline-installable).
-# Always installed together with the managed stores; image and resources
+# The CNPG subchart is disabled for external PostgreSQL; image and resources
 # can be tuned here.
 # ---------------------------------------------------------------------------
 cloudnative-pg:
+  # The CNPG operator/CRDs are only needed when the chart manages PostgreSQL.
+  # Enterprise deployments disable this together with postgresql.enabled so a
+  # shared PostgreSQL component can own the single cluster-wide CNPG operator.
+  enabled: true
   image:
     repository: ghcr.io/cloudnative-pg/cloudnative-pg
     tag: "1.30.0"
