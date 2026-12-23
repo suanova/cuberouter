@@ -292,19 +292,23 @@ func (channel *Channel) SaveChannelInfo() error {
 }
 
 func (channel *Channel) GetModels() []string {
-	if channel.Models == "" {
-		return []string{}
+	models := make([]string, 0)
+	for _, model := range strings.Split(channel.Models, ",") {
+		model = strings.TrimSpace(model)
+		if model != "" {
+			models = append(models, model)
+		}
 	}
-	return strings.Split(strings.Trim(channel.Models, ","), ",")
+	return models
 }
 
 func (channel *Channel) GetGroups() []string {
-	if channel.Group == "" {
-		return []string{}
-	}
-	groups := strings.Split(strings.Trim(channel.Group, ","), ",")
-	for i, group := range groups {
-		groups[i] = strings.TrimSpace(group)
+	groups := make([]string, 0)
+	for _, group := range strings.Split(channel.Group, ",") {
+		group = strings.TrimSpace(group)
+		if group != "" {
+			groups = append(groups, group)
+		}
 	}
 	return groups
 }
@@ -553,7 +557,7 @@ func (channel *Channel) Insert() error {
 	return err
 }
 
-func (channel *Channel) Update() error {
+func (channel *Channel) Update(forceColumns ...string) error {
 	// If this is a multi-key channel, recalculate MultiKeySize based on the current key list to avoid inconsistency after editing keys
 	if channel.ChannelInfo.IsMultiKey {
 		var keyStr string
@@ -596,6 +600,20 @@ func (channel *Channel) Update() error {
 	err = DB.Model(channel).Updates(channel).Error
 	if err != nil {
 		return err
+	}
+	if len(forceColumns) > 0 {
+		forced := make(map[string]any, len(forceColumns))
+		for _, column := range forceColumns {
+			switch column {
+			case "models":
+				forced["models"] = channel.Models
+			}
+		}
+		if len(forced) > 0 {
+			if err = DB.Model(channel).Where("id = ?", channel.Id).UpdateColumns(forced).Error; err != nil {
+				return err
+			}
+		}
 	}
 	DB.Model(channel).First(channel, "id = ?", channel.Id)
 	err = channel.UpdateAbilities(nil)
