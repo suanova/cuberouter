@@ -67,3 +67,7 @@ knowledge/.upstream-cache/
 
 # Ignore models yaml (it includes sensitive credential information)
 *.models.yaml
+
+.workbuddy
+
+output
