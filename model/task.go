@@ -238,6 +238,14 @@ type TaskBillingContext struct {
 	// 前提下，没有这个标记就会把自动时长请求变成系统性少收。
 	AutoDuration   bool                         `json:"auto_duration,omitempty"`
 	TieredSnapshot *billingexpr.BillingSnapshot `json:"tiered_snapshot,omitempty"`
+	// ExactQuota 是任务提交/结算后的精确额度（取整前十进制字符串），任务对账
+	// 以此为准；退款后清零。BillingRuleVersion 标记计费规则版本，新代码提交的
+	// 任务写 "a1"，旧任务为空视为 legacy。ExactQuotaUnavailable 标记提交时
+	// 精确值因钳制/非有限而不可用：此时不存在权威精确基线，任务不得从快照
+	// 反推精确值，结算/退款日志也省略 exact_quota/billing_rule_version。
+	ExactQuota            string `json:"exact_quota,omitempty"`
+	BillingRuleVersion    string `json:"billing_rule_version,omitempty"`
+	ExactQuotaUnavailable bool   `json:"exact_quota_unavailable,omitempty"`
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）
@@ -764,6 +772,52 @@ func (Task *Task) Update() error {
 
 func (t *Task) UpdateQuota() error {
 	return DB.Model(t).Update("quota", t.Quota).Error
+}
+
+// taskPrivateDataFieldSetExpr builds a dialect-specific atomic JSON update for
+// one key in tasks.private_data. Field-level updates avoid read-modify-write
+// transactions on SQLite, where a plain SQLITE_PATH lacks BEGIN IMMEDIATE and a
+// concurrent writer can otherwise fail the transaction after funding moved.
+func taskPrivateDataFieldSetExpr(key, rawJSON string) any {
+	switch DB.Dialector.Name() {
+	case "postgres":
+		return gorm.Expr("jsonb_set(COALESCE(private_data::jsonb, '{}'::jsonb), '{"+key+"}', ?::jsonb, true)::json", rawJSON)
+	case "mysql":
+		return gorm.Expr("JSON_SET(COALESCE(private_data, JSON_OBJECT()), '$."+key+"', CAST(? AS JSON))", rawJSON)
+	default:
+		return gorm.Expr("json_set(COALESCE(NULLIF(private_data, ''), '{}'), '$."+key+"', json(?))", rawJSON)
+	}
+}
+
+// UpdateQuotaAndPrivateData persists quota together with the caller's
+// BillingContext in one UPDATE, atomically replacing only billing_context in
+// private_data so concurrently written fields (such as ResponsesBackground) and
+// status are preserved.
+func (t *Task) UpdateQuotaAndPrivateData() error {
+	if t.ID == 0 {
+		return nil
+	}
+	if t.PrivateData.BillingContext == nil {
+		return DB.Model(&Task{}).Where("id = ?", t.ID).Update("quota", t.Quota).Error
+	}
+	raw, err := common.Marshal(t.PrivateData.BillingContext)
+	if err != nil {
+		return err
+	}
+	return DB.Model(&Task{}).Where("id = ?", t.ID).Updates(map[string]any{
+		"quota":        t.Quota,
+		"private_data": taskPrivateDataFieldSetExpr("billing_context", string(raw)),
+	}).Error
+}
+
+// SetTaskResponsesBackground marks a task's private_data.responses_background
+// without overwriting concurrently updated BillingContext fields.
+func SetTaskResponsesBackground(id int64) error {
+	if id == 0 {
+		return nil
+	}
+	return DB.Model(&Task{}).Where("id = ?", id).Update("private_data",
+		taskPrivateDataFieldSetExpr("responses_background", "true")).Error
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).

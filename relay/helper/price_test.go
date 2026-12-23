@@ -220,8 +220,8 @@ func TestModelPriceHelperRequestBillingRatiosOnlyApplyToFixedPrice(t *testing.T)
 			wantImageCount: true,
 		},
 		{
-			name:         "ratio price ignores request billing ratios",
-			model:        "ratio-image-price",
+			name:  "ratio price ignores request billing ratios",
+			model: "ratio-image-price",
 			// ratio 15、prompt 1000；客户端未带 max_tokens → 补全份额按 8192 兜底
 			// 且乘 completionRatio(1)：(1000 + 8192) × 15 = 137880。
 			// 请求侧 BillingRatios(n=3) 依旧不参与倍率（只有按次定价才叠加）。
@@ -305,6 +305,95 @@ func TestModelPriceHelperPerCallVideoTablePriority(t *testing.T) {
 	assert.InDelta(t, 0.75, priceData.ModelPrice, 1e-12)
 	// 锚点 0.75 USD/s × QuotaPerUnit(500000) × groupRatio 1.0 → 375000(截断)
 	assert.Equal(t, 375000, priceData.Quota)
+}
+
+func TestModelPriceHelperPerCallExactBaseQuota(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	savedModelPrices := ratio_setting.ModelPrice2JSONString()
+	savedModelRatios := ratio_setting.ModelRatio2JSONString()
+	savedGroupRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedModelPrices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedModelRatios))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(savedGroupRatios))
+	})
+
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{
+		"percall-exact-tiny": 0.0000025,
+		"percall-exact-fraction": 0.1000012,
+		"percall-exact-overflow": 10000
+	}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"percall-ratio-fallback": 0.3}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default": 1}`))
+
+	cases := []struct {
+		name          string
+		model         string
+		wantBaseExact string
+		wantExact     string
+		wantQuota     int
+		wantUsePrice  bool
+	}{
+		{
+			name:          "non-integral price keeps exact base and rounds once",
+			model:         "percall-exact-tiny",
+			wantBaseExact: "1.25",
+			wantExact:     "1.25",
+			wantQuota:     1,
+			wantUsePrice:  true,
+		},
+		{
+			name:          "fractional price rounds half away from zero",
+			model:         "percall-exact-fraction",
+			wantBaseExact: "50000.6",
+			wantExact:     "50000.6",
+			wantQuota:     50001,
+			wantUsePrice:  true,
+		},
+		{
+			name:          "ratio fallback uses exact half ratio",
+			model:         "percall-ratio-fallback",
+			wantBaseExact: "75000",
+			wantExact:     "75000",
+			wantQuota:     75000,
+			wantUsePrice:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Set("group", "default")
+			info := &relaycommon.RelayInfo{
+				OriginModelName: tc.model,
+				UserGroup:       "default",
+				UsingGroup:      "default",
+			}
+
+			priceData, err := ModelPriceHelperPerCall(ctx, info)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantUsePrice, priceData.UsePrice)
+			assert.Equal(t, tc.wantBaseExact, priceData.BaseQuotaExact.String())
+			assert.Equal(t, tc.wantExact, priceData.ExactQuota.String())
+			assert.Equal(t, tc.wantQuota, priceData.Quota)
+		})
+	}
+
+	t.Run("saturation returns typed clamp error", func(t *testing.T) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Set("group", "default")
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "percall-exact-overflow",
+			UserGroup:       "default",
+			UsingGroup:      "default",
+		}
+
+		_, err := ModelPriceHelperPerCall(ctx, info)
+		var clamp *common.QuotaClamp
+		require.ErrorAs(t, err, &clamp)
+		assert.Equal(t, "QuotaFromDecimal", clamp.Op)
+		assert.Equal(t, common.QuotaClampOverflow, clamp.Kind)
+	})
 }
 
 // Pricing at controller/relay.go runs before ApplyReasoningModelSuffix.

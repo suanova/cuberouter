@@ -323,6 +323,8 @@ func TestLogTaskConsumptionIncludesTieredSnapshotUsageFacts(t *testing.T) {
 		PriceData: types.PriceData{
 			ModelPrice:     0.02,
 			Quota:          100,
+			BaseQuotaExact: decimal.NewFromInt(100),
+			ExactQuota:     decimal.NewFromInt(100),
 			GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
 		},
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
@@ -362,6 +364,8 @@ func TestLogTaskConsumptionWithoutSnapshotKeepsRatioMode(t *testing.T) {
 	priceData := types.PriceData{
 		ModelPrice:     0.02,
 		Quota:          100,
+		BaseQuotaExact: decimal.NewFromInt(50),
+		ExactQuota:     decimal.NewFromInt(100),
 		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
 	}
 	priceData.AddOtherRatio("size", 2)
@@ -388,6 +392,111 @@ func TestLogTaskConsumptionWithoutSnapshotKeepsRatioMode(t *testing.T) {
 	assert.NotContains(t, other, "usage_facts")
 	assert.Contains(t, log.Content, "计算参数：")
 	assert.Contains(t, log.Content, "size: 2.00")
+}
+
+func TestLogTaskConsumptionExactQuota(t *testing.T) {
+	truncate(t)
+	const userID, channelID = 42, 42
+	seedUser(t, userID, 10_000)
+	seedChannel(t, channelID)
+
+	exact := decimal.RequireFromString("125001.5")
+	task := makeTask(userID, channelID, 125002, 0, BillingSourceWallet, 0)
+	priceData := types.PriceData{
+		ModelPrice:     0.1000012,
+		Quota:          125002,
+		BaseQuotaExact: decimal.RequireFromString("50000.6"),
+		ExactQuota:     exact,
+		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+	}
+	priceData.AddOtherRatio("seconds", 5)
+	priceData.AddOtherRatio("size", 0.5)
+	info := &relaycommon.RelayInfo{
+		UserId:          userID,
+		TokenId:         0,
+		OriginModelName: "test-model",
+		UsingGroup:      "default",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channelID},
+		TaskRelayInfo:   &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+		PriceData:       priceData,
+	}
+
+	log := callLogTaskConsumption(t, info, task)
+
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, common.FormatExactQuota(exact), other[common.BillingExactQuotaKey])
+	assert.Equal(t, "125001.5", other[common.BillingExactQuotaKey])
+	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+}
+
+func TestLogTaskConsumptionOmitsExactQuotaOnClamp(t *testing.T) {
+	truncate(t)
+	const userID, channelID = 43, 43
+	seedUser(t, userID, 10_000)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, common.MaxQuota, 0, BillingSourceWallet, 0)
+	info := &relaycommon.RelayInfo{
+		UserId:          userID,
+		TokenId:         0,
+		OriginModelName: "test-model",
+		UsingGroup:      "default",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channelID},
+		TaskRelayInfo:   &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+		QuotaClamp: &common.QuotaClamp{
+			Op:       "QuotaFromDecimal",
+			Kind:     common.QuotaClampOverflow,
+			Original: 5_000_000_000,
+			Clamped:  common.MaxQuota,
+		},
+		PriceData: types.PriceData{
+			ModelPrice:     10000,
+			Quota:          common.MaxQuota,
+			ExactQuota:     decimal.NewFromFloat(5_000_000_000),
+			GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+
+	log := callLogTaskConsumption(t, info, task)
+
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+	adminInfo, ok := other["admin_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, adminInfo, "quota_saturation")
+}
+
+func TestGenerateMjOtherInfoExactQuota(t *testing.T) {
+	exact := decimal.RequireFromString("125001.5")
+	priceData := types.PriceData{
+		ModelPrice:     0.1000012,
+		ExactQuota:     exact,
+		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+	}
+
+	t.Run("attaches exact quota and rule version", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{PriceData: priceData}
+		other := GenerateMjOtherInfo(info, priceData)
+		assert.Equal(t, common.FormatExactQuota(exact), other[common.BillingExactQuotaKey])
+		assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	})
+
+	t.Run("omits exact quota on clamp", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			PriceData: priceData,
+			QuotaClamp: &common.QuotaClamp{
+				Op:      "QuotaFromDecimal",
+				Kind:    common.QuotaClampOverflow,
+				Clamped: common.MaxQuota,
+			},
+		}
+		other := GenerateMjOtherInfo(info, priceData)
+		assert.NotContains(t, other, common.BillingExactQuotaKey)
+		assert.NotContains(t, other, common.BillingRuleVersionKey)
+	})
 }
 
 func TestTaskBillingOtherSeparatesPluginAndRootDiagnostics(t *testing.T) {
@@ -988,7 +1097,7 @@ func TestRecalculate_PositiveDelta(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 
-	RecalculateTaskQuota(ctx, task, actualQuota, "adaptor adjustment")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "adaptor adjustment")
 
 	// User quota should decrease by the delta (1000 additional charge)
 	assert.Equal(t, initQuota-(actualQuota-preConsumed), getUserQuota(t, userID))
@@ -1027,7 +1136,7 @@ func TestRecalculate_NegativeDelta(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 
-	RecalculateTaskQuota(ctx, task, actualQuota, "adaptor adjustment")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "adaptor adjustment")
 
 	// User quota should increase by abs(delta) = 2000 (refund overpayment)
 	assert.Equal(t, initQuota+(preConsumed-actualQuota), getUserQuota(t, userID))
@@ -1061,7 +1170,7 @@ func TestRecalculate_ZeroDelta(t *testing.T) {
 
 	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
 
-	RecalculateTaskQuota(ctx, task, preConsumed, "exact match")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: preConsumed, Exact: decimal.NewFromInt(int64(preConsumed))}, "exact match")
 
 	// No change to user quota
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -1082,7 +1191,7 @@ func TestRecalculate_ActualQuotaZero(t *testing.T) {
 	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	RecalculateTaskQuota(ctx, task, 0, "zero actual")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: 0, Exact: decimal.Zero}, "zero actual")
 
 	assert.Equal(t, initQuota+preConsumed, getUserQuota(t, userID))
 	assert.Zero(t, task.Quota)
@@ -1101,7 +1210,7 @@ func TestRecalculate_RejectsNegativeActualQuota(t *testing.T) {
 	seedUser(t, userID, initQuota)
 	task := makeTask(userID, 0, preConsumed, 0, BillingSourceWallet, 0)
 
-	RecalculateTaskQuota(ctx, task, -1, "invalid negative actual")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: -1, Exact: decimal.NewFromInt(-1)}, "invalid negative actual")
 
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
 	assert.Equal(t, preConsumed, task.Quota)
@@ -1126,7 +1235,7 @@ func TestRecalculate_Subscription_NegativeDelta(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceSubscription, subID)
 
-	RecalculateTaskQuota(ctx, task, actualQuota, "subscription over-charge")
+	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "subscription over-charge")
 
 	// Subscription used should decrease by delta (refund 3000)
 	assert.Equal(t, subUsed-int64(preConsumed-actualQuota), getSubscriptionUsed(t, subID))
@@ -1193,7 +1302,7 @@ func simulatePollBilling(ctx context.Context, task *model.Task, newStatus model.
 	}
 
 	if shouldSettle && actualQuota > 0 {
-		RecalculateTaskQuota(ctx, task, actualQuota, "test settle")
+		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "test settle")
 	}
 	if shouldRefund {
 		RefundTaskQuota(ctx, task, task.FailReason)
@@ -1383,6 +1492,7 @@ func TestSettle_PerCallAutoDurationScalesByActualSeconds(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelPrice = 0.002
 	task.PrivateData.BillingContext.PerCallBilling = true
 	task.PrivateData.BillingContext.AutoDuration = true
 	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
@@ -1418,6 +1528,7 @@ func TestSettle_PerCallAutoDurationRefundsLongerEstimate(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.ModelPrice = 0.001
 	task.PrivateData.BillingContext.PerCallBilling = true
 	task.PrivateData.BillingContext.AutoDuration = true
 	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 10}
@@ -1433,6 +1544,157 @@ func TestSettle_PerCallAutoDurationRefundsLongerEstimate(t *testing.T) {
 	log := getLastLog(t)
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeRefund, log.Type)
+}
+
+// 自动时长（a1 任务）按提交时精确值折算：exact = 精确预扣 × 实际秒数 / 预扣秒数，
+// 单次 round；不再从已取整的 task.Quota 反推。
+func TestSettle_PerCallAutoDurationUsesExactPrecharge(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 70, 70, 70
+	const initQuota, preConsumed = 10000, 5000
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-auto-exact", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_percall_auto_exact"
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+	task.PrivateData.BillingContext.ExactQuota = "5000.25"
+	task.PrivateData.BillingContext.BillingRuleVersion = common.BillingRuleVersionA1
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	// 5000.25 × 10 / 5 = 10000.5 → 单次 round 为 10001（旧实现 round(5000×2)=10000）。
+	require.True(t, settled)
+	assert.Equal(t, 10001, task.Quota)
+	assert.Equal(t, initQuota-5001, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-5001, getTokenRemainQuota(t, tokenID))
+
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 10001, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "10000.5", stored.PrivateData.BillingContext.ExactQuota)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, 5001, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "5000.25", other[common.BillingExactQuotaKey])
+	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	assert.NotContains(t, other, common.BillingQuotaRuleVersionKey)
+}
+
+// 可重建快照的 legacy 自动时长任务：钱包差额仍按旧整数折算，重建的 a1 精确值
+// 只用于日志对账，并保留 legacy 标记；升级不改变在途任务的实际扣费。
+func TestSettle_PerCallAutoDurationLegacyWithReconstructableSnapshotKeepsIntegerWallet(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 76, 76, 76
+	const initQuota, preConsumed = 10000, 5000
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-auto-legacy-reconstructable", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_percall_auto_legacy_reconstructable"
+	task.PrivateData.BillingContext.ModelPrice = 0.0020002 // a1 预扣精确值 5000.5，旧整数预扣 5000
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	// 钱包：旧整数折算 round(5000×10/5)=10000，差额 5000。
+	require.True(t, settled)
+	assert.Equal(t, 10000, task.Quota)
+	assert.Equal(t, initQuota-preConsumed, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-preConsumed, getTokenRemainQuota(t, tokenID))
+
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 10000, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	// a1 精确值 5000.5×10/5=10001 仍作为任务最终精确值保留。
+	assert.Equal(t, "10001", stored.PrivateData.BillingContext.ExactQuota)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, preConsumed, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "5000.5", other[common.BillingExactQuotaKey])
+	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	assert.Equal(t, common.BillingRuleVersionLegacy, other[common.BillingQuotaRuleVersionKey])
+}
+
+// 旧任务缺少精确快照（ExactQuota 为空）时回退旧的整数折算，并保留 legacy 标记；
+// 不伪造 exact_quota。
+func TestSettle_PerCallAutoDurationLegacyWithoutExactSnapshotFallsBack(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 71, 71, 71
+	const initQuota, preConsumed = 10000, 5000
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-percall-auto-legacy", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_percall_auto_legacy"
+	task.PrivateData.BillingContext.PerCallBilling = true
+	task.PrivateData.BillingContext.AutoDuration = true
+	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
+	// Legacy snapshot without any price input: precharge exact is unreconstructable.
+	task.PrivateData.BillingContext.ModelPrice = 0
+	task.PrivateData.BillingContext.ModelRatio = 0
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	require.True(t, settled)
+	assert.Equal(t, 2*preConsumed, task.Quota)
+	assert.Equal(t, initQuota-preConsumed, getUserQuota(t, userID))
+
+	stored := reloadTask(t, task.ID)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, preConsumed, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
+	assert.Equal(t, common.BillingRuleVersionLegacy, other[common.BillingQuotaRuleVersionKey])
 }
 
 // 没有 AutoDuration 标记的按次任务保持原契约：即便完成事实带 seconds 也
@@ -1613,6 +1875,10 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
 	log := getLastLog(t)
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeRefund, log.Type)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.NotContains(t, other, common.BillingExactQuotaKey)
+	assert.NotContains(t, other, common.BillingRuleVersionKey)
 }
 
 func TestSettle_TieredEvaluationFailureKeepsPreConsumedCharge(t *testing.T) {

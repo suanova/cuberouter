@@ -253,6 +253,69 @@ func TestDispatchPlatformUpdateUsesFetchMode(t *testing.T) {
 	GetTaskAdaptorFunc = previousFactory
 }
 
+func TestSettleTaskBillingOnCompleteTieredUsesExactAfterGroup(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	const userID, tokenID, channelID = 72, 72, 72
+	const initQuota, preConsumed = 10000, 1
+	const tokenRemain = 8000
+
+	seedUser(t, userID, initQuota)
+	seedToken(t, tokenID, userID, "sk-tiered-exact-complete", tokenRemain)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+
+	expression := `tier("base", u("units") * 0.000001)`
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_tiered_exact_complete"
+	task.Status = model.TaskStatusSuccess
+	task.PrivateData.BillingContext.BillingRuleVersion = common.BillingRuleVersionA1
+	task.PrivateData.BillingContext.ExactQuota = "1"
+	task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
+		BillingMode:      "tiered_expr",
+		ExprString:       expression,
+		ExprHash:         billingexpr.ExprHashString(expression),
+		GroupRatio:       1.3,
+		QuotaPerUnit:     500000,
+		ExprVersion:      1,
+		TaskUsageBilling: true,
+		UsageFacts:       map[string]any{"units": float64(3)},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &mockAdaptor{}
+	taskResult := &relaycommon.TaskInfo{
+		TaskID:     task.GetUpstreamTaskID(),
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"units": float64(3)},
+	}
+
+	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+
+	// 3 × 0.000001 × 500000 × 1.3 = 1.95 → 2；差额 exact = 1.95 - 1 = 0.95。
+	require.True(t, settled)
+	assert.Equal(t, 2, task.Quota)
+	assert.Equal(t, initQuota-1, getUserQuota(t, userID))
+
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 2, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "1.95", stored.PrivateData.BillingContext.ExactQuota)
+	require.NotNil(t, stored.PrivateData.BillingContext.TieredSnapshot)
+	require.Equal(t, float64(3), stored.PrivateData.BillingContext.TieredSnapshot.UsageFacts["units"])
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeConsume, log.Type)
+	assert.Equal(t, 1, log.Quota)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "0.95", other[common.BillingExactQuotaKey])
+	assert.Equal(t, common.BillingRuleVersionA1, other[common.BillingRuleVersionKey])
+	assert.NotContains(t, other, common.BillingQuotaRuleVersionKey)
+}
+
 func TestUpdateBatchTasksSettlesTieredUsageForTerminalStates(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -1301,4 +1364,77 @@ func TestUpdateVideoTasksChannelLookupFailureUsesPollFailureBudget(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestAutoDurationAdjustedQuotaMarksUnavailableExactForFallback(t *testing.T) {
+	bc := &model.TaskBillingContext{
+		AutoDuration: true,
+		OtherRatios:  map[string]float64{"seconds": 5},
+	}
+	task := &model.Task{
+		Quota:       500,
+		PrivateData: model.TaskPrivateData{BillingContext: bc},
+	}
+	taskResult := &relaycommon.TaskInfo{
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"seconds": float64(10)},
+	}
+
+	charge, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult)
+
+	require.True(t, ok)
+	require.Nil(t, clamp)
+	require.Equal(t, 1000, charge.Quota)
+	require.True(t, charge.ExactUnavailable)
+	require.True(t, charge.Exact.IsZero())
+}
+
+func TestAutoDurationAdjustedQuotaUsesExactRationalRounding(t *testing.T) {
+	bc := &model.TaskBillingContext{
+		AutoDuration:       true,
+		OtherRatios:        map[string]float64{"seconds": 5},
+		ExactQuota:         "0.83333333333333325",
+		BillingRuleVersion: common.BillingRuleVersionA1,
+	}
+	task := &model.Task{
+		Quota:       1,
+		PrivateData: model.TaskPrivateData{BillingContext: bc},
+	}
+	taskResult := &relaycommon.TaskInfo{
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"seconds": float64(3)},
+	}
+
+	charge, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult)
+
+	require.True(t, ok)
+	require.Nil(t, clamp)
+	// 0.83333333333333325 × 3 / 5 = 0.49999999999999995 -> 0；不能先按
+	// Div 16 位舍入成 0.5 再取整成 1，持久化元数据也不能跨过边界。
+	require.Equal(t, 0, charge.Quota)
+	require.Equal(t, "0.49999999999999995", charge.Exact.String())
+}
+
+func TestAutoDurationAdjustedQuotaUsesUnroundedStoredExact(t *testing.T) {
+	bc := &model.TaskBillingContext{
+		AutoDuration:       true,
+		OtherRatios:        map[string]float64{"seconds": 5},
+		ExactQuota:         "0.4999999999996",
+		BillingRuleVersion: common.BillingRuleVersionA1,
+	}
+	task := &model.Task{
+		Quota:       0,
+		PrivateData: model.TaskPrivateData{BillingContext: bc},
+	}
+	taskResult := &relaycommon.TaskInfo{
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"seconds": float64(15)},
+	}
+
+	charge, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult)
+
+	require.True(t, ok)
+	require.Nil(t, clamp)
+	require.Equal(t, 1, charge.Quota)
+	require.Equal(t, "1.4999999999988", charge.Exact.String())
 }

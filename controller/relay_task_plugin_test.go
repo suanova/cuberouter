@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -20,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -349,6 +351,149 @@ func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testi
 	require.NoError(t, database.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
 	assert.Equal(t, int64(1), count)
 	assert.False(t, c.Writer.Written())
+}
+
+func TestExecuteTaskSubmissionPersistsLosslessExactQuotaState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	events := make([]string, 0, 3)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+
+	c := taskSubmissionTestContext()
+	billing := &taskSubmissionTestBilling{events: &events}
+	info := taskSubmissionRelayInfo(billing)
+	info.PriceData = types.PriceData{
+		ModelPrice:     0.02,
+		GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+		ExactQuota:     decimal.RequireFromString("0.4999999999996"),
+	}
+
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return &relay.TaskSubmitResult{
+			UpstreamTaskID: "upstream_exact_state",
+			Platform:       constant.TaskPlatform("plugin"),
+			Quota:          1,
+		}, nil
+	})
+
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	var stored model.Task
+	require.NoError(t, database.Where("task_id = ?", "task_public").First(&stored).Error)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "0.4999999999996", stored.PrivateData.BillingContext.ExactQuota)
+	assert.Equal(t, common.BillingRuleVersionA1, stored.PrivateData.BillingContext.BillingRuleVersion)
+}
+
+func TestExecuteTaskSubmissionClampedSubmitPersistsNoExactAndRefundsWithoutExact(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousLogConsume := common.LogConsumeEnabled
+	previousBatchUpdate := common.BatchUpdateEnabled
+	previousRedis := common.RedisEnabled
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}))
+	model.DB, model.LOG_DB = database, database
+	common.LogConsumeEnabled = true
+	common.BatchUpdateEnabled = false
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		model.WaitForQuotaCacheWorkers()
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.LogConsumeEnabled = previousLogConsume
+		common.BatchUpdateEnabled = previousBatchUpdate
+		common.RedisEnabled = previousRedis
+	})
+	require.NoError(t, database.Create(&model.User{
+		Id: 1, Username: "clamped-submit-user", Group: "default",
+		Quota: 1_000_000, Status: common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, database.Create(&model.Channel{
+		Id: 1, Type: constant.ChannelTypeTaskPlugin, Name: "plugin",
+		Key: "sk-test", Status: common.ChannelStatusEnabled, Group: "default",
+	}).Error)
+
+	events := make([]string, 0, 3)
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	clamp := &common.QuotaClamp{
+		Op:       "QuotaFromDecimal",
+		Kind:     common.QuotaClampOverflow,
+		Original: 6_000_000_000,
+		Clamped:  common.MaxQuota,
+	}
+
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(_ *gin.Context, ri *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		expression := `tier("base", u("seconds") * 1000000000000)`
+		ri.QuotaClamp = clamp
+		ri.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+			BillingMode:      "tiered_expr",
+			ExprString:       expression,
+			ExprHash:         billingexpr.ExprHashString(expression),
+			GroupRatio:       1,
+			QuotaPerUnit:     common.QuotaPerUnit,
+			EstimatedTier:    "base",
+			TaskUsageBilling: true,
+			UsageFacts:       map[string]any{"seconds": float64(5)},
+		}
+		ri.PriceData = types.PriceData{
+			ModelPrice:     10000,
+			Quota:          common.MaxQuota,
+			BaseQuotaExact: decimal.RequireFromString("6000000000"),
+			ExactQuota:     decimal.RequireFromString("6000000000"),
+			GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+		}
+		return &relay.TaskSubmitResult{
+			UpstreamTaskID: "upstream_clamped",
+			Platform:       constant.TaskPlatform("plugin"),
+			Quota:          common.MaxQuota,
+		}, nil
+	})
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+
+	var stored model.Task
+	require.NoError(t, database.Where("task_id = ?", "task_public").First(&stored).Error)
+	assert.Equal(t, common.MaxQuota, stored.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, "", stored.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+	assert.Equal(t, common.BillingRuleVersionA1, stored.PrivateData.BillingContext.BillingRuleVersion)
+	require.NotNil(t, stored.PrivateData.BillingContext.TieredSnapshot)
+	assert.Equal(t, "base", stored.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
+
+	var submitLog model.Log
+	require.NoError(t, database.Where("type = ?", model.LogTypeConsume).Order("id desc").First(&submitLog).Error)
+	var submitOther map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(submitLog.Other, &submitOther))
+	assert.NotContains(t, submitOther, common.BillingExactQuotaKey)
+	assert.NotContains(t, submitOther, common.BillingRuleVersionKey)
+	assert.Equal(t, "tiered_expr", submitOther["billing_mode"])
+	adminInfo, ok := submitOther["admin_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, adminInfo, "quota_saturation")
+
+	require.NoError(t, database.Model(&stored).Update("status", model.TaskStatusFailure).Error)
+	assert.True(t, service.RefundTaskQuota(context.Background(), &stored, "upstream failed"))
+
+	var refundLog model.Log
+	require.NoError(t, database.Where("type = ?", model.LogTypeRefund).Order("id desc").First(&refundLog).Error)
+	var refundOther map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(refundLog.Other, &refundOther))
+	assert.NotContains(t, refundOther, common.BillingExactQuotaKey)
+	assert.NotContains(t, refundOther, common.BillingRuleVersionKey)
+	assert.NotContains(t, refundOther, common.BillingQuotaRuleVersionKey)
+
+	var refunded model.Task
+	require.NoError(t, database.First(&refunded, stored.ID).Error)
+	assert.Zero(t, refunded.Quota)
+	require.NotNil(t, refunded.PrivateData.BillingContext)
+	assert.Equal(t, "", refunded.PrivateData.BillingContext.ExactQuota)
+	assert.True(t, refunded.PrivateData.BillingContext.ExactQuotaUnavailable)
 }
 
 func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *gorm.DB {

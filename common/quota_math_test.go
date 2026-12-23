@@ -128,6 +128,39 @@ func TestQuotaFromDecimalChecked(t *testing.T) {
 	}
 }
 
+func TestQuotaFromDecimalRatioChecked(t *testing.T) {
+	quota, clamp := QuotaFromDecimalRatioChecked(decimal.NewFromInt(5), decimal.NewFromInt(10))
+	assert.Equal(t, 1, quota)
+	assert.Nil(t, clamp)
+
+	quota, clamp = QuotaFromDecimalRatioChecked(decimal.NewFromInt(-5), decimal.NewFromInt(10))
+	assert.Equal(t, -1, quota)
+	assert.Nil(t, clamp)
+
+	// decimal.Div would round 0.49999999999999995 to 0.5 before rounding to
+	// int; the rational helper must keep the true value below 0.5.
+	numerator := decimal.RequireFromString("0.83333333333333325").Mul(decimal.NewFromInt(3))
+	quota, clamp = QuotaFromDecimalRatioChecked(numerator, decimal.NewFromInt(5))
+	assert.Equal(t, 0, quota)
+	assert.Nil(t, clamp)
+
+	quota, clamp = QuotaFromDecimalRatioChecked(
+		decimal.NewFromInt(2000).Mul(decimal.NewFromFloat(1.8446744073686647e19)),
+		decimal.NewFromInt(1),
+	)
+	assert.Equal(t, MaxQuota, quota)
+	if assert.NotNil(t, clamp) {
+		assert.Equal(t, "QuotaFromDecimalRatio", clamp.Op)
+		assert.Equal(t, QuotaClampOverflow, clamp.Kind)
+	}
+
+	quota, clamp = QuotaFromDecimalRatioChecked(decimal.NewFromInt(1), decimal.Zero)
+	assert.Equal(t, 0, quota)
+	if assert.NotNil(t, clamp) {
+		assert.Equal(t, QuotaClampNaN, clamp.Kind)
+	}
+}
+
 func TestWalletQuotaFromDecimalStrict(t *testing.T) {
 	quota, err := WalletQuotaFromDecimalStrict(decimal.NewFromInt(4_294_500_000))
 	require.NoError(t, err)

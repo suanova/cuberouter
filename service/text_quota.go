@@ -65,6 +65,12 @@ type textQuotaSummary struct {
 	AudioInputPrice        float64
 	ToolSurchargeItems     []ToolSurchargeItem
 	ToolCallSurchargeQuota decimal.Decimal
+	// ExactQuota is the pre-round decimal quota for this charge. When
+	// QuotaFloorApplied is set it is the pre-floor amount; callers must omit it
+	// from logs when the quota conversion clamped or ExactQuotaUnavailable is set.
+	ExactQuota            decimal.Decimal
+	QuotaFloorApplied     bool
+	ExactQuotaUnavailable bool
 }
 
 // hasBillableUsage reports whether this request should incur any charge.
@@ -199,29 +205,34 @@ func noteQuotaClamp(relayInfo *relaycommon.RelayInfo, clamp *common.QuotaClamp) 
 	}
 }
 
-func composeTieredTextQuota(relayInfo *relaycommon.RelayInfo, summary textQuotaSummary, tieredQuota int, tieredResult *billingexpr.TieredResult) int {
+// composeTieredTextQuota merges the tool-call surcharge into the tiered quota
+// and returns the rounded total with its pre-round decimal. The bool reports
+// whether that decimal is a real a1 exact result; tiered expression failure
+// falls back to an integer quota without one.
+func composeTieredTextQuota(relayInfo *relaycommon.RelayInfo, summary textQuotaSummary, tieredQuota int, tieredResult *billingexpr.TieredResult) (int, decimal.Decimal, bool) {
 	if summary.ToolCallSurchargeQuota.IsZero() {
-		return tieredQuota
-	}
-
-	if tieredResult != nil {
-		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
-			quota, clamp := common.QuotaFromDecimalChecked(decimal.NewFromFloat(tieredResult.ActualQuotaBeforeGroup).
-				Mul(decimal.NewFromFloat(snap.GroupRatio)).
-				Add(summary.ToolCallSurchargeQuota))
-			noteQuotaClamp(relayInfo, clamp)
-			return quota
+		if tieredResult == nil || tieredResult.Clamp != nil {
+			return tieredQuota, decimal.Zero, false
 		}
+		return tieredQuota, tieredResult.ActualQuotaAfterGroupExact, true
 	}
 
-	// Saturate the final sum, not just the surcharge: tieredQuota can be near
-	// MaxQuota and adding the surcharge could push the total past the
-	// single-request quota policy bound.
-	total, clamp := common.QuotaFromDecimalChecked(
-		decimal.NewFromInt(int64(tieredQuota)).Add(summary.ToolCallSurchargeQuota),
-	)
+	if tieredResult != nil && tieredResult.Clamp == nil {
+		exact := tieredResult.ActualQuotaAfterGroupExact.Add(summary.ToolCallSurchargeQuota)
+		quota, clamp := common.QuotaFromDecimalChecked(exact)
+		noteQuotaClamp(relayInfo, clamp)
+		if clamp != nil {
+			return quota, decimal.Zero, false
+		}
+		return quota, exact, true
+	}
+
+	// No usable tiered exact value (settlement error fallback or a saturated
+	// tiered conversion): saturate the integer tiered quota plus the surcharge.
+	total := decimal.NewFromInt(int64(tieredQuota)).Add(summary.ToolCallSurchargeQuota)
+	quota, clamp := common.QuotaFromDecimalChecked(total)
 	noteQuotaClamp(relayInfo, clamp)
-	return total
+	return quota, decimal.Zero, false
 }
 
 // calculateTextQuotaSummary expects a usage already remapped by
@@ -358,7 +369,9 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 		quotaCalculateDecimal = relayInfo.PriceData.ApplyOtherRatiosToDecimal(quotaCalculateDecimal)
 		quotaCalculateDecimal = quotaCalculateDecimal.Add(summary.ToolCallSurchargeQuota)
 
+		summary.ExactQuota = quotaCalculateDecimal
 		if !ratio.IsZero() && quotaCalculateDecimal.LessThanOrEqual(decimal.Zero) {
+			summary.QuotaFloorApplied = true
 			quotaCalculateDecimal = decimal.NewFromInt(1)
 		}
 		quota, clamp := common.QuotaFromDecimalChecked(quotaCalculateDecimal)
@@ -369,6 +382,7 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 		quotaCalculateDecimal = quotaCalculateDecimal.Add(audioInputQuota)
 		quotaCalculateDecimal = relayInfo.PriceData.ApplyOtherRatiosToDecimal(quotaCalculateDecimal)
 		quotaCalculateDecimal = quotaCalculateDecimal.Add(summary.ToolCallSurchargeQuota)
+		summary.ExactQuota = quotaCalculateDecimal
 		quota, clamp := common.QuotaFromDecimalChecked(quotaCalculateDecimal)
 		summary.Quota = quota
 		noteQuotaClamp(relayInfo, clamp)
@@ -376,8 +390,11 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 
 	if !summary.hasBillableUsage() {
 		summary.Quota = 0
+		summary.ExactQuota = decimal.Zero
+		summary.QuotaFloorApplied = false
 	} else if !ratio.IsZero() && summary.Quota == 0 {
 		summary.Quota = 1
+		summary.QuotaFloorApplied = true
 	}
 
 	return summary
@@ -417,7 +434,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		if tieredOk {
 			tieredBillingApplied = true
 			tieredResult = tieredRes
-			summary.Quota = composeTieredTextQuota(relayInfo, summary, tieredQuota, tieredRes)
+			quota, exact, exactUsable := composeTieredTextQuota(relayInfo, summary, tieredQuota, tieredRes)
+			summary.Quota = quota
+			summary.ExactQuota = exact
+			summary.QuotaFloorApplied = false
+			summary.ExactQuotaUnavailable = !exactUsable
 		}
 	}
 
@@ -547,6 +568,12 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 	if tieredBillingApplied {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
+	}
+	if relayInfo.QuotaClamp == nil && !summary.ExactQuotaUnavailable && !summary.ExactQuota.IsNegative() {
+		AttachBillingExact(other, summary.ExactQuota)
+		if summary.QuotaFloorApplied {
+			other[common.BillingQuotaFloorAppliedKey] = true
+		}
 	}
 
 	attachQuotaSaturation(ctx, relayInfo, other)

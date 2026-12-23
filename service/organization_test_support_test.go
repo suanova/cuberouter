@@ -95,6 +95,11 @@ func setupServiceTestDB(t *testing.T) {
 	serviceTestDBMu.Lock()
 	t.Cleanup(serviceTestDBMu.Unlock)
 
+	// 上一个用例触发的后台额度缓存/退款任务可能仍在读进程级全局；先等它们
+	// 结束再改 model.DB / common.RedisEnabled 等全局，避免数据竞争。
+	model.WaitForQuotaCacheWorkers()
+	WaitForBackgroundWork()
+
 	originalDB := model.DB
 	originalLogDB := model.LOG_DB
 	originalMainType := common.MainDatabaseType()

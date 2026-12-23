@@ -819,17 +819,27 @@ func executeTaskSubmissionWith(
 	if taskReq, reqErr := relaycommon.GetTaskRequestCoerced(c); reqErr == nil {
 		autoDuration = relaycommon.TaskRequestsAutoDuration(taskReq)
 	}
-	task.PrivateData.BillingContext = &model.TaskBillingContext{
-		ModelPrice:        relayInfo.PriceData.ModelPrice,
-		GroupRatio:        relayInfo.PriceData.GroupRatioInfo.GroupRatio,
-		UserModelDiscount: relayInfo.PriceData.GroupRatioInfo.UserModelDiscount,
-		ModelRatio:        relayInfo.PriceData.ModelRatio,
-		OtherRatios:       relayInfo.PriceData.OtherRatios(),
-		OriginModelName:   relayInfo.OriginModelName,
-		PerCallBilling:    common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
-		AutoDuration:      autoDuration,
-		TieredSnapshot:    relayInfo.TieredBillingSnapshot,
+	billingContext := &model.TaskBillingContext{
+		ModelPrice:         relayInfo.PriceData.ModelPrice,
+		GroupRatio:         relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+		UserModelDiscount:  relayInfo.PriceData.GroupRatioInfo.UserModelDiscount,
+		ModelRatio:         relayInfo.PriceData.ModelRatio,
+		OtherRatios:        relayInfo.PriceData.OtherRatios(),
+		OriginModelName:    relayInfo.OriginModelName,
+		PerCallBilling:     common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
+		AutoDuration:       autoDuration,
+		TieredSnapshot:     relayInfo.TieredBillingSnapshot,
+		BillingRuleVersion: common.BillingRuleVersionA1,
 	}
+	exactQuota := relayInfo.PriceData.ExactQuota
+	if relayInfo.QuotaClamp == nil && !exactQuota.IsNegative() && (!exactQuota.IsZero() || result.Quota == 0) {
+		billingContext.ExactQuota = common.FormatExactQuotaState(exactQuota)
+	} else {
+		// 提交时精确值被钳制/非有限（或与正整数 quota 矛盾）：不得写入
+		// 饱和的 ExactQuota，也不得让后续从快照反推精确基线。
+		billingContext.ExactQuotaUnavailable = true
+	}
+	task.PrivateData.BillingContext = billingContext
 	task.Quota = result.Quota
 	task.Data = result.TaskData
 	if len(result.PluginState) > 0 {
