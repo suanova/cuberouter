@@ -20,11 +20,24 @@ render() {
 # a real match into a non-zero pipeline status, which would silently skip the
 # check below.
 MS_MANIFEST="$(mktemp)"
-trap 'rm -f "${MS_MANIFEST}"' EXIT
+ERR_MANIFEST="$(mktemp)"
+trap 'rm -f "${MS_MANIFEST}" "${ERR_MANIFEST}"' EXIT
 
 render_to_file() {
   local label="$1"; shift
   "${HELM_BIN}" template cuberouter "${CHART_DIR}" -n cuberouter "$@" > "${MS_MANIFEST}"
+}
+
+assert_render_rejected() {
+  local label="$1" want="$2"; shift 2
+  if render "$label" "$@" 2> "${ERR_MANIFEST}"; then
+    echo "   FAIL: expected render error for $label" >&2; exit 1
+  fi
+  if ! grep -Fq "$want" "${ERR_MANIFEST}"; then
+    echo "   FAIL: $label failed for the wrong reason; expected: $want" >&2
+    sed -n '1,20p' "${ERR_MANIFEST}" >&2
+    exit 1
+  fi
 }
 
 # A complete, valid mediaStudio configuration. --set-string keeps the
@@ -100,9 +113,23 @@ render_to_file external-pg \
 if grep -q "apiVersion: postgresql.cnpg.io/v1" "${MS_MANIFEST}"; then
   echo "   FAIL: external PostgreSQL mode must not render a CNPG Cluster" >&2; exit 1
 fi
-grep -q "name: cuberouter-db" "${MS_MANIFEST}" || {
-  echo "   FAIL: external PostgreSQL mode must reference the supplied SQL_DSN Secret" >&2; exit 1
-}
+if grep -q "name: cuberouter-cloudnative-pg" "${MS_MANIFEST}"; then
+  echo "   FAIL: external PostgreSQL mode must not render a CNPG operator Deployment" >&2; exit 1
+fi
+if [[ "$(grep -c 'name:.*cuberouter-db' "${MS_MANIFEST}" || true)" != "2" ]]; then
+  echo "   FAIL: both app and wait-for-postgres containers must reference the supplied SQL_DSN Secret" >&2; exit 1
+fi
+echo "   ok"
+
+echo "== external PostgreSQL mode: custom existingSecretKey is used by both SQL_DSN consumers =="
+render_to_file external-pg-key \
+  --set postgresql.enabled=false \
+  --set cloudnative-pg.enabled=false \
+  --set postgresql.external.existingSecret=cuberouter-db \
+  --set postgresql.external.existingSecretKey=DSN_KEY
+if [[ "$(grep -c 'key:.*DSN_KEY' "${MS_MANIFEST}" || true)" != "2" ]]; then
+  echo "   FAIL: both app and wait-for-postgres containers must use the configured SQL_DSN key" >&2; exit 1
+fi
 echo "   ok"
 
 echo "== external PostgreSQL mode: inline DSN is stored in the app Secret =="
@@ -116,30 +143,27 @@ grep -q "postgresql://u:p@db.example.com:5432/cuberouter" "${MS_MANIFEST}" || {
 echo "   ok"
 
 echo "== negative: external PostgreSQL requires external DSN source =="
-if render ext-pg-missing-dsn \
+assert_render_rejected ext-pg-missing-dsn \
+  "postgresql.enabled=false requires postgresql.external.existingSecret or postgresql.external.dsn" \
   --set postgresql.enabled=false \
-  --set cloudnative-pg.enabled=false 2> /dev/null; then
-  echo "   FAIL: expected render error" >&2; exit 1
-fi
+  --set cloudnative-pg.enabled=false
 echo "   ok (render correctly rejected)"
 
 echo "== negative: external PostgreSQL requires CNPG operator disabled =="
-if render ext-pg-with-cnpg \
+assert_render_rejected ext-pg-with-cnpg \
+  "postgresql.enabled=false requires cloudnative-pg.enabled=false" \
   --set postgresql.enabled=false \
-  --set postgresql.external.existingSecret=cuberouter-db 2> /dev/null; then
-  echo "   FAIL: expected render error" >&2; exit 1
-fi
+  --set postgresql.external.existingSecret=cuberouter-db
 echo "   ok (render correctly rejected)"
 
 echo "== negative: inline external DSN needs secret.create=true =="
-if render ext-pg-dsn-existing-secret \
+assert_render_rejected ext-pg-dsn-existing-secret \
+  "postgresql.external.dsn requires secret.create=true" \
   --set postgresql.enabled=false \
   --set cloudnative-pg.enabled=false \
   --set secret.create=false \
   --set secret.existingSecret=legacy-app-secret \
-  --set-string postgresql.external.dsn='postgresql://u:p@db.example.com:5432/cuberouter' 2> /dev/null; then
-  echo "   FAIL: expected render error" >&2; exit 1
-fi
+  --set-string postgresql.external.dsn='postgresql://u:p@db.example.com:5432/cuberouter'
 echo "   ok (render correctly rejected)"
 
 echo "== negative: password with space must fail =="

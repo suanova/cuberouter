@@ -190,6 +190,19 @@ Secret by both the app and the `wait-for-postgres` init container. With
 `secret.create=true` the chart's own app Secret still carries the Redis/session/
 crypto keys, but no `SQL_DSN` or `POSTGRES_PASSWORD`.
 
+**Upgrading an existing managed release:** switching an existing release from
+managed PostgreSQL to external mode removes the CNPG `Cluster` and can remove
+its PVCs. This is not an automatic data migration. The chart refuses that
+transition while a managed `Cluster` still exists; migrate the data first, then
+set `postgresql.external.allowManagedClusterRemoval=true` to confirm the
+removal. A fresh external-mode install needs no flag.
+
+The `wait-for-postgres` init container uses `psql` (libpq), while the app uses
+pgx. A DSN with pgx-only parameters (for example `search_path`) may work in the
+app but fail in the init container. Use libpq-compatible options such as
+`options=-csearch_path=...`, or set `cubeRouter.waitForPostgres=false` and
+handle readiness in the application.
+
 `postgresql.external.dsn` is also accepted for local/test installs when
 `secret.create=true`; the chart stores that value as `SQL_DSN` in its own app
 Secret. Supplying both `existingSecret` and `dsn` is rejected. With
@@ -425,7 +438,7 @@ Computed connection strings:
 | `cubeRouter` | `replicaCount: 2`, image, `service.port: 80`, fully stateless (no volume mounts; logs go to stdout), `podAntiAffinity: true` (spreads replicas across nodes), probes on `/api/status`, `resources`, `envVars`, `extraVolumes` / `extraVolumeMounts`, `waitForPostgres` / `waitForRedis` (init containers), `nodeSelector` / `tolerations` |
 | `pdb` | `enabled: true`, `minAvailable: 1` for the app (not rendered in base mode) |
 | `ingress` | `enabled: true`, `className: nginx`, production hosts + TLS secrets — **override for your cluster** |
-| `postgresql` | `enabled: true`; `auth.database/username`, `image` (PostgreSQL 16.14), `replicas: 2`, `storage: 20Gi`, `resources`, `backups.*`, `pgBouncer.*`; `external.existingSecret` / `external.dsn` when `enabled=false` |
+| `postgresql` | `enabled: true`; `auth.database/username`, `image` (PostgreSQL 16.14), `replicas: 2`, `storage: 20Gi`, `resources`, `backups.*`, `pgBouncer.*`; `external.existingSecret` / `external.dsn` when `enabled=false`; `external.allowManagedClusterRemoval` guards managed-to-external upgrades |
 | `redis` | `image` (redis instances), `replicas: 2` (1 master + 1 replica), `sentinelReplicas: 3`, `sentinelImage`, `redisCustomConfig` / `redisCustomConfigHA`, `podSecurityContext` (`fsGroup: 1000`, [details below](#redis-opstree-redis-operator)), `persistence.*` |
 | `cloudnative-pg` | `enabled: true`; CNPG control plane (disabled with external PostgreSQL), image, `resources` |
 | `redis-operator` | OpsTree control plane (always installed), image |

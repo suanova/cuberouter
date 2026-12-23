@@ -1,4 +1,5 @@
 {{- include "cuberouter.validatePostgresMode" . -}}
+{{- include "cuberouter.validateManagedClusterRemoval" . -}}
 {{- $f := include "cuberouter.fullname" . }}
 {{- $secretName := include "cuberouter.secretName" . }}
 apiVersion: v1
@@ -72,8 +73,8 @@ spec:
             - name: SQL_DSN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "cuberouter.sqlDSNSecretName" . }}
-                  key: {{ include "cuberouter.sqlDSNSecretKey" . }}
+                  name: {{ include "cuberouter.sqlDSNSecretName" . | quote }}
+                  key: {{ include "cuberouter.sqlDSNSecretKey" . | quote }}
           command:
             - /bin/sh
             - -c
@@ -132,8 +133,8 @@ spec:
             - name: SQL_DSN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "cuberouter.sqlDSNSecretName" . }}
-                  key: {{ include "cuberouter.sqlDSNSecretKey" . }}
+                  name: {{ include "cuberouter.sqlDSNSecretName" . | quote }}
+                  key: {{ include "cuberouter.sqlDSNSecretKey" . | quote }}
             - name: REDIS_CONN_STRING
               valueFrom:
                 secretKeyRef:

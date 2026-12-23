@@ -136,7 +136,8 @@ cubeRouter:
   tolerations: []
   # Init containers that keep the pods in the Init state until the managed
   # stores are usable (5s retries, no timeout):
-  #   waitForPostgres: psql "SELECT 1" with the app DSN
+  #   waitForPostgres: psql "SELECT 1" with the app DSN (libpq parameters only;
+  #                    set false when an external DSN uses pgx-only parameters)
   #   waitForRedis:    redis-cli AUTH + PING against the master
   # Disable a check only if you handle that store's readiness yourself.
   waitForPostgres: true
@@ -229,6 +230,11 @@ postgresql:
     existingSecret: ""
     existingSecretKey: "SQL_DSN"
     dsn: ""
+    # Changing a release from managed PostgreSQL to external mode removes the
+    # CNPG Cluster and can remove its PVCs. The chart refuses that transition
+    # while a managed Cluster still exists unless this is explicitly set after
+    # migrating the data.
+    allowManagedClusterRemoval: false
 
 # ---------------------------------------------------------------------------
 # Redis — HA failover via OpsTree redis-operator (RedisReplication CR with

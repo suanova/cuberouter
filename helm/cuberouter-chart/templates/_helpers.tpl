@@ -199,6 +199,15 @@ false, because this chart is not the CNPG operator owner. SQL_DSN comes from
 postgresql.external.existingSecret (preferred) or from an inline
 postgresql.external.dsn placed in the chart-created app Secret.
 */}}
+{{- define "cuberouter.postgresEnabled" -}}
+{{- $pg := .Values.postgresql | default (dict) -}}
+{{- $enabled := true -}}
+{{- if hasKey $pg "enabled" -}}
+{{- $enabled = get $pg "enabled" -}}
+{{- end -}}
+{{- if $enabled -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
 {{- define "cuberouter.validatePostgresMode" -}}
 {{- $cnpg := index .Values "cloudnative-pg" | default (dict) -}}
 {{- $cnpgEnabled := true -}}
@@ -208,7 +217,7 @@ postgresql.external.dsn placed in the chart-created app Secret.
 {{- $external := .Values.postgresql.external | default (dict) -}}
 {{- $dsn := get $external "dsn" | default "" | toString -}}
 {{- $existingSecret := get $external "existingSecret" | default "" | toString -}}
-{{- if .Values.postgresql.enabled -}}
+{{- if eq (include "cuberouter.postgresEnabled" .) "true" -}}
 {{- if or $dsn $existingSecret -}}
 {{- fail "postgresql.external.dsn and postgresql.external.existingSecret are only valid when postgresql.enabled=false" -}}
 {{- end -}}
@@ -234,7 +243,7 @@ chart app Secret; external Secret mode points the app directly at the supplied
 Secret (nothing needs to be copied into the app Secret).
 */}}
 {{- define "cuberouter.sqlDSNSecretName" -}}
-{{- if and (not .Values.postgresql.enabled) .Values.postgresql.external.existingSecret -}}
+{{- if and (eq (include "cuberouter.postgresEnabled" .) "false") .Values.postgresql.external.existingSecret -}}
 {{- .Values.postgresql.external.existingSecret -}}
 {{- else -}}
 {{- include "cuberouter.secretName" . -}}
@@ -242,9 +251,26 @@ Secret (nothing needs to be copied into the app Secret).
 {{- end -}}
 
 {{- define "cuberouter.sqlDSNSecretKey" -}}
-{{- if and (not .Values.postgresql.enabled) .Values.postgresql.external.existingSecret -}}
+{{- if and (eq (include "cuberouter.postgresEnabled" .) "false") .Values.postgresql.external.existingSecret -}}
 {{- default "SQL_DSN" .Values.postgresql.external.existingSecretKey -}}
 {{- else -}}
 SQL_DSN
+{{- end -}}
+{{- end -}}
+
+{{/*
+Refuse to silently remove an existing managed CNPG Cluster when changing a
+release to external PostgreSQL. This uses Helm's lookup and is a no-op when
+the chart is rendered without cluster access (e.g. helm template CI).
+*/}}
+{{- define "cuberouter.validateManagedClusterRemoval" -}}
+{{- if and (eq (include "cuberouter.postgresEnabled" .) "false") (not .Values.postgresql.external.allowManagedClusterRemoval) -}}
+{{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "clusters.postgresql.cnpg.io" -}}
+{{- if $crd -}}
+{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" .Release.Namespace (include "cuberouter.postgresClusterName" .) -}}
+{{- if $cluster -}}
+{{- fail "managed PostgreSQL Cluster exists; external mode would remove it and may remove its PVCs. Migrate the data first and set postgresql.external.allowManagedClusterRemoval=true to confirm" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}

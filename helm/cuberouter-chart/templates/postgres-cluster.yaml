@@ -1,4 +1,4 @@
-{{- if .Values.postgresql.enabled }}
+{{- if eq (include "cuberouter.postgresEnabled" .) "true" }}
 {{- $f := include "cuberouter.fullname" . }}
 {{- $cluster := include "cuberouter.postgresClusterName" . }}
 {{- $user := .Values.postgresql.auth.username }}
