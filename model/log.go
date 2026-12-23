@@ -145,6 +145,9 @@ func NormalizeLogScope(log *Log) {
 	if log.CreatorUserId == 0 && log.ScopeType == AccountContextTypePersonal {
 		log.CreatorUserId = log.UserId
 	}
+	if log.ActorUserId == 0 && log.ScopeType == AccountContextTypePersonal {
+		log.ActorUserId = log.UserId
+	}
 	if log.ResponsibleUserId == 0 && log.ScopeType == AccountContextTypePersonal {
 		log.ResponsibleUserId = log.UserId
 	}
@@ -205,6 +208,7 @@ func ensureLogRequestId(log *Log) {
 }
 
 func createLog(log *Log) error {
+	NormalizeLogScope(log)
 	ensureLogRequestId(log)
 	return LOG_DB.Create(log).Error
 }
@@ -284,17 +288,19 @@ func RecordLog(userId int, logType int, content string) {
 }
 
 // RecordLogWithAdminInfo 记录操作日志，并将管理员相关信息存入 Other.admin_info，
-func RecordLogWithAdminInfo(userId int, logType int, content string, adminInfo map[string]interface{}) {
+// actorUserId 是实际操作者；日志归属 userId 不变（例如管理员重置订阅时归属受影响用户）。
+func RecordLogWithAdminInfo(userId int, actorUserId int, logType int, content string, adminInfo map[string]interface{}) {
 	if logType == LogTypeConsume && !common.LogConsumeEnabled {
 		return
 	}
 	username, _ := GetUsernameById(userId, false)
 	log := &Log{
-		UserId:    userId,
-		Username:  username,
-		CreatedAt: common.GetTimestamp(),
-		Type:      logType,
-		Content:   content,
+		UserId:      userId,
+		ActorUserId: actorUserId,
+		Username:    username,
+		CreatedAt:   common.GetTimestamp(),
+		Type:        logType,
+		Content:     content,
 	}
 	if len(adminInfo) > 0 {
 		other := map[string]interface{}{
@@ -538,6 +544,9 @@ func NormalizeRecordConsumeLogParams(userId int, params *RecordConsumeLogParams)
 	if params.CreatorUserId == 0 && params.ScopeType == AccountContextTypePersonal {
 		params.CreatorUserId = userId
 	}
+	if params.ActorUserId == 0 && params.ScopeType == AccountContextTypePersonal {
+		params.ActorUserId = userId
+	}
 	if params.ResponsibleUserId == 0 && params.ScopeType == AccountContextTypePersonal {
 		params.ResponsibleUserId = userId
 	}
@@ -690,6 +699,7 @@ func syncOrganizationBillingRecordUsageFromConsumeLog(params *RecordConsumeLogPa
 // billing_event_key 唯一索引挡住了这次写入——说明同一笔账已经记过，
 // 调用方应当静默跳过而不是当成错误。
 func createConsumeLog(log *Log) (bool, error) {
+	NormalizeLogScope(log)
 	result := LOG_DB.Create(log)
 	if result.Error == nil {
 		return true, nil

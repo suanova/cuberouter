@@ -165,9 +165,9 @@ func TestEnsureQuotaDataAccountContextIndexMergesLegacyDuplicateRows(t *testing.
 	require.NoError(t, db.Exec("INSERT INTO quota_data (user_id, username, model_name, created_at, use_group, token_id, channel_id, node_name, token_used, count, quota) VALUES (7, 'legacy', 'gpt-legacy', 3600, 'default', 11, 22, 'node-a', 40, 2, 200)").Error)
 	require.NoError(t, db.Exec("INSERT INTO quota_data (user_id, username, model_name, created_at, use_group, token_id, channel_id, node_name, token_used, count, quota) VALUES (7, 'legacy', 'gpt-legacy', 3600, 'default', 12, 22, 'node-a', 5, 1, 50)").Error)
 
-	// 升级顺序与 model/main.go 一致：先补作用域列，再建唯一索引。
+	// 升级顺序与 model/main.go 一致：先补作用域列并把旧行归一到 personal，再建唯一索引。
 	require.NoError(t, db.AutoMigrate(&QuotaData{}))
-	require.NoError(t, prepareOrganizationScopeMigration(db))
+	require.NoError(t, db.Exec("UPDATE quota_data SET scope_type = 'personal', scope_id = user_id, billing_account_type = 'personal', billing_account_id = user_id, organization_id = 0, responsible_user_id = user_id").Error)
 	require.NoError(t, ensureQuotaDataAccountContextIndex(db))
 	require.True(t, db.Migrator().HasIndex("quota_data", quotaDataAccountContextIndexName))
 

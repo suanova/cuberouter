@@ -303,7 +303,7 @@ func mergeQuotaDataDuplicateRows(db *gorm.DB) error {
 // quotaDataGroupConditions 是「同一索引键」的等值条件，列顺序与
 // quotaDataAccountContextColumnNames 一致，占位符逐个对应 quotaDataGroupArguments。
 //
-// 列都非 NULL（作用域列由 prepareOrganizationScopeMigration 回填，分析列本来就由
+// 列都非 NULL（作用域列由写入路径归一化填充，分析列本来就由
 // Create 写入），所以等值比较就够了：真出现 NULL 时条件匹配不到那个组，
 // mergeQuotaDataGroup 会直接报错而不是空转——那说明前面的假设不成立，需要人来查。
 func quotaDataGroupConditions() string {

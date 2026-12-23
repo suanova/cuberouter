@@ -41,8 +41,34 @@ func TestNormalizeLogScopeDefaultsLegacyLogToPersonal(t *testing.T) {
 	require.Equal(t, 42, log.ScopeId)
 	require.Equal(t, AccountContextTypePersonal, log.BillingAccountType)
 	require.Equal(t, 42, log.BillingAccountId)
+	require.Equal(t, 42, log.ActorUserId)
 	require.Equal(t, 42, log.CreatorUserId)
 	require.Equal(t, 42, log.ResponsibleUserId)
+}
+
+func TestNormalizeLogScopeKeepsOrganizationScope(t *testing.T) {
+	log := &Log{
+		UserId:             42,
+		ScopeType:          AccountContextTypeOrganization,
+		ScopeId:            9,
+		BillingAccountType: AccountContextTypeOrganization,
+		BillingAccountId:   9,
+		OrganizationId:     9,
+		ActorUserId:        8,
+		CreatorUserId:      7,
+		ResponsibleUserId:  6,
+	}
+
+	NormalizeLogScope(log)
+
+	require.Equal(t, AccountContextTypeOrganization, log.ScopeType)
+	require.Equal(t, 9, log.ScopeId)
+	require.Equal(t, AccountContextTypeOrganization, log.BillingAccountType)
+	require.Equal(t, 9, log.BillingAccountId)
+	require.Equal(t, 9, log.OrganizationId)
+	require.Equal(t, 8, log.ActorUserId)
+	require.Equal(t, 7, log.CreatorUserId)
+	require.Equal(t, 6, log.ResponsibleUserId)
 }
 
 func TestNormalizeRecordConsumeLogParamsDefaultsMissingScopeToPersonal(t *testing.T) {
@@ -54,8 +80,57 @@ func TestNormalizeRecordConsumeLogParamsDefaultsMissingScopeToPersonal(t *testin
 	require.Equal(t, 42, params.ScopeId)
 	require.Equal(t, AccountContextTypePersonal, params.BillingAccountType)
 	require.Equal(t, 42, params.BillingAccountId)
+	require.Equal(t, 42, params.ActorUserId)
 	require.Equal(t, 42, params.CreatorUserId)
 	require.Equal(t, 42, params.ResponsibleUserId)
+}
+
+func TestCreateLogNormalizesPersonalScope(t *testing.T) {
+	setupModelTestDB(t)
+	require.NoError(t, createLog(&Log{UserId: 42, Type: LogTypeTopup, Content: "scope-normalize-create-log"}))
+
+	var log Log
+	require.NoError(t, LOG_DB.Where("content = ?", "scope-normalize-create-log").First(&log).Error)
+	require.Equal(t, AccountContextTypePersonal, log.ScopeType)
+	require.Equal(t, 42, log.ScopeId)
+	require.Equal(t, AccountContextTypePersonal, log.BillingAccountType)
+	require.Equal(t, 42, log.BillingAccountId)
+	require.Equal(t, 42, log.ActorUserId)
+	require.Equal(t, 42, log.CreatorUserId)
+	require.Equal(t, 42, log.ResponsibleUserId)
+}
+
+func TestRecordTaskBillingLogFillsActorUserId(t *testing.T) {
+	setupModelTestDB(t)
+	RecordTaskBillingLog(RecordTaskBillingLogParams{
+		UserId:      42,
+		LogType:     LogTypeRefund,
+		ModelName:   "task-model",
+		Quota:       5,
+		UsageSource: LogUsageSourceTask,
+	})
+
+	var log Log
+	require.NoError(t, LOG_DB.Where("type = ? AND user_id = ?", LogTypeRefund, 42).First(&log).Error)
+	require.Equal(t, AccountContextTypePersonal, log.ScopeType)
+	require.Equal(t, 42, log.ScopeId)
+	require.Equal(t, AccountContextTypePersonal, log.BillingAccountType)
+	require.Equal(t, 42, log.BillingAccountId)
+	require.Equal(t, 42, log.ActorUserId)
+	require.Equal(t, 42, log.CreatorUserId)
+	require.Equal(t, 42, log.ResponsibleUserId)
+}
+
+func TestRecordLogWithAdminInfoKeepsExplicitActor(t *testing.T) {
+	setupModelTestDB(t)
+	RecordLogWithAdminInfo(42, 9999, LogTypeManage, "admin reset subscription", map[string]interface{}{"admin_id": 9999})
+
+	var log Log
+	require.NoError(t, LOG_DB.Where("type = ? AND user_id = ?", LogTypeManage, 42).First(&log).Error)
+	require.Equal(t, 42, log.UserId)
+	require.Equal(t, 9999, log.ActorUserId)
+	require.Equal(t, 42, log.ScopeId)
+	require.Equal(t, 42, log.ResponsibleUserId)
 }
 
 func TestCreateConsumeLogBillingEventDuplicateIsReplay(t *testing.T) {
