@@ -31,7 +31,7 @@ import (
 // response that was written directly to the client. Successful submit/queue
 // responses (1/21/22) and upload responses without a code are not errors;
 // HTTP error statuses take precedence over body codes.
-func midjourneyUpstreamErrorAttribution(statusCode int, resp *dto.MidjourneyResponse) (errattribution.Attribution, bool) {
+func midjourneyUpstreamErrorAttribution(statusCode int, resp *dto.MidjourneyResponse, uploadResponse bool) (errattribution.Attribution, bool) {
 	if resp == nil {
 		return errattribution.Attribution{}, false
 	}
@@ -39,15 +39,18 @@ func midjourneyUpstreamErrorAttribution(statusCode int, resp *dto.MidjourneyResp
 		return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: strconv.Itoa(statusCode)}, true
 	}
 	switch resp.Code {
-	case 0, 1, 21, 22:
+	case 1, 21, 22:
 		return errattribution.Attribution{}, false
-	default:
-		return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: "midjourney_error"}, true
+	case 0:
+		if uploadResponse {
+			return errattribution.Attribution{}, false
+		}
 	}
+	return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: "midjourney_error"}, true
 }
 
-func setMidjourneyUpstreamErrorAttribution(c *gin.Context, statusCode int, resp *dto.MidjourneyResponse) {
-	attr, failed := midjourneyUpstreamErrorAttribution(statusCode, resp)
+func setMidjourneyUpstreamErrorAttribution(c *gin.Context, statusCode int, resp *dto.MidjourneyResponse, uploadResponse bool) {
+	attr, failed := midjourneyUpstreamErrorAttribution(statusCode, resp, uploadResponse)
 	if !failed || c == nil {
 		return
 	}
@@ -276,7 +279,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		return &mjResp.Response
 	}
 	midjResponse := &mjResp.Response
-	setMidjourneyUpstreamErrorAttribution(c, mjResp.StatusCode, midjResponse)
+	setMidjourneyUpstreamErrorAttribution(c, mjResp.StatusCode, midjResponse, false)
 	midjourneyTask := &model.Midjourney{
 		UserId:      info.UserId,
 		Code:        midjResponse.Code,
@@ -378,7 +381,7 @@ func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 		return &midjResponseWithStatus.Response
 	}
 	midjResponse := &midjResponseWithStatus.Response
-	setMidjourneyUpstreamErrorAttribution(c, midjResponseWithStatus.StatusCode, midjResponse)
+	setMidjourneyUpstreamErrorAttribution(c, midjResponseWithStatus.StatusCode, midjResponse, false)
 	c.Writer.WriteHeader(midjResponseWithStatus.StatusCode)
 	respBody, err := json.Marshal(midjResponse)
 	if err != nil {
@@ -617,7 +620,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		return &midjResponseWithStatus.Response
 	}
 	midjResponse := &midjResponseWithStatus.Response
-	setMidjourneyUpstreamErrorAttribution(c, midjResponseWithStatus.StatusCode, midjResponse)
+	setMidjourneyUpstreamErrorAttribution(c, midjResponseWithStatus.StatusCode, midjResponse, midjRequest.Action == constant.MjActionUpload)
 
 	// 文档：https://github.com/novicezk/midjourney-proxy/blob/main/docs/api.md
 	//1-提交成功

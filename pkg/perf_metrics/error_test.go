@@ -22,8 +22,10 @@ package perfmetrics
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -422,6 +424,66 @@ func TestPendingErrorBucketsKeepsNewestWhenRequeueOutOfOrder(t *testing.T) {
 	require.Len(t, pendingErrorBuckets, maxPendingErrorBuckets)
 	assert.Equal(t, int64(120), pendingErrorBuckets[0].ts)
 	assert.Equal(t, int64(maxPendingErrorBuckets+1)*60, pendingErrorBuckets[len(pendingErrorBuckets)-1].ts)
+}
+
+func TestLateRecordDoesNotReopenFlushedBucket(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	common.NodeName = "floor-node"
+	attr := &errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "500"}
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, 120)
+	flushCompletedErrorBucketsUntil(180)
+
+	// A request that sampled ts=120 before the boundary but records after the
+	// flush must land in the current minute instead of reopening minute 120.
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, 120)
+
+	result, err := queryErrors(ErrorQueryParams{Hours: 24}, 240)
+	require.NoError(t, err)
+	require.Len(t, result.Series, 2)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 1, Attempts: 1}, result.Series[0])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 180, Upstream: 1, Attempts: 1}, result.Series[1])
+}
+
+func TestErrorMetricDimensionsTruncatedForStorage(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	common.NodeName = strings.Repeat("n", 80)
+	errorChannelNameLookup = func(id int64) string {
+		if id == 0 {
+			return ""
+		}
+		return strings.Repeat("c", 200)
+	}
+	attr := &errattribution.Attribution{
+		Source:   errattribution.SourceUpstream,
+		Category: strings.Repeat("k", 40),
+		Code:     strings.Repeat("x", 80),
+	}
+	recordRelayOutcomeAt(ErrorOutcome{
+		ModelName:   strings.Repeat("模", 300),
+		ChannelId:   7,
+		Attribution: attr,
+	}, 120)
+	flushCompletedErrorBucketsUntil(180)
+
+	rows, err := model.GetErrorMetrics(0, 200, "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, 64, utf8.RuneCountInString(rows[0].NodeName))
+	assert.Equal(t, 128, utf8.RuneCountInString(rows[0].ChannelName))
+	assert.Equal(t, 255, utf8.RuneCountInString(rows[0].ModelName))
+	assert.Equal(t, "upstream", rows[0].Source)
+	assert.Equal(t, 32, utf8.RuneCountInString(rows[0].Category))
+	assert.Equal(t, 64, utf8.RuneCountInString(rows[0].Code))
+
+	attempts, err := model.GetErrorMetricAttempts(0, 200, "")
+	require.NoError(t, err)
+	require.Len(t, attempts, 1)
+	assert.Equal(t, rows[0].NodeName, attempts[0].NodeName)
+
+	filtered, err := queryErrors(ErrorQueryParams{Hours: 24, Node: strings.Repeat("n", 80), Model: strings.Repeat("模", 300)}, 200)
+	require.NoError(t, err)
+	require.Len(t, filtered.Series, 1)
+	assert.Equal(t, int64(1), filtered.Series[0].Upstream)
 }
 
 func TestErrorStepSeconds(t *testing.T) {

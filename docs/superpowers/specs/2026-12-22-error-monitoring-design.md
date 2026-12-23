@@ -87,7 +87,7 @@
 - **统计范围 = 所有经过 `RelayCapacity` 的请求**（attempts 与错误同一集合，保证错误率分母一致）：覆盖 `/v1/*`、`/v1beta/*`、`/pg`、`/pg/video`、`/mj`、`/:mode/mj`、plugin 动态路由、task-plugin 协议路由（`openai_responses.create`、`openai_video.create`）。未挂 `RelayCapacity` 的路由（如 `/v1/video/generations`、`/kling/v1/*`、`/jimeng`、`/v1/tasks/:key`）不进入 attempts 也不进入错误指标。任务异步轮询（后台 goroutine）不经 HTTP 路由，不计入。
 - 计入条件：最终失败（HTTP 状态 ≥400，或流已开始但 handler 返回非空 `NewAPIError`，如流中途失败）；panic 也计入（见 §3.4）。中间件拒绝（鉴权、distributor、过载 503、限流 429）计入，按 §3.4 兜底/显式归因。
 - 分母：`RelayCapacity` 观察到的请求数（按 1 分钟 × 节点单独计数），用于错误率 = 错误数 / attempts；**服务错误率 = (上游 + 网关) / attempts**，客户端错误单列不计入服务错误率。
-- 非 `controller.Relay` 的 RelayCapacity 路由显式打归因：`RelayMidjourney` 失败（`mjErr != nil`）按本地验证/配额/网关/传输/上游异常细分（`code==30` 的饱和 429 记 `gateway/overload`；带 `FromUpstream` 标记的解析上游响应记 `upstream/http/<上游状态码>` 或 `upstream/response/<归一化 code>`，上游错误状态下的 body 解析失败也保留该标记；`read_response_body_failed` 且 `TransportCause=canceled` 记 `client/cancelled`；已知描述枚举之外的 `Description` 归一化为 `midjourney_error`，避免动态错误字符串成为高基数聚合键）；直接写出上游响应的 MJ handler 对上游错误响应写入 `upstream/http` / `upstream/response` 归因；`respondTaskSubmissionError` / `respondTaskError` 用 `TaskError.LocalError` 与 code/status 走共享分类器（本地错误按 code/status 归 client/gateway，否则 `upstream/http`，code=status）。其余直接写响应的 handler 走状态兜底。
+- 非 `controller.Relay` 的 RelayCapacity 路由显式打归因：`RelayMidjourney` 失败（`mjErr != nil`）按本地验证/配额/网关/传输/上游异常细分（`code==30` 的饱和 429 记 `gateway/overload`；带 `FromUpstream` 标记的解析上游响应记 `upstream/http/<上游状态码>` 或 `upstream/response/<归一化 code>`，上游错误状态下的 body 解析失败也保留该标记；`read_response_body_failed` 且 `TransportCause=canceled` 记 `client/cancelled`；已知描述枚举之外的 `Description` 归一化为 `midjourney_error`，避免动态错误字符串成为高基数聚合键）；直接写出上游响应的 MJ handler 对上游错误响应写入 `upstream/http` / `upstream/response` 归因；`respondTaskSubmissionError` / `respondTaskError` 用 `TaskError.LocalError` 与 code/status 走共享分类器（本地错误按 code/status 归 client/gateway，否则 `upstream/http`，code=status）。其余直接写响应的 handler 走状态兜底。Midjourney 出站 submit/swap-face 请求使用独立 timeout context（不随入站客户端断开取消），确保上游已受理的变更仍能完成本地落库与结算；上游响应中仅成功的 submit/queue（1/21/22）与 upload 的空 code 视作成功，其余归 `upstream/response`。
 
 ### 3.4 中间件拒绝与 panic 的兜底
 
@@ -112,9 +112,9 @@
 | `source` | varchar(16) | `client` / `upstream` / `gateway` |
 | `category` | varchar(32) | 见 §3.1 |
 | `code` | varchar(64) | 上游状态码 / error_code / 出站原因 |
-| `error_count` | int64, default 0 | 增量累加 |
+| `error_count` | int64, default 0 | 该桶错误计数（幂等替换） |
 
-唯一索引 `idx_error_metric_key (bucket_ts, node_name, channel_id, model_name, source, category, code)`；写采用 `clause.OnConflict` 冲突累加 `error_count`（与 `UpsertPerfMetric` 同模式，冲突列与唯一索引逐一对应）。
+唯一索引 `idx_error_metric_key (bucket_ts, node_name, channel_id, model_name, source, category, code)`；写采用 `clause.OnConflict` 冲突时替换为该桶精确 `error_count`（每键单一桶写入者，重放幂等，避免提交结果不确定时重复累加；冲突列与唯一索引逐一对应）。
 
 ### 4.2 `error_metric_attempts`（新表）
 
@@ -123,7 +123,7 @@
 | `id` | 自增主键 |
 | `bucket_ts` | 1 分钟桶 |
 | `node_name` | 节点 |
-| `attempts` | 该分钟该节点进入 relay 路由组的请求数，冲突累加 |
+| `attempts` | 该分钟该节点进入 relay 路由组的请求数，冲突时幂等替换 |
 
 唯一索引 `(bucket_ts, node_name)`。用于错误率分母；与 `capacity_metrics.attempts` 语义一致但粒度为 1 分钟 + 节点维度，不改动现有 capacity 表。
 
@@ -134,15 +134,15 @@
 - `model/main.go` 的两处表清单加入 `&ErrorMetric{}`、`&ErrorMetricAttempts{}`（照 `CapacityMetric` 的位置），由 Go 启动时 AutoMigrate 建两表与唯一索引：只建两张空表，不 `ALTER` 任何现有表，耗时毫秒级；旧版本代码忽略新表。生产现网是逐台升级，不存在三节点并发建表问题，无需停服，也不需要外部预建脚本。
 - 保留清理：`cleanupExpiredMetrics` 同时删除两张新表；沿用 `perf_metrics_setting.retention_days`（默认 0 = 不清理，运维需配置；文档注明）。
 - `perf_metrics_setting.Enabled=false` 时与现有 perf/capacity 一致：记录入口直接跳过、flush 与清理暂停。
-- 需在 SQLite / MySQL / PostgreSQL 验证全新库建表、从最新发布库升级、重复启动幂等、冲突累加与并发写。
+- 需在 SQLite / MySQL / PostgreSQL 验证全新库建表、从最新发布库升级、重复启动幂等、幂等替换 upsert 与并发写。
 
 ## 5. 采集管道
 
 ### 5.1 内存桶 + flush
 
 - 固定 1 分钟桶，独立于 `perf_metrics_setting.bucket_time`（避免改动既有 perf/capacity 粒度与基数）。
-- 内存结构参照 `capacity.go`：互斥锁保护的当前分钟 map + 跨桶时滚入 pending 列表，避免跨界请求落入已 drain 桶丢失；键为 `(bucketTs, node, channelId, model, source, category, code)`，值为原子计数。
-- 独立 1 分钟 ticker flush 已完结桶（不受 `flush_interval` 5 分钟默认值影响）：drain 后在单个事务里批量 upsert（只写非空桶），成功后清零；DB 失败保留原值下轮重试（不丢不重，同 `drainCapacityBucket` 语义）。attempts 按节点在内存中始终累计，flush 时对所有活跃节点（attempts > 0）写入 attempts 行（见 §4.2）。
+- 内存结构参照 `capacity.go`：互斥锁保护的当前分钟 map + 跨桶时滚入 pending 列表，避免跨界请求落入已 drain 桶丢失；键为 `(bucketTs, node, channelId, model, source, category, code)`，值为原子计数。记录/落库前按列宽截断维度标签（node 64、model 255、source 16、category 32、code 64、channel_name 128 字符），防止调用方超长模型名等无效维度使整分钟桶事务失败；另维护 `errorBucketFloorTs`，跨分钟延迟 record 会落到当前分钟，不会在 flush 后重新打开旧分钟桶。
+- 独立 1 分钟 ticker flush 已完结桶（不受 `flush_interval` 5 分钟默认值影响）：drain 后在单个事务里批量 upsert（只写非空桶），成功后清零；DB 失败保留原值下轮重试（同 `drainCapacityBucket` 语义；upsert 使用幂等替换语义，提交确认丢失后的重试不会重复计数）。attempts 按节点在内存中始终累计，flush 时对所有活跃节点（attempts > 0）写入 attempts 行（见 §4.2）。
 - 查询时合并 DB 行 + 本进程内存桶（当前分钟与 pending 待 flush 的桶）。查询与本地 flush 通过 `errorFlushMu` 串行化：持有该锁完成热桶快照与 DB 一致性快照读取，保证错误与 attempts 来自同一桶版本（flush 进行中查询等待其完成，commit 后走 DB、失败回 pending 后仍走热桶，无空窗）；热桶按精确错误键 `(bucket_ts, node, channel_id, model_name, source, category, code)` 跳过已被热桶覆盖的 DB 错误行（attempts 按 `(bucket_ts, node)`），不误伤同节点分钟的其他维度/过滤结果。本节点数据实时可见；其他节点最多滞后一个 1 分钟 flush 周期。
 - 不增加 Redis 活跃桶镜像（与 capacity 一致）；进程崩溃会丢失所有尚未成功落库的桶，包括因 DB 失败在 pending 中重试积压的旧桶（一分钟 flush 周期不限定该丢失窗口）。pending 重试桶按 `ts` 排序并只保留最新 720（12 小时），超出丢弃最旧桶并记录系统错误日志，防止长时 DB 故障耗尽内存且避免回队乱序误删新桶。
 
@@ -242,7 +242,7 @@
 - 分类器表驱动单测：全部 ErrorCode 映射、上游响应优先（provider 错误体覆盖 errorCode 的 `WithOpenAIError` + `Diagnostics` 仍判 `upstream/http`，code 取上游状态码而非映射后状态码）、本地 `WithOpenAIError` 不误判、状态兜底（含未知 4xx 归 client、未知 5xx 归 gateway、`model_not_found`+503 归 gateway/channel）、传输原因分类（用 `net.DNSError`、`context.DeadlineExceeded`、`net.OpError` 等包装错误验证 `errors.As/Is` 路径，含客户端取消 → `client/cancelled`）、未知 code 兜底。
 - 内存桶：跨界滚桶、并发累加、flush 失败保留原值重试、flush/查询交接无空窗无重复、DB+热桶合并、attempts 覆盖所有活跃节点分钟（含零错误分钟）。
 - 中间件/出口：`RelayCapacity` 兜底归因、panic 记录后仍 re-panic、attempts 与错误同集合、MJ/task 响应显式归因。
-- model 层：冲突累加 upsert（含并发/幂等）、按时间范围查询、清理。
+- model 层：幂等替换 upsert（含并发/重放幂等）、按时间范围查询、清理。
 - 迁移与三库：SQLite/MySQL/PostgreSQL 全新库建表、从最新发布库升级、重复启动两次幂等；记录版本与命令结果到 PR。
 - API/router：hours 默认与上限、过滤参数、AdminAuth、响应形状；仿 `capacity_router_test.go` / `capacity_metrics_test.go` 风格。
 - 错误日志：`other` 新字段存在性（含 `failure_cause`）。

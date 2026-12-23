@@ -56,8 +56,9 @@ type ErrorMetricAttempts struct {
 func (ErrorMetricAttempts) TableName() string { return "error_metric_attempts" }
 
 // UpsertErrorMetricsBatch writes error rows and attempt rows in one
-// transaction. Retrying the same drained bucket after a failed call replays
-// the same values, so this is safe for the caller's retry semantics.
+// transaction with replacement semantics for each bucket key. Replaying the
+// same drained bucket after an unacknowledged commit is idempotent instead of
+// doubling counts; each key has a single bucket writer (node-minute).
 func UpsertErrorMetricsBatch(metrics []*ErrorMetric, attempts []*ErrorMetricAttempts) error {
 	if len(metrics) == 0 && len(attempts) == 0 {
 		return nil
@@ -78,7 +79,7 @@ func UpsertErrorMetricsBatch(metrics []*ErrorMetric, attempts []*ErrorMetricAtte
 					{Name: "code"},
 				},
 				DoUpdates: clause.Assignments(map[string]interface{}{
-					"error_count": gorm.Expr("error_metrics.error_count + ?", metric.ErrorCount),
+					"error_count": metric.ErrorCount,
 				}),
 			}).Create(metric).Error; err != nil {
 				return err
@@ -91,7 +92,7 @@ func UpsertErrorMetricsBatch(metrics []*ErrorMetric, attempts []*ErrorMetricAtte
 			if err := tx.Clauses(clause.OnConflict{
 				Columns: []clause.Column{{Name: "bucket_ts"}, {Name: "node_name"}},
 				DoUpdates: clause.Assignments(map[string]interface{}{
-					"attempts": gorm.Expr("error_metric_attempts.attempts + ?", attempt.Attempts),
+					"attempts": attempt.Attempts,
 				}),
 			}).Create(attempt).Error; err != nil {
 				return err

@@ -21,8 +21,10 @@ package service
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,40 +77,43 @@ func TestDoMidjourneyHttpRequestClassifiesBodyReadCancellation(t *testing.T) {
 	assert.Equal(t, errattribution.TransportCanceled, resp.Response.TransportCause)
 }
 
-func TestDoMidjourneyHttpRequestCancelsWithIncomingContext(t *testing.T) {
+type staticRoundTripper struct {
+	status int
+	body   string
+}
+
+func (t staticRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		StatusCode: t.status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(t.body)),
+		Request:    req,
+	}, nil
+}
+
+func TestDoMidjourneyHttpRequestDetachesFromClientCancellation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case started <- struct{}{}:
-		default:
-		}
-		<-release
-	}))
-	defer server.Close()
-	defer close(release)
-
-	previousClient := httpClient
-	httpClient = server.Client()
-	t.Cleanup(func() { httpClient = previousClient })
-
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	cancel()
+
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
 
-	go func() {
-		<-started
-		cancel()
-	}()
-	start := time.Now()
-	resp, _, err := DoMidjourneyHttpRequest(c, 2*time.Second, server.URL+"/mj/submit/imagine")
-	elapsed := time.Since(start)
+	previousClient := httpClient
+	httpClient = &http.Client{Transport: staticRoundTripper{
+		status: http.StatusOK,
+		body:   `{"code":1,"description":"ok","result":"task-1"}`,
+	}}
+	t.Cleanup(func() { httpClient = previousClient })
 
-	require.Error(t, err)
+	resp, _, err := DoMidjourneyHttpRequest(c, time.Second, "http://upstream.test/mj/submit/imagine")
+	require.NoError(t, err)
 	require.NotNil(t, resp)
-	assert.Less(t, elapsed, time.Second)
-	assert.Equal(t, "do_request_failed", resp.Response.Description)
-	assert.Equal(t, errattribution.TransportCanceled, resp.Response.TransportCause)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 1, resp.Response.Code)
+	assert.True(t, resp.Response.FromUpstream)
+	assert.Equal(t, http.StatusOK, resp.Response.UpstreamStatusCode)
 }

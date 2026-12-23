@@ -185,6 +185,8 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 	// model, omit them instead of exposing a node-wide denominator as if it
 	// matched the filtered error counts.
 	collectAttempts := params.ChannelId == 0 && params.Model == ""
+	nodeFilter := truncateErrorMetricValue(params.Node, errorMetricNodeMaxRunes)
+	modelFilter := truncateErrorMetricValue(params.Model, errorMetricModelMaxRunes)
 
 	// Serialize with local flush commits so the hot snapshot and DB snapshot
 	// describe the same bucket versions: a query never combines an older hot
@@ -223,13 +225,13 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 			continue
 		}
 		for key, count := range bucket.counts {
-			if params.Node != "" && key.node != params.Node {
+			if nodeFilter != "" && key.node != nodeFilter {
 				continue
 			}
 			if params.ChannelId > 0 && key.channelId != params.ChannelId {
 				continue
 			}
-			if params.Model != "" && key.modelName != params.Model {
+			if modelFilter != "" && key.modelName != modelFilter {
 				continue
 			}
 			hotErrorKeys[hotErrorKey{
@@ -245,7 +247,7 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 		}
 		if collectAttempts {
 			for node, attempts := range bucket.attempts {
-				if params.Node != "" && node != params.Node {
+				if nodeFilter != "" && node != nodeFilter {
 					continue
 				}
 				if attempts <= 0 {
@@ -274,7 +276,7 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 		row.ChannelName = name
 	}
 
-	dbErrors, dbAttempts, err := errorMetricsSnapshot(startTs, endTs, params.Node, params.ChannelId, params.Model)
+	dbErrors, dbAttempts, err := errorMetricsSnapshot(startTs, endTs, nodeFilter, params.ChannelId, modelFilter)
 	if err != nil {
 		return ErrorQueryResult{}, err
 	}

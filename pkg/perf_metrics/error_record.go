@@ -24,6 +24,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -36,6 +37,16 @@ const (
 	// maxPendingErrorBuckets bounds retry memory during a prolonged database
 	// outage (720 minutes = 12 hours); older buckets are dropped with a log.
 	maxPendingErrorBuckets = 720
+
+	// Column widths from model.ErrorMetric / ErrorMetricAttempts; caller
+	// supplied labels must be bounded so one invalid value cannot abort the
+	// whole minute bucket transaction.
+	errorMetricNodeMaxRunes        = 64
+	errorMetricChannelNameMaxRunes = 128
+	errorMetricModelMaxRunes       = 255
+	errorMetricSourceMaxRunes      = 16
+	errorMetricCategoryMaxRunes    = 32
+	errorMetricCodeMaxRunes        = 64
 )
 
 // ErrorOutcome is one finished relay request observed at the middleware exit.
@@ -64,6 +75,7 @@ type errorBucket struct {
 var (
 	errorBucketMu        sync.Mutex
 	errorFlushMu         sync.Mutex
+	errorBucketFloorTs   int64
 	currentErrorBucket   *errorBucket
 	pendingErrorBuckets  []*errorBucket
 	inflightErrorBuckets []*errorBucket
@@ -83,6 +95,14 @@ var (
 
 func errorBucketStart(ts int64) int64 {
 	return ts - ts%errorBucketSeconds
+}
+
+func truncateErrorMetricValue(value string, maxRunes int) string {
+	if utf8.RuneCountInString(value) <= maxRunes {
+		return value
+	}
+	runes := []rune(value)
+	return string(runes[:maxRunes])
 }
 
 func appendPendingErrorBucketsLocked(buckets ...*errorBucket) {
@@ -124,18 +144,25 @@ func recordRelayOutcomeAt(outcome ErrorOutcome, bucketTs int64) {
 	if !perf_metrics_setting.GetSetting().Enabled {
 		return
 	}
-	node := common.NodeName
+	node := truncateErrorMetricValue(common.NodeName, errorMetricNodeMaxRunes)
 	errorBucketMu.Lock()
-	bucket := rolloverErrorBucketLocked(errorBucketStart(bucketTs))
+	bucketTs = errorBucketStart(bucketTs)
+	if bucketTs < errorBucketFloorTs {
+		bucketTs = errorBucketFloorTs
+	}
+	if bucketTs > errorBucketFloorTs {
+		errorBucketFloorTs = bucketTs
+	}
+	bucket := rolloverErrorBucketLocked(bucketTs)
 	bucket.attempts[node]++
 	if outcome.Attribution != nil {
 		key := errorBucketKey{
 			node:      node,
 			channelId: outcome.ChannelId,
-			modelName: outcome.ModelName,
-			source:    string(outcome.Attribution.Source),
-			category:  outcome.Attribution.Category,
-			code:      outcome.Attribution.Code,
+			modelName: truncateErrorMetricValue(outcome.ModelName, errorMetricModelMaxRunes),
+			source:    truncateErrorMetricValue(string(outcome.Attribution.Source), errorMetricSourceMaxRunes),
+			category:  truncateErrorMetricValue(outcome.Attribution.Category, errorMetricCategoryMaxRunes),
+			code:      truncateErrorMetricValue(outcome.Attribution.Code, errorMetricCodeMaxRunes),
 		}
 		bucket.counts[key]++
 	}
@@ -167,6 +194,9 @@ func flushCompletedErrorBucketsUntil(current int64) {
 	defer errorFlushMu.Unlock()
 
 	errorBucketMu.Lock()
+	if current > errorBucketFloorTs {
+		errorBucketFloorTs = current
+	}
 	var toFlush []*errorBucket
 	keep := pendingErrorBuckets[:0]
 	for _, bucket := range pendingErrorBuckets {
@@ -236,13 +266,13 @@ func flushErrorBucket(bucket *errorBucket) bool {
 		}
 		metrics = append(metrics, &model.ErrorMetric{
 			BucketTs:    bucket.ts,
-			NodeName:    key.node,
+			NodeName:    truncateErrorMetricValue(key.node, errorMetricNodeMaxRunes),
 			ChannelId:   key.channelId,
-			ChannelName: name,
-			ModelName:   key.modelName,
-			Source:      key.source,
-			Category:    key.category,
-			Code:        key.code,
+			ChannelName: truncateErrorMetricValue(name, errorMetricChannelNameMaxRunes),
+			ModelName:   truncateErrorMetricValue(key.modelName, errorMetricModelMaxRunes),
+			Source:      truncateErrorMetricValue(key.source, errorMetricSourceMaxRunes),
+			Category:    truncateErrorMetricValue(key.category, errorMetricCategoryMaxRunes),
+			Code:        truncateErrorMetricValue(key.code, errorMetricCodeMaxRunes),
 			ErrorCount:  count,
 		})
 	}
@@ -253,7 +283,7 @@ func flushErrorBucket(bucket *errorBucket) bool {
 		}
 		attempts = append(attempts, &model.ErrorMetricAttempts{
 			BucketTs: bucket.ts,
-			NodeName: node,
+			NodeName: truncateErrorMetricValue(node, errorMetricNodeMaxRunes),
 			Attempts: count,
 		})
 	}
@@ -269,6 +299,7 @@ func flushErrorBucket(bucket *errorBucket) bool {
 
 func resetErrorBucketsForTest() {
 	errorBucketMu.Lock()
+	errorBucketFloorTs = 0
 	currentErrorBucket = nil
 	pendingErrorBuckets = nil
 	inflightErrorBuckets = nil

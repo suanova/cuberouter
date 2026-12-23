@@ -39,24 +39,36 @@ func newErrorMetricTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-func TestErrorMetricUpsertAccumulatesAndFilters(t *testing.T) {
+func TestErrorMetricUpsertIsIdempotentAndFilters(t *testing.T) {
 	newErrorMetricTestDB(t)
-	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
+	firstBatch := []*ErrorMetric{
 		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 2},
 		{BucketTs: 60, NodeName: "node-2", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "upstream", Category: "http", Code: "500", ErrorCount: 1},
-	}, []*ErrorMetricAttempts{
-		{BucketTs: 60, NodeName: "node-1", Attempts: 10},
-	}))
+	}
+	firstAttempts := []*ErrorMetricAttempts{{BucketTs: 60, NodeName: "node-1", Attempts: 10}}
+	require.NoError(t, UpsertErrorMetricsBatch(firstBatch, firstAttempts))
+	// Replaying an already committed batch must not double counts.
+	require.NoError(t, UpsertErrorMetricsBatch(firstBatch, firstAttempts))
+
+	rows, err := GetErrorMetrics(0, 120, "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, int64(2), rows[0].ErrorCount)
+	assert.Equal(t, int64(1), rows[1].ErrorCount)
+	attempts, err := GetErrorMetricAttempts(0, 120, "node-1")
+	require.NoError(t, err)
+	require.Len(t, attempts, 1)
+	assert.Equal(t, int64(10), attempts[0].Attempts)
+
 	require.NoError(t, UpsertErrorMetricsBatch([]*ErrorMetric{
 		{BucketTs: 60, NodeName: "node-1", ChannelId: 7, ChannelName: "up-7", ModelName: "m1", Source: "gateway", Category: "transport", Code: "dns", ErrorCount: 3},
 	}, []*ErrorMetricAttempts{
 		{BucketTs: 60, NodeName: "node-1", Attempts: 5},
 	}))
-
-	rows, err := GetErrorMetrics(0, 120, "", 0, "")
+	rows, err = GetErrorMetrics(0, 120, "", 0, "")
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
-	assert.Equal(t, int64(5), rows[0].ErrorCount)
+	assert.Equal(t, int64(3), rows[0].ErrorCount)
 
 	nodeRows, err := GetErrorMetrics(0, 120, "node-2", 0, "")
 	require.NoError(t, err)
@@ -67,10 +79,10 @@ func TestErrorMetricUpsertAccumulatesAndFilters(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, none)
 
-	attempts, err := GetErrorMetricAttempts(0, 120, "node-1")
+	attempts, err = GetErrorMetricAttempts(0, 120, "node-1")
 	require.NoError(t, err)
 	require.Len(t, attempts, 1)
-	assert.Equal(t, int64(15), attempts[0].Attempts)
+	assert.Equal(t, int64(5), attempts[0].Attempts)
 
 	require.NoError(t, DeleteErrorMetricsBefore(30))
 	rows, err = GetErrorMetrics(0, 120, "", 0, "")

@@ -32,6 +32,7 @@ func TestMidjourneyUpstreamErrorAttribution(t *testing.T) {
 		name     string
 		status   int
 		resp     *dto.MidjourneyResponse
+		upload   bool
 		want     errattribution.Attribution
 		wantFail bool
 	}{
@@ -61,6 +62,14 @@ func TestMidjourneyUpstreamErrorAttribution(t *testing.T) {
 			name:   "upload empty response",
 			status: 200,
 			resp:   &dto.MidjourneyResponse{},
+			upload: true,
+		},
+		{
+			name:     "non-upload zero code is an error",
+			status:   200,
+			resp:     &dto.MidjourneyResponse{},
+			want:     errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: "midjourney_error"},
+			wantFail: true,
 		},
 		{
 			name:     "provider error code",
@@ -79,7 +88,7 @@ func TestMidjourneyUpstreamErrorAttribution(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, failed := midjourneyUpstreamErrorAttribution(tc.status, tc.resp)
+			got, failed := midjourneyUpstreamErrorAttribution(tc.status, tc.resp, tc.upload)
 			assert.Equal(t, tc.wantFail, failed)
 			assert.Equal(t, tc.want, got)
 		})
