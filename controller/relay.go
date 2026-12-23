@@ -472,7 +472,12 @@ func attributionForMidjourneyError(mjErr *taskdto.MidjourneyResponse) errattribu
 			return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: cause}
 		case "read_request_body_failed":
 			return errattribution.Attribution{Source: errattribution.SourceClient, Category: "request", Code: code}
-		case "read_response_body_failed", "unmarshal_response_body_failed", "empty_response_body", "bad_response_status_code":
+		case "read_response_body_failed":
+			if mjErr.TransportCause == errattribution.TransportCanceled {
+				return errattribution.Attribution{Source: errattribution.SourceClient, Category: "cancelled", Code: "request_cancelled"}
+			}
+			return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: code}
+		case "unmarshal_response_body_failed", "empty_response_body", "bad_response_status_code":
 			return errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: code}
 		default:
 			return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}

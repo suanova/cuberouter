@@ -45,8 +45,10 @@ func setupErrorMetricsTestDB(t *testing.T) *gorm.DB {
 	previousNode := common.NodeName
 	previousUpsert := errorMetricsUpsert
 	previousLookup := errorChannelNameLookup
+	previousSnapshot := errorMetricsSnapshot
 	resetErrorBucketsForTest()
 	errorMetricsUpsert = model.UpsertErrorMetricsBatch
+	errorMetricsSnapshot = model.GetErrorMetricsSnapshot
 	errorChannelNameLookup = func(id int64) string {
 		if id == 0 {
 			return ""
@@ -59,6 +61,7 @@ func setupErrorMetricsTestDB(t *testing.T) *gorm.DB {
 		common.NodeName = previousNode
 		errorMetricsUpsert = previousUpsert
 		errorChannelNameLookup = previousLookup
+		errorMetricsSnapshot = previousSnapshot
 	})
 	return db
 }
@@ -149,31 +152,87 @@ func TestFlushQueryHandoffKeepsBucketVisibleOnce(t *testing.T) {
 		return model.UpsertErrorMetricsBatch(metrics, attempts)
 	}
 
-	done := make(chan struct{})
+	flushDone := make(chan struct{})
 	go func() {
 		flushCompletedErrorBucketsUntil(240)
-		close(done)
+		close(flushDone)
 	}()
 	<-entered
 
-	inflight, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
-	require.NoError(t, err)
-	require.Len(t, inflight.Series, 2)
-	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 1, Attempts: 2}, inflight.Series[0])
-	assert.Equal(t, ErrorSeriesPoint{Ts: 180, Attempts: 1}, inflight.Series[1])
-	require.Len(t, inflight.Breakdown.ByChannel, 1)
-	assert.Equal(t, "up-7", inflight.Breakdown.ByChannel[0].ChannelName)
+	type queryResult struct {
+		result ErrorQueryResult
+		err    error
+	}
+	queryDone := make(chan queryResult, 1)
+	go func() {
+		result, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
+		queryDone <- queryResult{result: result, err: err}
+	}()
 
 	releaseFlush()
-	<-done
+	<-flushDone
+	res := <-queryDone
+	require.NoError(t, res.err)
+	require.Len(t, res.result.Series, 2)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 1, Attempts: 2}, res.result.Series[0])
+	assert.Equal(t, ErrorSeriesPoint{Ts: 180, Attempts: 1}, res.result.Series[1])
+	require.Len(t, res.result.Breakdown.ByChannel, 1)
+	assert.Equal(t, "up-7", res.result.Breakdown.ByChannel[0].ChannelName)
 	assert.Empty(t, inflightErrorBuckets)
 	assert.Empty(t, pendingErrorBuckets)
+}
 
-	afterCommit, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
+func TestQueryErrorsCoordinatesWithLocalFlush(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	common.NodeName = "version-node"
+	errA := &errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "500"}
+	errB := &errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "429"}
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: errA}, 120)
+
+	snapshotEntered := make(chan struct{})
+	releaseSnapshot := make(chan struct{})
+	var snapshotOnce sync.Once
+	previousSnapshot := errorMetricsSnapshot
+	errorMetricsSnapshot = func(startTs, endTs int64, node string, channelId int64, modelName string) ([]model.ErrorMetric, []model.ErrorMetricAttempts, error) {
+		snapshotOnce.Do(func() {
+			close(snapshotEntered)
+			<-releaseSnapshot
+		})
+		return previousSnapshot(startTs, endTs, node, channelId, modelName)
+	}
+	t.Cleanup(func() { errorMetricsSnapshot = previousSnapshot })
+
+	type queryResult struct {
+		result ErrorQueryResult
+		err    error
+	}
+	queryDone := make(chan queryResult, 1)
+	go func() {
+		result, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
+		queryDone <- queryResult{result: result, err: err}
+	}()
+	<-snapshotEntered
+
+	// A newer bucket version arrives while the query is between its hot snapshot
+	// and DB read; the local flush must wait for the query to finish.
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: errB}, 120)
+	flushDone := make(chan struct{})
+	go func() {
+		flushCompletedErrorBucketsUntil(180)
+		close(flushDone)
+	}()
+
+	close(releaseSnapshot)
+	first := <-queryDone
+	require.NoError(t, first.err)
+	require.Len(t, first.result.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 1, Attempts: 1}, first.result.Series[0])
+
+	<-flushDone
+	second, err := queryErrors(ErrorQueryParams{Hours: 24}, 300)
 	require.NoError(t, err)
-	require.Len(t, afterCommit.Series, 2)
-	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 1, Attempts: 2}, afterCommit.Series[0])
-	assert.Equal(t, ErrorSeriesPoint{Ts: 180, Attempts: 1}, afterCommit.Series[1])
+	require.Len(t, second.Series, 1)
+	assert.Equal(t, ErrorSeriesPoint{Ts: 120, Upstream: 2, Attempts: 2}, second.Series[0])
 }
 
 func TestQueryErrorsIncludesSuccessOnlyAttempts(t *testing.T) {
@@ -326,6 +385,43 @@ func TestPendingErrorBucketsBounded(t *testing.T) {
 	for i, bucket := range pendingErrorBuckets {
 		require.NotNil(t, bucket, "bucket %d", i)
 	}
+}
+
+func TestPendingErrorBucketsKeepsNewestWhenRequeueOutOfOrder(t *testing.T) {
+	setupErrorMetricsTestDB(t)
+	common.NodeName = "requeue-node"
+	attr := &errattribution.Attribution{Source: errattribution.SourceGateway, Category: "transport", Code: "dns"}
+	for i := 1; i <= maxPendingErrorBuckets; i++ {
+		recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, int64(i*60))
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	errorMetricsUpsert = func([]*model.ErrorMetric, []*model.ErrorMetricAttempts) error {
+		startedOnce.Do(func() {
+			close(started)
+			<-release
+		})
+		return errors.New("db down")
+	}
+
+	flushDone := make(chan struct{})
+	go func() {
+		flushCompletedErrorBucketsUntil(int64(maxPendingErrorBuckets+1) * 60)
+		close(flushDone)
+	}()
+	<-started
+
+	// Newer minute rolls into pending while the older batch is still in flight.
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, int64(maxPendingErrorBuckets+1)*60)
+	recordRelayOutcomeAt(ErrorOutcome{ModelName: "m1", ChannelId: 7, Attribution: attr}, int64(maxPendingErrorBuckets+2)*60)
+	close(release)
+	<-flushDone
+
+	require.Len(t, pendingErrorBuckets, maxPendingErrorBuckets)
+	assert.Equal(t, int64(120), pendingErrorBuckets[0].ts)
+	assert.Equal(t, int64(maxPendingErrorBuckets+1)*60, pendingErrorBuckets[len(pendingErrorBuckets)-1].ts)
 }
 
 func TestErrorStepSeconds(t *testing.T) {

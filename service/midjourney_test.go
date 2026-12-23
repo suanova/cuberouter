@@ -32,6 +32,49 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type cancelOnReadBody struct {
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnReadBody) Read([]byte) (int, error) {
+	b.cancel()
+	return 0, context.Canceled
+}
+
+func (b *cancelOnReadBody) Close() error { return nil }
+
+type cancelOnReadTransport struct {
+	cancel context.CancelFunc
+}
+
+func (t cancelOnReadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{},
+		Body:       &cancelOnReadBody{cancel: t.cancel},
+		Request:    req,
+	}, nil
+}
+
+func TestDoMidjourneyHttpRequestClassifiesBodyReadCancellation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+
+	previousClient := httpClient
+	httpClient = &http.Client{Transport: cancelOnReadTransport{cancel: cancel}}
+	t.Cleanup(func() { httpClient = previousClient })
+
+	resp, _, err := DoMidjourneyHttpRequest(c, time.Second, "http://upstream.test/mj/submit/imagine")
+	require.Error(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, "read_response_body_failed", resp.Response.Description)
+	assert.Equal(t, errattribution.TransportCanceled, resp.Response.TransportCause)
+}
+
 func TestDoMidjourneyHttpRequestCancelsWithIncomingContext(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	started := make(chan struct{}, 1)

@@ -21,6 +21,7 @@ package perfmetrics
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -89,6 +90,11 @@ func appendPendingErrorBucketsLocked(buckets ...*errorBucket) {
 		return
 	}
 	pendingErrorBuckets = append(pendingErrorBuckets, buckets...)
+	// Failed buckets can be older than buckets that rolled over during the
+	// flush; keep timestamp order so trimming drops the oldest buckets.
+	sort.Slice(pendingErrorBuckets, func(i, j int) bool {
+		return pendingErrorBuckets[i].ts < pendingErrorBuckets[j].ts
+	})
 	overflow := len(pendingErrorBuckets) - maxPendingErrorBuckets
 	if overflow <= 0 {
 		return

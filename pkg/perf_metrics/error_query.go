@@ -26,6 +26,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
+var errorMetricsSnapshot = model.GetErrorMetricsSnapshot
+
 type ErrorQueryParams struct {
 	Hours     int
 	Node      string
@@ -184,8 +186,9 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 	// matched the filtered error counts.
 	collectAttempts := params.ChannelId == 0 && params.Model == ""
 
-	// Snapshot hot buckets first, then read DB. A bucket that finishes flushing
-	// between the two reads stays visible in the hot snapshot; matching hot
+	// Serialize with local flush commits so the hot snapshot and DB snapshot
+	// describe the same bucket versions: a query never combines an older hot
+	// snapshot with newer persisted errors or attempts. Matching hot
 	// contributions (exact metric keys for errors, bucket_ts+node for attempts)
 	// suppress their persisted duplicates without hiding other rows in the same
 	// node-minute.
@@ -206,6 +209,8 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 	hotAttemptKeys := map[bucketNodeKey]struct{}{}
 	rawCounts := make([]errorAggRow, 0)
 	rawAttempts := make([]errorAttemptRow, 0)
+	errorFlushMu.Lock()
+	defer errorFlushMu.Unlock()
 	errorBucketMu.Lock()
 	hotBuckets := make([]*errorBucket, 0, len(pendingErrorBuckets)+len(inflightErrorBuckets)+1)
 	if currentErrorBucket != nil {
@@ -269,7 +274,7 @@ func queryErrors(params ErrorQueryParams, nowTs int64) (ErrorQueryResult, error)
 		row.ChannelName = name
 	}
 
-	dbErrors, dbAttempts, err := model.GetErrorMetricsSnapshot(startTs, endTs, params.Node, params.ChannelId, params.Model)
+	dbErrors, dbAttempts, err := errorMetricsSnapshot(startTs, endTs, params.Node, params.ChannelId, params.Model)
 	if err != nil {
 		return ErrorQueryResult{}, err
 	}

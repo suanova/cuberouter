@@ -87,7 +87,7 @@
 - **统计范围 = 所有经过 `RelayCapacity` 的请求**（attempts 与错误同一集合，保证错误率分母一致）：覆盖 `/v1/*`、`/v1beta/*`、`/pg`、`/pg/video`、`/mj`、`/:mode/mj`、plugin 动态路由、task-plugin 协议路由（`openai_responses.create`、`openai_video.create`）。未挂 `RelayCapacity` 的路由（如 `/v1/video/generations`、`/kling/v1/*`、`/jimeng`、`/v1/tasks/:key`）不进入 attempts 也不进入错误指标。任务异步轮询（后台 goroutine）不经 HTTP 路由，不计入。
 - 计入条件：最终失败（HTTP 状态 ≥400，或流已开始但 handler 返回非空 `NewAPIError`，如流中途失败）；panic 也计入（见 §3.4）。中间件拒绝（鉴权、distributor、过载 503、限流 429）计入，按 §3.4 兜底/显式归因。
 - 分母：`RelayCapacity` 观察到的请求数（按 1 分钟 × 节点单独计数），用于错误率 = 错误数 / attempts；**服务错误率 = (上游 + 网关) / attempts**，客户端错误单列不计入服务错误率。
-- 非 `controller.Relay` 的 RelayCapacity 路由显式打归因：`RelayMidjourney` 失败（`mjErr != nil`）按本地验证/配额/网关/传输/上游异常细分（`code==30` 的饱和 429 记 `gateway/overload`；带 `FromUpstream` 标记的解析上游响应记 `upstream/http/<上游状态码>` 或 `upstream/response/<归一化 code>`；已知描述枚举之外的 `Description` 归一化为 `midjourney_error`，避免动态错误字符串成为高基数聚合键）；直接写出上游响应的 MJ handler 对上游错误响应写入 `upstream/http` / `upstream/response` 归因；`respondTaskSubmissionError` / `respondTaskError` 用 `TaskError.LocalError` 与 code/status 走共享分类器（本地错误按 code/status 归 client/gateway，否则 `upstream/http`，code=status）。其余直接写响应的 handler 走状态兜底。
+- 非 `controller.Relay` 的 RelayCapacity 路由显式打归因：`RelayMidjourney` 失败（`mjErr != nil`）按本地验证/配额/网关/传输/上游异常细分（`code==30` 的饱和 429 记 `gateway/overload`；带 `FromUpstream` 标记的解析上游响应记 `upstream/http/<上游状态码>` 或 `upstream/response/<归一化 code>`，上游错误状态下的 body 解析失败也保留该标记；`read_response_body_failed` 且 `TransportCause=canceled` 记 `client/cancelled`；已知描述枚举之外的 `Description` 归一化为 `midjourney_error`，避免动态错误字符串成为高基数聚合键）；直接写出上游响应的 MJ handler 对上游错误响应写入 `upstream/http` / `upstream/response` 归因；`respondTaskSubmissionError` / `respondTaskError` 用 `TaskError.LocalError` 与 code/status 走共享分类器（本地错误按 code/status 归 client/gateway，否则 `upstream/http`，code=status）。其余直接写响应的 handler 走状态兜底。
 
 ### 3.4 中间件拒绝与 panic 的兜底
 
@@ -143,8 +143,8 @@
 - 固定 1 分钟桶，独立于 `perf_metrics_setting.bucket_time`（避免改动既有 perf/capacity 粒度与基数）。
 - 内存结构参照 `capacity.go`：互斥锁保护的当前分钟 map + 跨桶时滚入 pending 列表，避免跨界请求落入已 drain 桶丢失；键为 `(bucketTs, node, channelId, model, source, category, code)`，值为原子计数。
 - 独立 1 分钟 ticker flush 已完结桶（不受 `flush_interval` 5 分钟默认值影响）：drain 后在单个事务里批量 upsert（只写非空桶），成功后清零；DB 失败保留原值下轮重试（不丢不重，同 `drainCapacityBucket` 语义）。attempts 按节点在内存中始终累计，flush 时对所有活跃节点（attempts > 0）写入 attempts 行（见 §4.2）。
-- 查询时合并 DB 行 + 本进程内存桶（含待 flush 与正在 flush 的桶），flush 成功前桶仍对查询可见、成功后移除；查询先快照热桶再读 DB 一致性快照，并按精确错误键 `(bucket_ts, node, channel_id, model_name, source, category, code)` 跳过已被热桶覆盖的 DB 错误行（attempts 按 `(bucket_ts, node)`），避免 flush 期间出现空窗或重复计数，也不误伤同节点分钟的其他维度/过滤结果。本节点数据实时可见；其他节点最多滞后一个 1 分钟 flush 周期。
-- 不增加 Redis 活跃桶镜像（与 capacity 一致）；进程崩溃会丢失所有尚未成功落库的桶，包括因 DB 失败在 pending 中重试积压的旧桶（一分钟 flush 周期不限定该丢失窗口）。pending 重试桶数量上限 720（12 小时），超出丢弃最旧桶并记录系统错误日志，防止长时 DB 故障耗尽内存。
+- 查询时合并 DB 行 + 本进程内存桶（当前分钟与 pending 待 flush 的桶）。查询与本地 flush 通过 `errorFlushMu` 串行化：持有该锁完成热桶快照与 DB 一致性快照读取，保证错误与 attempts 来自同一桶版本（flush 进行中查询等待其完成，commit 后走 DB、失败回 pending 后仍走热桶，无空窗）；热桶按精确错误键 `(bucket_ts, node, channel_id, model_name, source, category, code)` 跳过已被热桶覆盖的 DB 错误行（attempts 按 `(bucket_ts, node)`），不误伤同节点分钟的其他维度/过滤结果。本节点数据实时可见；其他节点最多滞后一个 1 分钟 flush 周期。
+- 不增加 Redis 活跃桶镜像（与 capacity 一致）；进程崩溃会丢失所有尚未成功落库的桶，包括因 DB 失败在 pending 中重试积压的旧桶（一分钟 flush 周期不限定该丢失窗口）。pending 重试桶按 `ts` 排序并只保留最新 720（12 小时），超出丢弃最旧桶并记录系统错误日志，防止长时 DB 故障耗尽内存且避免回队乱序误删新桶。
 
 ### 5.2 记录点
 
