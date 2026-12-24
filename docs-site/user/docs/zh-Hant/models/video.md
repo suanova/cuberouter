@@ -35,6 +35,7 @@ Content-Type: application/json
 | Doubao Seedance | `doubao-seedance-2-0-h`、`doubao-seedance-2-5-h`、`doubao-seedance-2-5-260628` | 文生影片、圖生影片、參考生影片、原生音頻 |
 | Wan 3.0 | `wan3.0-video-a`、`wan3.0-video`、`wan3.0-video-prime` | 文生影片、首尾幀、參考圖/影片/音頻 |
 | MiniMax H3 | `minimax-h3-a`、`MiniMax-H3` | 文生影片、首尾幀、多模態參考 |
+| HappyWan | `happywan`、`happywan-prime`、`happywan-a`、`happywan-prime-a` | 文生影片、首尾幀、多模態參考、影片編輯/延長（`happywan-prime-a` 支援 4K/HDR） |
 | Kling | `kling-v3`、`kling-v3-omni` | 文生影片、圖生影片、運動控制、多模態參考 |
 | Vidu | `viduq3-pro`、`viduq3-turbo`（含 `-fmi` 變體） | 文生影片、圖生影片、參考生影片 |
 
@@ -277,6 +278,91 @@ curl https://<base_url>/v1/video/generations/task_J7xRonpligwgybxmcTNY8HJELhFfII
 }
 ```
 
+### HappyWan（`happywan`、`happywan-prime`、`happywan-a`、`happywan-prime-a`）
+
+| 項目 | 說明 |
+| --- | --- |
+| 模式 | 文生、首幀/尾幀/首尾幀、全模態參考生影片、影片編輯、影片延長 |
+| 分辨率 | `480P`、`720P`、`1080P`；`happywan-prime-a` 額外支援 `4K` 與 4K HDR |
+| 時長 | `2–45` 秒，默認 `5`；`happywan`、`happywan-prime` 支援 `-1`（智能時長） |
+| 比例 | `adaptive`（默認）、`21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16`；`4K` 另支援 `UHD`、`DCI`（僅 `happywan-prime-a`） |
+| 圖片 | `images`：1 張 = 首幀，2 張 = 首尾幀，3 張及以上 = 參考圖 |
+| 完整素材控制 | `metadata.media`，元素爲 `{"type":"...","url":"..."}`，`type` 取 `first_frame`、`last_frame`、`reference_image`、`reference_video`、`reference_audio` |
+| 任務類型 | `metadata.reference_task_type`：`auto`（默認）、`reference`、`edit`、`extend` |
+| 其他參數 | `metadata.audio`、`metadata.return_last_frame`、`metadata.output_format`、`metadata.watermark`、`metadata.dynamic_range` |
+
+素材限制：
+
+- 首幀/尾幀與參考素材**互斥**，不能在同一請求中混用；文生影片、圖生影片請保持 `reference_task_type=auto`（默認）。
+- 首幀、尾幀各 1 張；參考圖 ≤ 50 張；參考影片 ≤ 10 段（合計 ≤ 45 秒）；參考音頻 ≤ 10 段（合計 ≤ 45 秒）；多模態素材合計最多 70 份。
+- 參考生影片（`reference_task_type=reference`）：使用 `reference_*` 素材，提示詞中可用「圖 1」「影片 1」「音頻 1」按類型順序引用。
+- 影片編輯（`reference_task_type=edit`）：必須包含至少 1 段 `reference_video`（可與參考圖/音頻組合），`ratio` 必須爲 `adaptive`。`happywan-a`/`happywan-prime-a` 請**省略 `duration`**（網關自動按智能時長下發）；`happywan`/`happywan-prime` 需顯式傳 `duration: -1`。
+- 影片延長（`reference_task_type=extend`）：僅允許 `reference_video`，`ratio` 必須爲 `adaptive`；`duration` 爲延長的片段時長（不傳按 5 秒）。
+- `metadata.audio` 默認 `true`（輸出含對白/音效/音樂），`false` 關閉音軌，價格相同；`metadata.return_last_frame=true` 額外返回尾幀 JPEG；`metadata.output_format` 支援 `mp4`（默認）或 `mov`，4K 僅支援 `mp4`；`metadata.watermark=true` 添加水印。
+- `metadata.dynamic_range` 默認 `sdr`；`hdr` 僅在 `happywan-prime-a` 且 `resolution: "4K"` 時可用；4K 下的 `UHD`/`DCI` 比例不支援圖生影片。
+- 僅 `happywan-prime-a` 支援 `4K`；其他型號請使用 `480P`、`720P` 或 `1080P`。
+
+示例：文生影片
+
+```json
+{
+  "model": "happywan-a",
+  "prompt": "一隻橘貓在午後的草地上奔跑，鏡頭緩慢跟隨，電影感",
+  "resolution": "720P",
+  "ratio": "16:9",
+  "duration": 5
+}
+```
+
+示例：參考生影片（多模態參考）
+
+```json
+{
+  "model": "happywan-a",
+  "prompt": "影片 1 中的角色拿着圖 1 的商品，對着鏡頭說出廣告語",
+  "resolution": "720P",
+  "duration": 5,
+  "metadata": {
+    "reference_task_type": "reference",
+    "media": [
+      {"type": "reference_image", "url": "https://example.com/product.png"},
+      {"type": "reference_video", "url": "https://example.com/character.mp4"},
+      {"type": "reference_audio", "url": "https://example.com/voice.mp3"}
+    ]
+  }
+}
+```
+
+示例：影片延長（輸入影片 2 秒，向後延長 5 秒）
+
+```json
+{
+  "model": "happywan-prime-a",
+  "prompt": "將影片 1 向後延長，鏡頭繼續跟隨角色向前走",
+  "resolution": "1080P",
+  "duration": 5,
+  "metadata": {
+    "reference_task_type": "extend",
+    "media": [
+      {"type": "reference_video", "url": "https://example.com/source.mp4"}
+    ]
+  }
+}
+```
+
+示例：4K HDR（僅 `happywan-prime-a`）
+
+```json
+{
+  "model": "happywan-prime-a",
+  "prompt": "海浪拍打礁石，日落時分，電影級畫質",
+  "resolution": "4K",
+  "ratio": "16:9",
+  "duration": 5,
+  "metadata": {"dynamic_range": "hdr", "audio": true}
+}
+```
+
 ### Kling（`kling-v3`、`kling-v3-omni`）
 
 | 項目 | 說明 |
@@ -360,7 +446,7 @@ done
 
 ### Q3: 首幀/尾幀和參考素材能一起用嗎？
 
-Wan 3.0 和 MiniMax H3 都**不允許**首幀/尾幀與參考素材混用。需要首尾幀時只傳首尾幀；需要參考圖/影片/音頻時走參考模式。
+Wan 3.0、HappyWan 和 MiniMax H3 都**不允許**首幀/尾幀與參考素材混用。需要首尾幀時只傳首尾幀；需要參考圖/影片/音頻時走參考模式。
 
 ### Q4: 爲什麼同樣的參數，另一個模型報錯？
 
