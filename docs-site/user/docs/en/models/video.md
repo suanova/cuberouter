@@ -35,6 +35,7 @@ Content-Type: application/json
 | Doubao Seedance | `doubao-seedance-2-0-h`, `doubao-seedance-2-5-h`, `doubao-seedance-2-5-260628` | Text-to-video, image-to-video, reference-to-video, native audio |
 | Wan 3.0 | `wan3.0-video-a`, `wan3.0-video`, `wan3.0-video-prime` | Text-to-video, first/last frame, reference image/video/audio |
 | MiniMax H3 | `minimax-h3-a`, `MiniMax-H3` | Text-to-video, first/last frame, multimodal reference |
+| HappyWan | `happywan`, `happywan-prime`, `happywan-a`, `happywan-prime-a` | Text-to-video, first/last frame, multimodal reference, video edit/extend (`happywan-prime-a` supports 4K/HDR) |
 | Kling | `kling-v3`, `kling-v3-omni` | Text-to-video, image-to-video, motion control, multimodal reference |
 | Vidu | `viduq3-pro`, `viduq3-turbo` (including `-fmi` variants) | Text-to-video, image-to-video, reference-to-video |
 
@@ -277,6 +278,91 @@ Example: text-to-video
 }
 ```
 
+### HappyWan (`happywan`, `happywan-prime`, `happywan-a`, `happywan-prime-a`)
+
+| Item | Description |
+| --- | --- |
+| Mode | Text-to-video, first/last-frame image-to-video, multimodal reference-to-video, video edit, video extend |
+| Resolution | `480P`, `720P`, `1080P`; `happywan-prime-a` additionally supports `4K` and 4K HDR |
+| Duration | `2–45` seconds, default `5`; `happywan` and `happywan-prime` also support `-1` (auto duration) |
+| Ratio | `adaptive` (default), `21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16`; `4K` additionally supports `UHD` and `DCI` (`happywan-prime-a` only) |
+| Images | `images`: 1 image = first frame, 2 images = first/last frame, 3 or more = reference images |
+| Full material control | `metadata.media`, entries are `{"type":"...","url":"..."}` with `type` in `first_frame`, `last_frame`, `reference_image`, `reference_video`, `reference_audio` |
+| Task type | `metadata.reference_task_type`: `auto` (default), `reference`, `edit`, `extend` |
+| Other parameters | `metadata.audio`, `metadata.return_last_frame`, `metadata.output_format`, `metadata.watermark`, `metadata.dynamic_range` |
+
+Material limits:
+
+- First/last frame and reference materials are **mutually exclusive** and cannot be mixed in one request; keep `reference_task_type=auto` (default) for text-to-video and image-to-video.
+- At most one first frame and one last frame; up to 50 reference images, 10 reference videos (total ≤ 45 seconds), and 10 reference audio clips (total ≤ 45 seconds); at most 70 media items in total.
+- Reference-to-video (`reference_task_type=reference`): use `reference_*` materials; in the prompt refer to them as "图 1" / "视频 1" / "音频 1" (or "Image 1" / "Video 1" / "Audio 1") in type order.
+- Video edit (`reference_task_type=edit`): requires at least one `reference_video` (may be combined with reference images/audio) and `ratio` must be `adaptive`. For `happywan-a`/`happywan-prime-a`, **omit `duration`** (the gateway sends automatic smart duration); for `happywan`/`happywan-prime`, pass `duration: -1` explicitly.
+- Video extend (`reference_task_type=extend`): only `reference_video` is allowed and `ratio` must be `adaptive`; `duration` is the length of the extended segment (defaults to 5 seconds).
+- `metadata.audio` defaults to `true` (output includes speech/SFX/music); `false` removes the audio track at the same price. `metadata.return_last_frame=true` returns an extra JPEG last frame; `metadata.output_format` accepts `mp4` (default) or `mov` (4K only supports `mp4`); `metadata.watermark=true` adds a watermark.
+- `metadata.dynamic_range` defaults to `sdr`; `hdr` is only available on `happywan-prime-a` with `resolution: "4K"`; at 4K, the `UHD`/`DCI` ratios are not supported for image-to-video.
+- Only `happywan-prime-a` supports `4K`; other models return a parameter error for `4K`.
+
+Example: text-to-video
+
+```json
+{
+  "model": "happywan-a",
+  "prompt": "An orange tabby cat running across a sunny lawn, slow tracking shot, cinematic",
+  "resolution": "720P",
+  "ratio": "16:9",
+  "duration": 5
+}
+```
+
+Example: reference-to-video (multimodal reference)
+
+```json
+{
+  "model": "happywan-a",
+  "prompt": "The character in Video 1 holds the product from Image 1 and delivers a slogan to the camera",
+  "resolution": "720P",
+  "duration": 5,
+  "metadata": {
+    "reference_task_type": "reference",
+    "media": [
+      {"type": "reference_image", "url": "https://example.com/product.png"},
+      {"type": "reference_video", "url": "https://example.com/character.mp4"},
+      {"type": "reference_audio", "url": "https://example.com/voice.mp3"}
+    ]
+  }
+}
+```
+
+Example: video extend (2-second input video, extend 5 seconds backward)
+
+```json
+{
+  "model": "happywan-prime-a",
+  "prompt": "Extend Video 1 backward; the camera keeps following the character forward",
+  "resolution": "1080P",
+  "duration": 5,
+  "metadata": {
+    "reference_task_type": "extend",
+    "media": [
+      {"type": "reference_video", "url": "https://example.com/source.mp4"}
+    ]
+  }
+}
+```
+
+Example: 4K HDR (`happywan-prime-a` only)
+
+```json
+{
+  "model": "happywan-prime-a",
+  "prompt": "Waves crashing on rocks at sunset, cinematic quality",
+  "resolution": "4K",
+  "ratio": "16:9",
+  "duration": 5,
+  "metadata": {"dynamic_range": "hdr", "audio": true}
+}
+```
+
 ### Kling (`kling-v3`, `kling-v3-omni`)
 
 | Item | Description |
@@ -360,7 +446,7 @@ Materials must be public HTTP(S) addresses accessible to the upstream. URLs poin
 
 ### Q3: Can first/last frame and reference materials be used together?
 
-Wan 3.0 and MiniMax H3 both **do not allow** mixing first/last frame with reference materials. When you need a first/last frame, pass only the first/last frame; when you need reference images/videos/audio, use reference mode.
+Wan 3.0, HappyWan, and MiniMax H3 **do not allow** mixing first/last frame with reference materials. When you need a first/last frame, pass only the first/last frame; when you need reference images/videos/audio, use reference mode.
 
 ### Q4: Why does another model fail with the same parameters?
 
