@@ -300,7 +300,7 @@ curl https://<base_url>/v1/video/generations/task_J7xRonpligwgybxmcTNY8HJELhFfII
 - 影片延長（`reference_task_type=extend`）：僅允許 `reference_video`，`ratio` 必須爲 `adaptive`；`duration` 爲延長的片段時長（不傳按 5 秒）。
 - `metadata.audio` 默認 `true`（輸出含對白/音效/音樂），`false` 關閉音軌，價格相同；`metadata.return_last_frame=true` 額外返回尾幀 JPEG；`metadata.output_format` 支援 `mp4`（默認）或 `mov`，4K 僅支援 `mp4`；`metadata.watermark=true` 添加水印。
 - `metadata.dynamic_range` 默認 `sdr`；`hdr` 僅在 `happywan-prime-a` 且 `resolution: "4K"` 時可用；4K 下的 `UHD`/`DCI` 比例不支援圖生影片。
-- 僅 `happywan-prime-a` 支援 `4K`，其餘型號傳入 `4K` 會返回參數錯誤。
+- 僅 `happywan-prime-a` 支援 `4K`；其他型號請使用 `480P`、`720P` 或 `1080P`。
 
 示例：文生影片
 

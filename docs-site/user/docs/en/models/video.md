@@ -300,7 +300,7 @@ Material limits:
 - Video extend (`reference_task_type=extend`): only `reference_video` is allowed and `ratio` must be `adaptive`; `duration` is the length of the extended segment (defaults to 5 seconds).
 - `metadata.audio` defaults to `true` (output includes speech/SFX/music); `false` removes the audio track at the same price. `metadata.return_last_frame=true` returns an extra JPEG last frame; `metadata.output_format` accepts `mp4` (default) or `mov` (4K only supports `mp4`); `metadata.watermark=true` adds a watermark.
 - `metadata.dynamic_range` defaults to `sdr`; `hdr` is only available on `happywan-prime-a` with `resolution: "4K"`; at 4K, the `UHD`/`DCI` ratios are not supported for image-to-video.
-- Only `happywan-prime-a` supports `4K`; other models return a parameter error for `4K`.
+- Only `happywan-prime-a` supports `4K`; use `480P`, `720P`, or `1080P` for other models.
 
 Example: text-to-video
 
