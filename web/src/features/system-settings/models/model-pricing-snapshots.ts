@@ -125,10 +125,24 @@ export const getModeVariant = (
   return 'success'
 }
 
+export const isTaskUsageVideoExpression = (expr?: string) =>
+  Boolean(
+    expr &&
+    /u\("(?:seconds|input_seconds|input_video_seconds|output_seconds|input_images)"\)/.test(
+      expr
+    )
+  )
+
 const getExpressionSummary = (
   row: ModelPricingSnapshot,
   t: (key: string) => string
 ) => {
+  if (row.billingExpr && /(?:hour|weekday)\(/.test(row.billingExpr)) {
+    return t('Peak / off-peak pricing')
+  }
+  if (isTaskUsageVideoExpression(row.billingExpr)) {
+    return t('Usage-based pricing')
+  }
   const tierCount = (row.billingExpr?.match(/tier\(/g) || []).length
   if (tierCount > 0) {
     return `${t('Tiered pricing')} · ${tierCount} ${t('tiers')}`
@@ -179,6 +193,11 @@ export const getPriceDetail = (
   t: (key: string, options?: Record<string, string>) => string
 ) => {
   if (row.billingMode === 'tiered_expr') {
+    if (isTaskUsageVideoExpression(row.billingExpr)) {
+      return row.requestRuleExpr
+        ? t('Includes request rules')
+        : t('Charged by actual usage such as seconds and image inputs.')
+    }
     return row.requestRuleExpr
       ? t('Includes request rules')
       : t('Expression based')
