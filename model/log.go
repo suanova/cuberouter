@@ -421,6 +421,33 @@ func RecordTopupLogWithMeta(userId int, content string, callerIp string, payment
 	}
 }
 
+func requestClientIP(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	return c.ClientIP()
+}
+
+func attachRequestUserAgent(c *gin.Context, other map[string]interface{}) map[string]interface{} {
+	if c == nil || c.Request == nil {
+		return other
+	}
+	userAgent := strings.TrimSpace(c.Request.UserAgent())
+	if userAgent == "" {
+		return other
+	}
+	if len(userAgent) > 512 {
+		userAgent = userAgent[:512]
+	}
+	if other == nil {
+		other = make(map[string]interface{})
+	}
+	if _, exists := other["user_agent"]; !exists {
+		other["user_agent"] = userAgent
+	}
+	return other
+}
+
 // RecordErrorLog 记录一条失败日志。
 //
 // 参数与 RecordConsumeLog 共用 RecordConsumeLogParams，好让作用域/归属字段
@@ -433,36 +460,25 @@ func RecordErrorLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
+	params.Other = attachRequestUserAgent(c, params.Other)
 	otherStr := common.MapToJsonStr(params.Other)
-	// 判断是否需要记录 IP
-	needRecordIp := false
-	if settingMap, err := GetUserSetting(userId, false); err == nil {
-		if settingMap.RecordIpLog {
-			needRecordIp = true
-		}
-	}
 	log := &Log{
-		UserId:           userId,
-		Username:         username,
-		CreatedAt:        common.GetTimestamp(),
-		Type:             LogTypeError,
-		Content:          params.Content,
-		PromptTokens:     0,
-		CompletionTokens: 0,
-		TokenName:        params.TokenName,
-		ModelName:        params.ModelName,
-		Quota:            0,
-		ChannelId:        params.ChannelId,
-		TokenId:          params.TokenId,
-		UseTime:          params.UseTimeSeconds,
-		IsStream:         params.IsStream,
-		Group:            params.Group,
-		Ip: func() string {
-			if needRecordIp {
-				return c.ClientIP()
-			}
-			return ""
-		}(),
+		UserId:                        userId,
+		Username:                      username,
+		CreatedAt:                     common.GetTimestamp(),
+		Type:                          LogTypeError,
+		Content:                       params.Content,
+		PromptTokens:                  0,
+		CompletionTokens:              0,
+		TokenName:                     params.TokenName,
+		ModelName:                     params.ModelName,
+		Quota:                         0,
+		ChannelId:                     params.ChannelId,
+		TokenId:                       params.TokenId,
+		UseTime:                       params.UseTimeSeconds,
+		IsStream:                      params.IsStream,
+		Group:                         params.Group,
+		Ip:                            requestClientIP(c),
 		RequestId:                     requestId,
 		UpstreamRequestId:             upstreamRequestId,
 		Other:                         otherStr,
@@ -725,40 +741,29 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	}
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	createdAt := common.GetTimestamp()
+	params.Other = attachRequestUserAgent(c, params.Other)
 	otherStr := common.MapToJsonStr(params.Other)
 	var billingEventKey *string
 	if params.BillingEventKey != "" {
 		billingEventKey = &params.BillingEventKey
 	}
-	// 判断是否需要记录 IP
-	needRecordIp := false
-	if settingMap, err := GetUserSetting(userId, false); err == nil {
-		if settingMap.RecordIpLog {
-			needRecordIp = true
-		}
-	}
 	log := &Log{
-		UserId:           userId,
-		Username:         username,
-		CreatedAt:        createdAt,
-		Type:             LogTypeConsume,
-		Content:          params.Content,
-		PromptTokens:     params.PromptTokens,
-		CompletionTokens: params.CompletionTokens,
-		TokenName:        params.TokenName,
-		ModelName:        params.ModelName,
-		Quota:            params.Quota,
-		ChannelId:        params.ChannelId,
-		TokenId:          params.TokenId,
-		UseTime:          params.UseTimeSeconds,
-		IsStream:         params.IsStream,
-		Group:            params.Group,
-		Ip: func() string {
-			if needRecordIp {
-				return c.ClientIP()
-			}
-			return ""
-		}(),
+		UserId:                        userId,
+		Username:                      username,
+		CreatedAt:                     createdAt,
+		Type:                          LogTypeConsume,
+		Content:                       params.Content,
+		PromptTokens:                  params.PromptTokens,
+		CompletionTokens:              params.CompletionTokens,
+		TokenName:                     params.TokenName,
+		ModelName:                     params.ModelName,
+		Quota:                         params.Quota,
+		ChannelId:                     params.ChannelId,
+		TokenId:                       params.TokenId,
+		UseTime:                       params.UseTimeSeconds,
+		IsStream:                      params.IsStream,
+		Group:                         params.Group,
+		Ip:                            requestClientIP(c),
 		RequestId:                     requestId,
 		UpstreamRequestId:             upstreamRequestId,
 		Other:                         otherStr,
