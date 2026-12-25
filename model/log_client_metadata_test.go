@@ -86,6 +86,25 @@ func TestRecordErrorLogAlwaysPersistsClientIPAndUserAgent(t *testing.T) {
 	require.Equal(t, "codex-cli/0.50.0", other["user_agent"])
 }
 
+func TestRecordConsumeLogFallsBackToRemoteIPWithoutEngine(t *testing.T) {
+	setupModelTestDB(t)
+	enableConsumeLogForTest(t)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.RemoteAddr = "203.0.113.30:2000"
+	req.Header.Set("User-Agent", "engine-less-client/1.0")
+	ctx := &gin.Context{Request: req}
+
+	RecordConsumeLog(ctx, 4, RecordConsumeLogParams{Content: "engine-less ua", Quota: 1})
+
+	var log Log
+	require.NoError(t, LOG_DB.Where("content = ?", "engine-less ua").First(&log).Error)
+	require.Equal(t, "203.0.113.30", log.Ip)
+	other, err := common.StrToMap(log.Other)
+	require.NoError(t, err)
+	require.Equal(t, "engine-less-client/1.0", other["user_agent"])
+}
+
 func TestRecordConsumeLogTruncatesUserAgentAndSkipsEmpty(t *testing.T) {
 	setupModelTestDB(t)
 	enableConsumeLogForTest(t)

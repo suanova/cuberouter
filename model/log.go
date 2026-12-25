@@ -421,10 +421,17 @@ func RecordTopupLogWithMeta(userId int, content string, callerIp string, payment
 	}
 }
 
-func requestClientIP(c *gin.Context) string {
+func requestClientIP(c *gin.Context) (ip string) {
 	if c == nil || c.Request == nil {
 		return ""
 	}
+	// 单测会构造没有 engine 的 *gin.Context；ClientIP 会解引用 engine，
+	// 此时退回 TCP 对端地址，与无转发头时的 ClientIP 行为一致。
+	defer func() {
+		if recover() != nil {
+			ip = c.RemoteIP()
+		}
+	}()
 	return c.ClientIP()
 }
 
