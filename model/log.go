@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -445,6 +446,9 @@ func attachRequestUserAgent(c *gin.Context, other map[string]interface{}) map[st
 	}
 	if len(userAgent) > 512 {
 		userAgent = userAgent[:512]
+		for len(userAgent) > 0 && !utf8.ValidString(userAgent) {
+			userAgent = userAgent[:len(userAgent)-1]
+		}
 	}
 	if other == nil {
 		other = make(map[string]interface{})

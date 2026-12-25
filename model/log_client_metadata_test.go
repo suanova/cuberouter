@@ -24,8 +24,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -103,6 +105,75 @@ func TestRecordConsumeLogFallsBackToRemoteIPWithoutEngine(t *testing.T) {
 	other, err := common.StrToMap(log.Other)
 	require.NoError(t, err)
 	require.Equal(t, "engine-less-client/1.0", other["user_agent"])
+}
+
+func TestRecordConsumeLogSkipsWhitespaceUserAgentAndKeepsExisting(t *testing.T) {
+	setupModelTestDB(t)
+	enableConsumeLogForTest(t)
+
+	whitespaceCtx := newLogRequestContext(t, "203.0.113.13:1000", "   ")
+	RecordConsumeLog(whitespaceCtx, 4, RecordConsumeLogParams{Content: "whitespace ua", Quota: 1})
+	var whitespaceLog Log
+	require.NoError(t, LOG_DB.Where("content = ?", "whitespace ua").First(&whitespaceLog).Error)
+	whitespaceOther, err := common.StrToMap(whitespaceLog.Other)
+	require.NoError(t, err)
+	_, hasUserAgent := whitespaceOther["user_agent"]
+	require.False(t, hasUserAgent)
+
+	existingCtx := newLogRequestContext(t, "203.0.113.14:1000", "request-header-agent/1.0")
+	RecordConsumeLog(existingCtx, 4, RecordConsumeLogParams{
+		Content: "existing ua",
+		Quota:   1,
+		Other:   map[string]interface{}{"user_agent": "caller-supplied-agent/1.0"},
+	})
+	var existingLog Log
+	require.NoError(t, LOG_DB.Where("content = ?", "existing ua").First(&existingLog).Error)
+	existingOther, err := common.StrToMap(existingLog.Other)
+	require.NoError(t, err)
+	require.Equal(t, "caller-supplied-agent/1.0", existingOther["user_agent"])
+}
+
+func TestRecordConsumeLogTruncatesMultiByteUserAgentOnRuneBoundary(t *testing.T) {
+	setupModelTestDB(t)
+	enableConsumeLogForTest(t)
+
+	ctx := newLogRequestContext(t, "203.0.113.15:1000", strings.Repeat("界", 200))
+	RecordConsumeLog(ctx, 4, RecordConsumeLogParams{Content: "multibyte ua", Quota: 1})
+
+	var log Log
+	require.NoError(t, LOG_DB.Where("content = ?", "multibyte ua").First(&log).Error)
+	other, err := common.StrToMap(log.Other)
+	require.NoError(t, err)
+	stored, ok := other["user_agent"].(string)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(stored), 512)
+	require.True(t, utf8.ValidString(stored))
+}
+
+func TestLegacyRecordIpLogSettingDoesNotBlockIpOrSettingsSave(t *testing.T) {
+	setupModelTestDB(t)
+	enableConsumeLogForTest(t)
+
+	require.NoError(t, DB.Create(&User{
+		Id:       4,
+		Username: "legacy-ip-user",
+		Status:   common.UserStatusEnabled,
+		Setting:  `{"record_ip_log":false}`,
+	}).Error)
+
+	ctx := newLogRequestContext(t, "203.0.113.16:1000", "legacy-setting-agent/1.0")
+	RecordConsumeLog(ctx, 4, RecordConsumeLogParams{Content: "legacy ip setting", Quota: 1})
+	var log Log
+	require.NoError(t, LOG_DB.Where("content = ?", "legacy ip setting").First(&log).Error)
+	require.Equal(t, "203.0.113.16", log.Ip)
+
+	require.NoError(t, UpdateUserSetting(4, dto.UserSetting{
+		NotifyType:            dto.NotifyTypeEmail,
+		QuotaWarningThreshold: 1,
+	}))
+	var updated User
+	require.NoError(t, DB.Select("setting").Where("id = ?", 4).First(&updated).Error)
+	require.NotContains(t, updated.Setting, "record_ip_log")
 }
 
 func TestRecordConsumeLogTruncatesUserAgentAndSkipsEmpty(t *testing.T) {

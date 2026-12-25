@@ -90,6 +90,30 @@ function renderPersonalLog(other: Record<string, unknown> = {}) {
   )
 }
 
+function renderLoginLog() {
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <DetailsDialog
+        log={{
+          ...personalLog({
+            login_method: 'password',
+            user_agent: 'Mozilla/5.0',
+          }),
+          type: 7,
+        }}
+        isAdmin={false}
+        isRoot={false}
+        open
+        onOpenChange={() => undefined}
+      />
+    </QueryClientProvider>
+  )
+}
+
 describe('personal log detail client metadata', () => {
   test('shows IP and raw User-Agent for a consume log', () => {
     renderPersonalLog({ user_agent: 'OpenAI/Python 1.99.0' })
@@ -102,5 +126,12 @@ describe('personal log detail client metadata', () => {
     renderPersonalLog()
 
     expect(screen.queryByText('User Agent')).not.toBeInTheDocument()
+  })
+
+  test('renders a login User-Agent only once in the Login Info section', () => {
+    renderLoginLog()
+
+    expect(screen.getByText('Login Info')).toBeInTheDocument()
+    expect(screen.getAllByText('Mozilla/5.0')).toHaveLength(1)
   })
 })
