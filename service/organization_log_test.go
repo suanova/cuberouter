@@ -274,16 +274,15 @@ func TestOrganizationLogsMemberOnlySeesOwnResponsibleLogs(t *testing.T) {
 	require.Equal(t, member.Id, logs[0].ResponsibleUserId)
 }
 
-func TestOrganizationLogsContentIsRedacted(t *testing.T) {
+func TestOrganizationLogsPreserveContent(t *testing.T) {
 	admin, _, organization, _, _ := createOrganizationLogFixture(t)
 
 	logs, _, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
 
 	require.NoError(t, err)
-	require.NotEmpty(t, logs)
-	for _, log := range logs {
-		require.Empty(t, log.Content)
-	}
+	require.Len(t, logs, 2)
+	contents := []string{logs[0].Content, logs[1].Content}
+	require.ElementsMatch(t, []string{"member-secret", "admin-secret"}, contents)
 }
 
 func TestOrganizationLogsExcludePersonalLogs(t *testing.T) {

@@ -308,7 +308,9 @@ describe('organizationLogToUsageLog', () => {
     expect(adapted.model_name).toBe('gpt-4o')
   })
 
-  test('keeps the blank organization content blank', () => {
-    expect(organizationLogToUsageLog(row({})).content).toBe('')
+  test('passes the organization content through to the shared dialog', () => {
+    expect(
+      organizationLogToUsageLog(row({ content: 'billing note' })).content
+    ).toBe('billing note')
   })
 })
