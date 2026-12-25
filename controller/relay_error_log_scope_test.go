@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -181,4 +182,100 @@ func TestProcessChannelErrorRecordsAttributionFields(t *testing.T) {
 	require.Equal(t, "gateway", other["error_source"])
 	require.Equal(t, "transport", other["error_category"])
 	require.Equal(t, "dns", other["failure_cause"])
+}
+
+func TestProcessChannelErrorRecordsStructuredErrorDetail(t *testing.T) {
+	setupErrorLogScopeTestDB(t)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set("id", 42)
+	c.Set("username", "frank")
+	c.Set("token_name", "POC")
+	c.Set("original_model", "gpt-4o")
+	c.Set("token_id", 442)
+	c.Set("group", "default")
+	c.Set("channel_id", 30)
+	c.Set("channel_name", "baidu-gpt")
+	c.Set("channel_type", 1)
+	c.Set(common.RequestIdKey, "req-error-detail")
+	common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
+
+	apiErr := types.WithOpenAIError(types.OpenAIError{
+		Message: "Invalid 'temperature': decimal above maximum value",
+		Type:    "invalid_request_error",
+		Param:   "temperature",
+		Code:    "decimal_above_max_value",
+	}, http.StatusBadRequest)
+	apiErr.Diagnostics = &types.UpstreamErrorDiagnostics{
+		StatusCode:  http.StatusBadRequest,
+		BodyPreview: `{"error":{"message":"Invalid 'temperature'","param":"temperature"}}`,
+	}
+	channelError := types.NewChannelError(30, 1, "baidu-gpt", false, "", false)
+	processChannelError(c, *channelError, apiErr, nil)
+
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("request_id = ?", "req-error-detail").First(&log).Error)
+	other, err := common.StrToMap(log.Other)
+	require.NoError(t, err)
+	detail, ok := other["error_detail"].(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "invalid_request_error", detail["type"])
+	require.Equal(t, "decimal_above_max_value", detail["code"])
+	require.Equal(t, "temperature", detail["param"])
+	require.Equal(t, "Invalid 'temperature': decimal above maximum value", detail["message"])
+	upstream, ok := other["upstream_error"].(map[string]interface{})
+	require.True(t, ok)
+	require.Contains(t, upstream["body_preview"], "Invalid 'temperature'")
+}
+
+func TestProcessChannelErrorRecordsErrorDetailForClaudeError(t *testing.T) {
+	setupErrorLogScopeTestDB(t)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Set("id", 42)
+	c.Set("username", "frank")
+	c.Set("token_name", "POC")
+	c.Set("original_model", "claude-sonnet-5")
+	c.Set("token_id", 442)
+	c.Set("group", "default")
+	c.Set("channel_id", 30)
+	c.Set("channel_name", "jd-claude")
+	c.Set("channel_type", 14)
+	c.Set(common.RequestIdKey, "req-error-claude-detail")
+	common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
+
+	apiErr := types.WithClaudeError(types.ClaudeError{
+		Type:    "invalid_request_error",
+		Message: "max_tokens: must be greater than 0",
+	}, http.StatusBadRequest)
+	channelError := types.NewChannelError(30, 14, "jd-claude", false, "", false)
+	processChannelError(c, *channelError, apiErr, nil)
+
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("request_id = ?", "req-error-claude-detail").First(&log).Error)
+	other, err := common.StrToMap(log.Other)
+	require.NoError(t, err)
+	detail, ok := other["error_detail"].(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "invalid_request_error", detail["type"])
+	require.Equal(t, "max_tokens: must be greater than 0", detail["message"])
+	require.NotContains(t, detail, "param")
+}
+
+func TestAppendErrorDetailMasksAndTruncatesLongMessage(t *testing.T) {
+	other := map[string]interface{}{}
+	longMessage := strings.Repeat("x", common.LocalLogContentLimit+32)
+	appendErrorDetail(other, &types.NewAPIError{
+		RelayError: types.OpenAIError{
+			Message: longMessage,
+			Type:    "invalid_request_error",
+		},
+	})
+
+	detail, ok := other["error_detail"].(map[string]string)
+	require.True(t, ok)
+	require.Contains(t, detail["message"], "[truncated")
+	require.NotEqual(t, longMessage, detail["message"])
 }

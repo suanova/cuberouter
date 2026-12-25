@@ -76,7 +76,7 @@
 
 **root_info**：仅 root 可见（非 root 经 `FormatAdminLogs` 剥离，`model/log.go:211`）。
 
-**错误（type=5）**（`controller/relay.go:425-451`）：`request_path`、`error_type`、`error_code`、`status_code`、`channel_id/name/type` + `admin_info`。
+**错误（type=5）**（`controller/relay.go`）：`request_path`、`error_type`、`error_code`、`status_code`、`error_source/error_category/failure_cause`、`error_detail`（上游错误对象的 `type/code/param/message`，message 脱敏并截断）、`channel_id/name/type` + `admin_info` + `upstream_error`（上游状态码、request_id、响应头、endpoint、请求/上游模型、脱敏截断的 `body_preview`）。
 
 **审计/登录/充值**：`op`（action+params，前端 i18n 渲染）、`audit_info`（method/route/status）；充值另有 `admin_info.{server_ip,node_name,caller_ip,payment_method,callback_payment_method,version}`（`model/log.go:342-368`）。
 

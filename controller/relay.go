@@ -423,6 +423,49 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	return operation_setting.ShouldRetryByStatusCode(code)
 }
 
+const maxErrorDetailFieldLength = 256
+
+// appendErrorDetail records the structured upstream/client error object (type,
+// code, param, message) from the relay error so usage log details can tell
+// which parameter or condition was rejected. Message is masked and bounded.
+func appendErrorDetail(other map[string]interface{}, err *types.NewAPIError) {
+	if other == nil || err == nil || err.RelayError == nil {
+		return
+	}
+	detail := map[string]string{}
+	switch relayErr := err.RelayError.(type) {
+	case types.OpenAIError:
+		detail["message"] = relayErr.Message
+		detail["type"] = relayErr.Type
+		detail["param"] = relayErr.Param
+		if relayErr.Code != nil {
+			detail["code"] = fmt.Sprintf("%v", relayErr.Code)
+		}
+	case types.ClaudeError:
+		detail["message"] = relayErr.Message
+		detail["type"] = relayErr.Type
+	default:
+		return
+	}
+	for key, value := range detail {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			delete(detail, key)
+			continue
+		}
+		if key == "message" {
+			value = common.LocalLogPreview(common.MaskSensitiveInfo(value))
+		} else if len(value) > maxErrorDetailFieldLength {
+			value = value[:maxErrorDetailFieldLength]
+		}
+		detail[key] = value
+	}
+	if len(detail) == 0 {
+		return
+	}
+	other["error_detail"] = detail
+}
+
 // attachUpstreamErrorDiagnostics adds the upstream response details captured by
 // RelayErrorHandler to the error log's `other` field. It also backfills the
 // upstream request id column when the provider returned an id header that the
@@ -614,6 +657,7 @@ func processChannelErrorWithAttribution(c *gin.Context, channelError types.Chann
 		if cause := err.GetTransportCause(); cause != "" {
 			other["failure_cause"] = cause
 		}
+		appendErrorDetail(other, err)
 		other["channel_id"] = channelId
 		other["channel_name"] = c.GetString("channel_name")
 		other["channel_type"] = c.GetInt("channel_type")
