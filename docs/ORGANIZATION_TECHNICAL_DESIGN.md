@@ -1146,7 +1146,7 @@ Refund:
 - 普通组织入口 owner/admin 可看全组织日志，member 只能看自己负责的日志；platform role 不在普通入口提升可见性。
 - `/api/admin/organizations/*` 平台入口的 platform admin/root 可看全组织日志，重叠 membership 不降级。
 - dissolved 组织不可导出。
-- 日志列表默认不返回完整 content。
+- 日志列表返回的 content 与个人日志一致。
 - 查询和导出复用同一权限过滤。
 
 ### 9.2 任务与 Midjourney

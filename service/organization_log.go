@@ -69,7 +69,6 @@ func ListOrganizationLogs(operatorUserId, organizationId int, accessMode string,
 		return nil, 0, err
 	}
 	for _, log := range logs {
-		log.Content = ""
 		model.NormalizeLogScope(log)
 	}
 	if err := hydrateOrganizationLogResponsibleUsers(logs); err != nil {

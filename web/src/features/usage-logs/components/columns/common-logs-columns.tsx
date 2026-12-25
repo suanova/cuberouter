@@ -855,6 +855,7 @@ export function useCommonLogsColumns(
               log={log}
               isAdmin={isAdmin}
               isRoot={isRoot}
+              showRequestDetails
               open={dialogOpen}
               onOpenChange={setDialogOpen}
             />

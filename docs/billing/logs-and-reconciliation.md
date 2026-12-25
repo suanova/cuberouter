@@ -101,7 +101,7 @@
 
 - `GET /api/log`（OpsAuth，全量）与 `GET /api/log/self`（UserAuth，个人）——`router/api-router.go:375-383`；聚合在 `model.GetAllLogs` / `model.GetUserLogs`（`model/log.go:777/873`），查 `LOG_DB`。
 - 个人视图用 `personalLogScopeQuery` 排除非 personal 作用域（`model/log.go:147-153`）——**组织消费不会出现在个人视图**。对渠道/模型总账用全量接口，不走 self。
-- 组织消费明细：`GET /api/organizations/:id/logs`（`service/organization_log.go`），查的是**同一张 `logs` 表**，过滤 `billing_account_type='organization' AND billing_account_id=orgId AND organization_id=orgId`（`:191`），且接口会清空 `content`（`:71`）。
+- 组织消费明细：`GET /api/organizations/:id/logs`（`service/organization_log.go`），查的是**同一张 `logs` 表**，过滤 `billing_account_type='organization' AND billing_account_id=orgId AND organization_id=orgId`（`:191`）。
 - 组织审计日志是**另一张表** `organization_audit_logs`（`service/organization_audit_query.go:71`，主库 `DB`），与消费日志无关。
 
 ## 6. 保留与清理
