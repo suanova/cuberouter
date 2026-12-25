@@ -57,6 +57,11 @@ import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { Label } from '@/components/ui/label'
+import {
+  categoryLabelKey,
+  sourceLabelKey,
+  transportCodeLabelKey,
+} from '@/features/performance-metrics/lib/error-metrics'
 import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-pricing-breakdown'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import { formatModelDiscountPercent } from '@/features/pricing/lib/model-helpers'
@@ -520,6 +525,128 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   )
 }
 
+function formatUpstreamBodyPreview(preview: string): string {
+  try {
+    return JSON.stringify(JSON.parse(preview), null, 2)
+  } catch {
+    return preview
+  }
+}
+
+function ErrorDetailsSection(props: { other: LogOtherData; isAdmin: boolean }) {
+  const { t } = useTranslation()
+  const detail = props.other.error_detail
+  const upstream = props.other.upstream_error
+  const errorType = detail?.type || props.other.error_type || ''
+  const errorCode = detail?.code || props.other.error_code || ''
+  const hasData = Boolean(
+    props.other.error_source ||
+    props.other.error_category ||
+    props.other.failure_cause ||
+    props.other.status_code != null ||
+    errorType ||
+    errorCode ||
+    detail?.param ||
+    detail?.message ||
+    upstream
+  )
+  if (!hasData) return null
+  const headerEntries =
+    upstream?.headers && typeof upstream.headers === 'object'
+      ? Object.entries(upstream.headers).filter(([key, value]) => key && value)
+      : []
+  const bodyPreview = upstream?.body_preview?.trim()
+
+  return (
+    <DetailSection label={t('Error Details')}>
+      {props.other.error_source && (
+        <DetailRow
+          label={t('Error Source')}
+          value={t(sourceLabelKey(props.other.error_source))}
+        />
+      )}
+      {props.other.error_category && (
+        <DetailRow
+          label={t('Error Category')}
+          value={t(categoryLabelKey(props.other.error_category))}
+        />
+      )}
+      {props.other.failure_cause && (
+        <DetailRow
+          label={t('Failure Cause')}
+          value={t(transportCodeLabelKey(props.other.failure_cause))}
+        />
+      )}
+      {props.other.status_code != null && (
+        <DetailRow
+          label={t('Status Code')}
+          value={String(props.other.status_code)}
+          mono
+        />
+      )}
+      {errorType && (
+        <DetailRow label={t('Error Type')} value={errorType} mono />
+      )}
+      {errorCode && (
+        <DetailRow label={t('Error Code')} value={errorCode} mono />
+      )}
+      {detail?.param && (
+        <DetailRow label={t('Parameter')} value={detail.param} mono />
+      )}
+      {detail?.message && (
+        <DetailRow label={t('Error Message')} value={detail.message} mono />
+      )}
+      {upstream?.status_code != null && (
+        <DetailRow
+          label={t('Upstream Status Code')}
+          value={String(upstream.status_code)}
+          mono
+        />
+      )}
+      {upstream?.requested_model && (
+        <DetailRow
+          label={t('Request Model')}
+          value={upstream.requested_model}
+          mono
+        />
+      )}
+      {upstream?.upstream_model && (
+        <DetailRow
+          label={t('Actual Model')}
+          value={upstream.upstream_model}
+          mono
+        />
+      )}
+      {props.isAdmin && upstream?.endpoint && (
+        <DetailRow label={t('Endpoint')} value={upstream.endpoint} mono />
+      )}
+      {props.isAdmin && headerEntries.length > 0 && (
+        <DetailRow
+          label={t('Response Headers')}
+          value={
+            <span className='whitespace-pre-wrap'>
+              {headerEntries
+                .map(([key, value]) => `${key}: ${value}`)
+                .join('\n')}
+            </span>
+          }
+          mono
+        />
+      )}
+      {bodyPreview && (
+        <div className='space-y-1.5'>
+          <Label className='text-xs font-semibold'>
+            {t('Upstream Response')}
+          </Label>
+          <pre className='bg-background/60 mt-1 max-h-48 overflow-y-auto rounded border p-2 font-mono text-[11px] leading-relaxed wrap-break-word whitespace-pre-wrap'>
+            {formatUpstreamBodyPreview(bodyPreview)}
+          </pre>
+        </div>
+      )}
+    </DetailSection>
+  )
+}
+
 interface DetailsDialogProps {
   log: UsageLog
   isAdmin: boolean
@@ -887,6 +1014,11 @@ export function DetailsDialog(props: DetailsDialogProps) {
             />
           )}
         </div>
+
+        {/* Structured error details (type=5) */}
+        {props.log.type === 5 && other && (
+          <ErrorDetailsSection other={other} isAdmin={props.isAdmin} />
+        )}
 
         {/* Request conversion (admin only, not for refund) */}
         {showConversion && (

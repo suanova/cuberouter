@@ -6676,6 +6676,14 @@
     "Timeout": "超时",
     "TLS": "TLS",
     "Connection reset": "连接重置",
-    "Source filter affects chart bars only; rate, summary and breakdown cover all sources.": "来源筛选仅影响图表柱状；错误率、汇总与明细均统计全部来源。"
+    "Source filter affects chart bars only; rate, summary and breakdown cover all sources.": "来源筛选仅影响图表柱状；错误率、汇总与明细均统计全部来源。",
+    "Error Details": "错误详情",
+    "Error Source": "错误来源",
+    "Error Category": "错误分类",
+    "Failure Cause": "失败原因",
+    "Error Type": "错误类型",
+    "Error Code": "错误码",
+    "Upstream Status Code": "上游状态码",
+    "Response Headers": "响应头"
   }
 }
