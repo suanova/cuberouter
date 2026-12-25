@@ -79,6 +79,7 @@ function logRow(
     is_stream: false,
     group: 'vip-group',
     request_id: 'request-1',
+    ip: '203.0.113.10',
     ...overrides,
   }
 }
@@ -151,6 +152,10 @@ describe('organization logs section', () => {
     expect(
       screen.getByRole('columnheader', { name: 'Caller' })
     ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('columnheader', { name: 'IP' })
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText('203.0.113.10')).not.toBeInTheDocument()
     expect(
       screen.queryByRole('columnheader', { name: 'Group' })
     ).not.toBeInTheDocument()

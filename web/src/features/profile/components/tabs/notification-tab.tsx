@@ -380,7 +380,6 @@ export function NotificationTab({ profile, onUpdate }: NotificationTabProps) {
             />
           </div>
         )}
-
       </div>
 
       {/* Save Button */}
