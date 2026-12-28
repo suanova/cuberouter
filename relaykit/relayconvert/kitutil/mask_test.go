@@ -139,27 +139,47 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 		{
 			name:  "quoted headers json",
 			input: `{"Authorization":"Bearer abc123","x-api-key":"secret"}`,
-			want:  `{"Authorization":"Bearer ***","x-api-key":"***"}`,
+			want:  `{"Authorization":"***","x-api-key":"***"}`,
 		},
 		{
 			name:  "quoted headers with spaces",
 			input: `{"Authorization": "Bearer abc123", "x-api-key": "secret"}`,
-			want:  `{"Authorization": "Bearer ***", "x-api-key": "***"}`,
+			want:  `{"Authorization": "***", "x-api-key": "***"}`,
 		},
 		{
 			name:  "single quoted authorization",
 			input: `{'Authorization': 'Bearer abc123'}`,
-			want:  `{'Authorization': 'Bearer ***'}`,
+			want:  `{'Authorization': '***'}`,
 		},
 		{
 			name:  "json escaped credential value",
 			input: `{"Authorization":"Bearer abc\"def"}`,
-			want:  `{"Authorization":"Bearer ***"}`,
+			want:  `{"Authorization":"***"}`,
 		},
 		{
 			name:  "quoted api key",
 			input: `{"api_key": "secret"}`,
 			want:  `{"api_key": "***"}`,
+		},
+		{
+			name:  "api key with comma",
+			input: "api_key:abc,def",
+			want:  "api_key:***",
+		},
+		{
+			name:  "api key starting with comma",
+			input: "api_key:,example",
+			want:  "api_key:***",
+		},
+		{
+			name:  "quoted secret with punctuation",
+			input: `{"password":"abc,def","user":"alice"}`,
+			want:  `{"password":"***","user":"alice"}`,
+		},
+		{
+			name:  "quoted secret with escaped quote and comma",
+			input: `{"password":"abc\"def,ghi"}`,
+			want:  `{"password":"***"}`,
 		},
 		{
 			name:  "short standalone bearer",
@@ -231,7 +251,10 @@ func TestMaskSensitiveURLsAndKeysPreservesIdentifiers(t *testing.T) {
 	assert.Equal(t, "ip:***", MaskSensitiveURLsAndKeys("ip:2001:db8::1"))
 	assert.Equal(t, "http://***:8080/***", MaskSensitiveURLsAndKeys("http://192.168.1.1:8080/path"))
 	assert.Equal(t, "api_key:***", MaskSensitiveURLsAndKeys("api_key:secret"))
+	assert.Equal(t, "api_key:***", MaskSensitiveURLsAndKeys("api_key:abc,def"))
+	assert.Equal(t, "api_key:***", MaskSensitiveURLsAndKeys("api_key:,example"))
 	assert.Equal(t, "Authorization: Bearer ***", MaskSensitiveURLsAndKeys("Authorization: Bearer abc123"))
-	assert.Equal(t, `{"Authorization":"Bearer ***","x-api-key":"***"}`, MaskSensitiveURLsAndKeys(`{"Authorization":"Bearer abc123","x-api-key":"secret"}`))
+	assert.Equal(t, `{"Authorization":"***","x-api-key":"***"}`, MaskSensitiveURLsAndKeys(`{"Authorization":"Bearer abc123","x-api-key":"secret"}`))
+	assert.Equal(t, `{"password":"***"}`, MaskSensitiveURLsAndKeys(`{"password":"abc,def"}`))
 	assert.Equal(t, "addr:***:", MaskSensitiveURLsAndKeys("addr:2001:db8::1:"))
 }

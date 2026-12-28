@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -95,6 +96,15 @@ func GetLogByKey(c *gin.Context) {
 			"message": err.Error(),
 		})
 		return
+	}
+	if common.GetContextKeyString(c, constant.ContextKeyScopeType) == model.TokenScopeOrganization {
+		for _, log := range logs {
+			if log == nil {
+				continue
+			}
+			log.Content = ""
+			log.Other = model.StripOrganizationRawErrorFields(log.Other)
+		}
 	}
 	c.JSON(200, gin.H{
 		"success": true,
