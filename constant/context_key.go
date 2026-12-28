@@ -13,6 +13,11 @@ const (
 	// was actually attempted for this request. Final failures only write a
 	// type=8 usage failure log when the marker is set.
 	ContextKeyUpstreamAttempted ContextKey = "upstream_attempted"
+	// ContextKeyUpstreamAttemptedChannelId/Name snapshot the channel active
+	// when the attempt marker was set, so retries that switch channels before
+	// failing during setup still attribute the usage-failure row correctly.
+	ContextKeyUpstreamAttemptedChannelId   ContextKey = "upstream_attempted_channel_id"
+	ContextKeyUpstreamAttemptedChannelName ContextKey = "upstream_attempted_channel_name"
 	// ContextKeyTaskPersisted marks that the async task row was persisted. A later
 	// settlement failure no longer writes a type=8 usage failure log because the
 	// tasks table owns the final state.

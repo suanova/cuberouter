@@ -488,9 +488,7 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		req.Header.Set("mj-api-secret", auth)
 	}
 	defer cancel()
-	if c != nil {
-		common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
-	}
+	MarkUpstreamAttempted(c)
 	resp, err := GetHttpClient().Do(req)
 	if err != nil {
 		common.SysLog("do request failed: " + err.Error())

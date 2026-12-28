@@ -359,6 +359,25 @@ func TestRecordRelayFinalUsageFailure(t *testing.T) {
 		assert.Equal(t, float64(http.StatusBadGateway), other["status_code"])
 	})
 
+	t.Run("attributes attempted channel after retry switches channel", func(t *testing.T) {
+		c := newRelayUsageFailureContext("req-attempted-channel")
+		c.Set("channel_id", 11)
+		c.Set("channel_name", "attempted-channel")
+		service.MarkUpstreamAttempted(c)
+		c.Set("channel_id", 30)
+		c.Set("channel_name", "later-setup-failed-channel")
+
+		recordRelayFinalUsageFailure(c, relayUsageFailureTestInfo(), apiErr)
+
+		var got model.Log
+		require.NoError(t, db.Where("request_id = ?", "req-attempted-channel").First(&got).Error)
+		assert.Equal(t, 11, got.ChannelId)
+		other, err := common.StrToMap(got.Other)
+		require.NoError(t, err)
+		assert.Equal(t, float64(11), other["channel_id"])
+		assert.Equal(t, "attempted-channel", other["channel_name"])
+	})
+
 	t.Run("abnormal stream settled already has failed consume", func(t *testing.T) {
 		c := newRelayUsageFailureContext("req-abnormal-stream")
 		common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)

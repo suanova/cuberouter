@@ -70,6 +70,7 @@ func ListOrganizationLogs(operatorUserId, organizationId int, accessMode string,
 	}
 	for _, log := range logs {
 		log.Content = ""
+		log.Other = model.StripUserHiddenLogFields(log.Other)
 		model.NormalizeLogScope(log)
 	}
 	if err := hydrateOrganizationLogResponsibleUsers(logs); err != nil {

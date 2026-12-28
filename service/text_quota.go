@@ -44,6 +44,21 @@ func consumeDiscountRatio(relayInfo *relaycommon.RelayInfo) float64 {
 	return model.NormalizeDiscountRatio(relayInfo.PriceData.GroupRatioInfo.UserModelDiscount)
 }
 
+// MarkUpstreamAttempted marks that an upstream request was attempted and
+// snapshots the channel active at that point. Later retries can switch the
+// request context to another channel before failing during setup, so failure
+// logs must use the channel that actually received the attempt.
+func MarkUpstreamAttempted(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
+	if channelId := c.GetInt("channel_id"); channelId > 0 {
+		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelId, channelId)
+		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelName, c.GetString("channel_name"))
+	}
+}
+
 // attachSettleFailure records the settle-failed marker at the top level and
 // keeps the raw error under admin_info so personal log formatting strips it
 // from user-visible payloads.

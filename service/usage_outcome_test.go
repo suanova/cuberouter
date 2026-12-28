@@ -173,6 +173,9 @@ func TestPostTextConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	assert.Equal(t, true, other["settle_failed"])
 	_, hasTopLevelSettleError := other["settle_error"]
 	assert.False(t, hasTopLevelSettleError)
+	adminInfo, ok := other["admin_info"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "simulated funding settle failure", adminInfo["settle_error"])
 	assert.NotContains(t, model.StripUserHiddenLogFields(entry.Other), "simulated funding settle failure")
 	assert.Contains(t, entry.Content, "结算失败")
 }
@@ -241,6 +244,9 @@ func TestPostAudioConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	assert.Equal(t, true, other["settle_failed"])
 	_, hasTopLevelSettleError := other["settle_error"]
 	assert.False(t, hasTopLevelSettleError)
+	adminInfo, ok := other["admin_info"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "simulated funding settle failure", adminInfo["settle_error"])
 	assert.NotContains(t, model.StripUserHiddenLogFields(entry.Other), "simulated funding settle failure")
 	assert.Contains(t, entry.Content, "结算失败")
 }
@@ -296,6 +302,9 @@ func TestPostWssConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	assert.Equal(t, true, other["settle_failed"])
 	_, hasTopLevelSettleError := other["settle_error"]
 	assert.False(t, hasTopLevelSettleError)
+	adminInfo, ok := other["admin_info"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "simulated funding settle failure", adminInfo["settle_error"])
 	assert.NotContains(t, model.StripUserHiddenLogFields(entry.Other), "simulated funding settle failure")
 	assert.Contains(t, entry.Content, "结算失败")
 }
@@ -336,15 +345,26 @@ func TestPostConsumeLogWritesOutcomeAndNormalizesDiscountRatio(t *testing.T) {
 
 func TestListOrganizationLogsExcludesUsageFailureRows(t *testing.T) {
 	admin, _, organization, memberToken, _ := createOrganizationLogFixture(t)
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).
+		Where("token_id = ? AND request_id = ?", memberToken.Id, "req-default").
+		Update("other", `{"settle_failed":true,"admin_info":{"settle_error":"internal db error"}}`).Error)
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeUsageFailure, 0, "upstream failed", model.Log{RequestId: "org-usage-failure"})
 
 	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
 	require.NoError(t, err)
 	require.EqualValues(t, 2, total)
 	require.Len(t, logs, 2)
+	visibleMemberLog := false
 	for _, log := range logs {
 		require.NotEqual(t, model.LogTypeUsageFailure, log.Type)
+		if log.TokenId == memberToken.Id {
+			visibleMemberLog = true
+			assert.NotContains(t, log.Other, "admin_info")
+			assert.NotContains(t, log.Other, "internal db error")
+			assert.Contains(t, log.Other, `"settle_failed":true`)
+		}
 	}
+	require.True(t, visibleMemberLog)
 
 	logs, total, err = ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, Type: model.LogTypeUsageFailure})
 	require.NoError(t, err)

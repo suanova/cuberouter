@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
@@ -204,9 +205,7 @@ func xunfeiMakeRequest(c *gin.Context, textRequest dto.GeneralOpenAIRequest, dom
 	d := websocket.Dialer{
 		HandshakeTimeout: 5 * time.Second,
 	}
-	if c != nil {
-		common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
-	}
+	service.MarkUpstreamAttempted(c)
 	conn, resp, err := d.Dial(authUrl, nil)
 	if err != nil || resp.StatusCode != 101 {
 		return nil, nil, err

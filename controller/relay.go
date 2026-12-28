@@ -670,7 +670,14 @@ func recordRelayUsageFailure(c *gin.Context, relayInfo *relaycommon.RelayInfo, c
 	tokenName := c.GetString("token_name")
 	tokenId := c.GetInt("token_id")
 	userGroup := c.GetString("group")
-	channelId := c.GetInt("channel_id")
+	channelId := common.GetContextKeyInt(c, constant.ContextKeyUpstreamAttemptedChannelId)
+	if channelId == 0 {
+		channelId = c.GetInt("channel_id")
+	}
+	channelName := common.GetContextKeyString(c, constant.ContextKeyUpstreamAttemptedChannelName)
+	if channelName == "" {
+		channelName = c.GetString("channel_name")
+	}
 	if relayInfo != nil {
 		if userId == 0 {
 			userId = relayInfo.UserId
@@ -690,6 +697,15 @@ func recordRelayUsageFailure(c *gin.Context, relayInfo *relaycommon.RelayInfo, c
 	}
 	if userId == 0 {
 		return
+	}
+	if other == nil {
+		other = make(map[string]interface{})
+	}
+	if channelId > 0 {
+		other["channel_id"] = channelId
+	}
+	if channelName != "" {
+		other["channel_name"] = channelName
 	}
 	useTimeSeconds := 0
 	if startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime); !startTime.IsZero() {
