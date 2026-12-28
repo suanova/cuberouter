@@ -1220,11 +1220,25 @@ func TestRetryPendingAsyncRefundsCoversLegacyRowsAndFailReason(t *testing.T) {
 
 func TestTerminalTransitionsPersistRefundRetryMarkers(t *testing.T) {
 	setupServiceTestDB(t)
-	user := createServiceTestUser(t, "terminal-retry-marker", common.RoleCommonUser)
+	runTerminalRetryMarkerCases(t, "")
+}
+
+func TestTerminalTransitionsPersistRefundRetryMarkersExternalDatabases(t *testing.T) {
+	if os.Getenv("TEST_MYSQL_DSN") == "" && os.Getenv("TEST_POSTGRES_DSN") == "" {
+		t.Skip("set TEST_MYSQL_DSN or TEST_POSTGRES_DSN to run the external-database marker tests")
+	}
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Task{}, &model.Midjourney{}, &model.Log{}))
+	runTerminalRetryMarkerCases(t, common.GetRandomString(6))
+}
+
+func runTerminalRetryMarkerCases(t *testing.T, suffix string) {
+	t.Helper()
+	user := createServiceTestUser(t, "terminal-retry-marker"+suffix, common.RoleCommonUser)
 
 	task := &model.Task{
 		UserId: user.Id,
-		TaskID: "terminal-retry-task",
+		TaskID: "terminal-retry-task" + suffix,
 		Status: model.TaskStatusInProgress,
 		Quota:  100,
 		PrivateData: model.TaskPrivateData{
@@ -1243,7 +1257,7 @@ func TestTerminalTransitionsPersistRefundRetryMarkers(t *testing.T) {
 
 	mj := &model.Midjourney{
 		UserId:   user.Id,
-		MjId:     "terminal-retry-mj",
+		MjId:     "terminal-retry-mj" + suffix,
 		Action:   "IMAGINE",
 		Status:   "SUBMITTED",
 		Progress: "0%",
@@ -1261,7 +1275,7 @@ func TestTerminalTransitionsPersistRefundRetryMarkers(t *testing.T) {
 
 	whitespaceMJ := &model.Midjourney{
 		UserId:   user.Id,
-		MjId:     "terminal-retry-mj-whitespace",
+		MjId:     "terminal-retry-mj-whitespace" + suffix,
 		Action:   "IMAGINE",
 		Status:   "SUBMITTED",
 		Progress: "0%",
@@ -1276,8 +1290,12 @@ func TestTerminalTransitionsPersistRefundRetryMarkers(t *testing.T) {
 	var storedWhitespaceMJ model.Midjourney
 	require.NoError(t, model.DB.First(&storedWhitespaceMJ, whitespaceMJ.Id).Error)
 	require.Equal(t, 1.0, storedWhitespaceMJ.DiscountRatio)
-	pendingMJ := model.GetFailedMidjourneysPendingRefund(0, 10)
-	require.Len(t, pendingMJ, 2)
+	pendingIDs := make(map[int]bool)
+	for _, row := range model.GetFailedMidjourneysPendingRefund(0, 1000) {
+		pendingIDs[row.Id] = true
+	}
+	require.True(t, pendingIDs[storedMJ.Id])
+	require.True(t, pendingIDs[storedWhitespaceMJ.Id])
 }
 
 func TestRetryPendingAsyncRefundsProcessesBeyondFirstBatch(t *testing.T) {
