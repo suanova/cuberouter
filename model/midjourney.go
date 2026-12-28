@@ -270,7 +270,7 @@ func HasFailedMidjourneysPendingRefund() bool {
 }
 
 func HasPendingAsyncRefundRetries() bool {
-	return HasFailedTasksPendingRefund() || HasFailedMidjourneysPendingRefund()
+	return HasFailedTasksPendingSettlement() || HasFailedTasksPendingRefund() || HasFailedMidjourneysPendingRefund()
 }
 
 func GetByOnlyMJId(mjId string) *Midjourney {

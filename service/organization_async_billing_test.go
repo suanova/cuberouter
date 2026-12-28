@@ -1265,7 +1265,18 @@ func runTerminalRetryMarkerCases(t *testing.T, suffix string) {
 	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
 	require.True(t, storedTask.Status == model.TaskStatusFailure)
 	require.Equal(t, 0.8575, storedTask.DiscountRatio)
-	require.True(t, storedTask.RefundPending)
+	require.True(t, storedTask.SettlementPending)
+	require.False(t, storedTask.RefundPending)
+	settlementRows, err := model.GetFailedTasksPendingSettlement(0, 1000)
+	require.NoError(t, err)
+	foundSettlement := false
+	for _, row := range settlementRows {
+		if row.ID == task.ID {
+			foundSettlement = true
+			break
+		}
+	}
+	require.True(t, foundSettlement)
 
 	mj := &model.Midjourney{
 		UserId:   user.Id,
@@ -1427,6 +1438,7 @@ func TestRetryPendingAsyncRefundsSkipsSettledFailedTaskUsage(t *testing.T) {
 	require.True(t, storedTask.Status == model.TaskStatusFailure)
 	require.Equal(t, 80, storedTask.Quota)
 	require.Greater(t, storedTask.DiscountRatio, 0.0)
+	require.False(t, storedTask.SettlementPending)
 	require.False(t, storedTask.RefundPending)
 	require.False(t, model.HasPendingAsyncRefundRetries())
 
@@ -1520,12 +1532,13 @@ func TestSettlementAndRefundRetryOwnership(t *testing.T) {
 	})
 
 	cases := []struct {
-		name       string
-		key        string
-		retryFirst bool
+		name        string
+		key         string
+		totalTokens int
 	}{
-		{name: "settlement claims before stale retry", key: "settle"},
-		{name: "retry claims before settlement", key: "retry", retryFirst: true},
+		{name: "poller settlement completes before retry", key: "settle", totalTokens: 4000},
+		{name: "retry worker replays settlement before poller", key: "retry", totalTokens: 4000},
+		{name: "retry worker recovers refund when no usage settlement applies", key: "refund", totalTokens: 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1571,79 +1584,89 @@ func TestSettlementAndRefundRetryOwnership(t *testing.T) {
 			}
 			require.NoError(t, model.DB.Create(task).Error)
 			task.Status = model.TaskStatusFailure
+			taskResult := &relaycommon.TaskInfo{
+				Status:      string(model.TaskStatusFailure),
+				TotalTokens: tc.totalTokens,
+			}
+			prepareTaskSettlementSnapshot(task, &mockAdaptor{}, taskResult)
 			won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
 			require.NoError(t, err)
 			require.True(t, won)
 
-			pendingRows, err := model.GetFailedTasksPendingRefund(0, 1000)
-			require.NoError(t, err)
-			var staleRow *model.Task
-			for _, row := range pendingRows {
-				if row.ID == task.ID {
-					staleRow = row
-					break
-				}
+			var stored model.Task
+			require.NoError(t, model.DB.First(&stored, task.ID).Error)
+			require.True(t, stored.SettlementPending)
+			require.False(t, stored.RefundPending)
+
+			switch tc.key {
+			case "settle":
+				require.True(t, settleTaskFromSnapshot(context.Background(), task))
+				require.NoError(t, model.DB.First(&stored, task.ID).Error)
+				require.Equal(t, 4000, stored.Quota)
+				require.False(t, stored.SettlementPending)
+				require.False(t, stored.RefundPending)
+
+				summary, err := retryPendingAsyncRefunds(context.Background())
+				require.NoError(t, err)
+				require.Zero(t, summary.SettlementsAttempted)
+				require.Zero(t, summary.TasksAttempted)
+
+				var userAfter model.User
+				require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+				require.Equal(t, 10000, userAfter.Quota)
+				require.Equal(t, 4000, userAfter.UsedQuota)
+				var tokenAfter model.Token
+				require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+				require.Equal(t, 6000, tokenAfter.RemainQuota)
+				require.Equal(t, 4000, tokenAfter.UsedQuota)
+			case "retry":
+				summary, err := retryPendingAsyncRefunds(context.Background())
+				require.NoError(t, err)
+				require.Equal(t, 1, summary.SettlementsAttempted)
+				require.Equal(t, 1, summary.SettlementsResolved)
+				require.Zero(t, summary.TasksAttempted)
+				require.Zero(t, summary.Failed)
+
+				require.NoError(t, model.DB.First(&stored, task.ID).Error)
+				require.Equal(t, 4000, stored.Quota)
+				require.False(t, stored.SettlementPending)
+				require.False(t, stored.RefundPending)
+
+				// The late poller still holds its pre-settlement snapshot; its
+				// settlement must lose ownership and leave the retained charge.
+				require.True(t, settleTaskFromSnapshot(context.Background(), task))
+				require.NoError(t, model.DB.First(&stored, task.ID).Error)
+				require.Equal(t, 4000, stored.Quota)
+				require.False(t, stored.SettlementPending)
+				require.False(t, stored.RefundPending)
+				var userAfter model.User
+				require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+				require.Equal(t, 10000, userAfter.Quota)
+				require.Equal(t, 4000, userAfter.UsedQuota)
+				var tokenAfter model.Token
+				require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+				require.Equal(t, 6000, tokenAfter.RemainQuota)
+				require.Equal(t, 4000, tokenAfter.UsedQuota)
+			case "refund":
+				summary, err := retryPendingAsyncRefunds(context.Background())
+				require.NoError(t, err)
+				require.Equal(t, 1, summary.SettlementsAttempted)
+				require.Equal(t, 1, summary.SettlementsResolved)
+				require.Zero(t, summary.Failed)
+
+				require.NoError(t, model.DB.First(&stored, task.ID).Error)
+				require.Zero(t, stored.Quota)
+				require.False(t, stored.SettlementPending)
+				require.False(t, stored.RefundPending)
+				var userAfter model.User
+				require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+				require.Equal(t, 14000, userAfter.Quota)
+				require.Zero(t, userAfter.UsedQuota)
+				var tokenAfter model.Token
+				require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+				require.Equal(t, 10000, tokenAfter.RemainQuota)
+				require.Zero(t, tokenAfter.UsedQuota)
 			}
-			require.NotNil(t, staleRow)
-			require.True(t, staleRow.RefundPending)
-
-			if tc.retryFirst {
-				require.True(t, RefundTaskQuota(context.Background(), staleRow, "retry wins"))
-				var afterRetry model.Task
-				require.NoError(t, model.DB.First(&afterRetry, task.ID).Error)
-				require.Zero(t, afterRetry.Quota)
-				require.False(t, afterRetry.RefundPending)
-				var userAfterRetry model.User
-				require.NoError(t, model.DB.First(&userAfterRetry, user.Id).Error)
-				require.Equal(t, 14000, userAfterRetry.Quota)
-
-				// The poller still holds its pre-settlement task snapshot and now
-				// runs settlement: ownership was claimed by the refund, so it must
-				// not apply a second adjustment or resurrect quota.
-				settled := settleTaskBillingOnComplete(context.Background(), &mockAdaptor{}, task,
-					&relaycommon.TaskInfo{Status: model.TaskStatusFailure, TotalTokens: 4000})
-				require.True(t, settled)
-
-				var afterSettle model.Task
-				require.NoError(t, model.DB.First(&afterSettle, task.ID).Error)
-				require.True(t, afterSettle.Status == model.TaskStatusFailure)
-				require.Zero(t, afterSettle.Quota)
-				require.False(t, afterSettle.RefundPending)
-				var userAfterSettle model.User
-				require.NoError(t, model.DB.First(&userAfterSettle, user.Id).Error)
-				require.Equal(t, 14000, userAfterSettle.Quota)
-				require.Zero(t, userAfterSettle.UsedQuota)
-				var tokenAfterSettle model.Token
-				require.NoError(t, model.DB.First(&tokenAfterSettle, token.Id).Error)
-				require.Equal(t, 10000, tokenAfterSettle.RemainQuota)
-				require.Zero(t, tokenAfterSettle.UsedQuota)
-				return
-			}
-
-			// Settlement runs on a task whose retained usage charge equals the
-			// pre-charge; a stale retry loaded before settlement must not refund it.
-			settled := settleTaskBillingOnComplete(context.Background(), &mockAdaptor{}, task,
-				&relaycommon.TaskInfo{Status: model.TaskStatusFailure, TotalTokens: 4000})
-			require.True(t, settled)
-			require.Equal(t, 4000, task.Quota)
-			var afterSettle model.Task
-			require.NoError(t, model.DB.First(&afterSettle, task.ID).Error)
-			require.Equal(t, 4000, afterSettle.Quota)
-			require.False(t, afterSettle.RefundPending)
-
-			require.True(t, RefundTaskQuota(context.Background(), staleRow, "stale retry"))
-			var afterStaleRetry model.Task
-			require.NoError(t, model.DB.First(&afterStaleRetry, task.ID).Error)
-			require.Equal(t, 4000, afterStaleRetry.Quota)
-			require.False(t, afterStaleRetry.RefundPending)
-			var userAfter model.User
-			require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
-			require.Equal(t, 10000, userAfter.Quota)
-			require.Equal(t, 4000, userAfter.UsedQuota)
-			var tokenAfter model.Token
-			require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
-			require.Equal(t, 6000, tokenAfter.RemainQuota)
-			require.Equal(t, 4000, tokenAfter.UsedQuota)
 		})
 	}
 }

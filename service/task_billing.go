@@ -405,6 +405,8 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 const asyncRefundRetryBatchSize = 100
 
 type asyncRefundRetrySummary struct {
+	SettlementsAttempted int `json:"settlements_attempted"`
+	SettlementsResolved  int `json:"settlements_resolved"`
 	TasksAttempted       int `json:"tasks_attempted"`
 	TasksRefunded        int `json:"tasks_refunded"`
 	MidjourneysAttempted int `json:"midjourneys_attempted"`
@@ -449,6 +451,31 @@ func retryPendingAsyncRefunds(ctx context.Context) (asyncRefundRetrySummary, err
 	summary := asyncRefundRetrySummary{}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	var settlementCursor int64
+	for {
+		tasks, err := model.GetFailedTasksPendingSettlement(settlementCursor, asyncRefundRetryBatchSize)
+		if err != nil {
+			return summary, fmt.Errorf("query pending task settlements: %w", err)
+		}
+		if len(tasks) == 0 {
+			break
+		}
+		for _, task := range tasks {
+			if ctx.Err() != nil {
+				return summary, ctx.Err()
+			}
+			settlementCursor = task.ID
+			summary.SettlementsAttempted++
+			if recoverPendingTaskSettlement(ctx, task) {
+				summary.SettlementsResolved++
+			} else {
+				summary.Failed++
+			}
+		}
+		if len(tasks) < asyncRefundRetryBatchSize {
+			break
+		}
 	}
 	var taskCursor int64
 	for {
@@ -501,6 +528,20 @@ func retryPendingAsyncRefunds(ctx context.Context) (asyncRefundRetrySummary, err
 		}
 	}
 	return summary, nil
+}
+
+// recoverPendingTaskSettlement replays settlement from the persisted snapshot
+// when the poller did not finish it. If settlement does not retain usage, the
+// failure is authorized for refund in the same pass.
+func recoverPendingTaskSettlement(ctx context.Context, task *model.Task) bool {
+	if task == nil {
+		return true
+	}
+	billingSettled := settleTaskFromSnapshot(ctx, task)
+	if task.Status == model.TaskStatusFailure && !billingSettled && task.Quota != 0 {
+		return RefundTaskQuota(ctx, task, task.FailReason)
+	}
+	return true
 }
 
 func init() {
@@ -562,38 +603,16 @@ func applyMidjourneyBillingScope(params *model.RecordTaskBillingLogParams, task 
 	params.ResponsibleUserId = task.ResponsibleUserId
 }
 
-func restoreRefundPendingAfterSettlementFailure(ctx context.Context, task *model.Task, claimed bool) {
-	if !claimed {
-		return
-	}
-	if err := task.RestoreRefundPending(); err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("恢复任务待退款标记失败 task %s: %s", task.TaskID, err.Error()))
-	}
-}
-
 // RecalculateTaskQuota 通用的异步差额结算。
 // charge.Quota 是任务完成后的实际应扣整数额度，与预扣额度 (task.Quota) 做差额结算；
 // charge.Exact 是对应的取整前精确额度，写入任务快照与差额日志的 exact_quota。
 // reason 用于日志记录（例如 "token重算" 或 "adaptor调整"）。
 // clamps 可选：若计算 actualQuota 时发生额度饱和，将其记入日志 admin_info（仅管理员可见）。
-func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuotaCharge, reason string, clamps ...*common.QuotaClamp) {
+// 返回 false 表示结算副作用未能完整落库，调用方应恢复待结算标记。
+func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuotaCharge, reason string, clamps ...*common.QuotaClamp) bool {
 	actualQuota := charge.Quota
 	if actualQuota < 0 {
-		return
-	}
-	pendingRefund := task.RefundPending
-	settlementClaimed := false
-	if task.Status == model.TaskStatusFailure && task.RefundPending {
-		claimed, err := task.ClaimSettlementOwnership()
-		if err != nil {
-			logger.LogError(ctx, fmt.Sprintf("任务 %s 占用结算所有权失败: %s", task.TaskID, err.Error()))
-			return
-		}
-		if !claimed {
-			logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由退款流程接管，跳过差额结算", task.TaskID))
-			return
-		}
-		settlementClaimed = true
+		return false
 	}
 	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
 
@@ -602,11 +621,8 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	// 组织请求从提交起就没碰过它们。
 	if handled, err := SettleAsyncTaskOrganizationQuota(task, actualQuota); handled {
 		if err != nil {
-			if clearErr := task.ClearRefundPending(); clearErr != nil {
-				logger.LogWarn(ctx, fmt.Sprintf("清除任务待退款标记失败 task %s: %s", task.TaskID, clearErr.Error()))
-			}
 			logger.LogError(ctx, fmt.Sprintf("组织账本差额结算失败 task %s: %s", task.TaskID, err.Error()))
-			return
+			return false
 		}
 		if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
 			if exactUsable {
@@ -617,13 +633,13 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			}
 		}
 		task.RefundPending = false
+		task.SettlementPending = false
 		if err := task.UpdateQuotaAndPrivateData(); err != nil {
-			task.RefundPending = pendingRefund
-			restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 			logger.LogError(ctx, fmt.Sprintf("组织差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
+			return false
 		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 组织账本结算：%s（%s）", task.TaskID, logger.LogQuota(actualQuota), reason))
-		return
+		return true
 	}
 
 	preConsumedQuota := task.Quota
@@ -634,21 +650,18 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason))
 		persisted := false
-		persistFailed := false
 		if exactUsable {
 			if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
 				formatted := common.FormatExactQuotaState(charge.Exact)
 				if bc.ExactQuota != formatted {
 					bc.ExactQuota = formatted
 					task.RefundPending = false
+					task.SettlementPending = false
 					if err := task.UpdateQuotaAndPrivateData(); err != nil {
-						persistFailed = true
-						task.RefundPending = pendingRefund
-						restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 						logger.LogError(ctx, fmt.Sprintf("回写任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
-					} else {
-						persisted = true
+						return false
 					}
+					persisted = true
 				}
 			}
 		} else if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
@@ -657,21 +670,22 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			bc.ExactQuota = ""
 			bc.ExactQuotaUnavailable = true
 			task.RefundPending = false
+			task.SettlementPending = false
 			if err := task.UpdateQuotaAndPrivateData(); err != nil {
-				persistFailed = true
-				task.RefundPending = pendingRefund
-				restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 				logger.LogError(ctx, fmt.Sprintf("清除任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
-			} else {
-				persisted = true
+				return false
+			}
+			persisted = true
+		}
+		if !persisted && (task.RefundPending || task.SettlementPending) {
+			task.RefundPending = false
+			task.SettlementPending = false
+			if err := task.UpdateQuotaAndPrivateData(); err != nil {
+				logger.LogError(ctx, fmt.Sprintf("清除任务预扣状态失败 task %s: %s", task.TaskID, err.Error()))
+				return false
 			}
 		}
-		if pendingRefund && !persisted && !persistFailed {
-			if err := task.ClearRefundPending(); err != nil {
-				logger.LogWarn(ctx, fmt.Sprintf("清除任务待退款标记失败 task %s: %s", task.TaskID, err.Error()))
-			}
-		}
-		return
+		return true
 	}
 
 	logger.LogInfo(ctx, fmt.Sprintf("任务 %s 差额结算：delta=%s（实际：%s，预扣：%s，%s）",
@@ -689,15 +703,13 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	// 钱包和订阅，会把组织的开销记到个人的账上。
 	if IsOrganizationBilling(TaskBillingRelayInfo(task)) {
 		if err := PostConsumeQuotaWithRequestCount(TaskBillingRelayInfo(task), quotaDelta, task.Quota, false, false); err != nil {
-			restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 			logger.LogError(ctx, fmt.Sprintf("组织差额结算失败 task %s: %s", task.TaskID, err.Error()))
-			return
+			return false
 		}
 	} else {
 		if err := taskAdjustFunding(task, quotaDelta); err != nil {
-			restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 			logger.LogError(ctx, fmt.Sprintf("差额结算资金调整失败 task %s: %s", task.TaskID, err.Error()))
-			return
+			return false
 		}
 
 		// 调整令牌额度
@@ -723,10 +735,10 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		}
 	}
 	task.RefundPending = false
+	task.SettlementPending = false
 	if err := task.UpdateQuotaAndPrivateData(); err != nil {
-		task.RefundPending = pendingRefund
-		restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
+		return false
 	}
 
 	model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta)
@@ -769,14 +781,15 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	}
 	applyTaskBillingScope(&billingLogParams, task)
 	model.RecordTaskBillingLog(billingLogParams)
+	return true
 }
 
 // RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
-func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) bool {
+func planTaskQuotaByTokens(task *model.Task, totalTokens int) (TaskQuotaCharge, string, *common.QuotaClamp, bool) {
 	if totalTokens <= 0 {
-		return false
+		return TaskQuotaCharge{}, "", nil, false
 	}
 
 	modelName := taskModelName(task)
@@ -785,7 +798,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
 	// 只有配置了倍率(非固定价格)时才按 token 重新计费
 	if !hasRatioSetting || modelRatio <= 0 {
-		return false
+		return TaskQuotaCharge{}, "", nil, false
 	}
 
 	// 获取用户和组的倍率信息
@@ -797,7 +810,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		}
 	}
 	if group == "" {
-		return false
+		return TaskQuotaCharge{}, "", nil, false
 	}
 
 	groupRatio := ratio_setting.GetGroupRatio(group)
@@ -854,6 +867,14 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	}
 
 	reason := fmt.Sprintf("token重算：tokens=%d, modelRatio=%.2f, groupRatio=%.2f, discount=%.4f, otherMultiplier=%.4f", totalTokens, modelRatio, finalGroupRatio, discount, otherMultiplier)
-	RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: exact}, reason, clamp)
+	return TaskQuotaCharge{Quota: actualQuota, Exact: exact}, reason, clamp, true
+}
+
+func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) bool {
+	charge, reason, clamp, ok := planTaskQuotaByTokens(task, totalTokens)
+	if !ok {
+		return false
+	}
+	RecalculateTaskQuota(ctx, task, charge, reason, clamp)
 	return true
 }

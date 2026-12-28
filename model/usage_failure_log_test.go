@@ -243,6 +243,7 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.True(t, db.Migrator().HasColumn(&Log{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
+		require.True(t, db.Migrator().HasColumn(&Task{}, "SettlementPending"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 
@@ -260,11 +261,12 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		assert.Equal(t, 0.8575, reloadedLog.DiscountRatio)
 
 		legacyTask := &Task{UserId: 8, Quota: 100}
-		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyTask).Error)
+		require.NoError(t, db.Omit("DiscountRatio", "RefundPending", "SettlementPending").Create(legacyTask).Error)
 		var storedTask Task
 		require.NoError(t, db.First(&storedTask, legacyTask.ID).Error)
 		assert.Zero(t, storedTask.DiscountRatio)
 		assert.False(t, storedTask.RefundPending)
+		assert.False(t, storedTask.SettlementPending)
 
 		legacyMJ := &Midjourney{UserId: 8, Quota: 100}
 		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyMJ).Error)
@@ -283,19 +285,21 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.NoError(t, db.Migrator().DropColumn(&Log{}, "DiscountRatio"))
 		require.NoError(t, db.Migrator().DropColumn(&Task{}, "DiscountRatio"))
 		require.NoError(t, db.Migrator().DropColumn(&Task{}, "RefundPending"))
+		require.NoError(t, db.Migrator().DropColumn(&Task{}, "SettlementPending"))
 		require.NoError(t, db.Migrator().DropColumn(&Midjourney{}, "DiscountRatio"))
 		require.NoError(t, db.Migrator().DropColumn(&Midjourney{}, "RefundPending"))
 		require.False(t, db.Migrator().HasColumn(&Log{}, "Outcome"))
 		require.False(t, db.Migrator().HasColumn(&Log{}, "DiscountRatio"))
 		require.False(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
 		require.False(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
+		require.False(t, db.Migrator().HasColumn(&Task{}, "SettlementPending"))
 		require.False(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
 		require.False(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 
 		legacyLog := &Log{UserId: 21, Type: LogTypeConsume, RequestId: "legacy-log", Quota: 123}
 		require.NoError(t, db.Omit("Outcome", "DiscountRatio").Create(legacyLog).Error)
 		legacyTask := &Task{UserId: 21, RequestId: "legacy-task", Quota: 456}
-		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyTask).Error)
+		require.NoError(t, db.Omit("DiscountRatio", "RefundPending", "SettlementPending").Create(legacyTask).Error)
 		legacyMJ := &Midjourney{UserId: 21, RequestId: "legacy-mj", Quota: 789}
 		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyMJ).Error)
 
@@ -306,6 +310,7 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.True(t, db.Migrator().HasColumn(&Log{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
+		require.True(t, db.Migrator().HasColumn(&Task{}, "SettlementPending"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 		assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_request_id"))
@@ -323,6 +328,7 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		assert.Equal(t, 456, storedTask.Quota)
 		assert.Zero(t, storedTask.DiscountRatio)
 		assert.False(t, storedTask.RefundPending)
+		assert.False(t, storedTask.SettlementPending)
 
 		var storedMJ Midjourney
 		require.NoError(t, db.Where("request_id = ?", legacyMJ.RequestId).First(&storedMJ).Error)
@@ -472,4 +478,18 @@ func TestTakeRefundBatchDeltasHonorsCanceledContextWhileFlushInFlight(t *testing
 	cancel()
 	_, err := TakeRefundBatchDeltas(ctx, 7, 0, 0)
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestNormalizeRecordConsumeLogParamsClassifiesChannelTestUsageSource(t *testing.T) {
+	channelTest := RecordConsumeLogParams{TokenName: "模型测试", Content: "模型测试"}
+	NormalizeRecordConsumeLogParams(7, &channelTest)
+	assert.Equal(t, LogUsageSourceTest, channelTest.UsageSource)
+
+	regular := RecordConsumeLogParams{ModelName: "gpt-4o"}
+	NormalizeRecordConsumeLogParams(7, &regular)
+	assert.Equal(t, LogUsageSourceText, regular.UsageSource)
+
+	explicit := RecordConsumeLogParams{UsageSource: LogUsageSourceFee}
+	NormalizeRecordConsumeLogParams(7, &explicit)
+	assert.Equal(t, LogUsageSourceFee, explicit.UsageSource)
 }

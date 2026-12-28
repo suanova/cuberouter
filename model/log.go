@@ -569,7 +569,14 @@ func NormalizeRecordConsumeLogParams(userId int, params *RecordConsumeLogParams)
 		params.ResponsibleUserId = userId
 	}
 	if params.UsageSource == "" {
-		params.UsageSource = LogUsageSourceText
+		// Historical channel-test rows are identified by this sentinel shape;
+		// keep new channel-test logs in the same explicit "test" source so
+		// usage aggregation excludes them.
+		if params.TokenId == 0 && params.TokenName == "模型测试" && params.Content == "模型测试" {
+			params.UsageSource = LogUsageSourceTest
+		} else {
+			params.UsageSource = LogUsageSourceText
+		}
 	}
 }
 
