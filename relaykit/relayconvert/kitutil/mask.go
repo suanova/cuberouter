@@ -11,17 +11,17 @@ var (
 	maskURLPattern    = regexp.MustCompile(`(http|https)://[^\s/$.?#].[^\s]*`)
 	maskDomainPattern = regexp.MustCompile(`\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}\b`)
 	maskIPPattern     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	// maskApiKeyPattern matches patterns like 'api_key:xxx' or "api_key:xxx" to mask the API key value
-	maskApiKeyPattern = regexp.MustCompile(`(['"]?)api_key:([^\s'"]+)(['"]?)`)
-	// maskAPIKeyHeaderPattern masks hyphenated auth headers such as x-api-key.
-	maskAPIKeyHeaderPattern = regexp.MustCompile(`(?i)\b((?:x-)?api-key\s*:\s*)([^\s'"]+)`)
+	// maskAPIKeyPattern matches api_key / api-key / x-api-key assignments,
+	// including JSON-style quoted header names and values.
+	maskAPIKeyPattern = regexp.MustCompile(`(?i)\b((?:x-)?api[_-]?key['"]?\s*[:=]\s*['"]?)((?:[^"'\\\s]|\\.)+)`)
 	// maskAuthorizationPattern masks credentials after an Authorization header or
 	// assignment while preserving the scheme (e.g. "Authorization: Bearer ***").
-	maskAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*)([a-z]+\s+)?([^\s'"]+)`)
-	// maskBearerPattern masks standalone "Bearer <token>" values.
-	maskBearerPattern = regexp.MustCompile(`(?i)\b(bearer\s+)([a-z0-9._~+/=-]{8,})`)
+	maskAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization['"]?\s*[:=]\s*['"]?)([a-z]+\s+)?((?:[^"'\\\s]|\\.)+)`)
+	// maskBearerPattern masks standalone Bearer tokens (capitalized scheme only,
+	// so prose like "bearer of bad news" is left alone).
+	maskBearerPattern = regexp.MustCompile(`\b(Bearer\s+)([A-Za-z0-9._~+/=-]+)`)
 	// maskSecretTokenPattern masks common sk- prefixed API keys.
-	maskSecretTokenPattern = regexp.MustCompile(`(?i)\bsk-[a-z0-9_-]{8,}\b`)
+	maskSecretTokenPattern = regexp.MustCompile(`(?i)\bsk-[a-z0-9_-]+\b`)
 )
 
 // maskHostTail returns the tail parts of a domain/host that should be preserved.
@@ -181,33 +181,59 @@ func isIPv6TokenDelimiter(b byte) bool {
 	return false
 }
 
+const maxIPv6LiteralBytes = 45
+
 func maskIPv6Token(token string) (string, bool) {
 	if !strings.Contains(token, ":") {
 		return token, false
 	}
-	trimmed := strings.TrimRight(token, ".")
-	if trimmed == "" {
-		return token, false
+	if masked, ok := maskIPv6LiteralInToken(token); ok {
+		return masked, true
 	}
-	trailing := token[len(trimmed):]
-	for start := 0; ; {
-		candidate := trimmed[start:]
+	// Retry without trailing sentence punctuation. A valid compressed address
+	// ending in "::" already matched in the intact pass, so only periods and a
+	// single trailing colon are peeled here.
+	withoutPeriods := strings.TrimRight(token, ".")
+	if withoutPeriods != token {
+		if masked, ok := maskIPv6LiteralInToken(withoutPeriods); ok {
+			return masked + token[len(withoutPeriods):], true
+		}
+	}
+	trimmed := strings.TrimSuffix(withoutPeriods, ":")
+	if trimmed != withoutPeriods {
+		if masked, ok := maskIPv6LiteralInToken(trimmed); ok {
+			return masked + token[len(trimmed):], true
+		}
+	}
+	return token, false
+}
+
+func maskIPv6LiteralInToken(token string) (string, bool) {
+	// Candidate starts are the token start and each byte after a colon (to
+	// handle label prefixes like "ip:2001:db8::1"). Each candidate is bounded
+	// to the longest possible IPv6 literal so colon-heavy text stays linear.
+	for start := 0; start < len(token); {
+		end := start + maxIPv6LiteralBytes
+		if end > len(token) {
+			end = len(token)
+		}
+		candidate := token[start:end]
 		if strings.Contains(candidate, ":") &&
 			strings.ContainsAny(candidate, "0123456789abcdefABCDEF") &&
 			net.ParseIP(candidate) != nil {
-			return trimmed[:start] + "***" + trailing, true
+			return token[:start] + "***" + token[start+len(candidate):], true
 		}
-		next := strings.IndexByte(trimmed[start:], ':')
+		next := strings.IndexByte(token[start:], ':')
 		if next < 0 {
-			return token, false
+			break
 		}
 		start += next + 1
 	}
+	return token, false
 }
 
 func maskAPIKeys(str string) string {
-	str = maskApiKeyPattern.ReplaceAllString(str, "${1}api_key:***${3}")
-	str = maskAPIKeyHeaderPattern.ReplaceAllString(str, "${1}***")
+	str = maskAPIKeyPattern.ReplaceAllString(str, "${1}***")
 	str = maskAuthorizationPattern.ReplaceAllString(str, "${1}${2}***")
 	str = maskBearerPattern.ReplaceAllString(str, "${1}***")
 	return maskSecretTokenPattern.ReplaceAllString(str, "***")

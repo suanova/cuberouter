@@ -72,6 +72,21 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 			want:  "addr:*** down",
 		},
 		{
+			name:  "ipv6 trailing colon punctuation",
+			input: "dial 2001:db8::1: connection refused",
+			want:  "dial ***: connection refused",
+		},
+		{
+			name:  "ipv6 label and trailing colon",
+			input: "addr:2001:db8::1:",
+			want:  "addr:***:",
+		},
+		{
+			name:  "ipv6 compressed ending with double colon",
+			input: "addr 2001:db8:: down",
+			want:  "addr *** down",
+		},
+		{
 			name:  "ipv6 loopback",
 			input: "listen on ::1",
 			want:  "listen on ***",
@@ -112,6 +127,46 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 			want:  "x-api-key: ***",
 		},
 		{
+			name:  "quoted headers json",
+			input: `{"Authorization":"Bearer abc123","x-api-key":"secret"}`,
+			want:  `{"Authorization":"Bearer ***","x-api-key":"***"}`,
+		},
+		{
+			name:  "quoted headers with spaces",
+			input: `{"Authorization": "Bearer abc123", "x-api-key": "secret"}`,
+			want:  `{"Authorization": "Bearer ***", "x-api-key": "***"}`,
+		},
+		{
+			name:  "single quoted authorization",
+			input: `{'Authorization': 'Bearer abc123'}`,
+			want:  `{'Authorization': 'Bearer ***'}`,
+		},
+		{
+			name:  "json escaped credential value",
+			input: `{"Authorization":"Bearer abc\"def"}`,
+			want:  `{"Authorization":"Bearer ***"}`,
+		},
+		{
+			name:  "quoted api key",
+			input: `{"api_key": "secret"}`,
+			want:  `{"api_key": "***"}`,
+		},
+		{
+			name:  "short standalone bearer",
+			input: "Bearer abc123",
+			want:  "Bearer ***",
+		},
+		{
+			name:  "short sk token",
+			input: "sk-1234567",
+			want:  "***",
+		},
+		{
+			name:  "ordinary bearer prose preserved",
+			input: "the bearer of bad news",
+			want:  "the bearer of bad news",
+		},
+		{
 			name:  "timestamp preserved",
 			input: "at 12:34:56 and 2026-12-28T01:52:33Z",
 			want:  "at 12:34:56 and 2026-12-28T01:52:33Z",
@@ -142,4 +197,6 @@ func TestMaskSensitiveURLsAndKeysPreservesIdentifiers(t *testing.T) {
 	assert.Equal(t, "http://***:8080/***", MaskSensitiveURLsAndKeys("http://192.168.1.1:8080/path"))
 	assert.Equal(t, "api_key:***", MaskSensitiveURLsAndKeys("api_key:secret"))
 	assert.Equal(t, "Authorization: Bearer ***", MaskSensitiveURLsAndKeys("Authorization: Bearer abc123"))
+	assert.Equal(t, `{"Authorization":"Bearer ***","x-api-key":"***"}`, MaskSensitiveURLsAndKeys(`{"Authorization":"Bearer abc123","x-api-key":"secret"}`))
+	assert.Equal(t, "addr:***:", MaskSensitiveURLsAndKeys("addr:2001:db8::1:"))
 }
