@@ -86,7 +86,7 @@
     1. 正常成功 + `UserModelDiscount=0.8575`：日志 `Outcome='success'`、`DiscountRatio=0.8575`、`quota` 按折扣；
     2. `AbnormalStreamSettled=true`：`Outcome='failed'`、`other` 含 `stream_status.partial_settled=true`；
     3. `!hasBillableUsage()`（零 token）：`Outcome='failed'`、`quota=0`、content 含「上游没有返回计费信息」；
-    4. `SettleBilling` 失败（参考现有 settle 失败测试注入）：`Outcome='failed'`、`other` 含 `settle_failed=true`、content 含「结算失败，额度未实际扣减」；
+    4. `SettleBilling` 失败（参考现有 settle 失败测试注入）：`Outcome='failed'`、`other` 含 `settle_failed=true`、content 含「结算失败」；
     5. `adminRejectReason` 非空：`Outcome='success'`。
   - 对 `PostAudioConsumeQuota` / `PostWssConsumeQuota` 至少各加一条零 token 用例：`Outcome='failed'`、`content` 含 `（可能是上游超时）`；加一条 settle 失败用例断言 `other.settle_failed=true` 文案。
 - [ ] **Step 2: 运行测试确认失败**
@@ -94,7 +94,7 @@
 - [ ] **Step 3: 实现**
   - `service/usage_outcome.go` 实现 `ConsumeOutcome` 与校验 `discount_ratio` 取值来源 `relayInfo.PriceData.GroupRatioInfo.UserModelDiscount`（默认 1）。
   - `service/text_quota.go`：`PostTextConsumeQuota` 计算 `settleErr` 后设置 params `Outcome`、`DiscountRatio`；`hasBillableUsage` 用 `summary.hasBillableUsage()`，`usage == nil` 视为无计费；`adminRejectReason` 不影响 outcome。
-  - `service/quota.go`：`PostAudioConsumeQuota`、`PostWssConsumeQuota` 增加与文本一致的 settle 失败标记/文案（`other["settle_failed"]=true`、content 追加「结算失败，额度未实际扣减」），并设置 `Outcome`（`totalTokens==0` 或 settle 失败 → failed，否则 success）与 `DiscountRatio`。
+  - `service/quota.go`：`PostAudioConsumeQuota`、`PostWssConsumeQuota` 增加与文本一致的 settle 失败标记/文案（`other["settle_failed"]=true`、content 追加「结算失败」），并设置 `Outcome`（`totalTokens==0` 或 settle 失败 → failed，否则 success）与 `DiscountRatio`。
 - [ ] **Step 4: 运行测试确认通过**
   Run: `go test ./service/ -run 'TestConsumeOutcome|TestPost.*Outcome' -v`；Expected: PASS。
 - [ ] **Step 5: Commit**

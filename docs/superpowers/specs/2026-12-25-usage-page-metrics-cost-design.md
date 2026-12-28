@@ -159,7 +159,7 @@
 - **文本/音频/WSS consume 日志**（`PostTextConsumeQuota`、`PostAudioConsumeQuota`、`PostWssConsumeQuota`）：
   - `discount_ratio` = `PriceData.GroupRatioInfo.UserModelDiscount`（归一化：`<=0` 或 `>1` 按 1，其余原样，含 4 位小数如 0.8575）；
   - `outcome`：`SettleBilling` 失败、`AbnormalStreamSettled`、无计费信息（`usage == nil`、`!hasBillableUsage()` 或 totalTokens==0 分支）→ `failed`；其余（含 `reject_reason`）→ `success`；
-  - `PostAudioConsumeQuota` / `PostWssConsumeQuota` 也补齐 `other.settle_failed=true` 与「结算失败，额度未实际扣减」文案（与文本路径一致），并在该分支 outcome=failed、费用按 0；
+  - `PostAudioConsumeQuota` / `PostWssConsumeQuota` 也补齐 `other.settle_failed=true` 与中性「结算失败」文案（与文本路径一致），并在该分支 outcome=failed、费用按 0；
   - 所有路径都不依赖 `ERROR_LOG_ENABLED`（消费日志仍受 `LogConsumeEnabled` 约束，沿用既有已知限制）。
 - **最终失败记录**（§3.5）：在最终错误出口写 `LogTypeUsageFailure`；`AbnormalStreamSettled` 已有 failed consume 时不写；重试仅按最终结果写一条。
 - **渠道测试**：`controller/channel-test.go` 写日志时设 `usage_source='test'`。
