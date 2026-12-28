@@ -137,8 +137,15 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	relayInfo := MidjourneyBillingRelayInfo(task)
 
 	if IsOrganizationBilling(relayInfo) {
+		billingChannelId := task.GetBillingChannelId()
 		if task.OrganizationBillingSessionId > 0 {
-			err := (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
+			channelDeltas, err := model.TakeRefundBatchDeltas(ctx, 0, 0, billingChannelId)
+			if err != nil {
+				logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.MjId, err.Error()))
+				return false
+			}
+			channelDeltasApplied := false
+			err = (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
 				claimed, err := task.ClaimRefundQuotaTx(tx, quota)
 				if err != nil {
 					return err
@@ -147,7 +154,11 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 					return fmt.Errorf("midjourney %s quota already cleared without organization refund", task.MjId)
 				}
 				if claimed {
-					if billingChannelId := task.GetBillingChannelId(); billingChannelId > 0 {
+					if err := channelDeltas.ApplyTx(tx); err != nil {
+						return err
+					}
+					channelDeltasApplied = true
+					if billingChannelId > 0 {
 						if err := tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
 							return err
 						}
@@ -156,31 +167,47 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 				return nil
 			})
 			if err != nil {
+				model.RestoreRefundBatchDeltas(channelDeltas)
 				logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
 				return false
+			}
+			if !channelDeltasApplied {
+				model.RestoreRefundBatchDeltas(channelDeltas)
 			}
 			task.Quota = 0
 			return true
 		}
 
+		channelDeltas, err := model.TakeRefundBatchDeltas(ctx, 0, 0, billingChannelId)
+		if err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.MjId, err.Error()))
+			return false
+		}
 		var claimed bool
-		err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+		err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 			var err error
 			claimed, err = task.ClaimRefundQuotaTx(tx, quota)
 			if err != nil || !claimed {
 				return err
 			}
+			if err := channelDeltas.ApplyTx(tx); err != nil {
+				return err
+			}
 			if err := consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false, &task.TokenUnlimited); err != nil {
 				return err
 			}
-			if billingChannelId := task.GetBillingChannelId(); billingChannelId > 0 {
+			if billingChannelId > 0 {
 				return tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error
 			}
 			return nil
 		})
 		if err != nil {
+			model.RestoreRefundBatchDeltas(channelDeltas)
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
 			return false
+		}
+		if !claimed {
+			model.RestoreRefundBatchDeltas(channelDeltas)
 		}
 		if claimed {
 			invalidateOrganizationTokenCaches(relayInfo.TokenKey)

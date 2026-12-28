@@ -369,12 +369,17 @@ func (midjourney *Midjourney) EnsureRefundRetryMarker() error {
 	if len(updates) == 0 {
 		return nil
 	}
-	query := DB.Model(&Midjourney{}).Where("id = ?", midjourney.Id)
+	query := DB.Model(&Midjourney{}).
+		Where("id = ? AND quota = ? AND refund_pending = ?", midjourney.Id, midjourney.Quota, midjourney.RefundPending)
 	if ratioMissing {
 		query = query.Where("discount_ratio <= 0")
 	}
-	if err := query.Updates(updates).Error; err != nil {
-		return err
+	result := query.Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return nil
 	}
 	if ratioMissing {
 		midjourney.DiscountRatio = 1.0

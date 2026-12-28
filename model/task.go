@@ -1074,12 +1074,18 @@ func (t *Task) EnsureRefundRetryMarker() error {
 	if len(updates) == 0 {
 		return nil
 	}
-	query := DB.Model(&Task{}).Where("id = ?", t.ID)
+	query := DB.Model(&Task{}).
+		Where("id = ? AND quota = ? AND refund_pending = ? AND settlement_pending = ?",
+			t.ID, t.Quota, t.RefundPending, t.SettlementPending)
 	if ratioMissing {
 		query = query.Where("discount_ratio <= 0")
 	}
-	if err := query.Updates(updates).Error; err != nil {
-		return err
+	result := query.Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return nil
 	}
 	if ratioMissing {
 		t.DiscountRatio = ratio

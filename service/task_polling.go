@@ -114,7 +114,9 @@ func failAndRefundTasks(ctx context.Context, tasks []*model.Task, reason string,
 		}
 		transitionedCount++
 		if !isLegacy && task.Quota != 0 {
-			RefundTaskQuota(ctx, task, reason)
+			if !settleTaskFromSnapshot(ctx, task) {
+				RefundTaskQuota(ctx, task, reason)
+			}
 		}
 	}
 
@@ -857,7 +859,8 @@ func executePendingFailureUsageSettlement(ctx context.Context, task *model.Task,
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由其他结算/退款流程接管，跳过结算", task.TaskID))
 		return true
 	}
-	if !RecalculateTaskQuota(ctx, task, charge, reason, clamps...) {
+	settled, retryable := RecalculateTaskQuota(ctx, task, charge, reason, clamps...)
+	if !settled && retryable {
 		if restoreErr := task.RestoreSettlementPending(); restoreErr != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("恢复任务待结算标记失败 task %s: %s", task.TaskID, restoreErr.Error()))
 		}

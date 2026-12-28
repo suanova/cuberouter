@@ -1647,6 +1647,17 @@ func TestSettlementAndRefundRetryOwnership(t *testing.T) {
 				require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
 				require.Equal(t, 6000, tokenAfter.RemainQuota)
 				require.Equal(t, 4000, tokenAfter.UsedQuota)
+
+				// A stale refund attempt holding the pre-settlement snapshot must
+				// not re-arm refund_pending after settlement already took ownership.
+				require.True(t, RefundTaskQuota(context.Background(), task, "stale refund"))
+				require.NoError(t, model.DB.First(&stored, task.ID).Error)
+				require.Equal(t, 4000, stored.Quota)
+				require.False(t, stored.SettlementPending)
+				require.False(t, stored.RefundPending)
+				require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+				require.Equal(t, 10000, userAfter.Quota)
+				require.Equal(t, 4000, userAfter.UsedQuota)
 			case "refund":
 				summary, err := retryPendingAsyncRefunds(context.Background())
 				require.NoError(t, err)
@@ -1667,6 +1678,227 @@ func TestSettlementAndRefundRetryOwnership(t *testing.T) {
 				require.Equal(t, 10000, tokenAfter.RemainQuota)
 				require.Zero(t, tokenAfter.UsedQuota)
 			}
+		})
+	}
+}
+
+func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T) {
+	setupServiceTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	previousRatios := ratio_setting.ModelRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
+	})
+
+	user := createServiceTestUser(t, "settlement-persist-failure", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+		Updates(map[string]any{"quota": 10000, "used_quota": 4000}).Error)
+	token := &model.Token{
+		UserId:      user.Id,
+		Key:         "sk-settlement-persist-failure",
+		Name:        "persist-failure",
+		Status:      common.TokenStatusEnabled,
+		RemainQuota: 6000,
+		UsedQuota:   4000,
+	}
+	require.NoError(t, model.DB.Create(token).Error)
+	channel := &model.Channel{
+		Name:      "settlement-persist-failure",
+		Key:       "sk-test",
+		Status:    common.ChannelStatusEnabled,
+		UsedQuota: 4000,
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	task := &model.Task{
+		UserId:    user.Id,
+		ChannelId: channel.Id,
+		TaskID:    "settlement-persist-failure-task",
+		Group:     "default",
+		Status:    model.TaskStatusInProgress,
+		Quota:     4000,
+		Properties: model.Properties{
+			OriginModelName: "test-model",
+		},
+		PrivateData: model.TaskPrivateData{
+			BillingSource: BillingSourceWallet,
+			TokenId:       token.Id,
+			BillingContext: &model.TaskBillingContext{
+				ModelPrice:      0.02,
+				GroupRatio:      1.0,
+				OriginModelName: "test-model",
+			},
+		},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	task.Status = model.TaskStatusFailure
+	prepareTaskSettlementSnapshot(task, &mockAdaptor{}, &relaycommon.TaskInfo{
+		Status:      string(model.TaskStatusFailure),
+		TotalTokens: 3000,
+	})
+	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	require.True(t, won)
+
+	failing := true
+	taskUpdates := 0
+	callbackName := "test:settlement-persist-failure"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
+		if failing && tx.Statement != nil && tx.Statement.Table == "tasks" {
+			taskUpdates++
+			if taskUpdates == 2 {
+				_ = tx.AddError(errors.New("injected settlement quota persist failure"))
+			}
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callbackName) })
+
+	require.True(t, settleTaskFromSnapshot(context.Background(), task))
+
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Equal(t, 4000, storedTask.Quota, "the failed persistence leaves the old quota")
+	require.False(t, storedTask.SettlementPending)
+	require.False(t, storedTask.RefundPending)
+
+	// Funding was already adjusted by the settlement delta (-1000); the task
+	// must not be re-armed for a full 4000 refund.
+	var userAfter model.User
+	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+	require.Equal(t, 11000, userAfter.Quota)
+	require.Equal(t, 3000, userAfter.UsedQuota)
+	var tokenAfter model.Token
+	require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+	require.Equal(t, 7000, tokenAfter.RemainQuota)
+	require.Equal(t, 3000, tokenAfter.UsedQuota)
+
+	failing = false
+	summary, err := retryPendingAsyncRefunds(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, summary.SettlementsAttempted)
+	require.Zero(t, summary.TasksAttempted)
+	require.Zero(t, summary.TasksRefunded)
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Equal(t, 4000, storedTask.Quota)
+	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+	require.Equal(t, 11000, userAfter.Quota)
+	require.Equal(t, 3000, userAfter.UsedQuota)
+}
+
+func createOrgRefundChannelForTest(t *testing.T) *model.Channel {
+	t.Helper()
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	channel := &model.Channel{
+		Name:   "org-refund-batch-channel",
+		Key:    "sk-test",
+		Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+	return channel
+}
+
+func TestOrganizationRefundReconcilesPendingChannelBatchDelta(t *testing.T) {
+	cases := []struct {
+		name       string
+		key        string
+		midjourney bool
+		session    bool
+	}{
+		{name: "task without session", key: "task", midjourney: false, session: false},
+		{name: "task with session", key: "task-session", midjourney: false, session: true},
+		{name: "midjourney without session", key: "mj", midjourney: true, session: false},
+		{name: "midjourney with session", key: "mj-session", midjourney: true, session: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, member, organization := createOrganizationTokenTestOrg(t)
+			channel := createOrgRefundChannelForTest(t)
+			previousBatch := common.BatchUpdateEnabled
+			common.BatchUpdateEnabled = true
+			t.Cleanup(func() {
+				_, _ = model.TakeRefundBatchDeltas(context.Background(), 0, 0, channel.Id)
+				common.BatchUpdateEnabled = previousBatch
+			})
+			token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{
+				Name:        "org-refund-channel-" + tc.key,
+				ExpiredTime: -1,
+				RemainQuota: 1000,
+			})
+			require.NoError(t, err)
+
+			sessionID := 0
+			sessionKey := ""
+			if tc.session {
+				relayInfo := organizationBillingRelayInfo(token, organization.Id)
+				relayInfo.RequestId = "org-refund-channel-" + tc.key
+				_, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+				require.Nil(t, apiErr)
+				sessionID = relayInfo.OrganizationBillingSessionId
+				sessionKey = relayInfo.OrganizationBillingSessionKey
+			}
+
+			if tc.midjourney {
+				task := &model.Midjourney{
+					UserId:                        member.Id,
+					Quota:                         100,
+					MjId:                          "org-refund-channel-" + tc.key,
+					ChannelId:                     channel.Id,
+					TokenId:                       token.Id,
+					TokenKey:                      token.Key,
+					TokenUnlimited:                token.UnlimitedQuota,
+					BillingAccountType:            model.AccountContextTypeOrganization,
+					BillingAccountId:              organization.Id,
+					OrganizationId:                organization.Id,
+					ScopeType:                     model.AccountContextTypeOrganization,
+					ScopeId:                       organization.Id,
+					ResponsibleUserId:             member.Id,
+					OrganizationBillingSessionId:  sessionID,
+					OrganizationBillingSessionKey: sessionKey,
+				}
+				require.NoError(t, model.DB.Create(task).Error)
+				if !tc.session {
+					require.NoError(t, PostConsumeQuota(MidjourneyBillingRelayInfo(task), 100, 0, false))
+				}
+				model.UpdateChannelUsedQuota(channel.Id, 100)
+				require.True(t, RefundMidjourneyQuota(context.Background(), task, "test"))
+			} else {
+				task := &model.Task{
+					UserId:                        member.Id,
+					Quota:                         100,
+					TaskID:                        "org-refund-channel-" + tc.key,
+					ChannelId:                     channel.Id,
+					TokenId:                       token.Id,
+					TokenKey:                      token.Key,
+					TokenUnlimited:                token.UnlimitedQuota,
+					BillingAccountType:            model.AccountContextTypeOrganization,
+					BillingAccountId:              organization.Id,
+					OrganizationId:                organization.Id,
+					ScopeType:                     model.AccountContextTypeOrganization,
+					ScopeId:                       organization.Id,
+					ResponsibleUserId:             member.Id,
+					OrganizationBillingSessionId:  sessionID,
+					OrganizationBillingSessionKey: sessionKey,
+				}
+				require.NoError(t, model.DB.Create(task).Error)
+				if !tc.session {
+					require.NoError(t, PostConsumeQuota(TaskBillingRelayInfo(task), 100, 0, false))
+				}
+				model.UpdateChannelUsedQuota(channel.Id, 100)
+				require.True(t, RefundTaskQuota(context.Background(), task, "test"))
+			}
+
+			var storedChannel model.Channel
+			require.NoError(t, model.DB.First(&storedChannel, channel.Id).Error)
+			require.Zero(t, storedChannel.UsedQuota)
+
+			// Simulate the periodic batch flush: no stale channel delta may remain
+			// in the queue after the refund transaction committed.
+			remaining, err := model.TakeRefundBatchDeltas(context.Background(), 0, 0, channel.Id)
+			require.NoError(t, err)
+			require.NoError(t, remaining.ApplyTx(model.DB))
+			require.NoError(t, model.DB.First(&storedChannel, channel.Id).Error)
+			require.Zero(t, storedChannel.UsedQuota)
 		})
 	}
 }
