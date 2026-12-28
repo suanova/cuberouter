@@ -108,7 +108,7 @@
 - **新写路径**：请求最终出口检查 `upstreamAttempted && final failure && 无 consume 日志`（`AbnormalStreamSettled` 的失败已写 consume，不重复写），写一条专用失败记录，**不依赖 `ERROR_LOG_ENABLED`**：不复用 `type=2` 消费行；新增日志类型 `LogTypeUsageFailure`（暂定值 8，`usage_source='text'`，`outcome='failed'`，quota=0、tokens=0，带完整作用域/归属/model/token 字段）。
   - 覆盖的出口：`controller.Relay`（同步/流式/多格式最终错误出口，覆盖 WSS）、`executeTaskSubmissionWith`（任务提交最终失败，仅当**未落库** `durable=false`；已落库的任务由 tasks 表终态统计）、`RelayMidjourney`（MJ 提交/swap-face 最终错误，仅当未创建 `midjourneys` 记录）。重试只按最终结果写一条。
   - 错误诊断日志（`type=5`）保持原逻辑不动。
-- **可见性**：`LogTypeUsageFailure` 是内部核算行，**不进入**现有使用日志列表/详情/导出/日志统计（列表查询在无显式类型过滤时排除 type=8；错误日志页仍只看 type=5）。后续如需在日志页展示，另行设计。
+- **可见性**：`LogTypeUsageFailure` 是内部核算行，**不进入**现有使用日志列表/详情/导出/日志统计（列表查询始终排除 type=8，即使显式传 `type=8` 也不返回；错误日志页仍只看 type=5）。后续如需在日志页展示，另行设计。
 - 历史上仅有 error log 的失败：外部 SQL 按 `request_id` 去重后给其中一条 `type=5` 行标 `outcome='failed'`；用量聚合同样纳入这类行（只计请求与失败，无 token/quota）。
 
 ## 4. 费用与展示

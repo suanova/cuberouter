@@ -432,7 +432,7 @@ func TestOrganizationLogStatsMemberOnlySeesOwnResponsibleLogs(t *testing.T) {
 	require.Equal(t, 20, stats.Tpm)
 }
 
-func TestOrganizationLogsExcludeUsageFailureRowsUnlessExplicitlyFiltered(t *testing.T) {
+func TestOrganizationLogsExcludeUsageFailureRowsEvenWhenExplicitlyFiltered(t *testing.T) {
 	admin, _, organization, memberToken, _ := createOrganizationLogFixture(t)
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeUsageFailure, 0, "usage-failure", model.Log{RequestId: "req-usage-failure"})
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeError, 0, "error", model.Log{RequestId: "req-error"})
@@ -449,9 +449,8 @@ func TestOrganizationLogsExcludeUsageFailureRowsUnlessExplicitlyFiltered(t *test
 	explicitLogs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, Type: model.LogTypeUsageFailure})
 
 	require.NoError(t, err)
-	require.EqualValues(t, 1, total)
-	require.Len(t, explicitLogs, 1)
-	require.Equal(t, model.LogTypeUsageFailure, explicitLogs[0].Type)
+	require.EqualValues(t, 0, total)
+	require.Empty(t, explicitLogs)
 
 	stats, err := GetOrganizationLogStats(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{})
 
