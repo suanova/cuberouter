@@ -878,3 +878,56 @@ func TestPersonalBillingUntouchedByPrecedingOrganizationRequest(t *testing.T) {
 	require.Equal(t, 920, storedPersonalToken.RemainQuota)
 	require.Equal(t, 80, storedPersonalToken.UsedQuota)
 }
+
+func TestPersonalTaskRefundUsesPersistedTokenUnlimitedSnapshot(t *testing.T) {
+	setupServiceTestDB(t)
+	user := createServiceTestUser(t, "task-token-snapshot", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Updates(map[string]any{"quota": 1000, "used_quota": 100}).Error)
+	token := &model.Token{UserId: user.Id, Key: "sk-task-token-snapshot", Name: "snapshot", Status: common.TokenStatusEnabled, RemainQuota: 500}
+	require.NoError(t, model.DB.Create(token).Error)
+	task := &model.Task{
+		UserId:         user.Id,
+		TaskID:         "task-token-snapshot",
+		Quota:          100,
+		TokenUnlimited: false,
+		PrivateData:    model.TaskPrivateData{BillingSource: BillingSourceWallet, TokenId: token.Id},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	// The token switches to unlimited after the task was charged; the refund
+	// must still use the snapshot stored on the task and restore remain_quota.
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).Updates(map[string]any{"unlimited_quota": true, "used_quota": 100}).Error)
+
+	require.True(t, RefundTaskQuota(context.Background(), task, "snapshot"))
+
+	storedToken, err := model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 600, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
+}
+
+func TestPersonalMidjourneyRefundUsesPersistedTokenUnlimitedSnapshot(t *testing.T) {
+	setupServiceTestDB(t)
+	user := createServiceTestUser(t, "mj-token-snapshot", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Updates(map[string]any{"quota": 1000, "used_quota": 100}).Error)
+	token := &model.Token{UserId: user.Id, Key: "sk-mj-token-snapshot", Name: "snapshot", Status: common.TokenStatusEnabled, RemainQuota: 500}
+	require.NoError(t, model.DB.Create(token).Error)
+	task := &model.Midjourney{
+		UserId:         user.Id,
+		MjId:           "mj-token-snapshot",
+		Action:         "IMAGINE",
+		Quota:          100,
+		TokenId:        token.Id,
+		TokenUnlimited: false,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).Updates(map[string]any{"unlimited_quota": true, "used_quota": 100}).Error)
+
+	require.True(t, RefundMidjourneyQuota(context.Background(), task, "snapshot"))
+
+	storedToken, err := model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 600, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
+}

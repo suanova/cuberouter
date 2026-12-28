@@ -855,6 +855,50 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	return false, fmt.Errorf("task %d quota changed before refund: expected %d, current %d", t.ID, quota, persisted.Quota)
 }
 
+// IncreaseUserQuotaForRefundTx adds a wallet refund inside the caller's
+// transaction with the same wallet-limit guards as IncreaseUserQuota.
+func IncreaseUserQuotaForRefundTx(tx *gorm.DB, id int, quota int) error {
+	if quota < 0 {
+		return fmt.Errorf("quota 不能为负数！")
+	}
+	if err := common.ValidateWalletQuota(quota); err != nil {
+		return err
+	}
+	if tx == nil {
+		tx = DB
+	}
+	result := tx.Model(&User{}).
+		Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-quota).
+		Update("quota", gorm.Expr("quota + ?", quota))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 1 {
+		return nil
+	}
+	var count int64
+	if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return ErrWalletQuotaLimitExceeded
+}
+
+// SyncUserQuotaCacheForRefund applies the post-commit Redis delta for a wallet
+// refund performed inside a database transaction.
+func SyncUserQuotaCacheForRefund(id int, quota int) {
+	if quota <= 0 {
+		return
+	}
+	goQuotaCacheUpdate(func() {
+		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
+			common.SysLog("failed to increase user quota: " + err.Error())
+		}
+	})
+}
+
 // SetTaskResponsesBackground marks a task's private_data.responses_background
 // without overwriting concurrently updated BillingContext fields.
 func SetTaskResponsesBackground(id int64) error {

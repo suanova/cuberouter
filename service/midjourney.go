@@ -153,7 +153,7 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 			if err != nil || !claimed {
 				return err
 			}
-			return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false)
+			return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false, &task.TokenUnlimited)
 		})
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
@@ -177,21 +177,30 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 
 	var claimed bool
 	tokenRefunded := 0
+	billingChannelId := task.GetBillingChannelId()
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var err error
 		claimed, err = task.ClaimRefundQuotaTx(tx, quota)
 		if err != nil || !claimed {
 			return err
 		}
-		if err := model.IncreaseUserQuotaTx(tx, task.UserId, quota); err != nil {
+		if err := model.IncreaseUserQuotaForRefundTx(tx, task.UserId, quota); err != nil {
 			return err
 		}
 		if task.TokenId > 0 && tokenKey != "" {
-			refunded, err := increaseTokenQuotaTx(tx, &tokenRelayInfo, quota, nil)
+			refunded, err := increaseTokenQuotaWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited)
 			if err != nil {
 				return err
 			}
 			tokenRefunded = refunded
+		}
+		if err := tx.Model(&model.User{}).Where("id = ?", task.UserId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+			return err
+		}
+		if billingChannelId > 0 {
+			if err := tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -208,10 +217,7 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	if tokenRefunded > 0 {
 		invalidateOrganizationTokenCaches(tokenRelayInfo.TokenKey)
 	}
-	model.SyncUserQuotaCacheIncrease(task.UserId, quota)
-	billingChannelId := task.GetBillingChannelId()
-	model.UpdateUserUsedQuota(task.UserId, -quota)
-	model.UpdateChannelUsedQuota(billingChannelId, -quota)
+	model.SyncUserQuotaCacheForRefund(task.UserId, quota)
 	refundLogParams := model.RecordTaskBillingLogParams{
 		UserId:    task.UserId,
 		LogType:   model.LogTypeRefund,

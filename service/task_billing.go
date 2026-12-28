@@ -267,7 +267,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 			if err != nil || !claimed {
 				return err
 			}
-			return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false)
+			return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false, &task.TokenUnlimited)
 		})
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.TaskID, err.Error()))
@@ -316,16 +316,24 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 				return err
 			}
 		} else {
-			if err := model.IncreaseUserQuotaTx(tx, task.UserId, quota); err != nil {
+			if err := model.IncreaseUserQuotaForRefundTx(tx, task.UserId, quota); err != nil {
 				return err
 			}
 		}
 		if tokenId > 0 && tokenKey != "" {
-			refunded, err := increaseTokenQuotaTx(tx, &tokenRelayInfo, quota, nil)
+			refunded, err := increaseTokenQuotaWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited)
 			if err != nil {
 				return err
 			}
 			tokenRefunded = refunded
+		}
+		if err := tx.Model(&model.User{}).Where("id = ?", task.UserId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+			return err
+		}
+		if task.ChannelId > 0 {
+			if err := tx.Model(&model.Channel{}).Where("id = ?", task.ChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -346,10 +354,8 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		invalidateOrganizationTokenCaches(tokenRelayInfo.TokenKey)
 	}
 	if !isSubscription {
-		model.SyncUserQuotaCacheIncrease(task.UserId, quota)
+		model.SyncUserQuotaCacheForRefund(task.UserId, quota)
 	}
-	model.UpdateUserUsedQuota(task.UserId, -quota)
-	model.UpdateChannelUsedQuota(task.ChannelId, -quota)
 	recordTaskRefundLog(ctx, task, reason, quota)
 
 	task.Quota = 0

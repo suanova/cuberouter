@@ -107,7 +107,7 @@ func consumeOrganizationAndTokenQuotaWithRequestCount(relayInfo *relaycommon.Rel
 		return nil
 	}
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
-		return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, quota, incrementRequestCount)
+		return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, quota, incrementRequestCount, nil)
 	})
 	if err == nil {
 		invalidateOrganizationTokenCaches(relayInfo.TokenKey)
@@ -117,8 +117,9 @@ func consumeOrganizationAndTokenQuotaWithRequestCount(relayInfo *relaycommon.Rel
 
 // consumeOrganizationAndTokenQuotaTx applies the organization usage and token
 // quota delta inside an existing transaction so async refunds can couple it
-// with clearing the task's persisted quota.
-func consumeOrganizationAndTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, incrementRequestCount bool) error {
+// with clearing the task's persisted quota. tokenUnlimited carries the task's
+// token-mode snapshot for refunds; nil keeps the token's current mode.
+func consumeOrganizationAndTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, incrementRequestCount bool, tokenUnlimited *bool) error {
 	if !IsOrganizationBilling(relayInfo) || quota == 0 {
 		return nil
 	}
@@ -128,9 +129,17 @@ func consumeOrganizationAndTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.Rela
 	if !relayInfo.IsPlayground {
 		var err error
 		if quota > 0 {
-			_, err = DecreaseTokenQuotaTx(tx, relayInfo, quota)
+			if tokenUnlimited != nil {
+				_, err = decreaseTokenQuotaWithSnapshotTx(tx, relayInfo, quota, *tokenUnlimited)
+			} else {
+				_, err = DecreaseTokenQuotaTx(tx, relayInfo, quota)
+			}
 		} else {
-			_, err = IncreaseTokenQuotaTx(tx, relayInfo, -quota)
+			if tokenUnlimited != nil {
+				_, err = increaseTokenQuotaWithSnapshotTx(tx, relayInfo, -quota, *tokenUnlimited)
+			} else {
+				_, err = IncreaseTokenQuotaTx(tx, relayInfo, -quota)
+			}
 		}
 		if err != nil {
 			return err
