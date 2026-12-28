@@ -328,10 +328,9 @@ func TestPersonalLogQueriesFilterOutOrganizationLogs(t *testing.T) {
 	}
 }
 
-// TestLogListQueriesExcludeUsageFailureRowsUnlessExplicitlyFiltered locks the
-// internal accounting row boundary: type=8 never shows up in default log lists
-// or the token log endpoint, while explicit type filters still work.
-func TestLogListQueriesExcludeUsageFailureRowsUnlessExplicitlyFiltered(t *testing.T) {
+// TestLogListQueriesExcludeUsageFailureRows locks the internal accounting row
+// boundary: type=8 never shows up in any log list, even with an explicit type filter.
+func TestLogListQueriesExcludeUsageFailureRows(t *testing.T) {
 	setupModelTestDB(t)
 	user := User{Username: "log-filter-user", Password: "password", AffCode: "log-filter-user"}
 	require.NoError(t, DB.Create(&user).Error)
@@ -377,9 +376,8 @@ func TestLogListQueriesExcludeUsageFailureRowsUnlessExplicitlyFiltered(t *testin
 
 	explicitAll, total, err := GetAllLogs(LogTypeUsageFailure, 0, 0, "", "", "", 0, 20, 0, "", "", "", "", 0)
 	require.NoError(t, err)
-	require.EqualValues(t, 1, total)
-	require.Len(t, explicitAll, 1)
-	assert.Equal(t, LogTypeUsageFailure, explicitAll[0].Type)
+	require.EqualValues(t, 0, total)
+	require.Empty(t, explicitAll)
 
 	userLogs, total, err := GetUserLogs(user.Id, LogTypeUnknown, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
 	require.NoError(t, err)
@@ -391,9 +389,8 @@ func TestLogListQueriesExcludeUsageFailureRowsUnlessExplicitlyFiltered(t *testin
 
 	explicitUserLogs, total, err := GetUserLogs(user.Id, LogTypeUsageFailure, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
 	require.NoError(t, err)
-	require.EqualValues(t, 1, total)
-	require.Len(t, explicitUserLogs, 1)
-	assert.Equal(t, LogTypeUsageFailure, explicitUserLogs[0].Type)
+	require.EqualValues(t, 0, total)
+	require.Empty(t, explicitUserLogs)
 
 	errorLogs, total, err := GetUserLogs(user.Id, LogTypeError, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
 	require.NoError(t, err)

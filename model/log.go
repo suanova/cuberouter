@@ -989,11 +989,9 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 }
 
 func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestId string, upstreamRequestId string, billingAccountType string, organizationId int) (logs []*Log, total int64, err error) {
-	var tx *gorm.DB
-	if logType == LogTypeUnknown {
-		tx = LOG_DB.Where("logs.type <> ?", LogTypeUsageFailure)
-	} else {
-		tx = LOG_DB.Where("logs.type = ?", logType)
+	tx := LOG_DB.Where("logs.type <> ?", LogTypeUsageFailure)
+	if logType != LogTypeUnknown {
+		tx = tx.Where("logs.type = ?", logType)
 	}
 
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", modelName); err != nil {
@@ -1132,10 +1130,9 @@ func applyUserLogFilters(tx *gorm.DB, modelName string, tokenName string, group 
 
 func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string, includeOrganization bool, billingAccountType string, organizationId int) (logs []*Log, total int64, err error) {
 	tx := userLogScopeQuery(LOG_DB, userId, includeOrganization)
+	tx = tx.Where("logs.type <> ?", LogTypeUsageFailure)
 	if logType != LogTypeUnknown {
 		tx = tx.Where("logs.type = ?", logType)
-	} else {
-		tx = tx.Where("logs.type <> ?", LogTypeUsageFailure)
 	}
 	if tx, err = applyUserLogFilters(tx, modelName, tokenName, group, requestId, upstreamRequestId, billingAccountType, organizationId, startTimestamp, endTimestamp, true); err != nil {
 		return nil, 0, err

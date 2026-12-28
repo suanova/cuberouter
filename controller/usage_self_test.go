@@ -124,7 +124,7 @@ func TestExportSelfUsageControllerDefaultsToDayAndAcceptsHour(t *testing.T) {
 	assert.Contains(t, hour, `"date":"2026-11-03 11:00"`)
 }
 
-func TestGetUserLogsControllerExcludesUsageFailureRowsUnlessExplicitlyFiltered(t *testing.T) {
+func TestGetUserLogsControllerExcludesUsageFailureRowsEvenWhenExplicitlyFiltered(t *testing.T) {
 	db := newSelfUsageControllerTestDB(t)
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
 	now := time.Now().Unix()
@@ -175,6 +175,6 @@ func TestGetUserLogsControllerExcludesUsageFailureRowsUnlessExplicitlyFiltered(t
 	assert.NotContains(t, body, "ctrl-failure")
 
 	explicit := run("?type=8")
-	assert.Contains(t, explicit, `"total":1`)
-	assert.Contains(t, explicit, "ctrl-failure")
+	assert.Contains(t, explicit, `"total":0`)
+	assert.NotContains(t, explicit, "ctrl-failure")
 }
