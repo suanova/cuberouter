@@ -277,6 +277,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	}
 	if err := task.UpdateQuotaAndPrivateData(); err != nil {
 		logger.LogError(ctx, fmt.Sprintf("退款成功但清除 task quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
+		return false
 	}
 	return true
 }
