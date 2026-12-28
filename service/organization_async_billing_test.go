@@ -1160,3 +1160,59 @@ func TestDurableRefundRetryRestoresPendingBatchDeltasAfterApplyFailure(t *testin
 	require.Equal(t, 1100, storedUser.Quota)
 	require.Zero(t, storedUser.UsedQuota)
 }
+
+func TestRetryPendingAsyncRefundsCoversLegacyRowsAndFailReason(t *testing.T) {
+	setupServiceTestDB(t)
+	user := createServiceTestUser(t, "legacy-refund-retry", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+		Updates(map[string]any{"quota": common.MaxWalletQuota, "used_quota": 200}).Error)
+	// Pre-upgrade rows have discount_ratio=0 and are not picked until a refund
+	// attempt stamps the retry marker. Midjourney may carry a FailReason without
+	// a canonical FAILURE status.
+	legacyTask := &model.Task{
+		UserId: user.Id,
+		TaskID: "legacy-retry-task",
+		Status: model.TaskStatusFailure,
+		Quota:  100,
+		PrivateData: model.TaskPrivateData{
+			BillingSource:  BillingSourceWallet,
+			BillingContext: &model.TaskBillingContext{UserModelDiscount: 0.8575},
+		},
+	}
+	require.NoError(t, model.DB.Create(legacyTask).Error)
+	legacyMJ := &model.Midjourney{
+		UserId:     user.Id,
+		MjId:       "legacy-retry-mj",
+		Action:     "IMAGINE",
+		Status:     "SUBMITTED",
+		Progress:   "100%",
+		FailReason: "构图失败",
+		Quota:      100,
+	}
+	require.NoError(t, model.DB.Create(legacyMJ).Error)
+	require.False(t, model.HasPendingAsyncRefundRetries())
+
+	require.False(t, RefundTaskQuota(context.Background(), legacyTask, "forced failure"))
+	require.False(t, RefundMidjourneyQuota(context.Background(), legacyMJ, "forced failure"))
+	require.True(t, model.HasPendingAsyncRefundRetries())
+
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 1000).Error)
+	summary := retryPendingAsyncRefunds(context.Background())
+	require.Equal(t, 1, summary.TasksRefunded)
+	require.Equal(t, 1, summary.MidjourneysRefunded)
+	require.Zero(t, summary.Failed)
+
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, legacyTask.ID).Error)
+	require.Zero(t, storedTask.Quota)
+	require.Equal(t, 0.8575, storedTask.DiscountRatio)
+	var storedMJ model.Midjourney
+	require.NoError(t, model.DB.First(&storedMJ, legacyMJ.Id).Error)
+	require.Zero(t, storedMJ.Quota)
+	require.Equal(t, 1.0, storedMJ.DiscountRatio)
+	var storedUser model.User
+	require.NoError(t, model.DB.First(&storedUser, user.Id).Error)
+	require.Equal(t, 1200, storedUser.Quota)
+	require.Zero(t, storedUser.UsedQuota)
+	require.False(t, model.HasPendingAsyncRefundRetries())
+}

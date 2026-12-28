@@ -130,6 +130,9 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	if quota == 0 {
 		return true
 	}
+	if err := task.EnsureRefundRetryMarker(); err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("设置 Midjourney 退款重试标记失败 task %s: %s", task.MjId, err.Error()))
+	}
 	relayInfo := MidjourneyBillingRelayInfo(task)
 
 	if IsOrganizationBilling(relayInfo) {

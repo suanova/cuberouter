@@ -754,13 +754,14 @@ func recordTaskSubmissionUsageFailure(c *gin.Context, relayInfo *relaycommon.Rel
 }
 
 // midjourneyUsageFailureMode reports whether a Midjourney relay mode submits a
-// new task and can therefore produce a type=8 failure row. Query and notify
-// modes only read local state.
+// new task and can therefore produce a type=8 failure row. Query, notify and
+// image-seed modes are read-only lookups (local state or upstream metadata).
 func midjourneyUsageFailureMode(relayMode int) bool {
 	switch relayMode {
 	case relayconstant.RelayModeMidjourneyNotify,
 		relayconstant.RelayModeMidjourneyTaskFetch,
-		relayconstant.RelayModeMidjourneyTaskFetchByCondition:
+		relayconstant.RelayModeMidjourneyTaskFetchByCondition,
+		relayconstant.RelayModeMidjourneyTaskImageSeed:
 		return false
 	default:
 		return true

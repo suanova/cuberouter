@@ -909,3 +909,21 @@ func TestGetUserLogsControllerExcludesUsageFailureRowsEvenWhenExplicitlyFiltered
 	assert.Contains(t, explicit, `"total":0`)
 	assert.NotContains(t, explicit, "ctrl-failure")
 }
+
+func TestMidjourneyUsageFailureModeExcludesReadOnlyLookups(t *testing.T) {
+	for _, mode := range []int{
+		relayconstant.RelayModeMidjourneyNotify,
+		relayconstant.RelayModeMidjourneyTaskFetch,
+		relayconstant.RelayModeMidjourneyTaskFetchByCondition,
+		relayconstant.RelayModeMidjourneyTaskImageSeed,
+	} {
+		assert.False(t, midjourneyUsageFailureMode(mode), "read-only Midjourney mode %d must not record usage failures", mode)
+	}
+	for _, mode := range []int{
+		relayconstant.RelayModeMidjourneyImagine,
+		relayconstant.RelayModeSwapFace,
+		relayconstant.RelayModeMidjourneyAction,
+	} {
+		assert.True(t, midjourneyUsageFailureMode(mode), "Midjourney submit/action mode %d should record usage failures", mode)
+	}
+}

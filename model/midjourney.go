@@ -236,7 +236,7 @@ var midjourneyFailedStatuses = []string{
 func failedMidjourneysPendingRefundQuery() *gorm.DB {
 	return DB.Model(&Midjourney{}).
 		Where("progress = ? AND quota <> 0 AND discount_ratio > 0", "100%").
-		Where("UPPER(TRIM(status)) IN ?", midjourneyFailedStatuses)
+		Where("(UPPER(TRIM(COALESCE(status, ''))) IN ? OR TRIM(COALESCE(fail_reason, '')) <> '')", midjourneyFailedStatuses)
 }
 
 func GetFailedMidjourneysPendingRefund(limit int) []*Midjourney {
@@ -324,6 +324,20 @@ func (midjourney *Midjourney) UpdateBillingState() error {
 	return DB.Model(midjourney).
 		Select("quota", "token_id", "billing_channel_id").
 		Updates(midjourney).Error
+}
+
+// EnsureRefundRetryMarker stamps an explicit discount ratio when an old
+// pre-upgrade failed row (ratio 0) is being refunded, so the durable retry
+// worker can find it if this refund attempt fails.
+func (midjourney *Midjourney) EnsureRefundRetryMarker() error {
+	if midjourney == nil || midjourney.Id == 0 || midjourney.DiscountRatio > 0 {
+		return nil
+	}
+	if err := DB.Model(&Midjourney{}).Where("id = ? AND discount_ratio <= 0", midjourney.Id).Update("discount_ratio", 1.0).Error; err != nil {
+		return err
+	}
+	midjourney.DiscountRatio = 1.0
+	return nil
 }
 
 // ClaimRefundQuotaTx atomically clears the persisted quota inside the caller's

@@ -28,6 +28,11 @@ const (
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
 var batchUpdateMu sync.Mutex
+var batchFlushMu sync.Mutex
+var batchQueueCond = sync.NewCond(&batchUpdateMu)
+var batchInflightUsers map[int]struct{}
+var batchInflightTokens map[int]struct{}
+var batchInflightChannels map[int]struct{}
 
 func init() {
 	for i := 0; i < BatchUpdateTypeCount; i++ {
@@ -100,6 +105,9 @@ func takeBatchDelta(type_ int, id int) int {
 func TakeRefundBatchDeltas(userID, tokenID, channelID int) RefundBatchDeltas {
 	batchUpdateMu.Lock()
 	defer batchUpdateMu.Unlock()
+	for batchRefundKeyInFlightLocked(userID, tokenID, channelID) {
+		batchQueueCond.Wait()
+	}
 	return RefundBatchDeltas{
 		userID:           userID,
 		tokenID:          tokenID,
@@ -180,27 +188,30 @@ func (d RefundBatchDeltas) ApplyTx(tx *gorm.DB) error {
 	return nil
 }
 
-func batchUpdate() error {
-	batchUpdateMu.Lock()
-	defer batchUpdateMu.Unlock()
-
-	// check if there's any data to update
-	hasData := false
-	for i := 0; i < BatchUpdateTypeCount; i++ {
-		batchUpdateLocks[i].Lock()
-		if len(batchUpdateStores[i]) > 0 {
-			hasData = true
-			batchUpdateLocks[i].Unlock()
-			break
+func batchRefundKeyInFlightLocked(userID, tokenID, channelID int) bool {
+	if userID > 0 {
+		if _, ok := batchInflightUsers[userID]; ok {
+			return true
 		}
-		batchUpdateLocks[i].Unlock()
 	}
-
-	if !hasData {
-		return nil
+	if tokenID > 0 {
+		if _, ok := batchInflightTokens[tokenID]; ok {
+			return true
+		}
 	}
+	if channelID > 0 {
+		if _, ok := batchInflightChannels[channelID]; ok {
+			return true
+		}
+	}
+	return false
+}
 
-	common.SysLog("batch update started")
+func batchUpdate() error {
+	batchFlushMu.Lock()
+	defer batchFlushMu.Unlock()
+
+	batchUpdateMu.Lock()
 	stores := make([]map[int]int, BatchUpdateTypeCount)
 	for i := 0; i < BatchUpdateTypeCount; i++ {
 		batchUpdateLocks[i].Lock()
@@ -208,7 +219,38 @@ func batchUpdate() error {
 		batchUpdateStores[i] = make(map[int]int)
 		batchUpdateLocks[i].Unlock()
 	}
+	hasData := false
+	for _, store := range stores {
+		if len(store) > 0 {
+			hasData = true
+			break
+		}
+	}
+	if !hasData {
+		batchUpdateMu.Unlock()
+		return nil
+	}
+	batchInflightUsers = make(map[int]struct{})
+	batchInflightTokens = make(map[int]struct{})
+	batchInflightChannels = make(map[int]struct{})
+	for key := range stores[BatchUpdateTypeUserQuota] {
+		batchInflightUsers[key] = struct{}{}
+	}
+	for key := range stores[BatchUpdateTypeUsedQuota] {
+		batchInflightUsers[key] = struct{}{}
+	}
+	for key := range stores[BatchUpdateTypeRequestCount] {
+		batchInflightUsers[key] = struct{}{}
+	}
+	for key := range stores[BatchUpdateTypeTokenQuota] {
+		batchInflightTokens[key] = struct{}{}
+	}
+	for key := range stores[BatchUpdateTypeChannelUsedQuota] {
+		batchInflightChannels[key] = struct{}{}
+	}
+	batchUpdateMu.Unlock()
 
+	common.SysLog("batch update started")
 	var firstErr error
 	for i, store := range stores {
 		if i == BatchUpdateTypeUserQuota || i == BatchUpdateTypeUsedQuota || i == BatchUpdateTypeRequestCount {
@@ -275,6 +317,13 @@ func batchUpdate() error {
 			}
 		}
 	}
+
+	batchUpdateMu.Lock()
+	batchInflightUsers = nil
+	batchInflightTokens = nil
+	batchInflightChannels = nil
+	batchQueueCond.Broadcast()
+	batchUpdateMu.Unlock()
 	common.SysLog("batch update finished")
 	return firstErr
 }

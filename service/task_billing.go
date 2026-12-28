@@ -243,6 +243,9 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	if quota == 0 {
 		return true
 	}
+	if err := task.EnsureRefundRetryMarker(); err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("设置任务退款重试标记失败 task %s: %s", task.TaskID, err.Error()))
+	}
 	relayInfo := TaskBillingRelayInfo(task)
 
 	if IsOrganizationBilling(relayInfo) {

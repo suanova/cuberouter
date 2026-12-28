@@ -883,6 +883,25 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	return false, fmt.Errorf("task %d quota changed before refund: expected %d, current %d", t.ID, quota, persisted.Quota)
 }
 
+// EnsureRefundRetryMarker stamps an explicit discount ratio when an old
+// pre-upgrade failed row (ratio 0) is being refunded, so the durable retry
+// worker can find it if this refund attempt fails. It never rewrites rows that
+// are not actively being refunded, avoiding duplicate refunds of old history.
+func (t *Task) EnsureRefundRetryMarker() error {
+	if t == nil || t.ID == 0 || t.DiscountRatio > 0 {
+		return nil
+	}
+	ratio := 1.0
+	if bc := t.PrivateData.BillingContext; bc != nil {
+		ratio = common.NormalizeDiscountRatio(bc.UserModelDiscount)
+	}
+	if err := DB.Model(&Task{}).Where("id = ? AND discount_ratio <= 0", t.ID).Update("discount_ratio", ratio).Error; err != nil {
+		return err
+	}
+	t.DiscountRatio = ratio
+	return nil
+}
+
 // IncreaseUserQuotaForRefundTx adds a wallet refund inside the caller's
 // transaction with the same wallet-limit guards as IncreaseUserQuota.
 func IncreaseUserQuotaForRefundTx(tx *gorm.DB, id int, quota int) error {
