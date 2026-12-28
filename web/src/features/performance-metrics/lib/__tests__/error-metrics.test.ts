@@ -24,6 +24,7 @@ import {
   canShowServiceErrorRate,
   errorSharePercent,
   formatErrorType,
+  groupErrorCategoriesBySource,
   serviceErrorRate,
 } from '../error-metrics'
 
@@ -87,6 +88,54 @@ describe('errorSharePercent', () => {
 
   it('returns one decimal percent', () => {
     expect(errorSharePercent(1, 3)).toBe(33.3)
+  })
+})
+
+describe('groupErrorCategoriesBySource', () => {
+  const row = (
+    source: string,
+    category: string,
+    code: string,
+    count: number
+  ) => ({ source, category, code, count })
+
+  it('orders known sources client, gateway, upstream and appends unknown sources last', () => {
+    const groups = groupErrorCategoriesBySource([
+      row('upstream', 'http', '500', 2),
+      row('partner', 'internal', 'custom', 3),
+      row('gateway', 'transport', 'dns', 1),
+      row('client', 'request', 'invalid_request', 4),
+    ])
+
+    expect(groups.map((group) => group.source)).toEqual([
+      'client',
+      'gateway',
+      'upstream',
+      'partner',
+    ])
+  })
+
+  it('sorts rows within a group by count descending then category and code', () => {
+    const groups = groupErrorCategoriesBySource([
+      row('client', 'cancelled', 'request_cancelled', 1),
+      row('client', 'request', 'invalid_request', 4),
+      row('client', 'auth', 'b_code', 2),
+      row('client', 'auth', 'a_code', 2),
+      row('client', 'cancelled', 'aa_code', 2),
+    ])
+
+    expect(groups[0]?.rows.map((item) => item.code)).toEqual([
+      'invalid_request',
+      'a_code',
+      'b_code',
+      'aa_code',
+      'request_cancelled',
+    ])
+    expect(groups[0]?.count).toBe(11)
+  })
+
+  it('returns no groups for empty input', () => {
+    expect(groupErrorCategoriesBySource([])).toEqual([])
   })
 })
 
