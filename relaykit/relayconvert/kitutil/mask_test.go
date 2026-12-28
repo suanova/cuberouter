@@ -42,6 +42,16 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 			want:  "bad url *** done",
 		},
 		{
+			name:  "ipv4 url",
+			input: "http://192.168.1.1:8080/path?token=abc",
+			want:  "http://***:8080/***?token=***",
+		},
+		{
+			name:  "ipv6 url",
+			input: "https://[2001:db8::1]:8443/v1",
+			want:  "https://***:8443/***",
+		},
+		{
 			name:  "ipv4",
 			input: "dial 192.168.1.1:8080 failed",
 			want:  "dial ***.***.***.***:8080 failed",
@@ -50,6 +60,16 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 			name:  "ipv6 compressed",
 			input: "addr 2001:db8::1 down",
 			want:  "addr *** down",
+		},
+		{
+			name:  "ipv6 after label",
+			input: "ip:2001:db8::1",
+			want:  "ip:***",
+		},
+		{
+			name:  "ipv6 after labeled address",
+			input: "addr:2001:db8::1 down",
+			want:  "addr:*** down",
 		},
 		{
 			name:  "ipv6 loopback",
@@ -65,6 +85,31 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 			name:  "ipv6 bracketed",
 			input: "proxy [2001:db8::1]:8080",
 			want:  "proxy [***]:8080",
+		},
+		{
+			name:  "authorization bearer",
+			input: "Authorization: Bearer abc123",
+			want:  "Authorization: Bearer ***",
+		},
+		{
+			name:  "authorization basic",
+			input: "authorization=Basic dXNlcjpwYXNz",
+			want:  "authorization=Basic ***",
+		},
+		{
+			name:  "standalone bearer",
+			input: "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+			want:  "Bearer ***",
+		},
+		{
+			name:  "sk token",
+			input: "Incorrect API key provided: sk-proj-abcdef123456",
+			want:  "Incorrect API key provided: ***",
+		},
+		{
+			name:  "x-api-key header",
+			input: "x-api-key: abc123",
+			want:  "x-api-key: ***",
 		},
 		{
 			name:  "timestamp preserved",
@@ -93,5 +138,8 @@ func TestMaskSensitiveURLsAndKeysPreservesIdentifiers(t *testing.T) {
 	assert.Equal(t, "response.format", MaskSensitiveURLsAndKeys("response.format"))
 	assert.Equal(t, "***", MaskSensitiveURLsAndKeys("https://internal.example.com/%zz/secret?token=abc"))
 	assert.Equal(t, "addr ***", MaskSensitiveURLsAndKeys("addr 2001:db8::1"))
+	assert.Equal(t, "ip:***", MaskSensitiveURLsAndKeys("ip:2001:db8::1"))
+	assert.Equal(t, "http://***:8080/***", MaskSensitiveURLsAndKeys("http://192.168.1.1:8080/path"))
 	assert.Equal(t, "api_key:***", MaskSensitiveURLsAndKeys("api_key:secret"))
+	assert.Equal(t, "Authorization: Bearer ***", MaskSensitiveURLsAndKeys("Authorization: Bearer abc123"))
 }

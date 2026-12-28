@@ -344,9 +344,9 @@ func TestAppendErrorDetailMasksMalformedURLAndIPv6(t *testing.T) {
 	other := map[string]interface{}{}
 	appendErrorDetail(other, &types.NewAPIError{
 		RelayError: types.OpenAIError{
-			Message: "bad addr 2001:db8::1 url " + malformedURL,
+			Message: "bad addr 2001:db8::1 ip:2001:db8::1 url " + malformedURL,
 			Code:    malformedURL,
-			Param:   "host 2001:db8::1",
+			Param:   "host:2001:db8::1",
 		},
 	})
 

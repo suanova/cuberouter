@@ -13,6 +13,15 @@ var (
 	maskIPPattern     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	// maskApiKeyPattern matches patterns like 'api_key:xxx' or "api_key:xxx" to mask the API key value
 	maskApiKeyPattern = regexp.MustCompile(`(['"]?)api_key:([^\s'"]+)(['"]?)`)
+	// maskAPIKeyHeaderPattern masks hyphenated auth headers such as x-api-key.
+	maskAPIKeyHeaderPattern = regexp.MustCompile(`(?i)\b((?:x-)?api-key\s*:\s*)([^\s'"]+)`)
+	// maskAuthorizationPattern masks credentials after an Authorization header or
+	// assignment while preserving the scheme (e.g. "Authorization: Bearer ***").
+	maskAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*)([a-z]+\s+)?([^\s'"]+)`)
+	// maskBearerPattern masks standalone "Bearer <token>" values.
+	maskBearerPattern = regexp.MustCompile(`(?i)\b(bearer\s+)([a-z0-9._~+/=-]{8,})`)
+	// maskSecretTokenPattern masks common sk- prefixed API keys.
+	maskSecretTokenPattern = regexp.MustCompile(`(?i)\bsk-[a-z0-9_-]{8,}\b`)
 )
 
 // maskHostTail returns the tail parts of a domain/host that should be preserved.
@@ -31,14 +40,29 @@ func maskHostTail(parts []string) []string {
 }
 
 // maskHostForURL collapses subdomains and keeps only masked prefix + preserved tail.
-// Example: api.openai.com -> ***.com, sub.domain.co.uk -> ***.co.uk
+// IP literals are masked as a whole so URL hosts never keep part of the address.
+// Example: api.openai.com -> ***.com, sub.domain.co.uk -> ***.co.uk,
+// 192.168.1.1:8080 -> ***:8080
 func maskHostForURL(host string) string {
-	parts := strings.Split(host, ".")
+	hostname := host
+	port := ""
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		hostname, port = h, p
+	}
+	suffix := ""
+	if port != "" {
+		suffix = ":" + port
+	}
+	hostname = strings.Trim(hostname, "[]")
+	if net.ParseIP(hostname) != nil {
+		return "***" + suffix
+	}
+	parts := strings.Split(hostname, ".")
 	if len(parts) < 2 {
-		return "***"
+		return "***" + suffix
 	}
 	tail := maskHostTail(parts)
-	return "***." + strings.Join(tail, ".")
+	return "***." + strings.Join(tail, ".") + suffix
 }
 
 // maskHostForPlainDomain masks a plain domain and reflects subdomain depth with multiple ***.
@@ -162,17 +186,31 @@ func maskIPv6Token(token string) (string, bool) {
 		return token, false
 	}
 	trimmed := strings.TrimRight(token, ".")
-	if trimmed == "" || !strings.ContainsAny(trimmed, "0123456789abcdefABCDEF") {
+	if trimmed == "" {
 		return token, false
 	}
-	if net.ParseIP(trimmed) == nil {
-		return token, false
+	trailing := token[len(trimmed):]
+	for start := 0; ; {
+		candidate := trimmed[start:]
+		if strings.Contains(candidate, ":") &&
+			strings.ContainsAny(candidate, "0123456789abcdefABCDEF") &&
+			net.ParseIP(candidate) != nil {
+			return trimmed[:start] + "***" + trailing, true
+		}
+		next := strings.IndexByte(trimmed[start:], ':')
+		if next < 0 {
+			return token, false
+		}
+		start += next + 1
 	}
-	return "***" + token[len(trimmed):], true
 }
 
 func maskAPIKeys(str string) string {
-	return maskApiKeyPattern.ReplaceAllString(str, "${1}api_key:***${3}")
+	str = maskApiKeyPattern.ReplaceAllString(str, "${1}api_key:***${3}")
+	str = maskAPIKeyHeaderPattern.ReplaceAllString(str, "${1}***")
+	str = maskAuthorizationPattern.ReplaceAllString(str, "${1}${2}***")
+	str = maskBearerPattern.ReplaceAllString(str, "${1}***")
+	return maskSecretTokenPattern.ReplaceAllString(str, "***")
 }
 
 // MaskSensitiveInfo masks sensitive information like URLs, IPs, and domain names in a string
@@ -186,9 +224,9 @@ func maskAPIKeys(str string) string {
 // api.openai.com -> ***.***.com
 func MaskSensitiveInfo(str string) string {
 	str = maskURLs(str)
+	str = maskAPIKeys(str)
 	str = maskDomains(str)
-	str = maskIPs(str)
-	return maskAPIKeys(str)
+	return maskIPs(str)
 }
 
 // MaskSensitiveURLsAndKeys masks URLs, IP addresses, and api_key values while
@@ -196,6 +234,6 @@ func MaskSensitiveInfo(str string) string {
 // structured fields whose dotted text is an identifier rather than a hostname.
 func MaskSensitiveURLsAndKeys(str string) string {
 	str = maskURLs(str)
-	str = maskIPs(str)
-	return maskAPIKeys(str)
+	str = maskAPIKeys(str)
+	return maskIPs(str)
 }
