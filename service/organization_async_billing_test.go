@@ -1829,26 +1829,40 @@ func TestPendingSettlementRecoversAfterExpiredClaim(t *testing.T) {
 func TestExpiredSettlementClaimCannotDoubleApplyAfterRecovery(t *testing.T) {
 	setupServiceTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	runExpiredSettlementClaimCannotDoubleApplyAfterRecovery(t, "")
+}
+
+func TestExpiredSettlementClaimCannotDoubleApplyAfterRecoveryExternalDatabases(t *testing.T) {
+	if os.Getenv("TEST_MYSQL_DSN") == "" && os.Getenv("TEST_POSTGRES_DSN") == "" {
+		t.Skip("set TEST_MYSQL_DSN or TEST_POSTGRES_DSN to run the external-database settlement lease test")
+	}
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Task{}, &model.Channel{}, &model.Midjourney{}, &model.Log{}))
+	runExpiredSettlementClaimCannotDoubleApplyAfterRecovery(t, common.GetRandomString(6))
+}
+
+func runExpiredSettlementClaimCannotDoubleApplyAfterRecovery(t *testing.T, suffix string) {
+	t.Helper()
 	previousRatios := ratio_setting.ModelRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
 	t.Cleanup(func() {
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
 	})
 
-	user := createServiceTestUser(t, "settlement-stale-worker", common.RoleCommonUser)
+	user := createServiceTestUser(t, "settlement-stale-worker"+suffix, common.RoleCommonUser)
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
 		Updates(map[string]any{"quota": 10000, "used_quota": 4000}).Error)
 	token := &model.Token{
 		UserId:      user.Id,
-		Key:         "sk-settlement-stale-worker",
-		Name:        "stale-worker",
+		Key:         "sk-settlement-stale-worker" + suffix,
+		Name:        "stale-worker" + suffix,
 		Status:      common.TokenStatusEnabled,
 		RemainQuota: 6000,
 		UsedQuota:   4000,
 	}
 	require.NoError(t, model.DB.Create(token).Error)
 	channel := &model.Channel{
-		Name:      "settlement-stale-worker",
+		Name:      "settlement-stale-worker" + suffix,
 		Key:       "sk-test",
 		Status:    common.ChannelStatusEnabled,
 		UsedQuota: 4000,
@@ -1858,7 +1872,7 @@ func TestExpiredSettlementClaimCannotDoubleApplyAfterRecovery(t *testing.T) {
 	task := &model.Task{
 		UserId:    user.Id,
 		ChannelId: channel.Id,
-		TaskID:    "settlement-stale-worker-task",
+		TaskID:    "settlement-stale-worker-task" + suffix,
 		Group:     "default",
 		Status:    model.TaskStatusInProgress,
 		Quota:     4000,
