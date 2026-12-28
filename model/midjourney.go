@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
+	"gorm.io/gorm"
 )
 
 // ApplyMidjourneyBillingScope 把请求上下文里的作用域与计费归属写进 Midjourney 任务行。
@@ -287,14 +288,18 @@ func (midjourney *Midjourney) UpdateBillingState() error {
 		Updates(midjourney).Error
 }
 
-// ClaimRefundQuota atomically clears the persisted quota before refund side
-// effects run so a reloaded or concurrent retry skips the funding refund.
-// Returns (false, nil) when another caller already cleared the persisted quota.
-func (midjourney *Midjourney) ClaimRefundQuota(quota int) (bool, error) {
+// ClaimRefundQuotaTx atomically clears the persisted quota inside the caller's
+// refund transaction. Coupling the claim with the funding refund makes an
+// interrupted refund roll back as a whole, while a reloaded or concurrent retry
+// skips the funding refund. Returns (false, nil) when quota is already cleared.
+func (midjourney *Midjourney) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	if midjourney == nil || midjourney.Id == 0 {
 		return true, nil
 	}
-	result := DB.Model(&Midjourney{}).Where("id = ? AND quota = ?", midjourney.Id, quota).Update("quota", 0)
+	if tx == nil {
+		tx = DB
+	}
+	result := tx.Model(&Midjourney{}).Where("id = ? AND quota = ?", midjourney.Id, quota).Update("quota", 0)
 	if result.Error != nil {
 		return false, result.Error
 	}
@@ -304,28 +309,13 @@ func (midjourney *Midjourney) ClaimRefundQuota(quota int) (bool, error) {
 	var persisted struct {
 		Quota int
 	}
-	if err := DB.Model(&Midjourney{}).Select("quota").Where("id = ?", midjourney.Id).Take(&persisted).Error; err != nil {
+	if err := tx.Model(&Midjourney{}).Select("quota").Where("id = ?", midjourney.Id).Take(&persisted).Error; err != nil {
 		return false, err
 	}
 	if persisted.Quota == 0 {
 		return false, nil
 	}
 	return false, fmt.Errorf("midjourney %d quota changed before refund: expected %d, current %d", midjourney.Id, quota, persisted.Quota)
-}
-
-// RestoreRefundQuota undoes ClaimRefundQuota when the refund side effects fail.
-func (midjourney *Midjourney) RestoreRefundQuota(quota int) error {
-	if midjourney == nil || midjourney.Id == 0 {
-		return nil
-	}
-	result := DB.Model(&Midjourney{}).Where("id = ? AND quota = ?", midjourney.Id, 0).Update("quota", quota)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return fmt.Errorf("midjourney %d quota was already changed before restore", midjourney.Id)
-	}
-	return nil
 }
 
 func (midjourney *Midjourney) GetBillingChannelId() int {

@@ -107,26 +107,36 @@ func consumeOrganizationAndTokenQuotaWithRequestCount(relayInfo *relaycommon.Rel
 		return nil
 	}
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
-		if _, _, err := updateOrganizationUsedQuotaTx(tx, relayInfo.BillingAccountId, quota, incrementRequestCount, quota > 0, common.GetTimestamp(), relayInfo.ResponsibleUserId, false); err != nil {
-			return err
-		}
-		if !relayInfo.IsPlayground {
-			var err error
-			if quota > 0 {
-				_, err = DecreaseTokenQuotaTx(tx, relayInfo, quota)
-			} else {
-				_, err = IncreaseTokenQuotaTx(tx, relayInfo, -quota)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return syncOrganizationQuotaFromTx(tx, relayInfo)
+		return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, quota, incrementRequestCount)
 	})
 	if err == nil {
 		invalidateOrganizationTokenCaches(relayInfo.TokenKey)
 	}
 	return err
+}
+
+// consumeOrganizationAndTokenQuotaTx applies the organization usage and token
+// quota delta inside an existing transaction so async refunds can couple it
+// with clearing the task's persisted quota.
+func consumeOrganizationAndTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, incrementRequestCount bool) error {
+	if !IsOrganizationBilling(relayInfo) || quota == 0 {
+		return nil
+	}
+	if _, _, err := updateOrganizationUsedQuotaTx(tx, relayInfo.BillingAccountId, quota, incrementRequestCount, quota > 0, common.GetTimestamp(), relayInfo.ResponsibleUserId, false); err != nil {
+		return err
+	}
+	if !relayInfo.IsPlayground {
+		var err error
+		if quota > 0 {
+			_, err = DecreaseTokenQuotaTx(tx, relayInfo, quota)
+		} else {
+			_, err = IncreaseTokenQuotaTx(tx, relayInfo, -quota)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return syncOrganizationQuotaFromTx(tx, relayInfo)
 }
 
 // organizationQuotaUpdateFailure 在被条件更新挡下来之后，回头看一眼到底是
@@ -778,6 +788,17 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 // 已结算的会话要按 settled 而不是预扣金额退——中间那次结算可能已经改过账。
 // RefundedQuota 让重复调用只退差额，令牌额度则靠 TokenRefunded 标志保证只退一次。
 func (f *OrganizationFunding) RefundWithToken() error {
+	return f.refundWithToken(nil)
+}
+
+// RefundWithTokenAndThen runs afterRefund inside the same transaction after the
+// session is marked refunded (including the already-refunded replay), so callers
+// can atomically clear related task state such as the persisted quota.
+func (f *OrganizationFunding) RefundWithTokenAndThen(afterRefund func(tx *gorm.DB) error) error {
+	return f.refundWithToken(afterRefund)
+}
+
+func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -796,6 +817,9 @@ func (f *OrganizationFunding) RefundWithToken() error {
 			f.session = &session
 			f.tokenConsumed = 0
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)
+			if afterRefund != nil {
+				return afterRefund(tx)
+			}
 			return nil
 		}
 		// 时间戳必须在拿到会话锁之后取：等待期间可能刚有 settle 提交并推进了
@@ -882,6 +906,9 @@ func (f *OrganizationFunding) RefundWithToken() error {
 		}
 		f.relayInfo.OrganizationId = tokenRelayInfo.OrganizationId
 		f.relayInfo.OrganizationQuota = tokenRelayInfo.OrganizationQuota
+		if afterRefund != nil {
+			return afterRefund(tx)
+		}
 		return nil
 	})
 	if err != nil {

@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func CovertMjpActionToModelName(mjAction string) string {
@@ -122,17 +123,80 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 }
 
 // RefundMidjourneyQuota reverses every accounting element recorded for a billed legacy task.
-// 退款前先原子清理持久化的 quota 作为退款占位，重试或并发调用看到 quota=0 直接
-// 跳过，避免退款后回写失败导致的重复退款；资金退款失败时恢复 quota 供重试。
+// 清理持久化 quota 与退款副作用在同一个数据库事务里提交：崩溃时整体回滚，
+// 重试/并发拿到旧 quota 的 task 会因持久化 quota=0 跳过，不会重复退款。
 func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason string) bool {
 	quota := task.Quota
 	if quota == 0 {
 		return true
 	}
+	relayInfo := MidjourneyBillingRelayInfo(task)
 
-	claimed, err := task.ClaimRefundQuota(quota)
+	if IsOrganizationBilling(relayInfo) {
+		if task.OrganizationBillingSessionId > 0 {
+			err := (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB) error {
+				_, err := task.ClaimRefundQuotaTx(tx, quota)
+				return err
+			})
+			if err != nil {
+				logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
+				return false
+			}
+			task.Quota = 0
+			return true
+		}
+
+		var claimed bool
+		err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+			var err error
+			claimed, err = task.ClaimRefundQuotaTx(tx, quota)
+			if err != nil || !claimed {
+				return err
+			}
+			return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false)
+		})
+		if err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
+			return false
+		}
+		if claimed {
+			invalidateOrganizationTokenCaches(relayInfo.TokenKey)
+		}
+		task.Quota = 0
+		return true
+	}
+
+	tokenKey := ""
+	if task.TokenId > 0 {
+		tokenKey = resolveTokenKey(ctx, task.TokenId, task.MjId)
+	}
+	tokenRelayInfo := *relayInfo
+	tokenRelayInfo.TokenId = task.TokenId
+	tokenRelayInfo.TokenKey = tokenKey
+	tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
+
+	var claimed bool
+	tokenRefunded := 0
+	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+		var err error
+		claimed, err = task.ClaimRefundQuotaTx(tx, quota)
+		if err != nil || !claimed {
+			return err
+		}
+		if err := model.IncreaseUserQuotaTx(tx, task.UserId, quota); err != nil {
+			return err
+		}
+		if task.TokenId > 0 && tokenKey != "" {
+			refunded, err := increaseTokenQuotaTx(tx, &tokenRelayInfo, quota, nil)
+			if err != nil {
+				return err
+			}
+			tokenRefunded = refunded
+		}
+		return nil
+	})
 	if err != nil {
-		logger.LogError(ctx, fmt.Sprintf("占用 Midjourney 退款标记失败 task %s: %s", task.MjId, err.Error()))
+		logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 用户额度失败 task %s: %s", task.MjId, err.Error()))
 		return false
 	}
 	if !claimed {
@@ -141,58 +205,30 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		return true
 	}
 
-	// 组织计费的预扣是一笔账本会话，退款必须在组织账本里完成：直接
-	// IncreaseUserQuota 会把钱退到发起者个人钱包上，而组织那边仍然记着这笔支出。
-	// 账本退款不改个人侧，但和下面的个人路径一样，成功后必须清掉持久化的 quota。
-	handled, err := RefundMidjourneyOrganizationQuota(task)
-	if handled {
-		if err != nil {
-			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
-			if restoreErr := task.RestoreRefundQuota(quota); restoreErr != nil {
-				logger.LogError(ctx, fmt.Sprintf("恢复 Midjourney 额度失败 task %s: %s", task.MjId, restoreErr.Error()))
-			}
-			return false
-		}
-	} else {
-		if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
-			logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 用户额度失败 task %s: %s", task.MjId, err.Error()))
-			if restoreErr := task.RestoreRefundQuota(quota); restoreErr != nil {
-				logger.LogError(ctx, fmt.Sprintf("恢复 Midjourney 额度失败 task %s: %s", task.MjId, restoreErr.Error()))
-			}
-			return false
-		}
-
-		if task.TokenId > 0 {
-			tokenKey := resolveTokenKey(ctx, task.TokenId, task.MjId)
-			if tokenKey != "" {
-				if err := model.IncreaseTokenQuota(task.TokenId, tokenKey, quota); err != nil {
-					logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 令牌额度失败 task %s: %s", task.MjId, err.Error()))
-				}
-			}
-		}
-
-		billingChannelId := task.GetBillingChannelId()
-		model.UpdateUserUsedQuota(task.UserId, -quota)
-		model.UpdateChannelUsedQuota(billingChannelId, -quota)
-		refundLogParams := model.RecordTaskBillingLogParams{
-			UserId:    task.UserId,
-			LogType:   model.LogTypeRefund,
-			Content:   "",
-			ChannelId: billingChannelId,
-			ModelName: CovertMjpActionToModelName(task.Action),
-			Quota:     quota,
-			TokenId:   task.TokenId,
-			Other: map[string]interface{}{
-				"task_id": task.MjId,
-				"reason":  reason,
-			},
-			UsageSource: model.LogUsageSourceMJ,
-		}
-		applyMidjourneyBillingScope(&refundLogParams, task)
-		model.RecordTaskBillingLog(refundLogParams)
+	if tokenRefunded > 0 {
+		invalidateOrganizationTokenCaches(tokenRelayInfo.TokenKey)
 	}
+	model.SyncUserQuotaCacheIncrease(task.UserId, quota)
+	billingChannelId := task.GetBillingChannelId()
+	model.UpdateUserUsedQuota(task.UserId, -quota)
+	model.UpdateChannelUsedQuota(billingChannelId, -quota)
+	refundLogParams := model.RecordTaskBillingLogParams{
+		UserId:    task.UserId,
+		LogType:   model.LogTypeRefund,
+		Content:   "",
+		ChannelId: billingChannelId,
+		ModelName: CovertMjpActionToModelName(task.Action),
+		Quota:     quota,
+		TokenId:   task.TokenId,
+		Other: map[string]interface{}{
+			"task_id": task.MjId,
+			"reason":  reason,
+		},
+		UsageSource: model.LogUsageSourceMJ,
+	}
+	applyMidjourneyBillingScope(&refundLogParams, task)
+	model.RecordTaskBillingLog(refundLogParams)
 
-	// 持久化的 quota 已在 ClaimRefundQuota 中原子清理，这里只同步内存对象。
 	task.Quota = 0
 	return true
 }

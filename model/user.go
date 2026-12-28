@@ -1462,26 +1462,42 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	}
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
-		goQuotaCacheUpdate(func() {
-			if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-				common.SysLog("failed to increase user quota: " + err.Error())
-			}
-		})
+		SyncUserQuotaCacheIncrease(id, quota)
 		return nil
 	}
 	if err := increaseUserQuota(id, quota); err != nil {
 		return err
+	}
+	SyncUserQuotaCacheIncrease(id, quota)
+	return nil
+}
+
+// SyncUserQuotaCacheIncrease applies the post-commit Redis delta for a wallet
+// refund performed inside a database transaction.
+func SyncUserQuotaCacheIncrease(id int, quota int) {
+	if quota <= 0 {
+		return
 	}
 	goQuotaCacheUpdate(func() {
 		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
 			common.SysLog("failed to increase user quota: " + err.Error())
 		}
 	})
-	return nil
 }
 
-func increaseUserQuota(id int, quota int) (err error) {
-	result := DB.Model(&User{}).
+// IncreaseUserQuotaTx adds quota inside the caller's transaction with the same
+// wallet-limit guard as IncreaseUserQuota. Callers sync the cache after commit.
+func IncreaseUserQuotaTx(tx *gorm.DB, id int, quota int) error {
+	if quota < 0 {
+		return errors.New("quota 不能为负数！")
+	}
+	if err := common.ValidateWalletQuota(quota); err != nil {
+		return err
+	}
+	if tx == nil {
+		tx = DB
+	}
+	result := tx.Model(&User{}).
 		Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-quota).
 		Update("quota", gorm.Expr("quota + ?", quota))
 	if result.Error != nil {
@@ -1491,13 +1507,17 @@ func increaseUserQuota(id int, quota int) (err error) {
 		return nil
 	}
 	var count int64
-	if err := DB.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+	if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
 		return gorm.ErrRecordNotFound
 	}
 	return ErrWalletQuotaLimitExceeded
+}
+
+func increaseUserQuota(id int, quota int) (err error) {
+	return IncreaseUserQuotaTx(DB, id, quota)
 }
 
 // IncreaseUserQuotaAndManualCash 管理员按「现金账户」充值：在同一 UPDATE 里

@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 // LogTaskConsumption 记录任务消费日志和统计信息（仅记录，不涉及实际扣费）。
@@ -233,17 +234,103 @@ func taskModelName(task *model.Task) string {
 
 // RefundTaskQuota 统一的任务失败退款逻辑。
 // 当异步任务失败时，退还资金与令牌额度，并回减用户和渠道用量。
-// 退款前先原子清理持久化的 quota 作为退款占位，重试或并发调用看到 quota=0
-// 会直接跳过，避免清理回写失败后重复退款；资金退款失败时恢复 quota 供重试。
+// 清理持久化 quota 与退款副作用在同一个数据库事务里提交：崩溃时整体回滚，
+// 重试/并发拿到旧 quota 的 task 会因持久化 quota=0 跳过，不会重复退款。
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool {
 	quota := task.Quota
 	if quota == 0 {
 		return true
 	}
+	relayInfo := TaskBillingRelayInfo(task)
 
-	claimed, err := task.ClaimRefundQuota(quota)
+	if IsOrganizationBilling(relayInfo) {
+		if task.OrganizationBillingSessionId > 0 {
+			err := (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB) error {
+				_, err := task.ClaimRefundQuotaTx(tx, quota)
+				return err
+			})
+			if err != nil {
+				logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.TaskID, err.Error()))
+				return false
+			}
+			task.Quota = 0
+			if bc := task.PrivateData.BillingContext; bc != nil {
+				bc.ExactQuota = ""
+			}
+			return true
+		}
+
+		var claimed bool
+		err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+			var err error
+			claimed, err = task.ClaimRefundQuotaTx(tx, quota)
+			if err != nil || !claimed {
+				return err
+			}
+			return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false)
+		})
+		if err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.TaskID, err.Error()))
+			return false
+		}
+		if claimed {
+			invalidateOrganizationTokenCaches(relayInfo.TokenKey)
+		}
+		task.Quota = 0
+		if bc := task.PrivateData.BillingContext; bc != nil {
+			bc.ExactQuota = ""
+		}
+		return true
+	}
+
+	isSubscription := taskIsSubscription(task)
+	tokenId := task.PrivateData.TokenId
+	tokenKey := ""
+	if tokenId > 0 {
+		tokenKey = resolveTokenKey(ctx, tokenId, task.TaskID)
+	}
+	tokenRelayInfo := *relayInfo
+	tokenRelayInfo.TokenId = tokenId
+	tokenRelayInfo.TokenKey = tokenKey
+	tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
+
+	var claimed bool
+	tokenRefunded := 0
+	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+		var err error
+		claimed, err = task.ClaimRefundQuotaTx(tx, quota)
+		if err != nil || !claimed {
+			return err
+		}
+		if isSubscription {
+			var sub model.UserSubscription
+			if err := model.LockForUpdate(tx).Where("id = ?", task.PrivateData.SubscriptionId).First(&sub).Error; err != nil {
+				return err
+			}
+			newUsed := sub.AmountUsed - int64(quota)
+			if newUsed < 0 {
+				newUsed = 0
+			}
+			sub.AmountUsed = newUsed
+			if err := tx.Save(&sub).Error; err != nil {
+				return err
+			}
+		} else {
+			if err := model.IncreaseUserQuotaTx(tx, task.UserId, quota); err != nil {
+				return err
+			}
+		}
+		if tokenId > 0 && tokenKey != "" {
+			refunded, err := increaseTokenQuotaTx(tx, &tokenRelayInfo, quota, nil)
+			if err != nil {
+				return err
+			}
+			tokenRefunded = refunded
+		}
+		return nil
+	})
 	if err != nil {
-		logger.LogError(ctx, fmt.Sprintf("占用任务退款标记失败 task %s: %s", task.TaskID, err.Error()))
+		logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
 		return false
 	}
 	if !claimed {
@@ -255,41 +342,16 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		return true
 	}
 
-	// 0. 组织计费走组织账本：它的预扣是账本会话，钱和组织用量在同一个事务里
-	//    回滚，个人钱包/订阅一分未动，下面的个人退款步骤必须整体跳过。
-	//    账目痕迹由账本自己的 refund 记录给出，调用方还会再写一条系统日志。
-	handled, err := RefundTaskOrganizationQuota(task)
-	if handled {
-		if err != nil {
-			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.TaskID, err.Error()))
-			if restoreErr := task.RestoreRefundQuota(quota); restoreErr != nil {
-				logger.LogError(ctx, fmt.Sprintf("恢复任务额度失败 task %s: %s", task.TaskID, restoreErr.Error()))
-			}
-			return false
-		}
-	} else {
-		// 1. 退还资金来源（钱包或订阅）
-		if err := taskAdjustFunding(task, -quota); err != nil {
-			logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
-			if restoreErr := task.RestoreRefundQuota(quota); restoreErr != nil {
-				logger.LogError(ctx, fmt.Sprintf("恢复任务额度失败 task %s: %s", task.TaskID, restoreErr.Error()))
-			}
-			return false
-		}
-
-		// 2. 退还令牌额度
-		taskAdjustTokenQuota(ctx, task, -quota)
-
-		// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变
-		model.UpdateUserUsedQuota(task.UserId, -quota)
-		model.UpdateChannelUsedQuota(task.ChannelId, -quota)
-
-		// 4. 记录日志
-		recordTaskRefundLog(ctx, task, reason, quota)
+	if tokenRefunded > 0 {
+		invalidateOrganizationTokenCaches(tokenRelayInfo.TokenKey)
 	}
+	if !isSubscription {
+		model.SyncUserQuotaCacheIncrease(task.UserId, quota)
+	}
+	model.UpdateUserUsedQuota(task.UserId, -quota)
+	model.UpdateChannelUsedQuota(task.ChannelId, -quota)
+	recordTaskRefundLog(ctx, task, reason, quota)
 
-	// 5. 持久化的 quota 与精确快照已在 ClaimRefundQuota 中原子清理，这里只
-	//    同步内存对象，后续以 reload 的 quota=0 重试会直接跳过。
 	task.Quota = 0
 	if bc := task.PrivateData.BillingContext; bc != nil {
 		bc.ExactQuota = ""
