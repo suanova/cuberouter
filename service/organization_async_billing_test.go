@@ -2351,6 +2351,39 @@ func TestMjBulkFailureTransitionsMarkRefundPending(t *testing.T) {
 		require.NoError(t, model.DB.First(&stored, id).Error)
 		require.True(t, stored.RefundPending)
 	}
+
+	transientMJ := &model.Midjourney{
+		UserId:        user.Id,
+		MjId:          "mj-bulk-transient",
+		Action:        "IMAGINE",
+		Status:        "SUBMITTED",
+		Progress:      "50%",
+		Quota:         100,
+		DiscountRatio: 0.8575,
+	}
+	require.NoError(t, model.DB.Create(transientMJ).Error)
+	transientMJ.FailReason = "temporary upstream diagnostic"
+	won, err := transientMJ.UpdateWithStatus("SUBMITTED")
+	require.NoError(t, err)
+	require.True(t, won)
+	var storedTransient model.Midjourney
+	require.NoError(t, model.DB.First(&storedTransient, transientMJ.Id).Error)
+	require.False(t, storedTransient.RefundPending)
+	require.NoError(t, model.MjBulkUpdateByTaskIds([]int{transientMJ.Id}, map[string]any{
+		"status":      "SUBMITTED",
+		"progress":    "50%",
+		"fail_reason": "temporary upstream diagnostic",
+	}))
+	require.NoError(t, model.DB.First(&storedTransient, transientMJ.Id).Error)
+	require.False(t, storedTransient.RefundPending)
+	// Even a stale marker on an active row must not be picked up by the retry worker.
+	require.NoError(t, model.DB.Model(&model.Midjourney{}).Where("id = ?", transientMJ.Id).
+		Update("refund_pending", true).Error)
+	pendingRows, err := model.GetFailedMidjourneysPendingRefund(0, 1000)
+	require.NoError(t, err)
+	for _, row := range pendingRows {
+		require.NotEqual(t, transientMJ.Id, row.Id)
+	}
 	require.True(t, model.HasPendingAsyncRefundRetries())
 
 	summary, err := retryPendingAsyncRefunds(context.Background())

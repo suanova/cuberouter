@@ -236,10 +236,13 @@ var midjourneyFailedStatuses = []string{
 
 // failedMidjourneysPendingRefundQuery finds terminal failed Midjourney rows
 // explicitly marked for refund retry that still carry a non-zero quota so the
-// scheduled retry worker can finish the refund.
+// scheduled retry worker can finish the refund. Terminal means a known failure
+// status, or progress 100% (the poller persists that progress when it treats a
+// non-empty fail_reason as a failure, including non-canonical upstream statuses).
 func failedMidjourneysPendingRefundQuery() *gorm.DB {
 	return DB.Model(&Midjourney{}).
-		Where("quota <> 0 AND refund_pending = ?", true)
+		Where("quota <> 0 AND refund_pending = ?", true).
+		Where("(UPPER(TRIM(COALESCE(status, ''))) IN ? OR progress = ?)", midjourneyFailedStatuses, "100%")
 }
 
 func GetFailedMidjourneysPendingRefund(afterID int, limit int) ([]*Midjourney, error) {
@@ -434,7 +437,9 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 // Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
 	if midjourney.Status != fromStatus || !isMidjourneyFailureStatus(fromStatus) {
-		if isMidjourneyFailureStatus(midjourney.Status) || midjourney.FailReason != "" {
+		terminalFailure := isMidjourneyFailureStatus(midjourney.Status) ||
+			(midjourney.FailReason != "" && midjourney.Progress == "100%")
+		if terminalFailure {
 			midjourney.fillRefundRetryDiscountRatio()
 			midjourney.RefundPending = midjourney.Quota != 0
 		} else {
@@ -452,14 +457,15 @@ func midjourneyFailureBulkUpdates(params map[string]any) map[string]any {
 	if len(params) == 0 {
 		return params
 	}
-	failure := false
-	if status, ok := params["status"]; ok && isMidjourneyFailureStatus(fmt.Sprint(status)) {
-		failure = true
+	status, hasStatus := params["status"]
+	terminalFailure := hasStatus && isMidjourneyFailureStatus(fmt.Sprint(status))
+	if !hasStatus {
+		if failReason, ok := params["fail_reason"]; ok && failReason != nil && fmt.Sprint(failReason) != "" &&
+			fmt.Sprint(params["progress"]) == "100%" {
+			terminalFailure = true
+		}
 	}
-	if failReason, ok := params["fail_reason"]; ok && failReason != nil && fmt.Sprint(failReason) != "" {
-		failure = true
-	}
-	if !failure {
+	if !terminalFailure {
 		return params
 	}
 	updates := make(map[string]any, len(params)+1)
