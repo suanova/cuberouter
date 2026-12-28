@@ -27,7 +27,7 @@ import (
 )
 
 func TestGetBase64ContextCacheKeyDistinguishesSameLengthAndPrefix(t *testing.T) {
-	prefix := strings.Repeat("A", 128)
+	prefix := strings.Repeat("A", 5000)
 	first := prefix + "tail-one"
 	second := prefix + "tail-two"
 	assert.Equal(t, len(first), len(second))

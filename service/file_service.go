@@ -2,8 +2,11 @@ package service
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -31,9 +34,19 @@ func getContextCacheKey(url string) string {
 }
 
 // getBase64ContextCacheKey 生成 base64 context 缓存的 key
-// 使用完整数据 + MIME 的 HMAC，避免同长度同前缀的不同图片命中同一缓存。
+// 使用完整数据 + MIME 的 HMAC，避免同长度同前缀的不同图片命中同一缓存；
+// 分块写入避免把整个 base64 payload 复制成 []byte。
 func getBase64ContextCacheKey(data string, mimeType string) string {
-	return fmt.Sprintf("b64_cache_%s", common.GenerateHMAC(mimeType+"\x00"+data))
+	h := hmac.New(sha256.New, []byte(common.CryptoSecret))
+	var scratch [4096]byte
+	for _, part := range [3]string{mimeType, "\x00", data} {
+		for len(part) > 0 {
+			n := copy(scratch[:], part)
+			_, _ = h.Write(scratch[:n])
+			part = part[n:]
+		}
+	}
+	return fmt.Sprintf("b64_cache_%s", hex.EncodeToString(h.Sum(nil)))
 }
 
 // LoadFileSource 加载文件源数据
