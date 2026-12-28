@@ -688,24 +688,6 @@ function buildLogColumns(
         ),
     },
     {
-      accessorKey: 'ip',
-      header: t('IP'),
-      enableSorting: false,
-      size: 130,
-      cell: ({ row }) => {
-        const { type, ip } = row.original
-        // Only the request types carry an address worth reading; every other
-        // row's column would be a dash, since the backend records one for the
-        // caller that made the charge, not for the event.
-        const showable =
-          (type === ORGANIZATION_LOG_TYPE.CONSUME ||
-            type === ORGANIZATION_LOG_TYPE.ERROR) &&
-          Boolean(ip)
-        if (!showable) return <span className='text-muted-foreground'>-</span>
-        return <span className='font-mono text-xs whitespace-nowrap'>{ip}</span>
-      },
-    },
-    {
       id: 'details',
       header: t('Details'),
       enableSorting: false,

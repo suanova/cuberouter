@@ -851,6 +851,14 @@ export function DetailsDialog(props: DetailsDialogProps) {
             />
           )}
 
+          {!isLogin && other?.user_agent && (
+            <DetailRow
+              label={t('User Agent')}
+              value={String(other.user_agent)}
+              mono
+            />
+          )}
+
           {showTiming && props.log.use_time > 0 && (
             <DetailRow
               label={t('Response Time')}

@@ -53,6 +53,7 @@ function organizationLog(): UsageLog {
       billing_mode: 'token',
       model_ratio: 1,
       group_ratio: 1,
+      user_agent: 'claude-cli/2.1.0',
     }),
     request_id: 'request-1',
     upstream_request_id: 'upstream-1',
@@ -95,6 +96,8 @@ describe('organization details dialog', () => {
 
     expect(screen.getByText('request-1')).toBeInTheDocument()
     expect(screen.getByText('/v1/chat/completions')).toBeInTheDocument()
+    expect(screen.getByText('203.0.113.10')).toBeInTheDocument()
+    expect(screen.getByText('claude-cli/2.1.0')).toBeInTheDocument()
     expect(screen.getByText('bob')).toBeInTheDocument()
     expect(screen.queryByText('Group')).not.toBeInTheDocument()
     expect(screen.queryByText('vip-group')).not.toBeInTheDocument()
