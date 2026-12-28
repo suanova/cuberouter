@@ -227,9 +227,10 @@ func TestRecordUsageFailureLogGatedByConsumeLogsNotErrorLogs(t *testing.T) {
 
 // runUsageOutcomeColumnsMigration verifies the schema contract shared by all
 // three dialects: a fresh database and a repeated startup both create the
-// outcome/discount columns, a representative previous-release table gains them
-// without touching legacy rows, and the columns default to the "unset" sentinel
-// (empty / 0) so readers can distinguish old rows from normalized writes.
+// outcome/discount/refund-marker columns, a representative previous-release
+// table gains them without touching legacy rows, and the columns default to
+// the "unset" sentinels (empty / 0 / false) so readers can distinguish old rows
+// from normalized writes.
 func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
@@ -241,7 +242,9 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.True(t, db.Migrator().HasColumn(&Log{}, "Outcome"))
 		require.True(t, db.Migrator().HasColumn(&Log{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
+		require.True(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
+		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 
 		require.NoError(t, db.Exec("INSERT INTO logs (user_id, type, quota) VALUES (?, ?, ?)", 7, LogTypeConsume, 100).Error)
 		var storedLog Log
@@ -257,16 +260,18 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		assert.Equal(t, 0.8575, reloadedLog.DiscountRatio)
 
 		legacyTask := &Task{UserId: 8, Quota: 100}
-		require.NoError(t, db.Omit("DiscountRatio").Create(legacyTask).Error)
+		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyTask).Error)
 		var storedTask Task
 		require.NoError(t, db.First(&storedTask, legacyTask.ID).Error)
 		assert.Zero(t, storedTask.DiscountRatio)
+		assert.False(t, storedTask.RefundPending)
 
 		legacyMJ := &Midjourney{UserId: 8, Quota: 100}
-		require.NoError(t, db.Omit("DiscountRatio").Create(legacyMJ).Error)
+		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyMJ).Error)
 		var storedMJ Midjourney
 		require.NoError(t, db.First(&storedMJ, legacyMJ.Id).Error)
 		assert.Zero(t, storedMJ.DiscountRatio)
+		assert.False(t, storedMJ.RefundPending)
 	})
 
 	t.Run("upgrade from previous release keeps legacy rows unset", func(t *testing.T) {
@@ -277,18 +282,22 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.NoError(t, db.Migrator().DropColumn(&Log{}, "Outcome"))
 		require.NoError(t, db.Migrator().DropColumn(&Log{}, "DiscountRatio"))
 		require.NoError(t, db.Migrator().DropColumn(&Task{}, "DiscountRatio"))
+		require.NoError(t, db.Migrator().DropColumn(&Task{}, "RefundPending"))
 		require.NoError(t, db.Migrator().DropColumn(&Midjourney{}, "DiscountRatio"))
+		require.NoError(t, db.Migrator().DropColumn(&Midjourney{}, "RefundPending"))
 		require.False(t, db.Migrator().HasColumn(&Log{}, "Outcome"))
 		require.False(t, db.Migrator().HasColumn(&Log{}, "DiscountRatio"))
 		require.False(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
+		require.False(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
 		require.False(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
+		require.False(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 
 		legacyLog := &Log{UserId: 21, Type: LogTypeConsume, RequestId: "legacy-log", Quota: 123}
 		require.NoError(t, db.Omit("Outcome", "DiscountRatio").Create(legacyLog).Error)
 		legacyTask := &Task{UserId: 21, RequestId: "legacy-task", Quota: 456}
-		require.NoError(t, db.Omit("DiscountRatio").Create(legacyTask).Error)
+		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyTask).Error)
 		legacyMJ := &Midjourney{UserId: 21, RequestId: "legacy-mj", Quota: 789}
-		require.NoError(t, db.Omit("DiscountRatio").Create(legacyMJ).Error)
+		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyMJ).Error)
 
 		require.NoError(t, db.AutoMigrate(&Log{}, &Task{}, &Midjourney{}))
 		require.NoError(t, db.AutoMigrate(&Log{}, &Task{}, &Midjourney{}))
@@ -296,7 +305,9 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.True(t, db.Migrator().HasColumn(&Log{}, "Outcome"))
 		require.True(t, db.Migrator().HasColumn(&Log{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
+		require.True(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
+		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 		assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_request_id"))
 		assert.True(t, db.Migrator().HasIndex(&Task{}, "idx_tasks_request_id"))
 		assert.True(t, db.Migrator().HasIndex(&Midjourney{}, "idx_midjourneys_request_id"))
@@ -311,11 +322,13 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.NoError(t, db.Where("request_id = ?", legacyTask.RequestId).First(&storedTask).Error)
 		assert.Equal(t, 456, storedTask.Quota)
 		assert.Zero(t, storedTask.DiscountRatio)
+		assert.False(t, storedTask.RefundPending)
 
 		var storedMJ Midjourney
 		require.NoError(t, db.Where("request_id = ?", legacyMJ.RequestId).First(&storedMJ).Error)
 		assert.Equal(t, 789, storedMJ.Quota)
 		assert.Zero(t, storedMJ.DiscountRatio)
+		assert.False(t, storedMJ.RefundPending)
 	})
 }
 

@@ -69,8 +69,11 @@ type Midjourney struct {
 	// DiscountRatio 是提交时固化的用户×模型折扣率快照；0 表示未设置/待回填，
 	// 读路径把 <=0 归一为 1。
 	DiscountRatio float64 `json:"discount_ratio,omitempty" gorm:"default:0"`
-	Buttons       string  `json:"buttons"`
-	Properties    string  `json:"properties"`
+	// RefundPending marks a failed task whose non-zero quota still needs a
+	// refund attempt; ClaimRefundQuotaTx clears it with quota.
+	RefundPending bool   `json:"-" gorm:"default:false"`
+	Buttons       string `json:"buttons"`
+	Properties    string `json:"properties"`
 
 	TokenId          int    `json:"-" gorm:"default:0"`
 	BillingChannelId int    `json:"-" gorm:"default:0"`
@@ -232,29 +235,29 @@ var midjourneyFailedStatuses = []string{
 }
 
 // failedMidjourneysPendingRefundQuery finds terminal failed Midjourney rows
-// written with the new discount snapshot that still carry a non-zero quota so
-// the scheduled retry worker can finish the refund.
+// explicitly marked for refund retry that still carry a non-zero quota so the
+// scheduled retry worker can finish the refund.
 func failedMidjourneysPendingRefundQuery() *gorm.DB {
 	return DB.Model(&Midjourney{}).
-		Where("progress = ? AND quota <> 0 AND discount_ratio > 0", "100%").
+		Where("progress = ? AND quota <> 0 AND refund_pending = ?", "100%", true).
 		// Use LENGTH rather than <> '' so whitespace-only fail_reason values
 		// still match under MySQL PAD SPACE collations (e.g. utf8mb4_general_ci).
 		Where("(UPPER(TRIM(COALESCE(status, ''))) IN ? OR LENGTH(COALESCE(fail_reason, '')) > 0)", midjourneyFailedStatuses)
 }
 
-func GetFailedMidjourneysPendingRefund(afterID int, limit int) []*Midjourney {
+func GetFailedMidjourneysPendingRefund(afterID int, limit int) ([]*Midjourney, error) {
 	var tasks []*Midjourney
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
 	query := failedMidjourneysPendingRefundQuery()
 	if afterID > 0 {
 		query = query.Where("id > ?", afterID)
 	}
 	if err := query.Order("id").Limit(limit).Find(&tasks).Error; err != nil {
-		return nil
+		return nil, err
 	}
-	return tasks
+	return tasks, nil
 }
 
 func HasFailedMidjourneysPendingRefund() bool {
@@ -349,15 +352,35 @@ func isMidjourneyFailureStatus(status string) bool {
 	return false
 }
 
-// EnsureRefundRetryMarker stamps an explicit discount ratio when an old
-// pre-upgrade failed row (ratio 0) is being refunded, so the durable retry
-// worker can find it if this refund attempt fails.
+// EnsureRefundRetryMarker marks an old failed row for refund retry before its
+// first refund attempt and fills its discount-ratio snapshot when missing.
 func (midjourney *Midjourney) EnsureRefundRetryMarker() error {
-	if midjourney == nil || midjourney.Id == 0 || midjourney.DiscountRatio > 0 {
+	if midjourney == nil || midjourney.Id == 0 {
 		return nil
 	}
-	midjourney.fillRefundRetryDiscountRatio()
-	return DB.Model(&Midjourney{}).Where("id = ? AND discount_ratio <= 0", midjourney.Id).Update("discount_ratio", midjourney.DiscountRatio).Error
+	ratioMissing := midjourney.DiscountRatio <= 0
+	updates := map[string]any{}
+	if !midjourney.RefundPending {
+		updates["refund_pending"] = true
+	}
+	if ratioMissing {
+		updates["discount_ratio"] = 1.0
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	query := DB.Model(&Midjourney{}).Where("id = ?", midjourney.Id)
+	if ratioMissing {
+		query = query.Where("discount_ratio <= 0")
+	}
+	if err := query.Updates(updates).Error; err != nil {
+		return err
+	}
+	if ratioMissing {
+		midjourney.DiscountRatio = 1.0
+	}
+	midjourney.RefundPending = true
+	return nil
 }
 
 // ClaimRefundQuotaTx atomically clears the persisted quota inside the caller's
@@ -371,11 +394,13 @@ func (midjourney *Midjourney) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, 
 	if tx == nil {
 		tx = DB
 	}
-	result := tx.Model(&Midjourney{}).Where("id = ? AND quota = ?", midjourney.Id, quota).Update("quota", 0)
+	result := tx.Model(&Midjourney{}).Where("id = ? AND quota = ?", midjourney.Id, quota).
+		Updates(map[string]any{"quota": 0, "refund_pending": false})
 	if result.Error != nil {
 		return false, result.Error
 	}
 	if result.RowsAffected > 0 {
+		midjourney.RefundPending = false
 		return true, nil
 	}
 	var persisted struct {
@@ -405,6 +430,9 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
 	if isMidjourneyFailureStatus(midjourney.Status) || midjourney.FailReason != "" {
 		midjourney.fillRefundRetryDiscountRatio()
+		midjourney.RefundPending = midjourney.Quota != 0
+	} else {
+		midjourney.RefundPending = false
 	}
 	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").Updates(midjourney)
 	if result.Error != nil {

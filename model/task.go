@@ -63,6 +63,10 @@ type Task struct {
 	// DiscountRatio 是提交时固化的用户×模型折扣率快照；0 表示未设置/待回填，
 	// 读路径把 <=0 归一为 1。
 	DiscountRatio float64 `json:"discount_ratio,omitempty" gorm:"default:0"`
+	// RefundPending marks a terminal FAILURE whose non-zero quota still needs
+	// a refund attempt. It is set with the terminal CAS and cleared when a
+	// settlement keeps a usage charge or the refund claim clears quota.
+	RefundPending bool `json:"-" gorm:"default:false"`
 	// OriginalQuota is the charge before the effective group ratio (which folds
 	// in the user-model discount). It is populated by the organization task list
 	// for display only; personal task endpoints leave it zero and omit it.
@@ -532,27 +536,26 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 	return tasks
 }
 
-// failedTasksPendingRefundQuery finds terminal failed tasks written with the
-// new discount snapshot that still carry a non-zero quota, i.e. refunds whose
-// transaction failed and need the scheduled retry worker.
+// failedTasksPendingRefundQuery finds terminal failed tasks explicitly marked
+// for refund retry that still carry a non-zero quota.
 func failedTasksPendingRefundQuery() *gorm.DB {
 	return DB.Model(&Task{}).
-		Where("status = ? AND quota <> 0 AND discount_ratio > 0", TaskStatusFailure)
+		Where("status = ? AND quota <> 0 AND refund_pending = ?", TaskStatusFailure, true)
 }
 
-func GetFailedTasksPendingRefund(afterID int64, limit int) []*Task {
+func GetFailedTasksPendingRefund(afterID int64, limit int) ([]*Task, error) {
 	var tasks []*Task
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
 	query := failedTasksPendingRefundQuery()
 	if afterID > 0 {
 		query = query.Where("id > ?", afterID)
 	}
 	if err := query.Order("id").Limit(limit).Find(&tasks).Error; err != nil {
-		return nil
+		return nil, err
 	}
-	return tasks
+	return tasks, nil
 }
 
 func HasFailedTasksPendingRefund() bool {
@@ -826,24 +829,38 @@ func taskPrivateDataFieldSetExpr(key, rawJSON string) any {
 }
 
 // UpdateQuotaAndPrivateData persists quota together with the caller's
-// BillingContext in one UPDATE, atomically replacing only billing_context in
-// private_data so concurrently written fields (such as ResponsesBackground) and
-// status are preserved.
+// BillingContext (and clears RefundPending) in one UPDATE, atomically replacing
+// only billing_context in private_data so concurrently written fields (such as
+// ResponsesBackground) and status are preserved.
 func (t *Task) UpdateQuotaAndPrivateData() error {
 	if t.ID == 0 {
 		return nil
 	}
 	if t.PrivateData.BillingContext == nil {
-		return DB.Model(&Task{}).Where("id = ?", t.ID).Update("quota", t.Quota).Error
+		return DB.Model(&Task{}).Where("id = ?", t.ID).Updates(map[string]any{
+			"quota":          t.Quota,
+			"refund_pending": t.RefundPending,
+		}).Error
 	}
 	raw, err := common.Marshal(t.PrivateData.BillingContext)
 	if err != nil {
 		return err
 	}
 	return DB.Model(&Task{}).Where("id = ?", t.ID).Updates(map[string]any{
-		"quota":        t.Quota,
-		"private_data": taskPrivateDataFieldSetExpr("billing_context", string(raw)),
+		"quota":          t.Quota,
+		"refund_pending": t.RefundPending,
+		"private_data":   taskPrivateDataFieldSetExpr("billing_context", string(raw)),
 	}).Error
+}
+
+// ClearRefundPending clears the explicit pending-refund marker without
+// touching quota or private data.
+func (t *Task) ClearRefundPending() error {
+	if t == nil || t.ID == 0 || !t.RefundPending {
+		return nil
+	}
+	t.RefundPending = false
+	return DB.Model(&Task{}).Where("id = ?", t.ID).Update("refund_pending", false).Error
 }
 
 // ClaimRefundQuotaTx atomically clears the persisted quota (and the exact-quota
@@ -858,7 +875,7 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	if tx == nil {
 		tx = DB
 	}
-	updates := map[string]any{"quota": 0}
+	updates := map[string]any{"quota": 0, "refund_pending": false}
 	if t.PrivateData.BillingContext != nil {
 		cleared := *t.PrivateData.BillingContext
 		cleared.ExactQuota = ""
@@ -873,6 +890,7 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 		return false, result.Error
 	}
 	if result.RowsAffected > 0 {
+		t.RefundPending = false
 		return true, nil
 	}
 	var persisted struct {
@@ -898,16 +916,44 @@ func (t *Task) fillRefundRetryDiscountRatio() {
 	t.DiscountRatio = ratio
 }
 
-// EnsureRefundRetryMarker stamps an explicit discount ratio when an old
-// pre-upgrade failed row (ratio 0) is being refunded, so the durable retry
-// worker can find it if this refund attempt fails. It never rewrites rows that
-// are not actively being refunded, avoiding duplicate refunds of old history.
+// EnsureRefundRetryMarker marks an old failed row for refund retry before its
+// first refund attempt and fills its discount-ratio snapshot when missing. It
+// never marks rows that are not actively being refunded, avoiding duplicate
+// refunds of old history.
 func (t *Task) EnsureRefundRetryMarker() error {
-	if t == nil || t.ID == 0 || t.DiscountRatio > 0 {
+	if t == nil || t.ID == 0 {
 		return nil
 	}
-	t.fillRefundRetryDiscountRatio()
-	return DB.Model(&Task{}).Where("id = ? AND discount_ratio <= 0", t.ID).Update("discount_ratio", t.DiscountRatio).Error
+	ratio := t.DiscountRatio
+	ratioMissing := ratio <= 0
+	if ratioMissing {
+		ratio = 1.0
+		if bc := t.PrivateData.BillingContext; bc != nil {
+			ratio = common.NormalizeDiscountRatio(bc.UserModelDiscount)
+		}
+	}
+	updates := map[string]any{}
+	if !t.RefundPending {
+		updates["refund_pending"] = true
+	}
+	if ratioMissing {
+		updates["discount_ratio"] = ratio
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	query := DB.Model(&Task{}).Where("id = ?", t.ID)
+	if ratioMissing {
+		query = query.Where("discount_ratio <= 0")
+	}
+	if err := query.Updates(updates).Error; err != nil {
+		return err
+	}
+	if ratioMissing {
+		t.DiscountRatio = ratio
+	}
+	t.RefundPending = true
+	return nil
 }
 
 // IncreaseUserQuotaForRefundTx adds a wallet refund inside the caller's
@@ -976,6 +1022,9 @@ func SetTaskResponsesBackground(id int64) error {
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
 	if t.Status == TaskStatusFailure {
 		t.fillRefundRetryDiscountRatio()
+		t.RefundPending = t.Quota != 0
+	} else {
+		t.RefundPending = false
 	}
 	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
 	if result.Error != nil {

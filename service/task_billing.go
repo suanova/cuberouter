@@ -426,32 +426,42 @@ func (asyncRefundRetryHandler) Interval() time.Duration { return 15 * time.Secon
 func (asyncRefundRetryHandler) NewPayload() any { return nil }
 
 func (asyncRefundRetryHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	summary := retryPendingAsyncRefunds(ctx)
+	summary, err := retryPendingAsyncRefunds(ctx)
 	status := model.SystemTaskStatusSucceeded
 	errMsg := ""
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+		errMsg = err.Error()
+	}
 	if summary.Failed > 0 {
 		status = model.SystemTaskStatusFailed
-		errMsg = fmt.Sprintf("%d async refund(s) failed; will retry", summary.Failed)
+		if errMsg != "" {
+			errMsg += "; "
+		}
+		errMsg += fmt.Sprintf("%d async refund(s) failed; will retry", summary.Failed)
 	}
-	if err := model.FinishSystemTask(task.TaskID, runnerID, status, summary, errMsg); err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("async refund retry system task %s failed to finish: %s", task.TaskID, err.Error()))
+	if finishErr := model.FinishSystemTask(task.TaskID, runnerID, status, summary, errMsg); finishErr != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("async refund retry system task %s failed to finish: %s", task.TaskID, finishErr.Error()))
 	}
 }
 
-func retryPendingAsyncRefunds(ctx context.Context) asyncRefundRetrySummary {
+func retryPendingAsyncRefunds(ctx context.Context) (asyncRefundRetrySummary, error) {
 	summary := asyncRefundRetrySummary{}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var taskCursor int64
 	for {
-		tasks := model.GetFailedTasksPendingRefund(taskCursor, asyncRefundRetryBatchSize)
+		tasks, err := model.GetFailedTasksPendingRefund(taskCursor, asyncRefundRetryBatchSize)
+		if err != nil {
+			return summary, fmt.Errorf("query pending task refunds: %w", err)
+		}
 		if len(tasks) == 0 {
 			break
 		}
 		for _, task := range tasks {
 			if ctx.Err() != nil {
-				return summary
+				return summary, ctx.Err()
 			}
 			taskCursor = task.ID
 			summary.TasksAttempted++
@@ -467,13 +477,16 @@ func retryPendingAsyncRefunds(ctx context.Context) asyncRefundRetrySummary {
 	}
 	var midjourneyCursor int
 	for {
-		tasks := model.GetFailedMidjourneysPendingRefund(midjourneyCursor, asyncRefundRetryBatchSize)
+		tasks, err := model.GetFailedMidjourneysPendingRefund(midjourneyCursor, asyncRefundRetryBatchSize)
+		if err != nil {
+			return summary, fmt.Errorf("query pending midjourney refunds: %w", err)
+		}
 		if len(tasks) == 0 {
 			break
 		}
 		for _, task := range tasks {
 			if ctx.Err() != nil {
-				return summary
+				return summary, ctx.Err()
 			}
 			midjourneyCursor = task.Id
 			summary.MidjourneysAttempted++
@@ -487,7 +500,7 @@ func retryPendingAsyncRefunds(ctx context.Context) asyncRefundRetrySummary {
 			break
 		}
 	}
-	return summary
+	return summary, nil
 }
 
 func init() {
@@ -560,12 +573,16 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		return
 	}
 	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
+	pendingRefund := task.RefundPending
 
 	// 组织计费没有「资金来源差额」这一步：预扣就是一个账本会话，按实际金额
 	// 结算即可，多退少补都发生在组织那个事务里。个人额度与渠道用量同理，
 	// 组织请求从提交起就没碰过它们。
 	if handled, err := SettleAsyncTaskOrganizationQuota(task, actualQuota); handled {
 		if err != nil {
+			if clearErr := task.ClearRefundPending(); clearErr != nil {
+				logger.LogWarn(ctx, fmt.Sprintf("清除任务待退款标记失败 task %s: %s", task.TaskID, clearErr.Error()))
+			}
 			logger.LogError(ctx, fmt.Sprintf("组织账本差额结算失败 task %s: %s", task.TaskID, err.Error()))
 			return
 		}
@@ -577,7 +594,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 				bc.ExactQuotaUnavailable = true
 			}
 		}
+		task.RefundPending = false
 		if err := task.UpdateQuotaAndPrivateData(); err != nil {
+			task.RefundPending = pendingRefund
 			logger.LogError(ctx, fmt.Sprintf("组织差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
 		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 组织账本结算：%s（%s）", task.TaskID, logger.LogQuota(actualQuota), reason))
@@ -591,13 +610,18 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason))
+		persisted := false
 		if exactUsable {
 			if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
 				formatted := common.FormatExactQuotaState(charge.Exact)
 				if bc.ExactQuota != formatted {
 					bc.ExactQuota = formatted
+					task.RefundPending = false
 					if err := task.UpdateQuotaAndPrivateData(); err != nil {
+						task.RefundPending = pendingRefund
 						logger.LogError(ctx, fmt.Sprintf("回写任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
+					} else {
+						persisted = true
 					}
 				}
 			}
@@ -606,8 +630,17 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			// 当前结算，清空并标记不可用，避免后续退款日志复用陈旧值。
 			bc.ExactQuota = ""
 			bc.ExactQuotaUnavailable = true
+			task.RefundPending = false
 			if err := task.UpdateQuotaAndPrivateData(); err != nil {
+				task.RefundPending = pendingRefund
 				logger.LogError(ctx, fmt.Sprintf("清除任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
+			} else {
+				persisted = true
+			}
+		}
+		if pendingRefund && !persisted {
+			if err := task.ClearRefundPending(); err != nil {
+				logger.LogWarn(ctx, fmt.Sprintf("清除任务待退款标记失败 task %s: %s", task.TaskID, err.Error()))
 			}
 		}
 		return
@@ -659,7 +692,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			bc.ExactQuotaUnavailable = true
 		}
 	}
+	task.RefundPending = false
 	if err := task.UpdateQuotaAndPrivateData(); err != nil {
+		task.RefundPending = pendingRefund
 		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
 	}
 
