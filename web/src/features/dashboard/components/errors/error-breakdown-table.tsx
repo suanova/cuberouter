@@ -31,6 +31,8 @@ import {
 import {
   errorSharePercent,
   formatErrorType,
+  groupErrorCategoriesBySource,
+  sourceLabelKey,
 } from '@/features/performance-metrics/lib/error-metrics'
 import type { ErrorMetricsData } from '@/features/performance-metrics/types'
 import dayjs from '@/lib/dayjs'
@@ -45,9 +47,9 @@ type BreakdownRow = {
   count: number
   first_ts: number
   last_ts: number
-  top_source: string
-  top_category: string
-  top_code: string
+  source: string
+  category: string
+  code: string
   clickable: boolean
   selected: boolean
 }
@@ -65,6 +67,62 @@ function formatTs(ts: number): string {
   return dayjs(ts * 1000).format('MM-DD HH:mm')
 }
 
+function BreakdownDataRow(props: {
+  row: BreakdownRow
+  total: number
+  dimension: Dimension
+  onToggleNode: (node: string) => void
+  onToggleChannel: (channelId: number) => void
+}): React.JSX.Element {
+  const { t } = useTranslation()
+  const row = props.row
+
+  return (
+    <TableRow>
+      <TableCell className='max-w-56'>
+        {row.clickable ? (
+          <button
+            type='button'
+            aria-pressed={row.selected}
+            onClick={() => {
+              if (props.dimension === 'node') {
+                props.onToggleNode(row.key)
+              } else if (props.dimension === 'channel') {
+                props.onToggleChannel(Number(row.key))
+              }
+            }}
+            className={cn(
+              'truncate text-left font-medium hover:underline',
+              row.selected && 'text-primary'
+            )}
+          >
+            {row.label}
+          </button>
+        ) : (
+          <span className='block truncate font-medium'>{row.label}</span>
+        )}
+      </TableCell>
+      <TableCell className='text-right font-mono tabular-nums'>
+        {row.count}
+      </TableCell>
+      <TableCell className='text-right font-mono tabular-nums'>
+        {errorSharePercent(row.count, props.total)}%
+      </TableCell>
+      <TableCell className='font-mono text-xs whitespace-nowrap'>
+        {formatTs(row.first_ts)}
+      </TableCell>
+      <TableCell className='font-mono text-xs whitespace-nowrap'>
+        {formatTs(row.last_ts)}
+      </TableCell>
+      <TableCell className='max-w-56 truncate text-xs'>
+        {props.dimension === 'category'
+          ? '-'
+          : formatErrorType(row.source, row.category, row.code, t)}
+      </TableCell>
+    </TableRow>
+  )
+}
+
 export function ErrorBreakdownTable(props: Props): React.JSX.Element {
   const { t } = useTranslation()
   const [dimension, setDimension] = useState<Dimension>('category')
@@ -77,9 +135,9 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
         count: row.count,
         first_ts: row.first_ts,
         last_ts: row.last_ts,
-        top_source: row.source,
-        top_category: row.category,
-        top_code: row.code,
+        source: row.source,
+        category: row.category,
+        code: row.code,
         clickable: false,
         selected: false,
       }))
@@ -91,9 +149,9 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
         count: row.count,
         first_ts: row.first_ts,
         last_ts: row.last_ts,
-        top_source: row.top_source,
-        top_category: row.top_category,
-        top_code: row.top_code,
+        source: row.top_source,
+        category: row.top_category,
+        code: row.top_code,
         clickable: row.node_name !== '',
         selected: props.node === row.node_name,
       }))
@@ -105,9 +163,9 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
         count: row.count,
         first_ts: row.first_ts,
         last_ts: row.last_ts,
-        top_source: row.top_source,
-        top_category: row.top_category,
-        top_code: row.top_code,
+        source: row.top_source,
+        category: row.top_category,
+        code: row.top_code,
         clickable: row.channel_id > 0,
         selected: props.channelId === row.channel_id,
       }))
@@ -118,9 +176,9 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
       count: row.count,
       first_ts: row.first_ts,
       last_ts: row.last_ts,
-      top_source: row.top_source,
-      top_category: row.top_category,
-      top_code: row.top_code,
+      source: row.top_source,
+      category: row.top_category,
+      code: row.top_code,
       clickable: false,
       selected: false,
     }))
@@ -129,6 +187,11 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
   const total = useMemo(
     () => rows.reduce((sum, row) => sum + row.count, 0),
     [rows]
+  )
+
+  const categoryGroups = useMemo(
+    () => (dimension === 'category' ? groupErrorCategoriesBySource(rows) : []),
+    [dimension, rows]
   )
 
   const dimensions: Array<{ value: Dimension; label: string }> = [
@@ -175,58 +238,51 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
                 <TableHead>{t('Main error type')}</TableHead>
               </TableRow>
             </TableHeader>
-            <TableBody>
-              {rows.map((row) => (
-                <TableRow key={row.key}>
-                  <TableCell className='max-w-56'>
-                    {row.clickable ? (
-                      <button
-                        type='button'
-                        aria-pressed={row.selected}
-                        onClick={() => {
-                          if (dimension === 'node') {
-                            props.onToggleNode(row.key)
-                          } else if (dimension === 'channel') {
-                            props.onToggleChannel(Number(row.key))
-                          }
-                        }}
-                        className={cn(
-                          'truncate text-left font-medium hover:underline',
-                          row.selected && 'text-primary'
-                        )}
+            <TableBody className='[&>tr[data-error-group]]:h-9'>
+              {dimension === 'category'
+                ? categoryGroups.flatMap((group) => [
+                    <TableRow
+                      key={`group-${group.source}`}
+                      data-error-group='true'
+                      className='bg-muted/40 hover:bg-muted/40'
+                    >
+                      <TableHead
+                        scope='rowgroup'
+                        colSpan={6}
+                        className='h-auto py-1.5'
                       >
-                        {row.label}
-                      </button>
-                    ) : (
-                      <span className='block truncate font-medium'>
-                        {row.label}
-                      </span>
-                    )}
-                  </TableCell>
-                  <TableCell className='text-right font-mono tabular-nums'>
-                    {row.count}
-                  </TableCell>
-                  <TableCell className='text-right font-mono tabular-nums'>
-                    {errorSharePercent(row.count, total)}%
-                  </TableCell>
-                  <TableCell className='font-mono text-xs whitespace-nowrap'>
-                    {formatTs(row.first_ts)}
-                  </TableCell>
-                  <TableCell className='font-mono text-xs whitespace-nowrap'>
-                    {formatTs(row.last_ts)}
-                  </TableCell>
-                  <TableCell className='max-w-56 truncate text-xs'>
-                    {dimension === 'category'
-                      ? '-'
-                      : formatErrorType(
-                          row.top_source,
-                          row.top_category,
-                          row.top_code,
-                          t
-                        )}
-                  </TableCell>
-                </TableRow>
-              ))}
+                        <div className='flex items-center justify-between gap-2 text-xs'>
+                          <span className='font-medium'>
+                            {t(sourceLabelKey(group.source))}
+                          </span>
+                          <span className='text-muted-foreground font-mono tabular-nums'>
+                            {group.count} ·{' '}
+                            {errorSharePercent(group.count, total)}%
+                          </span>
+                        </div>
+                      </TableHead>
+                    </TableRow>,
+                    ...group.rows.map((row) => (
+                      <BreakdownDataRow
+                        key={row.key}
+                        row={row}
+                        total={total}
+                        dimension={dimension}
+                        onToggleNode={props.onToggleNode}
+                        onToggleChannel={props.onToggleChannel}
+                      />
+                    )),
+                  ])
+                : rows.map((row) => (
+                    <BreakdownDataRow
+                      key={row.key}
+                      row={row}
+                      total={total}
+                      dimension={dimension}
+                      onToggleNode={props.onToggleNode}
+                      onToggleChannel={props.onToggleChannel}
+                    />
+                  ))}
             </TableBody>
           </Table>
         </div>

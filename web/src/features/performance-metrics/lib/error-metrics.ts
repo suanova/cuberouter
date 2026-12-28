@@ -25,6 +25,14 @@ export type ErrorChartPoint = ErrorSeriesPoint & {
   rate: number | null
 }
 
+export type ErrorCategoryGroup<T> = {
+  source: string
+  count: number
+  rows: T[]
+}
+
+const SOURCE_ORDER = ['client', 'gateway', 'upstream']
+
 const SOURCE_LABEL_KEYS: Record<string, string> = {
   client: 'Client',
   upstream: 'Upstream',
@@ -87,6 +95,41 @@ export function buildErrorChartData(
 export function errorSharePercent(count: number, total: number): number {
   if (!Number.isFinite(total) || total <= 0) return 0
   return Math.round((count / total) * 1000) / 10
+}
+
+/**
+ * Groups error type rows by attribution source: client, gateway, upstream,
+ * then any unknown source alphabetically. Rows inside each group are sorted
+ * by count descending with category/code as a stable tie-breaker.
+ */
+export function groupErrorCategoriesBySource<
+  T extends { source: string; category: string; code: string; count: number },
+>(rows: T[]): ErrorCategoryGroup<T>[] {
+  const bySource = new Map<string, T[]>()
+  for (const row of rows) {
+    const list = bySource.get(row.source)
+    if (list) list.push(row)
+    else bySource.set(row.source, [row])
+  }
+  const orderedSources = [
+    ...SOURCE_ORDER.filter((source) => bySource.has(source)),
+    ...[...bySource.keys()]
+      .filter((source) => !SOURCE_ORDER.includes(source))
+      .sort(),
+  ]
+  return orderedSources.map((source) => {
+    const groupRows = [...(bySource.get(source) ?? [])].sort((a, b) => {
+      if (a.count !== b.count) return b.count - a.count
+      if (a.category !== b.category) return a.category < b.category ? -1 : 1
+      if (a.code !== b.code) return a.code < b.code ? -1 : 1
+      return 0
+    })
+    return {
+      source,
+      count: groupRows.reduce((sum, row) => sum + row.count, 0),
+      rows: groupRows,
+    }
+  })
 }
 
 export function sourceLabelKey(source: string): string {

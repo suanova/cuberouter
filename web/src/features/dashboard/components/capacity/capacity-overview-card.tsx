@@ -42,15 +42,9 @@ type CapacityChartPoint = {
   tsMs: number
   rps: number
   inflight_peak: number
-  rejected_503: number
-  rejected_429: number
 }
 
-type CapacityMetricKey =
-  | 'rps'
-  | 'inflight_peak'
-  | 'rejected_503'
-  | 'rejected_429'
+type CapacityMetricKey = 'rps' | 'inflight_peak'
 
 type CapacityMiniChartProps = {
   label: string
@@ -79,9 +73,6 @@ function toChartPoints(series: CapacityPoint[]): CapacityChartPoint[] {
       tsMs: point.ts * 1000,
       rps,
       inflight_peak: point.inflight_peak,
-      rejected_503: point.rejected_503,
-      // 旧缓存响应不含 rejected_429 字段，缺失按 0 处理。
-      rejected_429: point.rejected_429 ?? 0,
     }
   })
 }
@@ -130,18 +121,6 @@ export function CapacityOverviewCard(): React.JSX.Element | null {
           label={t('Inflight peak')}
           dataKey='inflight_peak'
           color={CHART_COLORS[1]}
-          data={chartData}
-        />
-        <CapacityMiniChart
-          label={t('Rejected 503')}
-          dataKey='rejected_503'
-          color='#ef4444'
-          data={chartData}
-        />
-        <CapacityMiniChart
-          label={t('Rate limit 429')}
-          dataKey='rejected_429'
-          color='#f97316'
           data={chartData}
         />
       </div>
@@ -217,7 +196,7 @@ function CapacityMiniChart(props: CapacityMiniChartProps): React.JSX.Element {
 function CapacityChartSkeleton(): React.JSX.Element {
   return (
     <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
-      {[0, 1, 2, 3].map((key) => (
+      {[0, 1].map((key) => (
         <div key={key} className='flex flex-col gap-1.5'>
           <Skeleton className='h-3.5 w-20' />
           <Skeleton className='h-28 rounded-md sm:h-32' />

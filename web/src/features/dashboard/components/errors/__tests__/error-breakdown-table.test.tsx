@@ -38,6 +38,38 @@ const BREAKDOWN: Breakdown = {
       first_ts: 1_760_000_000,
       last_ts: 1_760_000_060,
     },
+    {
+      source: 'client',
+      category: 'request',
+      code: 'invalid_request',
+      count: 3,
+      first_ts: 1_760_000_000,
+      last_ts: 1_760_000_060,
+    },
+    {
+      source: 'gateway',
+      category: 'transport',
+      code: 'dns',
+      count: 1,
+      first_ts: 1_760_000_000,
+      last_ts: 1_760_000_000,
+    },
+    {
+      source: 'client',
+      category: 'cancelled',
+      code: 'request_cancelled',
+      count: 1,
+      first_ts: 1_760_000_000,
+      last_ts: 1_760_000_000,
+    },
+    {
+      source: 'upstream',
+      category: 'http',
+      code: '502',
+      count: 5,
+      first_ts: 1_760_000_000,
+      last_ts: 1_760_000_060,
+    },
   ],
   by_node: [
     {
@@ -124,6 +156,72 @@ describe('ErrorBreakdownTable', () => {
     expect(
       screen.queryByRole('button', { name: 'Upstream · HTTP 500' })
     ).not.toBeInTheDocument()
+  })
+
+  test('groups error types by source in client-gateway-upstream order', () => {
+    renderTable()
+
+    const headers = screen.getAllByRole('rowheader')
+    expect(headers).toHaveLength(3)
+    expect(headers[0]).toHaveTextContent('Client')
+    expect(headers[1]).toHaveTextContent('Gateway')
+    expect(headers[2]).toHaveTextContent('Upstream')
+  })
+
+  test('sorts rows within each source group by error count descending', () => {
+    renderTable()
+
+    const labels = screen
+      .getAllByText(/^(Client|Gateway|Upstream) · /)
+      .map((element) => element.textContent)
+    expect(labels).toEqual([
+      'Client · Request error (invalid_request)',
+      'Client · Cancelled (request_cancelled)',
+      'Gateway · DNS',
+      'Upstream · HTTP 502',
+      'Upstream · HTTP 500',
+    ])
+  })
+
+  test('shows per-source subtotal and share in the group header', () => {
+    renderTable()
+
+    const headers = screen.getAllByRole('rowheader')
+    expect(headers[0]).toHaveTextContent('Client')
+    expect(headers[0]).toHaveTextContent('4 · 33.3%')
+    expect(headers[1]).toHaveTextContent('1 · 8.3%')
+    expect(headers[2]).toHaveTextContent('7 · 58.3%')
+  })
+
+  test('places unknown sources after the known sources', () => {
+    renderTable({
+      breakdown: {
+        ...EMPTY_BREAKDOWN,
+        by_category: [
+          {
+            source: 'partner',
+            category: 'internal',
+            code: 'custom',
+            count: 4,
+            first_ts: 1_760_000_000,
+            last_ts: 1_760_000_000,
+          },
+          {
+            source: 'upstream',
+            category: 'http',
+            code: '500',
+            count: 2,
+            first_ts: 1_760_000_000,
+            last_ts: 1_760_000_000,
+          },
+        ],
+      },
+    })
+
+    const headers = screen.getAllByRole('rowheader')
+    expect(headers).toHaveLength(2)
+    expect(headers[0]).toHaveTextContent('Upstream')
+    expect(headers[1]).toHaveTextContent('partner')
   })
 
   test('toggles the node filter from a named node row', async () => {
