@@ -1,0 +1,477 @@
+{
+  "cases": [
+    {
+      "name": "t2v: defaults to 720P / 5s with adaptive ratio",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan",
+          "requestBody": { "model": "happywan-a", "prompt": "一只猫在草地上奔跑" }
+        }
+      ],
+      "expected": {
+        "url": "https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": "Bearer sk-test",
+          "X-DashScope-Async": "enable"
+        },
+        "body": {
+          "model": "happywan",
+          "input": { "prompt": "一只猫在草地上奔跑" },
+          "parameters": {
+            "reference_task_type": "auto",
+            "resolution": "720P",
+            "ratio": "adaptive",
+            "duration": 5
+          }
+        },
+        "action": "text_to_video"
+      }
+    },
+    {
+      "name": "t2v: explicit 480p / 2s and audio=false",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan",
+          "requestBody": {
+            "model": "happywan-a",
+            "prompt": "一只橘猫蹲在草地上摇尾巴",
+            "resolution": "480p",
+            "duration": 2,
+            "metadata": { "audio": false }
+          }
+        }
+      ],
+      "expected": {
+        "url": "https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": "Bearer sk-test",
+          "X-DashScope-Async": "enable"
+        },
+        "body": {
+          "model": "happywan",
+          "input": { "prompt": "一只橘猫蹲在草地上摇尾巴" },
+          "parameters": {
+            "reference_task_type": "auto",
+            "resolution": "480P",
+            "ratio": "adaptive",
+            "duration": 2,
+            "audio": false
+          }
+        },
+        "action": "text_to_video"
+      }
+    },
+    {
+      "name": "t2v: happywan-prime 4K HDR passes dynamic_range hdr",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan-prime",
+          "requestBody": {
+            "model": "happywan-prime-a",
+            "prompt": "海浪拍打礁石",
+            "resolution": "4k",
+            "duration": 5,
+            "metadata": { "dynamic_range": "HDR", "return_last_frame": true, "output_format": "mp4" }
+          }
+        }
+      ],
+      "expected": {
+        "url": "https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": "Bearer sk-test",
+          "X-DashScope-Async": "enable"
+        },
+        "body": {
+          "model": "happywan-prime",
+          "input": { "prompt": "海浪拍打礁石" },
+          "parameters": {
+            "reference_task_type": "auto",
+            "resolution": "4K",
+            "ratio": "adaptive",
+            "duration": 5,
+            "dynamic_range": "hdr",
+            "return_last_frame": true,
+            "output_format": "mp4"
+          }
+        },
+        "action": "text_to_video"
+      }
+    },
+    {
+      "name": "happywan rejects 4K resolution",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan",
+          "requestBody": { "model": "happywan-a", "prompt": "x", "resolution": "4K", "duration": 5 }
+        }
+      ],
+      "expectedError": "resolution 4K is only supported by happywan-prime"
+    },
+    {
+      "name": "i2v: one image becomes first_frame",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan",
+          "requestBody": {
+            "model": "happywan-a",
+            "prompt": "让画面里的狗轻轻摇尾巴",
+            "images": ["https://example.com/dog.jpeg"],
+            "resolution": "480P",
+            "duration": 2
+          }
+        }
+      ],
+      "expected": {
+        "url": "https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": "Bearer sk-test",
+          "X-DashScope-Async": "enable"
+        },
+        "body": {
+          "model": "happywan",
+          "input": {
+            "prompt": "让画面里的狗轻轻摇尾巴",
+            "media": [{ "type": "first_frame", "url": "https://example.com/dog.jpeg" }]
+          },
+          "parameters": {
+            "reference_task_type": "auto",
+            "resolution": "480P",
+            "ratio": "adaptive",
+            "duration": 2
+          }
+        },
+        "action": "image_to_video"
+      }
+    },
+    {
+      "name": "reference: metadata.media passes reference image/video/audio through",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan-prime",
+          "requestBody": {
+            "model": "happywan-prime-a",
+            "prompt": "视频 1 里的角色拿着图 1 唱歌",
+            "metadata": {
+              "reference_task_type": "reference",
+              "media": [
+                { "type": "reference_image", "url": "https://example.com/a.png" },
+                { "type": "reference_video", "url": "https://example.com/v.mp4" },
+                { "type": "reference_audio", "url": "https://example.com/a.mp3" }
+              ]
+            }
+          }
+        }
+      ],
+      "expected": {
+        "url": "https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": "Bearer sk-test",
+          "X-DashScope-Async": "enable"
+        },
+        "body": {
+          "model": "happywan-prime",
+          "input": {
+            "prompt": "视频 1 里的角色拿着图 1 唱歌",
+            "media": [
+              { "type": "reference_image", "url": "https://example.com/a.png" },
+              { "type": "reference_video", "url": "https://example.com/v.mp4" },
+              { "type": "reference_audio", "url": "https://example.com/a.mp3" }
+            ]
+          },
+          "parameters": {
+            "reference_task_type": "reference",
+            "resolution": "720P",
+            "ratio": "adaptive",
+            "duration": 5
+          }
+        },
+        "action": "reference_to_video"
+      }
+    },
+    {
+      "name": "edit: sends automatic duration -1 with reference_video",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan-prime",
+          "requestBody": {
+            "model": "happywan-prime-a",
+            "prompt": "将整个画面转换为黏土风格",
+            "metadata": {
+              "reference_task_type": "edit",
+              "media": [{ "type": "reference_video", "url": "https://example.com/v.mp4" }]
+            }
+          }
+        }
+      ],
+      "expected": {
+        "url": "https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Authorization": "Bearer sk-test",
+          "X-DashScope-Async": "enable"
+        },
+        "body": {
+          "model": "happywan-prime",
+          "input": {
+            "prompt": "将整个画面转换为黏土风格",
+            "media": [{ "type": "reference_video", "url": "https://example.com/v.mp4" }]
+          },
+          "parameters": {
+            "reference_task_type": "edit",
+            "resolution": "720P",
+            "ratio": "adaptive",
+            "duration": -1
+          }
+        },
+        "action": "reference_to_video"
+      }
+    },
+    {
+      "name": "edit: rejects explicit duration",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan-prime",
+          "requestBody": {
+            "model": "happywan-prime-a",
+            "prompt": "将整个画面转换为黏土风格",
+            "duration": 5,
+            "metadata": {
+              "reference_task_type": "edit",
+              "media": [{ "type": "reference_video", "url": "https://example.com/v.mp4" }]
+            }
+          }
+        }
+      ],
+      "expectedError": "edit tasks use automatic duration"
+    },
+    {
+      "name": "extend: rejects non-video media",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan",
+          "requestBody": {
+            "model": "happywan-a",
+            "prompt": "向后延长",
+            "metadata": {
+              "reference_task_type": "extend",
+              "media": [{ "type": "reference_image", "url": "https://example.com/a.png" }]
+            }
+          }
+        }
+      ],
+      "expectedError": "extend tasks accept reference_video media only"
+    },
+    {
+      "name": "frames cannot be mixed with reference media",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan",
+          "requestBody": {
+            "model": "happywan-a",
+            "prompt": "x",
+            "metadata": {
+              "media": [
+                { "type": "first_frame", "url": "https://example.com/a.png" },
+                { "type": "reference_image", "url": "https://example.com/b.png" }
+              ]
+            }
+          }
+        }
+      ],
+      "expectedError": "first_frame/last_frame cannot be mixed with reference_* media"
+    },
+    {
+      "name": "duration above the upstream maximum is rejected before submit",
+      "hook": "buildSubmitRequest",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan",
+          "requestBody": { "model": "happywan-a", "prompt": "x", "duration": 46 }
+        }
+      ],
+      "expectedError": "duration must be an integer between 2 and 45 seconds"
+    },
+    {
+      "name": "usage facts mirror the submitted seconds, tier and dynamic range",
+      "hook": "extractUsage",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan",
+          "usagePurpose": "facts",
+          "requestBody": {
+            "model": "happywan-a",
+            "prompt": "x",
+            "resolution": "480P",
+            "duration": 5
+          }
+        }
+      ],
+      "expected": {
+        "seconds": 5,
+        "input_seconds": 0,
+        "output_seconds": 5,
+        "resolution_tier": "480P",
+        "dynamic_range": "sdr"
+      }
+    },
+    {
+      "name": "usage facts for edit estimate default seconds until completion",
+      "hook": "extractUsage",
+      "args": [
+        {
+          "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com",
+          "apiKey": "sk-test",
+          "upstreamModel": "happywan-prime",
+          "usagePurpose": "facts",
+          "requestBody": {
+            "model": "happywan-prime-a",
+            "prompt": "x",
+            "resolution": "4K",
+            "metadata": {
+              "reference_task_type": "edit",
+              "media": [{ "type": "reference_video", "url": "https://example.com/v.mp4" }]
+            }
+          }
+        }
+      ],
+      "expected": {
+        "seconds": 5,
+        "input_seconds": 0,
+        "output_seconds": 5,
+        "resolution_tier": "4K",
+        "dynamic_range": "sdr"
+      }
+    },
+    {
+      "name": "completion usage splits input and output seconds",
+      "hook": "extractUsageOnComplete",
+      "args": [
+        {},
+        {},
+        {
+          "request_id": "r-1",
+          "model": "happywan-prime",
+          "output": { "task_id": "t-1", "task_status": "SUCCEEDED" },
+          "usage": {
+            "duration": 8.4,
+            "input_video_duration": 4.0,
+            "output_video_duration": 4.4,
+            "SR": 720,
+            "dynamic_range": "sdr"
+          }
+        }
+      ],
+      "expected": {
+        "seconds": 8.4,
+        "input_seconds": 4.0,
+        "output_seconds": 4.4,
+        "resolution_tier": "720P",
+        "dynamic_range": "sdr"
+      }
+    },
+    {
+      "name": "completion usage maps 2160 to 4K and hdr",
+      "hook": "extractUsageOnComplete",
+      "args": [
+        {},
+        {},
+        {
+          "output": { "task_id": "t-2", "task_status": "SUCCEEDED" },
+          "usage": {
+            "duration": 5.0,
+            "input_video_duration": 0.0,
+            "output_video_duration": 5.0,
+            "SR": 2160,
+            "dynamic_range": "hdr"
+          }
+        }
+      ],
+      "expected": {
+        "seconds": 5.0,
+        "input_seconds": 0.0,
+        "output_seconds": 5.0,
+        "resolution_tier": "4K",
+        "dynamic_range": "hdr"
+      }
+    },
+    {
+      "name": "completion without usage leaves submit estimate untouched",
+      "hook": "extractUsageOnComplete",
+      "args": [
+        {},
+        {},
+        { "output": { "task_id": "t-3", "task_status": "SUCCEEDED", "video_url": "https://example.com/out.mp4" } }
+      ],
+      "expected": {}
+    },
+    {
+      "name": "task result maps SUCCEEDED to a success URL",
+      "hook": "parseTaskResult",
+      "args": [
+        { "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com", "apiKey": "sk-test", "taskId": "t-1" },
+        { "output": { "task_status": "SUCCEEDED", "video_url": "https://example.com/out.mp4" } }
+      ],
+      "expected": { "status": "SUCCESS", "url": "https://example.com/out.mp4" }
+    },
+    {
+      "name": "task result maps FAILED to a failure reason",
+      "hook": "parseTaskResult",
+      "args": [
+        { "baseUrl": "https://ws-test.cn-beijing.maas.aliyuncs.com", "apiKey": "sk-test", "taskId": "t-1" },
+        { "output": { "task_status": "FAILED", "code": "InvalidParameter", "message": "bad prompt" } }
+      ],
+      "expected": { "status": "FAILURE", "reason": "InvalidParameter: bad prompt" }
+    }
+  ]
+}
