@@ -480,10 +480,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			"error settling billing: request_id=%s model=%s channel=%d quota=%d error=%v",
 			relayInfo.RequestId, summary.ModelName, relayInfo.ChannelId, summary.Quota, settleErr,
 		))
-		// 结算失败意味着资金来源没有提交，这笔钱没收到（controller 的退款 defer 会把
-		// 预扣全额退回）。日志仍如实记录本次请求，但必须留下标记，否则对账会把没收到
-		// 的钱算成收入。
-		extraContent = append(extraContent, "结算失败，额度未实际扣减")
+		// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
+		// 文案保持中性，并由 other.settle_failed/settle_error 保留对账信息。
+		extraContent = append(extraContent, "结算失败")
 	}
 	if ctx != nil && ctx.Request != nil && ctx.Request.Context().Err() != nil {
 		outcome := "settled"

@@ -899,16 +899,6 @@ func SyncUserQuotaCacheForRefund(id int, quota int) {
 	})
 }
 
-// FlushPendingBatchUpdates serializes with the periodic batch updater and
-// returns an error if any queued delta could not be persisted, so a refund
-// transaction only starts once the pre-consume debits are durable.
-func FlushPendingBatchUpdates() error {
-	if common.BatchUpdateEnabled {
-		return batchUpdate()
-	}
-	return nil
-}
-
 // SetTaskResponsesBackground marks a task's private_data.responses_background
 // without overwriting concurrently updated BillingContext fields.
 func SetTaskResponsesBackground(id int64) error {

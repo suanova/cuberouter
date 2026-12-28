@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -338,4 +339,101 @@ func TestUsageOutcomeColumnsInClickHouseLogDDL(t *testing.T) {
 	createSQL := clickHouseLogCreateTableSQL(0)
 	assert.Contains(t, createSQL, "outcome String DEFAULT ''")
 	assert.Contains(t, createSQL, "discount_ratio Float64 DEFAULT 0")
+}
+
+// TestLogListQueriesExcludeUsageFailureRows locks the internal accounting row
+// boundary: type=8 never shows up in any log list, even with an explicit type filter.
+func TestLogListQueriesExcludeUsageFailureRows(t *testing.T) {
+	setupModelTestDB(t)
+	user := User{Username: "log-filter-user", Password: "password", AffCode: "log-filter-user"}
+	require.NoError(t, DB.Create(&user).Error)
+	now := time.Now().Unix()
+	base := Log{
+		UserId:             user.Id,
+		Username:           user.Username,
+		CreatedAt:          now,
+		UsageSource:        LogUsageSourceText,
+		ModelName:          "gpt-4o",
+		TokenId:            5,
+		TokenName:          "key",
+		ScopeType:          AccountContextTypePersonal,
+		ScopeId:            user.Id,
+		BillingAccountType: AccountContextTypePersonal,
+		BillingAccountId:   user.Id,
+		ActorUserId:        user.Id,
+		CreatorUserId:      user.Id,
+		ResponsibleUserId:  user.Id,
+	}
+	consume := base
+	consume.Type = LogTypeConsume
+	consume.Content = "consume"
+	consume.RequestId = "list-consume"
+	errorLog := base
+	errorLog.Type = LogTypeError
+	errorLog.Content = "error"
+	errorLog.RequestId = "list-error"
+	usageFailure := base
+	usageFailure.Type = LogTypeUsageFailure
+	usageFailure.Outcome = UsageOutcomeFailed
+	usageFailure.Content = "usage failure"
+	usageFailure.RequestId = "list-usage-failure"
+	require.NoError(t, LOG_DB.Create(&[]Log{consume, errorLog, usageFailure}).Error)
+
+	allLogs, total, err := GetAllLogs(LogTypeUnknown, 0, 0, "", "", "", 0, 20, 0, "", "", "", "", 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, total)
+	require.Len(t, allLogs, 2)
+	for _, log := range allLogs {
+		assert.NotEqual(t, LogTypeUsageFailure, log.Type)
+	}
+
+	explicitAll, total, err := GetAllLogs(LogTypeUsageFailure, 0, 0, "", "", "", 0, 20, 0, "", "", "", "", 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, total)
+	require.Empty(t, explicitAll)
+
+	userLogs, total, err := GetUserLogs(user.Id, LogTypeUnknown, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, total)
+	require.Len(t, userLogs, 2)
+	for _, log := range userLogs {
+		assert.NotEqual(t, LogTypeUsageFailure, log.Type)
+	}
+
+	explicitUserLogs, total, err := GetUserLogs(user.Id, LogTypeUsageFailure, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, total)
+	require.Empty(t, explicitUserLogs)
+
+	errorLogs, total, err := GetUserLogs(user.Id, LogTypeError, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Len(t, errorLogs, 1)
+	assert.Equal(t, LogTypeError, errorLogs[0].Type)
+
+	tokenLogs, err := GetLogByTokenId(5)
+	require.NoError(t, err)
+	require.Len(t, tokenLogs, 2)
+	for _, log := range tokenLogs {
+		assert.NotEqual(t, LogTypeUsageFailure, log.Type)
+	}
+}
+
+func TestBackfillLogUsageFieldsPreservesExplicitTestSource(t *testing.T) {
+	db := newBillingTestDB(t)
+	origLog, origDB := LOG_DB, DB
+	origOptions := common.OptionMap
+	LOG_DB, DB = db, db
+	common.OptionMap = map[string]string{}
+	require.NoError(t, db.AutoMigrate(&Option{}))
+	t.Cleanup(func() { LOG_DB, DB, common.OptionMap = origLog, origDB, origOptions })
+
+	row := Log{UserId: 1, Type: LogTypeConsume, UsageSource: LogUsageSourceTest, ModelName: "gpt-4o", Other: `{"cache_tokens":15}`}
+	require.NoError(t, db.Create(&row).Error)
+
+	require.NoError(t, BackfillLogUsageFields())
+	var got Log
+	require.NoError(t, db.First(&got, row.Id).Error)
+	assert.Equal(t, LogUsageSourceTest, got.UsageSource)
+	assert.Equal(t, 15, got.CacheTokens)
 }

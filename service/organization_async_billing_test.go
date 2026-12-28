@@ -931,3 +931,43 @@ func TestPersonalMidjourneyRefundUsesPersistedTokenUnlimitedSnapshot(t *testing.
 	require.Equal(t, 600, storedToken.RemainQuota)
 	require.Zero(t, storedToken.UsedQuota)
 }
+
+func TestPersonalTaskRefundPersistsOwnPendingBatchDeltasAtomically(t *testing.T) {
+	setupServiceTestDB(t)
+	previousBatchEnabled := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = previousBatchEnabled })
+
+	user := createServiceTestUser(t, "task-batch-refund", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 1000).Error)
+	token := &model.Token{UserId: user.Id, Key: "sk-task-batch-refund", Name: "batch", Status: common.TokenStatusEnabled, RemainQuota: 600}
+	require.NoError(t, model.DB.Create(token).Error)
+
+	// Simulate the submit-side batch queue still holding this task's debits
+	// when a poller on another goroutine handles the failure refund locally.
+	require.NoError(t, model.DecreaseUserQuota(user.Id, 100, false))
+	model.UpdateUserUsedQuotaAndRequestCount(user.Id, 100)
+	require.NoError(t, model.DecreaseTokenQuota(token.Id, token.Key, 100))
+
+	task := &model.Task{
+		UserId:         user.Id,
+		TaskID:         "task-batch-refund",
+		Quota:          100,
+		TokenUnlimited: false,
+		PrivateData:    model.TaskPrivateData{BillingSource: BillingSourceWallet, TokenId: token.Id},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	require.True(t, RefundTaskQuota(context.Background(), task, "batch refund"))
+
+	var storedUser model.User
+	require.NoError(t, model.DB.First(&storedUser, user.Id).Error)
+	require.Equal(t, 1000, storedUser.Quota)
+	require.Zero(t, storedUser.UsedQuota)
+	require.Equal(t, 1, storedUser.RequestCount)
+
+	storedToken, err := model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 600, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
+}

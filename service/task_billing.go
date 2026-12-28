@@ -308,13 +308,10 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	tokenRelayInfo.TokenKey = task.TokenKey
 	tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
 
-	// Persist any queued pre-consume/user/token deltas before applying the
-	// refund directly in the transaction; otherwise a crash before the next
-	// batch flush would leave the refund persisted without the matching debit.
-	if err := model.FlushPendingBatchUpdates(); err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("持久化批量预扣失败 task %s: %s", task.TaskID, err.Error()))
-		return false
-	}
+	// Take this refund's own pending batch deltas so they are persisted
+	// together with the refund instead of depending on an unrelated global
+	// batch flush (which could strand the refund on another entry's failure).
+	batchDeltas := model.TakeRefundBatchDeltas(task.UserId, tokenId, task.ChannelId)
 
 	var claimed bool
 	tokenUpdated := false
@@ -322,6 +319,9 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		var err error
 		claimed, err = task.ClaimRefundQuotaTx(tx, quota)
 		if err != nil || !claimed {
+			return err
+		}
+		if err := batchDeltas.ApplyTx(tx); err != nil {
 			return err
 		}
 		if isSubscription {
@@ -343,7 +343,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 			}
 		}
 		if tokenId > 0 {
-			if _, err := increaseTokenQuotaWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited); err != nil {
+			if _, err := increaseTokenQuotaForAsyncRefundWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited); err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					logger.LogWarn(ctx, fmt.Sprintf("任务 %s 的令牌已不存在，跳过令牌额度退还", task.TaskID))
 				} else {
@@ -364,10 +364,12 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		return nil
 	})
 	if err != nil {
+		model.RestoreRefundBatchDeltas(batchDeltas)
 		logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
 		return false
 	}
 	if !claimed {
+		model.RestoreRefundBatchDeltas(batchDeltas)
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s quota 已清理，跳过重复退款", task.TaskID))
 		task.Quota = 0
 		if bc := task.PrivateData.BillingContext; bc != nil {

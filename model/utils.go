@@ -66,6 +66,120 @@ func addNewRecord(type_ int, id int, value int) {
 	batchUpdateStores[type_][id] = sum
 }
 
+// RefundBatchDeltas carries queued batch deltas for the user, token and
+// channel touched by one async refund. Taking them out of the in-memory queue
+// lets the refund transaction persist them together with the refund, so a
+// failure for unrelated queued entries cannot block or strand the refund.
+type RefundBatchDeltas struct {
+	userID           int
+	tokenID          int
+	channelID        int
+	userQuota        int
+	userUsedQuota    int
+	userRequestCount int
+	tokenQuota       int
+	channelUsedQuota int
+}
+
+func takeBatchDelta(type_ int, id int) int {
+	if id <= 0 {
+		return 0
+	}
+	batchUpdateLocks[type_].Lock()
+	defer batchUpdateLocks[type_].Unlock()
+	delta := batchUpdateStores[type_][id]
+	if delta != 0 {
+		delete(batchUpdateStores[type_], id)
+	}
+	return delta
+}
+
+// TakeRefundBatchDeltas removes the pending batch deltas relevant to one
+// refund. Call RestoreRefundBatchDeltas if the refund transaction is not
+// committed, and ApplyTx inside the transaction otherwise.
+func TakeRefundBatchDeltas(userID, tokenID, channelID int) RefundBatchDeltas {
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+	return RefundBatchDeltas{
+		userID:           userID,
+		tokenID:          tokenID,
+		channelID:        channelID,
+		userQuota:        takeBatchDelta(BatchUpdateTypeUserQuota, userID),
+		userUsedQuota:    takeBatchDelta(BatchUpdateTypeUsedQuota, userID),
+		userRequestCount: takeBatchDelta(BatchUpdateTypeRequestCount, userID),
+		tokenQuota:       takeBatchDelta(BatchUpdateTypeTokenQuota, tokenID),
+		channelUsedQuota: takeBatchDelta(BatchUpdateTypeChannelUsedQuota, channelID),
+	}
+}
+
+// RestoreRefundBatchDeltas puts a previously taken delta set back into the
+// batch queue after the refund transaction failed or found the task already
+// claimed by another caller.
+func RestoreRefundBatchDeltas(d RefundBatchDeltas) {
+	if d.userQuota == 0 && d.userUsedQuota == 0 && d.userRequestCount == 0 &&
+		d.tokenQuota == 0 && d.channelUsedQuota == 0 {
+		return
+	}
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+	if d.userQuota != 0 {
+		addNewRecord(BatchUpdateTypeUserQuota, d.userID, d.userQuota)
+	}
+	if d.userUsedQuota != 0 {
+		addNewRecord(BatchUpdateTypeUsedQuota, d.userID, d.userUsedQuota)
+	}
+	if d.userRequestCount != 0 {
+		addNewRecord(BatchUpdateTypeRequestCount, d.userID, d.userRequestCount)
+	}
+	if d.tokenQuota != 0 {
+		addNewRecord(BatchUpdateTypeTokenQuota, d.tokenID, d.tokenQuota)
+	}
+	if d.channelUsedQuota != 0 {
+		addNewRecord(BatchUpdateTypeChannelUsedQuota, d.channelID, d.channelUsedQuota)
+	}
+}
+
+// ApplyTx persists the taken batch deltas inside the caller's refund
+// transaction using the same additive semantics as the batch updater.
+func (d RefundBatchDeltas) ApplyTx(tx *gorm.DB) error {
+	if tx == nil {
+		tx = DB
+	}
+	if d.userID > 0 {
+		updates := make(map[string]any, 3)
+		if d.userQuota != 0 {
+			updates["quota"] = gorm.Expr("quota + ?", d.userQuota)
+		}
+		if d.userUsedQuota != 0 {
+			updates["used_quota"] = gorm.Expr("used_quota + ?", d.userUsedQuota)
+		}
+		if d.userRequestCount != 0 {
+			updates["request_count"] = gorm.Expr("request_count + ?", d.userRequestCount)
+		}
+		if len(updates) > 0 {
+			if err := tx.Model(&User{}).Where("id = ?", d.userID).Updates(updates).Error; err != nil {
+				return err
+			}
+		}
+	}
+	if d.tokenID > 0 && d.tokenQuota != 0 {
+		if err := tx.Model(&Token{}).Where("id = ?", d.tokenID).Updates(map[string]any{
+			"remain_quota":  gorm.Expr("remain_quota + ?", d.tokenQuota),
+			"used_quota":    gorm.Expr("used_quota - ?", d.tokenQuota),
+			"accessed_time": common.GetTimestamp(),
+		}).Error; err != nil {
+			return err
+		}
+	}
+	if d.channelID > 0 && d.channelUsedQuota != 0 {
+		if err := tx.Model(&Channel{}).Where("id = ?", d.channelID).
+			Update("used_quota", gorm.Expr("used_quota + ?", d.channelUsedQuota)).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func batchUpdate() error {
 	batchUpdateMu.Lock()
 	defer batchUpdateMu.Unlock()

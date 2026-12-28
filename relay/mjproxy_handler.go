@@ -241,6 +241,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			Description: err.Error(),
 		}
 	}
+	info.PriceData.GroupRatioInfo = priceData.GroupRatioInfo
 
 	userQuota, err := model.GetUserQuota(info.UserId, false)
 	if err != nil {
@@ -584,6 +585,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			Description: err.Error(),
 		}
 	}
+	relayInfo.PriceData.GroupRatioInfo = priceData.GroupRatioInfo
 
 	// 组织计费不走个人余额，改为在提交前预扣组织账本；
 	// inpaint / custom zoom 这类不计费的操作两边都不预扣。

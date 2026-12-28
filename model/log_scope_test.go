@@ -28,7 +28,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -325,83 +324,5 @@ func TestPersonalLogQueriesFilterOutOrganizationLogs(t *testing.T) {
 	require.Len(t, logs, 2)
 	for _, log := range logs {
 		require.NotEqual(t, "organization", log.Content)
-	}
-}
-
-// TestLogListQueriesExcludeUsageFailureRows locks the internal accounting row
-// boundary: type=8 never shows up in any log list, even with an explicit type filter.
-func TestLogListQueriesExcludeUsageFailureRows(t *testing.T) {
-	setupModelTestDB(t)
-	user := User{Username: "log-filter-user", Password: "password", AffCode: "log-filter-user"}
-	require.NoError(t, DB.Create(&user).Error)
-	now := time.Now().Unix()
-	base := Log{
-		UserId:             user.Id,
-		Username:           user.Username,
-		CreatedAt:          now,
-		UsageSource:        LogUsageSourceText,
-		ModelName:          "gpt-4o",
-		TokenId:            5,
-		TokenName:          "key",
-		ScopeType:          AccountContextTypePersonal,
-		ScopeId:            user.Id,
-		BillingAccountType: AccountContextTypePersonal,
-		BillingAccountId:   user.Id,
-		ActorUserId:        user.Id,
-		CreatorUserId:      user.Id,
-		ResponsibleUserId:  user.Id,
-	}
-	consume := base
-	consume.Type = LogTypeConsume
-	consume.Content = "consume"
-	consume.RequestId = "list-consume"
-	errorLog := base
-	errorLog.Type = LogTypeError
-	errorLog.Content = "error"
-	errorLog.RequestId = "list-error"
-	usageFailure := base
-	usageFailure.Type = LogTypeUsageFailure
-	usageFailure.Outcome = UsageOutcomeFailed
-	usageFailure.Content = "usage failure"
-	usageFailure.RequestId = "list-usage-failure"
-	require.NoError(t, LOG_DB.Create(&[]Log{consume, errorLog, usageFailure}).Error)
-
-	allLogs, total, err := GetAllLogs(LogTypeUnknown, 0, 0, "", "", "", 0, 20, 0, "", "", "", "", 0)
-	require.NoError(t, err)
-	require.EqualValues(t, 2, total)
-	require.Len(t, allLogs, 2)
-	for _, log := range allLogs {
-		assert.NotEqual(t, LogTypeUsageFailure, log.Type)
-	}
-
-	explicitAll, total, err := GetAllLogs(LogTypeUsageFailure, 0, 0, "", "", "", 0, 20, 0, "", "", "", "", 0)
-	require.NoError(t, err)
-	require.EqualValues(t, 0, total)
-	require.Empty(t, explicitAll)
-
-	userLogs, total, err := GetUserLogs(user.Id, LogTypeUnknown, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
-	require.NoError(t, err)
-	require.EqualValues(t, 2, total)
-	require.Len(t, userLogs, 2)
-	for _, log := range userLogs {
-		assert.NotEqual(t, LogTypeUsageFailure, log.Type)
-	}
-
-	explicitUserLogs, total, err := GetUserLogs(user.Id, LogTypeUsageFailure, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
-	require.NoError(t, err)
-	require.EqualValues(t, 0, total)
-	require.Empty(t, explicitUserLogs)
-
-	errorLogs, total, err := GetUserLogs(user.Id, LogTypeError, 0, 0, "", "", 0, 20, "", "", "", false, "", 0)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, total)
-	require.Len(t, errorLogs, 1)
-	assert.Equal(t, LogTypeError, errorLogs[0].Type)
-
-	tokenLogs, err := GetLogByTokenId(5)
-	require.NoError(t, err)
-	require.Len(t, tokenLogs, 2)
-	for _, log := range tokenLogs {
-		assert.NotEqual(t, LogTypeUsageFailure, log.Type)
 	}
 }

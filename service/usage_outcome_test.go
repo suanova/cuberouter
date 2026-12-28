@@ -158,7 +158,7 @@ func TestPostTextConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	settleError, ok := other["settle_error"].(string)
 	require.True(t, ok)
 	assert.Contains(t, settleError, "simulated funding settle failure")
-	assert.Contains(t, entry.Content, "结算失败，额度未实际扣减")
+	assert.Contains(t, entry.Content, "结算失败")
 }
 
 func TestPostTextConsumeQuotaOutcomeRejectReasonIsSuccess(t *testing.T) {
@@ -223,7 +223,7 @@ func TestPostAudioConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	assert.Equal(t, model.UsageOutcomeFailed, entry.Outcome)
 	assert.Greater(t, entry.Quota, 0, "日志仍如实记录应扣额度")
 	assert.Equal(t, true, other["settle_failed"])
-	assert.Contains(t, entry.Content, "结算失败，额度未实际扣减")
+	assert.Contains(t, entry.Content, "结算失败")
 }
 
 func TestPostWssConsumeQuotaOutcomeZeroTokens(t *testing.T) {
@@ -275,7 +275,7 @@ func TestPostWssConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	assert.Equal(t, model.UsageOutcomeFailed, entry.Outcome)
 	assert.Greater(t, entry.Quota, 0, "日志仍如实记录应扣额度")
 	assert.Equal(t, true, other["settle_failed"])
-	assert.Contains(t, entry.Content, "结算失败，额度未实际扣减")
+	assert.Contains(t, entry.Content, "结算失败")
 }
 
 func TestPostConsumeLogWritesOutcomeAndNormalizesDiscountRatio(t *testing.T) {

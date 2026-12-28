@@ -271,10 +271,10 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	if extraContent != "" {
 		logContent += ", " + extraContent
 	}
-	// 结算失败意味着资金来源没有提交（controller 的退款 defer 会把预扣全额退回）。
-	// 日志仍如实记录本次请求，但必须留下标记，否则对账会把没收到的钱算成收入。
+	// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
+	// 文案保持中性，是否实际扣减由 settle_error/对账信息判断。
 	if settleErr != nil {
-		logContent += ", 结算失败，额度未实际扣减"
+		logContent += ", 结算失败"
 	}
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
@@ -432,10 +432,10 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	if extraContent != "" {
 		logContent += ", " + extraContent
 	}
-	// 结算失败意味着资金来源没有提交（controller 的退款 defer 会把预扣全额退回）。
-	// 日志仍如实记录本次请求，但必须留下标记，否则对账会把没收到的钱算成收入。
+	// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
+	// 文案保持中性，是否实际扣减由 settle_error/对账信息判断。
 	if settleErr != nil {
-		logContent += ", 结算失败，额度未实际扣减"
+		logContent += ", 结算失败"
 	}
 	other := GenerateAudioOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
@@ -594,10 +594,21 @@ func IncreaseTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota i
 }
 
 func increaseTokenQuotaWithSnapshotTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota bool) (int, error) {
-	return increaseTokenQuotaTx(tx, relayInfo, quota, &unlimitedQuota)
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, &unlimitedQuota, true)
+}
+
+// increaseTokenQuotaForAsyncRefundWithSnapshotTx uses additive (unclamped)
+// used_quota semantics so an async task refund commutes with a debit still
+// sitting in another node's batch queue.
+func increaseTokenQuotaForAsyncRefundWithSnapshotTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota bool) (int, error) {
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, &unlimitedQuota, false)
 }
 
 func increaseTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota *bool) (int, error) {
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, unlimitedQuota, true)
+}
+
+func increaseTokenQuotaTxMode(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota *bool, clampUsedQuota bool) (int, error) {
 	if quota < 0 {
 		return 0, errors.New("quota 不能为负数！")
 	}
@@ -618,18 +629,21 @@ func increaseTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota i
 	if unlimitedQuota != nil {
 		isUnlimited = *unlimitedQuota
 	}
+	usedQuotaExpr := gorm.Expr("used_quota - ?", quota)
+	if clampUsedQuota {
+		usedQuotaExpr = gorm.Expr("CASE WHEN used_quota - ? < 0 THEN 0 ELSE used_quota - ? END", quota, quota)
+	}
 	if isUnlimited {
 		result := tx.Model(&model.Token{}).Where("id = ?", token.Id).Updates(map[string]interface{}{
-			"used_quota":    gorm.Expr("CASE WHEN used_quota - ? < 0 THEN 0 ELSE used_quota - ? END", quota, quota),
+			"used_quota":    usedQuotaExpr,
 			"accessed_time": common.GetTimestamp(),
 		})
 		return 0, result.Error
 	}
-	// 退款同样要在 SQL 里夹住 used_quota 的下界，否则重试/补偿路径能把用量退成负数。
 	result := tx.Model(&model.Token{}).Where("id = ?", token.Id).Updates(
 		map[string]interface{}{
 			"remain_quota":  gorm.Expr("remain_quota + ?", quota),
-			"used_quota":    gorm.Expr("CASE WHEN used_quota - ? < 0 THEN 0 ELSE used_quota - ? END", quota, quota),
+			"used_quota":    usedQuotaExpr,
 			"accessed_time": common.GetTimestamp(),
 		},
 	)

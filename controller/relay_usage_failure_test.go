@@ -732,6 +732,7 @@ func TestRelayMidjourneyUsageFailureAndDiscountRatio(t *testing.T) {
 		assert.Equal(t, model.LogUsageSourceText, got.UsageSource)
 		assert.Equal(t, model.UsageOutcomeFailed, got.Outcome)
 		assert.Zero(t, got.Quota)
+		assert.Equal(t, 0.8575, got.DiscountRatio)
 		assert.Equal(t, 501, got.UserId)
 		assert.Equal(t, 701, got.ChannelId)
 		assert.Equal(t, 601, got.TokenId)
@@ -771,6 +772,10 @@ func TestRelayMidjourneyUsageFailureAndDiscountRatio(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, recorder.Code)
 		assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyMidjourneyTaskPersisted))
 		assert.Equal(t, int64(1), countUsageFailureLogs(t, db, "req-mj-swap-failure"))
+		var swapFailureLogs []model.Log
+		require.NoError(t, db.Where("request_id = ?", "req-mj-swap-failure").Find(&swapFailureLogs).Error)
+		require.Len(t, swapFailureLogs, 1)
+		assert.Equal(t, 0.8575, swapFailureLogs[0].DiscountRatio)
 	})
 
 	t.Run("fetch mode does not write failure row", func(t *testing.T) {
@@ -848,4 +853,59 @@ func TestRelayMidjourneyUsageFailureAndDiscountRatio(t *testing.T) {
 
 		assert.Zero(t, countUsageFailureLogs(t, db, "req-mj-persisted"))
 	})
+}
+
+func TestGetUserLogsControllerExcludesUsageFailureRowsEvenWhenExplicitlyFiltered(t *testing.T) {
+	db := newSelfUsageControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
+	now := time.Now().Unix()
+	base := model.Log{
+		UserId:             7,
+		ActorUserId:        7,
+		CreatedAt:          now,
+		UsageSource:        model.LogUsageSourceText,
+		ModelName:          "gpt-4o",
+		TokenId:            1,
+		TokenName:          "k",
+		ScopeType:          model.AccountContextTypePersonal,
+		ScopeId:            7,
+		BillingAccountType: model.AccountContextTypePersonal,
+		BillingAccountId:   7,
+		CreatorUserId:      7,
+		ResponsibleUserId:  7,
+	}
+	consume := base
+	consume.Type = model.LogTypeConsume
+	consume.Content = "consume"
+	consume.RequestId = "ctrl-consume"
+	errorLog := base
+	errorLog.Type = model.LogTypeError
+	errorLog.Content = "error"
+	errorLog.RequestId = "ctrl-error"
+	usageFailure := base
+	usageFailure.Type = model.LogTypeUsageFailure
+	usageFailure.Outcome = model.UsageOutcomeFailed
+	usageFailure.Content = "usage-failure"
+	usageFailure.RequestId = "ctrl-failure"
+	require.NoError(t, db.Create(&[]model.Log{consume, errorLog, usageFailure}).Error)
+
+	run := func(query string) string {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/log/self"+query, nil)
+		c.Set("id", 7)
+		GetUserLogs(c)
+		require.Equal(t, http.StatusOK, rec.Code)
+		return rec.Body.String()
+	}
+
+	body := run("")
+	assert.Contains(t, body, `"total":2`)
+	assert.Contains(t, body, "ctrl-consume")
+	assert.Contains(t, body, "ctrl-error")
+	assert.NotContains(t, body, "ctrl-failure")
+
+	explicit := run("?type=8")
+	assert.Contains(t, explicit, `"total":0`)
+	assert.NotContains(t, explicit, "ctrl-failure")
 }
