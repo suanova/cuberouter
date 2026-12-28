@@ -22,6 +22,7 @@ dependencies:
   # templates/postgres-cluster.yaml.
   - name: cloudnative-pg
     version: 0.29.0
+    condition: cloudnative-pg.enabled
   # Vendored from https://github.com/OT-CONTAINER-KIT/redis-operator (v0.26.0).
   # Installs the redis-operator control plane + CRDs. The RedisReplication CR
   # (HA cluster with embedded sentinel set) is rendered by the parent chart's

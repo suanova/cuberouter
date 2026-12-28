@@ -69,10 +69,14 @@ func ListOrganizationLogs(operatorUserId, organizationId int, accessMode string,
 		return nil, 0, err
 	}
 	for _, log := range logs {
-		log.Content = ""
 		if accessMode != OrganizationAccessModeAdmin {
 			log.Other = model.StripUserHiddenLogFields(log.Other)
 			log.Other = model.StripOrganizationRawErrorFields(log.Other)
+			// Error log content embeds the same raw upstream error text, so it
+			// stays hidden from non-platform-admin organization readers.
+			if log.Type == model.LogTypeError {
+				log.Content = ""
+			}
 		}
 		model.NormalizeLogScope(log)
 	}

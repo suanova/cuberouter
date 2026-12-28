@@ -275,16 +275,37 @@ func TestOrganizationLogsMemberOnlySeesOwnResponsibleLogs(t *testing.T) {
 	require.Equal(t, member.Id, logs[0].ResponsibleUserId)
 }
 
-func TestOrganizationLogsContentIsRedacted(t *testing.T) {
+func TestOrganizationLogsPreserveContent(t *testing.T) {
 	admin, _, organization, _, _ := createOrganizationLogFixture(t)
 
 	logs, _, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
 
 	require.NoError(t, err)
-	require.NotEmpty(t, logs)
+	require.Len(t, logs, 2)
+	contents := []string{logs[0].Content, logs[1].Content}
+	require.ElementsMatch(t, []string{"member-secret", "admin-secret"}, contents)
+}
+
+func TestOrganizationLogsHideErrorContentFromNonAdmin(t *testing.T) {
+	_, member, organization, memberToken, _ := createOrganizationLogFixture(t)
+	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeError, 0, "status_code=400, raw upstream error", model.Log{})
+
+	logs, _, err := ListOrganizationLogs(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.Len(t, logs, 2)
 	for _, log := range logs {
-		require.Empty(t, log.Content)
+		if log.Type == model.LogTypeError {
+			require.Empty(t, log.Content)
+		} else {
+			require.NotEmpty(t, log.Content)
+		}
 	}
+
+	platformAdmin := createServiceTestUser(t, "org-log-error-content-admin", common.RoleAdminUser)
+	adminLogs, _, err := ListOrganizationLogs(platformAdmin.Id, organization.Id, OrganizationAccessModeAdmin, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.Len(t, adminLogs, 3)
+	require.Contains(t, []string{adminLogs[0].Content, adminLogs[1].Content, adminLogs[2].Content}, "status_code=400, raw upstream error")
 }
 
 func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {

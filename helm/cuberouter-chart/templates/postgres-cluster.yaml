@@ -1,3 +1,4 @@
+{{- if eq (include "cuberouter.postgresEnabled" .) "true" }}
 {{- $f := include "cuberouter.fullname" . }}
 {{- $cluster := include "cuberouter.postgresClusterName" . }}
 {{- $user := .Values.postgresql.auth.username }}
@@ -98,4 +99,5 @@ spec:
   # WAL archiving needed; the primary is fenced (read-only) only while the
   # snapshot is being taken
   online: false
+{{- end }}
 {{- end }}
