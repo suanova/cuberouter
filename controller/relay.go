@@ -427,7 +427,8 @@ const maxErrorDetailFieldLength = 256
 
 // appendErrorDetail records the structured upstream/client error object (type,
 // code, param, message) from the relay error so usage log details can tell
-// which parameter or condition was rejected. Message is masked and bounded.
+// which parameter or condition was rejected. Fields are masked and bounded;
+// message is capped even when debug logging is enabled.
 func appendErrorDetail(other map[string]interface{}, err *types.NewAPIError) {
 	if other == nil || err == nil || err.RelayError == nil {
 		return
@@ -454,9 +455,9 @@ func appendErrorDetail(other map[string]interface{}, err *types.NewAPIError) {
 			continue
 		}
 		if key == "message" {
-			value = common.LocalLogPreview(common.MaskSensitiveInfo(value))
-		} else if len(value) > maxErrorDetailFieldLength {
-			value = value[:maxErrorDetailFieldLength]
+			value = common.BoundedLogPreview(common.MaskSensitiveInfo(value), common.LocalLogContentLimit)
+		} else {
+			value = common.TruncateUTF8Bytes(common.MaskSensitiveURLsAndKeys(value), maxErrorDetailFieldLength)
 		}
 		detail[key] = value
 	}

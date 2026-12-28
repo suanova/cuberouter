@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
@@ -284,6 +285,45 @@ func TestOrganizationLogsContentIsRedacted(t *testing.T) {
 	for _, log := range logs {
 		require.Empty(t, log.Content)
 	}
+}
+
+func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
+	admin, _, organization, _, _ := createOrganizationLogFixture(t)
+	other := common.MapToJsonStr(map[string]interface{}{
+		"error_detail": map[string]interface{}{"message": "bad request"},
+		"upstream_error": map[string]interface{}{
+			"status_code":  400,
+			"body_preview": `{"error":"bad"}`,
+			"endpoint":     "https://internal-upstream.example",
+			"headers":      map[string]interface{}{"Retry-After": "5"},
+		},
+	})
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("organization_id = ?", organization.Id).Updates(map[string]interface{}{"other": other}).Error)
+
+	logs, _, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.NotEmpty(t, logs)
+	for _, log := range logs {
+		parsed, err := common.StrToMap(log.Other)
+		require.NoError(t, err)
+		require.Contains(t, parsed, "error_detail")
+		upstream, ok := parsed["upstream_error"].(map[string]interface{})
+		require.True(t, ok)
+		require.NotContains(t, upstream, "endpoint")
+		require.NotContains(t, upstream, "headers")
+		require.Equal(t, `{"error":"bad"}`, upstream["body_preview"])
+	}
+
+	platformAdmin := createServiceTestUser(t, "org-log-platform-admin", common.RoleAdminUser)
+	adminLogs, _, err := ListOrganizationLogs(platformAdmin.Id, organization.Id, OrganizationAccessModeAdmin, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.NotEmpty(t, adminLogs)
+	parsed, err := common.StrToMap(adminLogs[0].Other)
+	require.NoError(t, err)
+	upstream, ok := parsed["upstream_error"].(map[string]interface{})
+	require.True(t, ok)
+	require.Contains(t, upstream, "endpoint")
+	require.Contains(t, upstream, "headers")
 }
 
 func TestOrganizationLogsExcludePersonalLogs(t *testing.T) {

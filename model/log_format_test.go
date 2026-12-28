@@ -35,6 +35,44 @@ func TestFormatUserLogsStripsQuotaSaturation(t *testing.T) {
 	require.Contains(t, parsed, "model_price")
 }
 
+func TestFormatUserLogsStripsAdminUpstreamDiagnostics(t *testing.T) {
+	fullOther := common.MapToJsonStr(map[string]interface{}{
+		"error_detail": map[string]interface{}{"message": "bad request"},
+		"upstream_error": map[string]interface{}{
+			"status_code":  400,
+			"request_id":   "up-1",
+			"body_preview": `{"error":"bad"}`,
+			"endpoint":     "https://internal-upstream.example",
+			"headers":      map[string]interface{}{"Retry-After": "5"},
+		},
+		"admin_info": map[string]interface{}{"use_channel": []interface{}{"1"}},
+	})
+	adminOnlyOther := common.MapToJsonStr(map[string]interface{}{
+		"upstream_error": map[string]interface{}{
+			"endpoint": "https://internal-upstream.example",
+			"headers":  map[string]interface{}{"Retry-After": "5"},
+		},
+	})
+	logs := []*Log{{Other: fullOther}, {Other: adminOnlyOther}}
+
+	formatUserLogs(logs, 0)
+
+	parsed, err := common.StrToMap(logs[0].Other)
+	require.NoError(t, err)
+	assert.NotContains(t, parsed, "admin_info")
+	assert.Contains(t, parsed, "error_detail")
+	upstream, ok := parsed["upstream_error"].(map[string]interface{})
+	require.True(t, ok)
+	assert.NotContains(t, upstream, "endpoint")
+	assert.NotContains(t, upstream, "headers")
+	assert.Equal(t, "up-1", upstream["request_id"])
+	assert.Equal(t, `{"error":"bad"}`, upstream["body_preview"])
+
+	emptyParsed, err := common.StrToMap(logs[1].Other)
+	require.NoError(t, err)
+	assert.NotContains(t, emptyParsed, "upstream_error")
+}
+
 func TestTaskPluginLogVisibilityIsRoleSeparated(t *testing.T) {
 	other := common.MapToJsonStr(map[string]interface{}{
 		"model_price": 1.25,

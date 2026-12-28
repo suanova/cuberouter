@@ -4,10 +4,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
+
+	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 
 	"github.com/samber/lo"
 )
@@ -19,7 +21,36 @@ func LocalLogPreview(content string) string {
 	if DebugEnabled || len(content) <= LocalLogContentLimit {
 		return content
 	}
-	return fmt.Sprintf("%s... [truncated, original_length=%d, limit=%d]", content[:LocalLogContentLimit], len(content), LocalLogContentLimit)
+	return formatLogPreviewTruncation(content, LocalLogContentLimit)
+}
+
+// BoundedLogPreview always applies a UTF-8-safe byte limit, even when debug
+// logging is enabled, for previews persisted in structured log fields.
+func BoundedLogPreview(content string, limit int) string {
+	if len(content) <= limit {
+		return content
+	}
+	return formatLogPreviewTruncation(content, limit)
+}
+
+func formatLogPreviewTruncation(content string, limit int) string {
+	return fmt.Sprintf("%s... [truncated, original_length=%d, limit=%d]", TruncateUTF8Bytes(content, limit), len(content), limit)
+}
+
+// TruncateUTF8Bytes returns content cut to at most maxBytes without splitting
+// a multi-byte UTF-8 rune.
+func TruncateUTF8Bytes(content string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(content) <= maxBytes {
+		return content
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(content[cut]) {
+		cut--
+	}
+	return content[:cut]
 }
 
 func GetStringIfEmpty(str string, defaultValue string) string {
@@ -140,4 +171,10 @@ func MaskEmail(email string) string {
 // package error formatting depends on it; host callers keep this name.
 func MaskSensitiveInfo(str string) string {
 	return kitutil.MaskSensitiveInfo(str)
+}
+
+// MaskSensitiveURLsAndKeys masks URLs, IP addresses and api_key values without
+// rewriting bare dotted identifiers (e.g. parameter names like response.format).
+func MaskSensitiveURLsAndKeys(str string) string {
+	return kitutil.MaskSensitiveURLsAndKeys(str)
 }

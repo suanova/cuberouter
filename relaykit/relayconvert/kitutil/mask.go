@@ -56,18 +56,8 @@ func maskHostForPlainDomain(domain string) string {
 	return stars + "." + strings.Join(tail, ".")
 }
 
-// MaskSensitiveInfo masks sensitive information like URLs, IPs, and domain names in a string
-// Example:
-// http://example.com -> http://***.com
-// https://api.test.org/v1/users/123?key=secret -> https://***.org/***/***/?key=***
-// https://sub.domain.co.uk/path/to/resource -> https://***.co.uk/***/***
-// 192.168.1.1 -> ***.***.***.***
-// openai.com -> ***.com
-// www.openai.com -> ***.***.com
-// api.openai.com -> ***.***.com
-func MaskSensitiveInfo(str string) string {
-	// Mask URLs
-	str = maskURLPattern.ReplaceAllStringFunc(str, func(urlStr string) string {
+func maskURLs(str string) string {
+	return maskURLPattern.ReplaceAllStringFunc(str, func(urlStr string) string {
 		u, err := url.Parse(urlStr)
 		if err != nil {
 			return urlStr
@@ -118,17 +108,43 @@ func MaskSensitiveInfo(str string) string {
 
 		return result
 	})
+}
 
-	// Mask domain names without protocol (like openai.com, www.openai.com)
-	str = maskDomainPattern.ReplaceAllStringFunc(str, func(domain string) string {
+func maskDomains(str string) string {
+	return maskDomainPattern.ReplaceAllStringFunc(str, func(domain string) string {
 		return maskHostForPlainDomain(domain)
 	})
+}
 
-	// Mask IP addresses
-	str = maskIPPattern.ReplaceAllString(str, "***.***.***.***")
+func maskIPs(str string) string {
+	return maskIPPattern.ReplaceAllString(str, "***.***.***.***")
+}
 
-	// Mask API keys (e.g., "api_key:AIzaSyAAAaUooTUni8AdaOkSRMda30n_Q4vrV70" -> "api_key:***")
-	str = maskApiKeyPattern.ReplaceAllString(str, "${1}api_key:***${3}")
+func maskAPIKeys(str string) string {
+	return maskApiKeyPattern.ReplaceAllString(str, "${1}api_key:***${3}")
+}
 
-	return str
+// MaskSensitiveInfo masks sensitive information like URLs, IPs, and domain names in a string
+// Example:
+// http://example.com -> http://***.com
+// https://api.test.org/v1/users/123?key=secret -> https://***.org/***/***/?key=***
+// https://sub.domain.co.uk/path/to/resource -> https://***.co.uk/***/***
+// 192.168.1.1 -> ***.***.***.***
+// openai.com -> ***.com
+// www.openai.com -> ***.***.com
+// api.openai.com -> ***.***.com
+func MaskSensitiveInfo(str string) string {
+	str = maskURLs(str)
+	str = maskDomains(str)
+	str = maskIPs(str)
+	return maskAPIKeys(str)
+}
+
+// MaskSensitiveURLsAndKeys masks URLs, IP addresses, and api_key values while
+// leaving bare dotted identifiers such as "response.format" intact. Use it for
+// structured fields whose dotted text is an identifier rather than a hostname.
+func MaskSensitiveURLsAndKeys(str string) string {
+	str = maskURLs(str)
+	str = maskIPs(str)
+	return maskAPIKeys(str)
 }

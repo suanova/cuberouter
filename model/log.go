@@ -235,7 +235,32 @@ func StripUserHiddenLogFields(other string) string {
 	delete(otherMap, "admin_info")
 	delete(otherMap, "root_info")
 	delete(otherMap, "audit_info")
+	stripUpstreamErrorAdminFields(otherMap)
 	return common.MapToJsonStr(otherMap)
+}
+
+// StripUpstreamErrorAdminFields removes admin-only upstream diagnostics
+// (endpoint and response headers) from a log's Other JSON for non-admin
+// readers. It returns the input unchanged when the JSON cannot be parsed.
+func StripUpstreamErrorAdminFields(other string) string {
+	otherMap, _ := common.StrToMap(other)
+	if otherMap == nil {
+		return other
+	}
+	stripUpstreamErrorAdminFields(otherMap)
+	return common.MapToJsonStr(otherMap)
+}
+
+func stripUpstreamErrorAdminFields(otherMap map[string]interface{}) {
+	upstream, ok := otherMap["upstream_error"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	delete(upstream, "endpoint")
+	delete(upstream, "headers")
+	if len(upstream) == 0 {
+		delete(otherMap, "upstream_error")
+	}
 }
 
 func formatUserLogs(logs []*Log, startIdx int) {
