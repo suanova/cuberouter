@@ -47,6 +47,7 @@ type SelfUsageAsyncRow struct {
 	SuccessCount       int
 	FailureCount       int
 	Quota              int
+	OriginalQuota      float64
 }
 
 type selfUsageAsyncKey struct {
@@ -159,13 +160,15 @@ func getUsageTaskRowsByBucket(scope usageAsyncScope, filter SiteUsageFilter, sta
 	byKey := make(map[selfUsageAsyncKey]*SelfUsageAsyncRow)
 	query := DB.Model(&Task{})
 	query = scope.apply(query).
+		Where("status IN ?", []string{string(TaskStatusSuccess), string(TaskStatusFailure)}).
 		Where("COALESCE(NULLIF(submit_time, 0), created_at) BETWEEN ? AND ?", startTs, endTs)
 	query = filter.apply(query)
 	if responsibleUserId > 0 {
 		query = query.Where("responsible_user_id = ?", responsibleUserId)
 	}
 	err := query.
-		Select("id, task_id, user_id, actor_user_id, token_id, token_name, billing_account_type, billing_account_id, organization_id, organization_name, responsible_user_id, responsible_name, status, quota, submit_time, created_at, properties").
+		Select("id, task_id, user_id, actor_user_id, token_id, token_name, billing_account_type, billing_account_id, organization_id, organization_name, responsible_user_id, responsible_name, status, quota, "+
+			"COALESCE(NULLIF(discount_ratio, 0), ?) AS discount_ratio, submit_time, created_at, properties", float64(1)).
 		FindInBatches(&tasks, usageAsyncBatchSize, func(_ *gorm.DB, _ int) error {
 			aggregateUsageTasksInto(byKey, tasks, bucketSeconds, dimension)
 			return nil
@@ -177,10 +180,18 @@ func getUsageTaskRowsByBucket(scope usageAsyncScope, filter SiteUsageFilter, sta
 	return hydrateSelfUsageAsyncNames(flattenSelfUsageAsyncRows(byKey)), nil
 }
 
-// aggregateUsageTasksInto folds one batch of tasks into the shared aggregation map.
+// aggregateUsageTasksInto folds one batch of terminal tasks into the shared
+// aggregation map. Only SUCCESS and FAILURE are terminal; FAILURE counts the
+// request but never its retained quota, and SUCCESS restores its original cost
+// from the discount snapshot.
 func aggregateUsageTasksInto(byKey map[selfUsageAsyncKey]*SelfUsageAsyncRow, tasks []Task, bucketSeconds int64, dimension usageUserDimension) {
 	for i := range tasks {
 		task := &tasks[i]
+		success := task.Status == TaskStatusSuccess
+		failure := task.Status == TaskStatusFailure
+		if !success && !failure {
+			continue
+		}
 		ts := task.SubmitTime
 		if ts == 0 {
 			ts = task.CreatedAt
@@ -215,13 +226,13 @@ func aggregateUsageTasksInto(byKey map[selfUsageAsyncKey]*SelfUsageAsyncRow, tas
 			byKey[key] = row
 		}
 		row.RequestCount++
-		switch task.Status {
-		case TaskStatusSuccess:
+		if success {
 			row.SuccessCount++
-		case TaskStatusFailure:
-			row.FailureCount++
+			row.Quota += task.Quota
+			row.OriginalQuota += float64(task.Quota) / common.NormalizeDiscountRatio(task.DiscountRatio)
+			continue
 		}
-		row.Quota += task.Quota
+		row.FailureCount++
 	}
 }
 
@@ -264,7 +275,7 @@ func getUsageMidjourneyRowsByBucket(scope usageAsyncScope, filter SiteUsageFilte
 		query = query.Where("responsible_user_id = ?", responsibleUserId)
 	}
 	err := query.
-		Select("id, user_id, actor_user_id, token_id, token_name, billing_account_type, billing_account_id, organization_id, organization_name, responsible_user_id, responsible_name, action, status, quota, submit_time, start_time, finish_time").
+		Select("id, user_id, actor_user_id, token_id, token_name, billing_account_type, billing_account_id, organization_id, organization_name, responsible_user_id, responsible_name, action, status, quota, discount_ratio, submit_time, start_time, finish_time").
 		FindInBatches(&journeys, usageAsyncBatchSize, func(_ *gorm.DB, _ int) error {
 			aggregateUsageJourneysInto(byKey, journeys, bucketSeconds, dimension)
 			return nil
@@ -276,10 +287,16 @@ func getUsageMidjourneyRowsByBucket(scope usageAsyncScope, filter SiteUsageFilte
 	return hydrateSelfUsageAsyncNames(flattenSelfUsageAsyncRows(byKey)), nil
 }
 
-// aggregateUsageJourneysInto folds one batch of Midjourney rows into the shared aggregation map.
+// aggregateUsageJourneysInto folds one batch of terminal Midjourney rows into
+// the shared aggregation map. Rows outside the success and failure sets are
+// still in progress and do not appear in any count or cost.
 func aggregateUsageJourneysInto(byKey map[selfUsageAsyncKey]*SelfUsageAsyncRow, journeys []Midjourney, bucketSeconds int64, dimension usageUserDimension) {
 	for i := range journeys {
 		journey := &journeys[i]
+		success, failure := midjourneyUsageStatusBucket(journey.Status)
+		if !success && !failure {
+			continue
+		}
 		tsMs := journey.SubmitTime
 		if tsMs == 0 {
 			tsMs = journey.StartTime
@@ -320,14 +337,13 @@ func aggregateUsageJourneysInto(byKey map[selfUsageAsyncKey]*SelfUsageAsyncRow, 
 			byKey[key] = row
 		}
 		row.RequestCount++
-		success, failure := midjourneyUsageStatusBucket(journey.Status)
 		if success {
 			row.SuccessCount++
+			row.Quota += journey.Quota
+			row.OriginalQuota += float64(journey.Quota) / common.NormalizeDiscountRatio(journey.DiscountRatio)
+			continue
 		}
-		if failure {
-			row.FailureCount++
-		}
-		row.Quota += journey.Quota
+		row.FailureCount++
 	}
 }
 

@@ -41,24 +41,16 @@ func GetOrganizationUsageLogRowsByBucket(organizationId int, startTs, endTs, buc
 	// self-usage query. The deployment timezone is Asia/Shanghai, which has no
 	// DST; a DST-observing zone would misbucket the rows around a transition.
 	offset := localUTCOffsetSeconds()
+	aggregateSelect, aggregateArgs := usageLogRowAggregateSelect()
+	selectSQL := "FLOOR((created_at + ?) / ?) AS bucket_key, " +
+		"billing_account_type, billing_account_id, organization_id, organization_name, " +
+		"responsible_user_id, MAX(responsible_name) AS responsible_name, " +
+		"token_id, token_name, model_name, " + aggregateSelect
+	selectArgs := append([]any{offset, bucketSeconds}, aggregateArgs...)
 
 	var rows []SelfUsageLogRow
 	query := LOG_DB.Table("logs").
-		Select("FLOOR((created_at + ?) / ?) AS bucket_key, "+
-			"billing_account_type, billing_account_id, organization_id, organization_name, "+
-			"responsible_user_id, MAX(responsible_name) AS responsible_name, "+
-			"token_id, token_name, model_name, "+
-			"SUM(CASE WHEN type = ? AND usage_source <> ? THEN 1 ELSE 0 END) AS request_count, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN completion_tokens ELSE 0 END), 0) AS completion_tokens, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN cache_tokens ELSE 0 END), 0) AS cache_tokens, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN quota WHEN type = ? THEN -quota ELSE 0 END), 0) AS quota",
-			offset, bucketSeconds,
-			LogTypeConsume, LogUsageSourceFee,
-			LogTypeConsume,
-			LogTypeConsume,
-			LogTypeConsume,
-			LogTypeConsume, LogTypeRefund).
+		Select(selectSQL, selectArgs...).
 		Where("billing_account_type = ? AND billing_account_id = ? AND organization_id = ?",
 			AccountContextTypeOrganization, organizationId, organizationId)
 	if responsibleUserId > 0 {

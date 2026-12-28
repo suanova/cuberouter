@@ -431,3 +431,30 @@ func TestOrganizationLogStatsMemberOnlySeesOwnResponsibleLogs(t *testing.T) {
 	require.Equal(t, 1, stats.Rpm)
 	require.Equal(t, 20, stats.Tpm)
 }
+
+func TestOrganizationLogsExcludeUsageFailureRowsUnlessExplicitlyFiltered(t *testing.T) {
+	admin, _, organization, memberToken, _ := createOrganizationLogFixture(t)
+	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeUsageFailure, 0, "usage-failure", model.Log{RequestId: "req-usage-failure"})
+	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeError, 0, "error", model.Log{RequestId: "req-error"})
+
+	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
+
+	require.NoError(t, err)
+	require.EqualValues(t, 3, total)
+	require.Len(t, logs, 3)
+	for _, log := range logs {
+		require.NotEqual(t, model.LogTypeUsageFailure, log.Type)
+	}
+
+	explicitLogs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, Type: model.LogTypeUsageFailure})
+
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Len(t, explicitLogs, 1)
+	require.Equal(t, model.LogTypeUsageFailure, explicitLogs[0].Type)
+
+	stats, err := GetOrganizationLogStats(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{})
+
+	require.NoError(t, err)
+	require.Equal(t, 30, stats.Quota)
+}

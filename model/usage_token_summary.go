@@ -81,15 +81,30 @@ func (scope TokenUsageScope) TokenIDs() []int {
 	return ids
 }
 
+// tokenUsageNetQuotaCase is the per-row actual spend used by the key cost
+// column, matching the usage page's quota aggregate: a settle_failed consume
+// row costs nothing, every other consume adds quota (including fee rows) and a
+// refund subtracts it. Failure/error rows contribute zero.
+const tokenUsageNetQuotaCase = "CASE WHEN type = ? AND usage_source = ? AND COALESCE(other, '') LIKE ? THEN 0 " +
+	"WHEN type = ? THEN quota WHEN type = ? THEN -quota ELSE 0 END"
+
+const tokenUsageSettleFailedLike = `%"settle_failed":true%`
+
 // SumTokenLogUsageQuota 按 token_id 聚合文本/费用日志的净花费（consume 减
-// refund），同时给出今日与近 30 天两列。
+// refund），同时给出今日与近 30 天两列。口径与用量页实际费用一致：settle_failed
+// 记 0、fee 计入、渠道测试与 task/mj 来源排除。
 func SumTokenLogUsageQuota(scope TokenUsageScope, startTs, endTs, todayStartTs int64) ([]TokenUsageQuotaSums, error) {
 	var rows []TokenUsageQuotaSums
+	netQuotaArgs := []any{LogTypeConsume, LogUsageSourceText, tokenUsageSettleFailedLike, LogTypeConsume, LogTypeRefund}
+	selectArgs := make([]any, 0, len(netQuotaArgs)*2+1)
+	selectArgs = append(selectArgs, netQuotaArgs...)
+	selectArgs = append(selectArgs, todayStartTs)
+	selectArgs = append(selectArgs, netQuotaArgs...)
 	query := scope.apply(LOG_DB.Table("logs")).
 		Select("token_id, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN quota WHEN type = ? THEN -quota ELSE 0 END), 0) AS last_30d_quota, "+
-			"COALESCE(SUM(CASE WHEN created_at >= ? AND type = ? THEN quota WHEN created_at >= ? AND type = ? THEN -quota ELSE 0 END), 0) AS today_quota",
-			LogTypeConsume, LogTypeRefund, todayStartTs, LogTypeConsume, todayStartTs, LogTypeRefund)
+			"COALESCE(SUM("+tokenUsageNetQuotaCase+"), 0) AS last_30d_quota, "+
+			"COALESCE(SUM(CASE WHEN created_at >= ? THEN "+tokenUsageNetQuotaCase+" ELSE 0 END), 0) AS today_quota",
+			selectArgs...)
 	query = applyTokenUsageSummaryLogRowConditions(query, startTs, endTs)
 	if err := query.Group("token_id").Scan(&rows).Error; err != nil {
 		common.SysError("failed to query token usage logs: " + err.Error())
@@ -98,14 +113,16 @@ func SumTokenLogUsageQuota(scope TokenUsageScope, startTs, endTs, todayStartTs i
 	return rows, nil
 }
 
-// SumTokenTaskUsageQuota 按 token_id 聚合异步任务花费。旧行的 submit_time
-// 可能为 0，按用量页口径回退到 created_at。
+// SumTokenTaskUsageQuota 按 token_id 聚合异步任务花费，只计终态 SUCCESS 的
+// quota。旧行的 submit_time 可能为 0，按用量页口径回退到 created_at。
 func SumTokenTaskUsageQuota(scope TokenUsageScope, startTs, endTs, todayStartTs int64) ([]TokenUsageQuotaSums, error) {
 	var rows []TokenUsageQuotaSums
+	success := string(TaskStatusSuccess)
 	query := scope.apply(DB.Model(&Task{})).
-		Select("token_id, COALESCE(SUM(quota), 0) AS last_30d_quota, "+
-			"COALESCE(SUM(CASE WHEN COALESCE(NULLIF(submit_time, 0), created_at) >= ? THEN quota ELSE 0 END), 0) AS today_quota",
-			todayStartTs).
+		Select("token_id, COALESCE(SUM(CASE WHEN status = ? THEN quota ELSE 0 END), 0) AS last_30d_quota, "+
+			"COALESCE(SUM(CASE WHEN COALESCE(NULLIF(submit_time, 0), created_at) >= ? AND status = ? THEN quota ELSE 0 END), 0) AS today_quota",
+			success, todayStartTs, success).
+		Where("status = ?", success).
 		Where("(submit_time > 0 AND submit_time BETWEEN ? AND ?) OR (COALESCE(submit_time, 0) = 0 AND created_at BETWEEN ? AND ?)",
 			startTs, endTs, startTs, endTs)
 	if err := query.Group("token_id").Scan(&rows).Error; err != nil {
@@ -115,15 +132,17 @@ func SumTokenTaskUsageQuota(scope TokenUsageScope, startTs, endTs, todayStartTs 
 	return rows, nil
 }
 
-// SumTokenMidjourneyUsageQuota 按 token_id 聚合 MJ 花费。MJ 时间列是毫秒，
-// 窗口与用量页一致为 [start*1000, (end+1)*1000)。
+// SumTokenMidjourneyUsageQuota 按 token_id 聚合 MJ 花费，只计 SUCCESS 终态。
+// MJ 时间列是毫秒，窗口与用量页一致为 [start*1000, (end+1)*1000)。
 func SumTokenMidjourneyUsageQuota(scope TokenUsageScope, startTs, endTs, todayStartTs int64) ([]TokenUsageQuotaSums, error) {
 	const timeExpr = "COALESCE(NULLIF(submit_time, 0), NULLIF(start_time, 0), finish_time)"
+	const successExpr = "UPPER(TRIM(status)) = ?"
 	var rows []TokenUsageQuotaSums
 	query := scope.apply(DB.Model(&Midjourney{})).
-		Select("token_id, COALESCE(SUM(quota), 0) AS last_30d_quota, "+
-			"COALESCE(SUM(CASE WHEN "+timeExpr+" >= ? THEN quota ELSE 0 END), 0) AS today_quota",
-			todayStartTs*1000).
+		Select("token_id, COALESCE(SUM(CASE WHEN "+successExpr+" THEN quota ELSE 0 END), 0) AS last_30d_quota, "+
+			"COALESCE(SUM(CASE WHEN "+timeExpr+" >= ? AND "+successExpr+" THEN quota ELSE 0 END), 0) AS today_quota",
+			"SUCCESS", todayStartTs*1000, "SUCCESS").
+		Where(successExpr, "SUCCESS").
 		Where(timeExpr+" >= ? AND "+timeExpr+" < ?", startTs*1000, (endTs+1)*1000)
 	if err := query.Group("token_id").Scan(&rows).Error; err != nil {
 		common.SysError("failed to query token usage midjourneys: " + err.Error())

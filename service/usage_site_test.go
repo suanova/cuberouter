@@ -59,11 +59,11 @@ func seedSiteUsage(t *testing.T) int64 {
 		{UserId: 101, ActorUserId: 101, Type: model.LogTypeRefund, UsageSource: model.LogUsageSourceText, CreatedAt: ts, ModelName: "gpt-4o", TokenId: 1, TokenName: "alice-key", BillingAccountType: "personal", RequestId: "s6", Quota: 5},
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Task{
-		{TaskID: "t1", UserId: 101, ActorUserId: 101, BillingAccountType: "personal", TokenId: 1, TokenName: "alice-key", Status: model.TaskStatusSuccess, Quota: 40, SubmitTime: ts, Properties: model.Properties{OriginModelName: "wan3.0-video"}},
-		{TaskID: "t2", UserId: 102, ActorUserId: 102, BillingAccountType: "personal", TokenId: 2, TokenName: "bob-key", Status: model.TaskStatusFailure, Quota: 20, SubmitTime: ts, Properties: model.Properties{OriginModelName: "wan3.0-video"}},
+		{TaskID: "t1", UserId: 101, ActorUserId: 101, BillingAccountType: "personal", TokenId: 1, TokenName: "alice-key", Status: model.TaskStatusSuccess, Quota: 40, DiscountRatio: 0.8, SubmitTime: ts, Properties: model.Properties{OriginModelName: "wan3.0-video"}},
+		{TaskID: "t2", UserId: 102, ActorUserId: 102, BillingAccountType: "personal", TokenId: 2, TokenName: "bob-key", Status: model.TaskStatusFailure, Quota: 20, DiscountRatio: 0.8, SubmitTime: ts, Properties: model.Properties{OriginModelName: "wan3.0-video"}},
 	}).Error)
 	require.NoError(t, db.Create(&model.Midjourney{
-		UserId: 102, ActorUserId: 102, BillingAccountType: "personal", Action: "IMAGINE", Status: "SUCCESS", Quota: 80, SubmitTime: ts * 1000,
+		UserId: 102, ActorUserId: 102, BillingAccountType: "personal", Action: "IMAGINE", Status: "SUCCESS", Quota: 80, DiscountRatio: 0.5, SubmitTime: ts * 1000,
 	}).Error)
 	return ts
 }
@@ -83,10 +83,51 @@ func TestGetSiteUsageMatchesUnionOfSelfUsage(t *testing.T) {
 	assert.Equal(t, 7, site.Totals.RequestCount)
 	assert.Equal(t, 6, site.Totals.SuccessCount)
 	assert.Equal(t, 1, site.Totals.FailureCount)
+	assert.Equal(t, site.Totals.RequestCount, site.Totals.SuccessCount+site.Totals.FailureCount)
 	assert.Equal(t, 250, site.Totals.PromptTokens)
 	assert.Equal(t, 40, site.Totals.CompletionTokens)
 	assert.Equal(t, 15, site.Totals.CacheTokens)
-	assert.Equal(t, 390, site.Totals.Quota)
+	// The failed task retains quota 20 in its row, but actual cost counts
+	// terminal SUCCESS tasks only.
+	assert.Equal(t, 370, site.Totals.Quota)
+	chartQuota, chartRequests := 0, 0
+	for _, point := range site.Charts {
+		chartQuota += point.Quota
+		chartRequests += point.RequestCount
+	}
+	assert.Equal(t, site.Totals.Quota, chartQuota)
+	assert.Equal(t, site.Totals.RequestCount, chartRequests)
+
+	byRow := make(map[string]dto.SelfUsageRow, len(site.Rows.Items))
+	for _, row := range site.Rows.Items {
+		assert.Equal(t, row.RequestCount, row.SuccessCount+row.FailureCount, row.ModelName)
+		byRow[row.ModelName+"|"+row.TokenName] = row
+	}
+	aliceVideo := byRow["wan3.0-video|alice-key"]
+	assert.Equal(t, 1, aliceVideo.RequestCount)
+	assert.Equal(t, 1, aliceVideo.SuccessCount)
+	assert.Equal(t, 40, aliceVideo.Quota)
+	assert.InDelta(t, 50.0, aliceVideo.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.8, aliceVideo.DiscountRate, 1e-9)
+	bobVideo := byRow["wan3.0-video|bob-key"]
+	assert.Equal(t, 1, bobVideo.RequestCount)
+	assert.Equal(t, 1, bobVideo.FailureCount)
+	assert.Zero(t, bobVideo.Quota)
+	assert.Zero(t, bobVideo.OriginalQuota)
+	assert.Zero(t, bobVideo.DiscountRate)
+	imagine := byRow["mj_imagine|"]
+	assert.Equal(t, 1, imagine.RequestCount)
+	assert.Equal(t, 1, imagine.SuccessCount)
+	assert.Equal(t, 80, imagine.Quota)
+	assert.InDelta(t, 160.0, imagine.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.5, imagine.DiscountRate, 1e-9)
+	aliceText := byRow["gpt-4o|alice-key"]
+	assert.Equal(t, 2, aliceText.RequestCount)
+	assert.Equal(t, 2, aliceText.SuccessCount)
+	assert.Equal(t, 0, aliceText.FailureCount)
+	assert.Equal(t, 150, aliceText.Quota)
+	assert.InDelta(t, 150.0, aliceText.OriginalQuota, 1e-9)
+	assert.InDelta(t, 1.0, aliceText.DiscountRate, 1e-9)
 
 	userNames := map[int]string{}
 	for _, row := range site.Rows.Items {
@@ -173,7 +214,7 @@ func TestGetSiteUsageFiltersByActorModelBillingAndOrganization(t *testing.T) {
 	assert.Equal(t, 3, data.Totals.RequestCount)
 	assert.Equal(t, 2, data.Totals.SuccessCount)
 	assert.Equal(t, 1, data.Totals.FailureCount)
-	assert.Equal(t, 170, data.Totals.Quota)
+	assert.Equal(t, 150, data.Totals.Quota)
 	// Filter options describe the whole date range, not the active selection:
 	// an admin must be able to switch directly from one user/key/org to another.
 	assert.Contains(t, data.FilterOptions.Users, dto.SiteUsageUserOption{Id: 101, Name: "Alice Chen"})
@@ -201,7 +242,7 @@ func TestGetSiteUsageFiltersByActorModelBillingAndOrganization(t *testing.T) {
 	data, err = GetSiteUsage(byToken)
 	require.NoError(t, err)
 	assert.Equal(t, 2, data.Rows.Total)
-	assert.Equal(t, 90, data.Totals.Quota)
+	assert.Equal(t, 70, data.Totals.Quota)
 	assert.Contains(t, data.FilterOptions.Tokens, dto.SelfUsageTokenOption{Id: 1, Name: "alice-key"})
 
 	for _, modelName := range []string{"gpt-4o", "GPT"} {
@@ -229,7 +270,7 @@ func TestGetSiteUsageChartsAggregateFilteredRows(t *testing.T) {
 		{Date: "2026-11-03", ModelName: "claude", RequestCount: 1, Quota: 70},
 		{Date: "2026-11-03", ModelName: "gpt-4o", RequestCount: 3, Quota: 180},
 		{Date: "2026-11-03", ModelName: "mj_imagine", RequestCount: 1, Quota: 80},
-		{Date: "2026-11-03", ModelName: "wan3.0-video", RequestCount: 2, Quota: 60},
+		{Date: "2026-11-03", ModelName: "wan3.0-video", RequestCount: 2, Quota: 40},
 	}, data.Charts)
 	chartQuota, chartRequests := 0, 0
 	for _, point := range data.Charts {
@@ -252,7 +293,43 @@ func TestGetSiteUsagePaginationCoversAllRows(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, data.Rows.Items, 1)
 	assert.Equal(t, 6, data.Rows.Total)
-	assert.Equal(t, 390, data.Totals.Quota)
+	assert.Equal(t, 370, data.Totals.Quota)
+}
+
+func TestGetSiteUsageHourlyChartMatchesTotalsForSingleDay(t *testing.T) {
+	seedSiteUsage(t)
+	dayStart := time.Date(2026, 11, 3, 0, 0, 0, 0, time.Local).Unix()
+
+	data, err := GetSiteUsage(SiteUsageQuery{
+		StartTs:          dayStart,
+		EndTs:            dayStart + 86400 - 1,
+		ChartGranularity: SelfUsageGranularityHour,
+		Page:             1,
+		PageSize:         20,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 6, data.Rows.Total)
+	assert.Equal(t, 7, data.Totals.RequestCount)
+	assert.Equal(t, 6, data.Totals.SuccessCount)
+	assert.Equal(t, 1, data.Totals.FailureCount)
+	assert.Equal(t, data.Totals.RequestCount, data.Totals.SuccessCount+data.Totals.FailureCount)
+	assert.Equal(t, 370, data.Totals.Quota)
+	assert.Equal(t, []dto.SelfUsageChartPoint{
+		{Date: "2026-11-03 10:00", ModelName: "claude", RequestCount: 1, Quota: 70},
+		{Date: "2026-11-03 10:00", ModelName: "gpt-4o", RequestCount: 3, Quota: 180},
+		{Date: "2026-11-03 10:00", ModelName: "mj_imagine", RequestCount: 1, Quota: 80},
+		{Date: "2026-11-03 10:00", ModelName: "wan3.0-video", RequestCount: 2, Quota: 40},
+	}, data.Charts)
+	chartQuota, chartRequests := 0, 0
+	for _, point := range data.Charts {
+		chartQuota += point.Quota
+		chartRequests += point.RequestCount
+	}
+	assert.Equal(t, data.Totals.Quota, chartQuota)
+	assert.Equal(t, data.Totals.RequestCount, chartRequests)
+	for _, row := range data.Rows.Items {
+		assert.Equal(t, "2026-11-03", row.Date)
+	}
 }
 
 func TestExportSiteUsageGroupsByDayAndHourWithUserNames(t *testing.T) {
@@ -272,7 +349,7 @@ func TestExportSiteUsageGroupsByDayAndHourWithUserNames(t *testing.T) {
 	}).Error)
 	require.NoError(t, db.Create(&model.Task{
 		TaskID: "e-task", UserId: 102, ActorUserId: 102, BillingAccountType: "personal", TokenId: 1, TokenName: "key",
-		Status: model.TaskStatusSuccess, Quota: 40, SubmitTime: at(11, 20), Properties: model.Properties{OriginModelName: "wan3.0-video"},
+		Status: model.TaskStatusSuccess, Quota: 40, DiscountRatio: 0.8, SubmitTime: at(11, 20), Properties: model.Properties{OriginModelName: "wan3.0-video"},
 	}).Error)
 
 	query := SiteUsageQuery{
@@ -294,7 +371,14 @@ func TestExportSiteUsageGroupsByDayAndHourWithUserNames(t *testing.T) {
 	organizationRow := dayByKey["Alice Chen|gpt-4o|organization"]
 	assert.Equal(t, 30, organizationRow.Quota)
 	assert.Equal(t, "Acme", organizationRow.OrganizationName)
-	assert.Equal(t, 40, dayByKey["bob|wan3.0-video|personal"].Quota)
+	videoRow := dayByKey["bob|wan3.0-video|personal"]
+	assert.Equal(t, 40, videoRow.Quota)
+	assert.InDelta(t, 50.0, videoRow.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.8, videoRow.DiscountRate, 1e-9)
+	textRow := dayByKey["Alice Chen|gpt-4o|personal"]
+	assert.Equal(t, 10, textRow.Quota)
+	assert.InDelta(t, 10.0, textRow.OriginalQuota, 1e-9)
+	assert.InDelta(t, 1.0, textRow.DiscountRate, 1e-9)
 
 	hour, err := ExportSiteUsage(query, SelfUsageGranularityHour)
 	require.NoError(t, err)

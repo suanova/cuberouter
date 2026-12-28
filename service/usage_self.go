@@ -76,6 +76,8 @@ type usageRow struct {
 	CompletionTokens   int
 	CacheTokens        int
 	Quota              int
+	DiscountableQuota  int
+	OriginalQuota      float64
 }
 
 type usageRowKey struct {
@@ -141,13 +143,18 @@ func mergeSelfUsageRows(
 		}
 		row := getOrCreate(key, item.ResponsibleName)
 		row.RequestCount += item.RequestCount
-		row.SuccessCount += item.RequestCount
+		row.SuccessCount += item.SuccessCount
+		row.FailureCount += item.FailureCount
 		row.PromptTokens += item.PromptTokens
 		row.CompletionTokens += item.CompletionTokens
 		row.CacheTokens += item.CacheTokens
 		row.Quota += item.Quota
+		row.DiscountableQuota += item.DiscountableQuota
+		row.OriginalQuota += item.OriginalQuota
 	}
 
+	// Task and Midjourney rows carry terminal SUCCESS quota only, so all of
+	// their spend is discountable; OriginalQuota restores the pre-discount cost.
 	for _, item := range taskRows {
 		key := usageRowKey{
 			BucketKey:          item.BucketKey,
@@ -165,6 +172,8 @@ func mergeSelfUsageRows(
 		row.SuccessCount += item.SuccessCount
 		row.FailureCount += item.FailureCount
 		row.Quota += item.Quota
+		row.DiscountableQuota += item.Quota
+		row.OriginalQuota += item.OriginalQuota
 	}
 
 	for _, item := range mjRows {
@@ -184,6 +193,8 @@ func mergeSelfUsageRows(
 		row.SuccessCount += item.SuccessCount
 		row.FailureCount += item.FailureCount
 		row.Quota += item.Quota
+		row.DiscountableQuota += item.Quota
+		row.OriginalQuota += item.OriginalQuota
 	}
 
 	rows := make([]usageRow, 0, len(byKey))
@@ -486,6 +497,10 @@ func normalizeSelfUsagePagination(page, pageSize int) (int, int) {
 }
 
 func toSelfUsageDTO(row usageRow) dto.SelfUsageRow {
+	discountRate := 0.0
+	if row.OriginalQuota > 0 {
+		discountRate = float64(row.DiscountableQuota) / row.OriginalQuota
+	}
 	return dto.SelfUsageRow{
 		Date:               model.BillingDayKeyToDate(row.BucketKey),
 		Type:               string(row.Type),
@@ -504,6 +519,8 @@ func toSelfUsageDTO(row usageRow) dto.SelfUsageRow {
 		CompletionTokens:   row.CompletionTokens,
 		CacheTokens:        row.CacheTokens,
 		Quota:              row.Quota,
+		OriginalQuota:      row.OriginalQuota,
+		DiscountRate:       discountRate,
 	}
 }
 

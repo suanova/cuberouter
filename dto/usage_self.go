@@ -63,25 +63,27 @@ type SelfUsageOverview struct {
 }
 
 type SelfUsageRow struct {
-	Date               string `json:"date"`
-	Type               string `json:"type"`
-	BillingAccountType string `json:"billing_account_type"`
-	OrganizationId     int    `json:"organization_id"`
-	OrganizationName   string `json:"organization_name"`
-	UserId             int    `json:"user_id,omitempty"`
-	UserName           string `json:"user_name,omitempty"`
-	ResponsibleUserId  int    `json:"responsible_user_id,omitempty"`
-	ResponsibleName    string `json:"responsible_name,omitempty"`
-	TokenId            int    `json:"token_id"`
-	TokenName          string `json:"token_name"`
-	ModelName          string `json:"model_name"`
-	RequestCount       int    `json:"request_count"`
-	SuccessCount       int    `json:"success_count"`
-	FailureCount       int    `json:"failure_count"`
-	PromptTokens       int    `json:"prompt_tokens"`
-	CompletionTokens   int    `json:"completion_tokens"`
-	CacheTokens        int    `json:"cache_tokens"`
-	Quota              int    `json:"quota"`
+	Date               string  `json:"date"`
+	Type               string  `json:"type"`
+	BillingAccountType string  `json:"billing_account_type"`
+	OrganizationId     int     `json:"organization_id"`
+	OrganizationName   string  `json:"organization_name"`
+	UserId             int     `json:"user_id,omitempty"`
+	UserName           string  `json:"user_name,omitempty"`
+	ResponsibleUserId  int     `json:"responsible_user_id,omitempty"`
+	ResponsibleName    string  `json:"responsible_name,omitempty"`
+	TokenId            int     `json:"token_id"`
+	TokenName          string  `json:"token_name"`
+	ModelName          string  `json:"model_name"`
+	RequestCount       int     `json:"request_count"`
+	SuccessCount       int     `json:"success_count"`
+	FailureCount       int     `json:"failure_count"`
+	PromptTokens       int     `json:"prompt_tokens"`
+	CompletionTokens   int     `json:"completion_tokens"`
+	CacheTokens        int     `json:"cache_tokens"`
+	Quota              int     `json:"quota"`
+	OriginalQuota      float64 `json:"original_quota"`
+	DiscountRate       float64 `json:"discount_rate"`
 }
 
 type SelfUsageRows struct {

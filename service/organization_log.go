@@ -214,6 +214,8 @@ func applyOrganizationLogFilters(tx *gorm.DB, operatorUserId, organizationId int
 	}
 	if req.Type != model.LogTypeUnknown {
 		tx = tx.Where("type = ?", req.Type)
+	} else {
+		tx = tx.Where("type <> ?", model.LogTypeUsageFailure)
 	}
 	if req.TokenId > 0 {
 		tx = tx.Where("token_id = ?", req.TokenId)
