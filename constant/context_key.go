@@ -9,6 +9,18 @@ const (
 	// 当前请求的 token 估算构成分解（请求作用域，由 CountRequestToken 写入）
 	ContextKeyTokenEstimateBreakdown ContextKey = "token_estimate_breakdown"
 
+	// ContextKeyUpstreamAttempted marks that an outbound upstream HTTP request
+	// was actually attempted for this request. Final failures only write a
+	// type=8 usage failure log when the marker is set.
+	ContextKeyUpstreamAttempted ContextKey = "upstream_attempted"
+	// ContextKeyTaskPersisted marks that the async task row was persisted. A later
+	// settlement failure no longer writes a type=8 usage failure log because the
+	// tasks table owns the final state.
+	ContextKeyTaskPersisted ContextKey = "task_persisted"
+	// ContextKeyMidjourneyTaskPersisted marks that the Midjourney row was
+	// persisted; a final error after that point must not write a type=8 row.
+	ContextKeyMidjourneyTaskPersisted ContextKey = "midjourney_task_persisted"
+
 	ContextKeyOriginalModel    ContextKey = "original_model"
 	ContextKeyRequestStartTime ContextKey = "request_start_time"
 

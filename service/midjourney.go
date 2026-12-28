@@ -130,47 +130,48 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 
 	// 组织计费的预扣是一笔账本会话，退款必须在组织账本里完成：直接
 	// IncreaseUserQuota 会把钱退到发起者个人钱包上，而组织那边仍然记着这笔支出。
-	if handled, err := RefundMidjourneyOrganizationQuota(task); handled {
+	// 账本退款不改个人侧，但和下面的个人路径一样，成功后必须清掉持久化的 quota。
+	handled, err := RefundMidjourneyOrganizationQuota(task)
+	if handled {
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
 			return false
 		}
-		return true
-	}
+	} else {
+		if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 用户额度失败 task %s: %s", task.MjId, err.Error()))
+			return false
+		}
 
-	if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 用户额度失败 task %s: %s", task.MjId, err.Error()))
-		return false
-	}
-
-	if task.TokenId > 0 {
-		tokenKey := resolveTokenKey(ctx, task.TokenId, task.MjId)
-		if tokenKey != "" {
-			if err := model.IncreaseTokenQuota(task.TokenId, tokenKey, quota); err != nil {
-				logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 令牌额度失败 task %s: %s", task.MjId, err.Error()))
+		if task.TokenId > 0 {
+			tokenKey := resolveTokenKey(ctx, task.TokenId, task.MjId)
+			if tokenKey != "" {
+				if err := model.IncreaseTokenQuota(task.TokenId, tokenKey, quota); err != nil {
+					logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 令牌额度失败 task %s: %s", task.MjId, err.Error()))
+				}
 			}
 		}
-	}
 
-	billingChannelId := task.GetBillingChannelId()
-	model.UpdateUserUsedQuota(task.UserId, -quota)
-	model.UpdateChannelUsedQuota(billingChannelId, -quota)
-	refundLogParams := model.RecordTaskBillingLogParams{
-		UserId:    task.UserId,
-		LogType:   model.LogTypeRefund,
-		Content:   "",
-		ChannelId: billingChannelId,
-		ModelName: CovertMjpActionToModelName(task.Action),
-		Quota:     quota,
-		TokenId:   task.TokenId,
-		Other: map[string]interface{}{
-			"task_id": task.MjId,
-			"reason":  reason,
-		},
-		UsageSource: model.LogUsageSourceMJ,
+		billingChannelId := task.GetBillingChannelId()
+		model.UpdateUserUsedQuota(task.UserId, -quota)
+		model.UpdateChannelUsedQuota(billingChannelId, -quota)
+		refundLogParams := model.RecordTaskBillingLogParams{
+			UserId:    task.UserId,
+			LogType:   model.LogTypeRefund,
+			Content:   "",
+			ChannelId: billingChannelId,
+			ModelName: CovertMjpActionToModelName(task.Action),
+			Quota:     quota,
+			TokenId:   task.TokenId,
+			Other: map[string]interface{}{
+				"task_id": task.MjId,
+				"reason":  reason,
+			},
+			UsageSource: model.LogUsageSourceMJ,
+		}
+		applyMidjourneyBillingScope(&refundLogParams, task)
+		model.RecordTaskBillingLog(refundLogParams)
 	}
-	applyMidjourneyBillingScope(&refundLogParams, task)
-	model.RecordTaskBillingLog(refundLogParams)
 
 	task.Quota = 0
 	if err := task.UpdateBillingState(); err != nil {
@@ -366,6 +367,9 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		req.Header.Set("mj-api-secret", auth)
 	}
 	defer cancel()
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
+	}
 	resp, err := GetHttpClient().Do(req)
 	if err != nil {
 		common.SysLog("do request failed: " + err.Error())

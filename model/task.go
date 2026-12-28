@@ -59,6 +59,9 @@ type Task struct {
 	Group     string                `json:"group" gorm:"type:varchar(50)"` // 修正计费用
 	ChannelId int                   `json:"channel_id" gorm:"index"`
 	Quota     int                   `json:"quota"`
+	// DiscountRatio 是提交时固化的用户×模型折扣率快照；0 表示未设置/待回填，
+	// 读路径把 <=0 归一为 1。
+	DiscountRatio float64 `json:"discount_ratio,omitempty" gorm:"default:0"`
 	// OriginalQuota is the charge before the effective group ratio (which folds
 	// in the user-model discount). It is populated by the organization task list
 	// for display only; personal task endpoints leave it zero and omit it.

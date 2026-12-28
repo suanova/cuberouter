@@ -817,6 +817,8 @@ var clickHouseLogScopeColumns = []struct {
 	{"organization_billing_session_key", "String DEFAULT ''"},
 	{"cache_tokens", "Int32 DEFAULT 0"},
 	{"usage_source", "String DEFAULT 'text'"},
+	{"outcome", "String DEFAULT ''"},
+	{"discount_ratio", "Float64 DEFAULT 0"},
 	{"billing_event_key", "Nullable(String)"},
 }
 
@@ -890,6 +892,8 @@ CREATE TABLE IF NOT EXISTS logs (
 	organization_billing_session_key String DEFAULT '',
 	cache_tokens Int32 DEFAULT 0,
 	usage_source String DEFAULT 'text',
+	outcome String DEFAULT '',
+	discount_ratio Float64 DEFAULT 0,
 	billing_event_key Nullable(String),
 	other String DEFAULT ''
 )

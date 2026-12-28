@@ -94,6 +94,8 @@ func TestOrganizationTaskQuotaCheckAllowsUnlimitedTokenQuota(t *testing.T) {
 
 func TestOrganizationTaskRefundReturnsQuotaToOrganizationAndToken(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
+	const personalQuota = 500
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", member.Id).Update("quota", personalQuota).Error)
 	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "org-task-refund-key", ExpiredTime: -1, RemainQuota: 1000})
 	require.NoError(t, err)
 	task := &model.Task{
@@ -109,6 +111,10 @@ func TestOrganizationTaskRefundReturnsQuotaToOrganizationAndToken(t *testing.T) 
 		ScopeType:          model.AccountContextTypeOrganization,
 		ScopeId:            organization.Id,
 		ResponsibleUserId:  member.Id,
+		PrivateData: model.TaskPrivateData{BillingContext: &model.TaskBillingContext{
+			ExactQuota:         "100.5",
+			BillingRuleVersion: common.BillingRuleVersionA1,
+		}},
 	}
 	require.NoError(t, model.DB.Create(task).Error)
 	relayInfo := TaskBillingRelayInfo(task)
@@ -116,16 +122,48 @@ func TestOrganizationTaskRefundReturnsQuotaToOrganizationAndToken(t *testing.T) 
 
 	require.True(t, RefundTaskQuota(context.Background(), task, "test"))
 
+	require.Zero(t, task.Quota)
+	require.NotNil(t, task.PrivateData.BillingContext)
+	require.Empty(t, task.PrivateData.BillingContext.ExactQuota)
+
 	var storedOrg model.Organization
 	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)
 	require.Equal(t, organization.UsedQuota, storedOrg.UsedQuota)
+	require.Equal(t, organization.RequestCount+1, storedOrg.RequestCount)
 	var storedUser model.User
 	require.NoError(t, model.DB.First(&storedUser, member.Id).Error)
-	require.Zero(t, storedUser.Quota)
+	require.Equal(t, personalQuota, storedUser.Quota)
+	require.Zero(t, storedUser.UsedQuota)
+	require.Zero(t, storedUser.RequestCount)
 	storedToken, err := model.GetTokenById(token.Id)
 	require.NoError(t, err)
 	require.Equal(t, 1000, storedToken.RemainQuota)
 	require.Zero(t, storedToken.UsedQuota)
+
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Zero(t, storedTask.Quota)
+	require.NotNil(t, storedTask.PrivateData.BillingContext)
+	require.Empty(t, storedTask.PrivateData.BillingContext.ExactQuota)
+	require.Equal(t, common.BillingRuleVersionA1, storedTask.PrivateData.BillingContext.BillingRuleVersion)
+	require.Zero(t, countLogs(t))
+
+	var recordsBefore int64
+	require.NoError(t, model.DB.Model(&model.OrganizationBillingRecord{}).Where("organization_id = ?", organization.Id).Count(&recordsBefore).Error)
+
+	require.True(t, RefundTaskQuota(context.Background(), &storedTask, "retry"))
+
+	var recordsAfter int64
+	require.NoError(t, model.DB.Model(&model.OrganizationBillingRecord{}).Where("organization_id = ?", organization.Id).Count(&recordsAfter).Error)
+	require.Equal(t, recordsBefore, recordsAfter)
+	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)
+	require.Equal(t, organization.UsedQuota, storedOrg.UsedQuota)
+	require.Equal(t, organization.RequestCount+1, storedOrg.RequestCount)
+	storedToken, err = model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 1000, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
+	require.Zero(t, countLogs(t))
 }
 
 func TestOrganizationTaskSessionFailureWritesPreConsumeAndRefundLedger(t *testing.T) {
@@ -151,10 +189,25 @@ func TestOrganizationTaskSessionFailureWritesPreConsumeAndRefundLedger(t *testin
 		RequestId:                     relayInfo.RequestId,
 		OrganizationBillingSessionId:  relayInfo.OrganizationBillingSessionId,
 		OrganizationBillingSessionKey: relayInfo.OrganizationBillingSessionKey,
+		PrivateData: model.TaskPrivateData{BillingContext: &model.TaskBillingContext{
+			ExactQuota:         "100.5",
+			BillingRuleVersion: common.BillingRuleVersionA1,
+		}},
 	}
 	require.NoError(t, model.DB.Create(task).Error)
 
 	require.True(t, RefundTaskQuota(context.Background(), task, "test"))
+
+	require.Zero(t, task.Quota)
+	require.NotNil(t, task.PrivateData.BillingContext)
+	require.Empty(t, task.PrivateData.BillingContext.ExactQuota)
+
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Zero(t, storedTask.Quota)
+	require.NotNil(t, storedTask.PrivateData.BillingContext)
+	require.Empty(t, storedTask.PrivateData.BillingContext.ExactQuota)
+	require.Equal(t, common.BillingRuleVersionA1, storedTask.PrivateData.BillingContext.BillingRuleVersion)
 
 	var records []model.OrganizationBillingRecord
 	require.NoError(t, model.DB.Where("session_id = ?", relayInfo.OrganizationBillingSessionId).Order("id asc").Find(&records).Error)
@@ -165,6 +218,11 @@ func TestOrganizationTaskSessionFailureWritesPreConsumeAndRefundLedger(t *testin
 	require.Equal(t, model.OrganizationBillingRecordTypeRefund, records[1].RecordType)
 	require.Equal(t, -100, records[1].UsedQuotaDelta)
 	require.Zero(t, records[1].UsageQuota)
+	require.Zero(t, countLogs(t))
+
+	require.True(t, RefundTaskQuota(context.Background(), &storedTask, "retry"))
+	require.NoError(t, model.DB.Where("session_id = ?", relayInfo.OrganizationBillingSessionId).Order("id asc").Find(&records).Error)
+	require.Len(t, records, 2)
 }
 
 func TestOrganizationTaskAdjustQuotaChargesOrganizationAndTokenOnly(t *testing.T) {
@@ -296,6 +354,8 @@ func TestOrganizationTaskRecalculateClearsExactWhenUnavailable(t *testing.T) {
 
 func TestOrganizationMidjourneyRefundReturnsQuotaToOrganizationAndToken(t *testing.T) {
 	_, member, organization := createOrganizationTokenTestOrg(t)
+	const personalQuota = 500
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", member.Id).Update("quota", personalQuota).Error)
 	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "org-mj-refund-key", ExpiredTime: -1, RemainQuota: 1000})
 	require.NoError(t, err)
 	task := &model.Midjourney{
@@ -318,13 +378,114 @@ func TestOrganizationMidjourneyRefundReturnsQuotaToOrganizationAndToken(t *testi
 
 	require.True(t, RefundMidjourneyQuota(context.Background(), task, "test"))
 
+	require.Zero(t, task.Quota)
+
 	var storedOrg model.Organization
 	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)
 	require.Equal(t, organization.UsedQuota, storedOrg.UsedQuota)
+	require.Equal(t, organization.RequestCount+1, storedOrg.RequestCount)
+	var storedUser model.User
+	require.NoError(t, model.DB.First(&storedUser, member.Id).Error)
+	require.Equal(t, personalQuota, storedUser.Quota)
+	require.Zero(t, storedUser.UsedQuota)
+	require.Zero(t, storedUser.RequestCount)
 	storedToken, err := model.GetTokenById(token.Id)
 	require.NoError(t, err)
 	require.Equal(t, 1000, storedToken.RemainQuota)
 	require.Zero(t, storedToken.UsedQuota)
+
+	var storedTask model.Midjourney
+	require.NoError(t, model.DB.First(&storedTask, task.Id).Error)
+	require.Zero(t, storedTask.Quota)
+	require.Equal(t, token.Id, storedTask.TokenId)
+	require.Zero(t, countLogs(t))
+
+	var recordsBefore int64
+	require.NoError(t, model.DB.Model(&model.OrganizationBillingRecord{}).Where("organization_id = ?", organization.Id).Count(&recordsBefore).Error)
+
+	require.True(t, RefundMidjourneyQuota(context.Background(), &storedTask, "retry"))
+
+	var recordsAfter int64
+	require.NoError(t, model.DB.Model(&model.OrganizationBillingRecord{}).Where("organization_id = ?", organization.Id).Count(&recordsAfter).Error)
+	require.Equal(t, recordsBefore, recordsAfter)
+	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)
+	require.Equal(t, organization.UsedQuota, storedOrg.UsedQuota)
+	require.Equal(t, organization.RequestCount+1, storedOrg.RequestCount)
+	storedToken, err = model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 1000, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
+	require.Zero(t, countLogs(t))
+}
+
+func TestRefundMidjourneyQuotaOrganizationSessionClearsPersistedQuota(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	const personalQuota = 500
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", member.Id).Update("quota", personalQuota).Error)
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{Name: "org-mj-session-refund-key", ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "org-mj-session-refund"
+	_, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+	require.Nil(t, apiErr)
+	task := &model.Midjourney{
+		UserId:                        member.Id,
+		Quota:                         100,
+		MjId:                          "org-mj-session-refund",
+		TokenId:                       token.Id,
+		TokenKey:                      token.Key,
+		BillingAccountType:            model.AccountContextTypeOrganization,
+		BillingAccountId:              organization.Id,
+		OrganizationId:                organization.Id,
+		ScopeType:                     model.AccountContextTypeOrganization,
+		ScopeId:                       organization.Id,
+		ResponsibleUserId:             member.Id,
+		RequestId:                     relayInfo.RequestId,
+		OrganizationBillingSessionId:  relayInfo.OrganizationBillingSessionId,
+		OrganizationBillingSessionKey: relayInfo.OrganizationBillingSessionKey,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	require.True(t, RefundMidjourneyQuota(context.Background(), task, "test"))
+
+	require.Zero(t, task.Quota)
+
+	var storedTask model.Midjourney
+	require.NoError(t, model.DB.First(&storedTask, task.Id).Error)
+	require.Zero(t, storedTask.Quota)
+
+	var records []model.OrganizationBillingRecord
+	require.NoError(t, model.DB.Where("session_id = ?", relayInfo.OrganizationBillingSessionId).Order("id asc").Find(&records).Error)
+	require.Len(t, records, 2)
+	require.Equal(t, model.OrganizationBillingRecordTypePreConsume, records[0].RecordType)
+	require.Equal(t, 100, records[0].UsedQuotaDelta)
+	require.Equal(t, model.OrganizationBillingRecordTypeRefund, records[1].RecordType)
+	require.Equal(t, -100, records[1].UsedQuotaDelta)
+
+	var storedOrg model.Organization
+	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)
+	require.Equal(t, organization.UsedQuota, storedOrg.UsedQuota)
+	var storedUser model.User
+	require.NoError(t, model.DB.First(&storedUser, member.Id).Error)
+	require.Equal(t, personalQuota, storedUser.Quota)
+	require.Zero(t, storedUser.UsedQuota)
+	require.Zero(t, storedUser.RequestCount)
+	storedToken, err := model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 1000, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
+	require.Zero(t, countLogs(t))
+
+	require.True(t, RefundMidjourneyQuota(context.Background(), &storedTask, "retry"))
+	require.NoError(t, model.DB.Where("session_id = ?", relayInfo.OrganizationBillingSessionId).Order("id asc").Find(&records).Error)
+	require.Len(t, records, 2)
+	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)
+	require.Equal(t, organization.UsedQuota, storedOrg.UsedQuota)
+	storedToken, err = model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 1000, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
+	require.Zero(t, countLogs(t))
 }
 
 func TestOrganizationTaskSettleDifferentActualReplayConflictsWithoutMutation(t *testing.T) {

@@ -262,16 +262,26 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, "error settling billing: "+err.Error())
+	settleErr := SettleBilling(ctx, relayInfo, quota)
+	if settleErr != nil {
+		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
 	}
 
 	logModel := modelName
 	if extraContent != "" {
 		logContent += ", " + extraContent
 	}
+	// 结算失败意味着资金来源没有提交（controller 的退款 defer 会把预扣全额退回）。
+	// 日志仍如实记录本次请求，但必须留下标记，否则对账会把没收到的钱算成收入。
+	if settleErr != nil {
+		logContent += ", 结算失败，额度未实际扣减"
+	}
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	if settleErr != nil {
+		other["settle_failed"] = true
+		other["settle_error"] = settleErr.Error()
+	}
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
@@ -295,6 +305,8 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
+		Outcome:          ConsumeOutcome(settleErr != nil, relayInfo.AbnormalStreamSettled, totalTokens != 0),
+		DiscountRatio:    consumeDiscountRatio(relayInfo),
 	}))
 }
 
@@ -411,16 +423,26 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, "error settling billing: "+err.Error())
+	settleErr := SettleBilling(ctx, relayInfo, quota)
+	if settleErr != nil {
+		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
 	}
 
 	logModel := billingModelName
 	if extraContent != "" {
 		logContent += ", " + extraContent
 	}
+	// 结算失败意味着资金来源没有提交（controller 的退款 defer 会把预扣全额退回）。
+	// 日志仍如实记录本次请求，但必须留下标记，否则对账会把没收到的钱算成收入。
+	if settleErr != nil {
+		logContent += ", 结算失败，额度未实际扣减"
+	}
 	other := GenerateAudioOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	if settleErr != nil {
+		other["settle_failed"] = true
+		other["settle_error"] = settleErr.Error()
+	}
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
@@ -444,6 +466,8 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
+		Outcome:          ConsumeOutcome(settleErr != nil, relayInfo.AbnormalStreamSettled, totalTokens != 0),
+		DiscountRatio:    consumeDiscountRatio(relayInfo),
 	}))
 	goBackgroundWork(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(usage.CompletionTokens))

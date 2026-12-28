@@ -66,6 +66,17 @@ func TestChooseDBRejectsClickHouseForMainDatabase(t *testing.T) {
 	assert.Contains(t, err.Error(), "does not support ClickHouse")
 }
 
+func TestClickHouseLogOutcomeColumnsAreAddedToExistingTables(t *testing.T) {
+	// CREATE TABLE IF NOT EXISTS leaves deployed tables untouched, so the
+	// startup ALTER path must also declare the usage outcome columns.
+	ddl := make(map[string]string, len(clickHouseLogScopeColumns))
+	for _, column := range clickHouseLogScopeColumns {
+		ddl[column.name] = column.ddl
+	}
+	assert.Equal(t, "String DEFAULT ''", ddl["outcome"])
+	assert.Equal(t, "Float64 DEFAULT 0", ddl["discount_ratio"])
+}
+
 func TestClickHouseLogTTLExpression(t *testing.T) {
 	assert.Equal(t, "", clickHouseLogTTLExpression(0))
 	assert.Equal(t, "", clickHouseLogTTLExpression(-5))
@@ -83,6 +94,8 @@ func TestClickHouseLogCreateTableSQL(t *testing.T) {
 	assert.Contains(t, withoutTTL, "ENGINE = MergeTree()")
 	assert.Contains(t, withoutTTL, "PARTITION BY toYYYYMM(toDateTime(created_at))")
 	assert.Contains(t, withoutTTL, "ORDER BY (created_at, request_id)")
+	assert.Contains(t, withoutTTL, "outcome String DEFAULT ''")
+	assert.Contains(t, withoutTTL, "discount_ratio Float64 DEFAULT 0")
 	assert.NotContains(t, withoutTTL, "TTL ")
 
 	withTTL := clickHouseLogCreateTableSQL(30)

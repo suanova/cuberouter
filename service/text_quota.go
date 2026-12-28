@@ -578,6 +578,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	attachQuotaSaturation(ctx, relayInfo, other)
 
+	hasBillableUsage := originUsage != nil && summary.hasBillableUsage()
 	model.RecordConsumeLog(ctx, relayInfo.UserId, RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     summary.PromptTokens,
@@ -592,6 +593,8 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
 		CacheTokens:      summary.CacheTokens,
+		Outcome:          ConsumeOutcome(settleErr != nil, relayInfo.AbnormalStreamSettled, hasBillableUsage),
+		DiscountRatio:    consumeDiscountRatio(relayInfo),
 	}))
 	goBackgroundWork(func() {
 		// 异常结束但已部分结算的流由这里记一次失败样本（客户端看到的是错误，

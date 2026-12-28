@@ -241,33 +241,35 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	}
 
 	// 0. 组织计费走组织账本：它的预扣是账本会话，钱和组织用量在同一个事务里
-	//    回滚，个人钱包/订阅一分未动，下面那三步必须整体跳过。账目痕迹由账本
-	//    自己的 refund 记录给出，调用方还会再写一条系统日志。
-	if handled, err := RefundTaskOrganizationQuota(task); handled {
+	//    回滚，个人钱包/订阅一分未动，下面的个人退款步骤必须整体跳过，只保留
+	//    末尾共用的计费标记清理。账目痕迹由账本自己的 refund 记录给出，调用方
+	//    还会再写一条系统日志。
+	handled, err := RefundTaskOrganizationQuota(task)
+	if handled {
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.TaskID, err.Error()))
 			return false
 		}
-		return true
+	} else {
+		// 1. 退还资金来源（钱包或订阅）
+		if err := taskAdjustFunding(task, -quota); err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
+			return false
+		}
+
+		// 2. 退还令牌额度
+		taskAdjustTokenQuota(ctx, task, -quota)
+
+		// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变
+		model.UpdateUserUsedQuota(task.UserId, -quota)
+		model.UpdateChannelUsedQuota(task.ChannelId, -quota)
+
+		// 4. 记录日志
+		recordTaskRefundLog(ctx, task, reason, quota)
 	}
-
-	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
-		return false
-	}
-
-	// 2. 退还令牌额度
-	taskAdjustTokenQuota(ctx, task, -quota)
-
-	// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变
-	model.UpdateUserUsedQuota(task.UserId, -quota)
-	model.UpdateChannelUsedQuota(task.ChannelId, -quota)
-
-	// 4. 记录日志
-	recordTaskRefundLog(ctx, task, reason, quota)
 
 	// 5. 资金退款完成后再清除持久化标记（quota 与精确快照一起更新）。
+	// 组织退款同样必须清零，否则失败任务会继续按原 quota 被统计为已花费。
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
 	if bc := task.PrivateData.BillingContext; bc != nil {

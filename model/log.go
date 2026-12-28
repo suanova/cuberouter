@@ -99,6 +99,11 @@ type Log struct {
 	// UsageSource 区分账本来源：text（普通 API 调用）、task（任务插件计费）、
 	// mj（Midjourney）、fee（违规罚金等非请求扣费）。用量页用它避免文本行和任务行重复计数。
 	UsageSource string `json:"usage_source" gorm:"type:varchar(16);default:'text'"`
+	// Outcome 记录请求的最终结果（success / failed）；空串表示旧数据尚未回填或非用量日志。
+	Outcome string `json:"outcome,omitempty" gorm:"type:varchar(16);default:''"`
+	// DiscountRatio 是本次扣费使用的用户×模型折扣率快照；0 表示未设置/待回填，
+	// 读路径把 <=0 归一为 1。
+	DiscountRatio float64 `json:"discount_ratio,omitempty" gorm:"default:0"`
 	// BillingEventKey 是结算/退款的幂等键，唯一索引（logBillingEventKeyIndex）保证同一笔账只落一条日志。
 	// 唯一索引刻意不用 uniqueIndex 标签声明：该标签会让 SQLite 的 AutoMigrate 每次启动都重建整张 logs 表，
 	// 改为在 ensureOrganizationBillingLogIndexes 里显式、幂等地创建。
@@ -180,25 +185,36 @@ func applyLogBillingFilter(tx *gorm.DB, prefix string, billingAccountType string
 }
 
 // don't use iota, avoid change log type value
+// LogTypeUsageFailure (8) is an internal usage-accounting row that feeds the
+// usage page failure counts and stays hidden from log lists and exports.
 const (
-	LogTypeUnknown = 0
-	LogTypeTopup   = 1
-	LogTypeConsume = 2
-	LogTypeManage  = 3
-	LogTypeSystem  = 4
-	LogTypeError   = 5
-	LogTypeRefund  = 6
-	LogTypeLogin   = 7
+	LogTypeUnknown      = 0
+	LogTypeTopup        = 1
+	LogTypeConsume      = 2
+	LogTypeManage       = 3
+	LogTypeSystem       = 4
+	LogTypeError        = 5
+	LogTypeRefund       = 6
+	LogTypeLogin        = 7
+	LogTypeUsageFailure = 8
 )
 
 // Log.UsageSource values. The usage page aggregates text/fee log rows directly,
-// while task/MJ spend and status come from their own tables, so these two
-// sources are excluded from the log aggregation.
+// while task/MJ spend and status come from their own tables and channel tests
+// use "test", so those sources are excluded from the log aggregation.
 const (
 	LogUsageSourceText = "text"
 	LogUsageSourceTask = "task"
 	LogUsageSourceMJ   = "mj"
 	LogUsageSourceFee  = "fee"
+	LogUsageSourceTest = "test"
+)
+
+// Log.Outcome values. Outcome records whether a usage-bearing request succeeded
+// or failed; an empty value means "not recorded" (legacy or non-usage rows).
+const (
+	UsageOutcomeSuccess = "success"
+	UsageOutcomeFailed  = "failed"
 )
 
 func ensureLogRequestId(log *Log) {
@@ -264,7 +280,7 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
+	err = LOG_DB.Model(&Log{}).Where("token_id = ? AND type <> ?", tokenId, LogTypeUsageFailure).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
 	formatUserLogs(logs, 0)
 	return logs, err
 }
@@ -502,6 +518,8 @@ type RecordConsumeLogParams struct {
 	Other            map[string]interface{} `json:"other"`
 	CacheTokens      int                    `json:"cache_tokens"`
 	UsageSource      string                 `json:"usage_source"`
+	Outcome          string                 `json:"outcome"`
+	DiscountRatio    float64                `json:"discount_ratio"`
 	// 以下作用域/归属字段由 service.RelayConsumeLogParams 从 RelayInfo 上一次性带入。
 	// 个人请求留空即可，NormalizeRecordConsumeLogParams 会补成 personal/调用者自己。
 	ScopeType                     string `json:"scope_type"`
@@ -777,6 +795,8 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		OrganizationBillingSessionKey: params.OrganizationBillingSessionKey,
 		CacheTokens:                   params.CacheTokens,
 		UsageSource:                   params.UsageSource,
+		Outcome:                       params.Outcome,
+		DiscountRatio:                 common.NormalizeDiscountRatio(params.DiscountRatio),
 		BillingEventKey:               billingEventKey,
 	}
 	NormalizeLogScope(log)
@@ -808,6 +828,68 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			OrganizationId:     params.OrganizationId,
 			ResponsibleUserId:  params.ResponsibleUserId,
 		})
+	}
+}
+
+// RecordUsageFailureLog writes the internal type=8 usage-failure accounting row
+// for a request that was sent upstream and finally failed without a consume log.
+// It is gated by LogConsumeEnabled (same as consume logs) and is independent of
+// ERROR_LOG_ENABLED; it never feeds data export.
+func RecordUsageFailureLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
+	if !common.LogConsumeEnabled {
+		return
+	}
+	NormalizeRecordConsumeLogParams(userId, &params)
+	hydrateRecordConsumeLogSnapshots(userId, &params)
+	logger.LogInfo(c, fmt.Sprintf("record usage failure log: userId=%d, params=%s", userId, common.GetJsonString(params)))
+	username := c.GetString("username")
+	requestId := c.GetString(common.RequestIdKey)
+	if params.RequestIdOverride != "" {
+		requestId = params.RequestIdOverride
+	}
+	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
+	log := &Log{
+		UserId:            userId,
+		Username:          username,
+		CreatedAt:         common.GetTimestamp(),
+		Type:              LogTypeUsageFailure,
+		Content:           params.Content,
+		PromptTokens:      0,
+		CompletionTokens:  0,
+		TokenName:         params.TokenName,
+		ModelName:         params.ModelName,
+		Quota:             0,
+		ChannelId:         params.ChannelId,
+		TokenId:           params.TokenId,
+		UseTime:           params.UseTimeSeconds,
+		IsStream:          params.IsStream,
+		Group:             params.Group,
+		RequestId:         requestId,
+		UpstreamRequestId: upstreamRequestId,
+		Other:             common.MapToJsonStr(params.Other),
+
+		ScopeType:                     params.ScopeType,
+		ScopeId:                       params.ScopeId,
+		BillingAccountType:            params.BillingAccountType,
+		BillingAccountId:              params.BillingAccountId,
+		OrganizationId:                params.OrganizationId,
+		OrganizationName:              params.OrganizationName,
+		ActorUserId:                   params.ActorUserId,
+		CreatorUserId:                 params.CreatorUserId,
+		CreatorName:                   params.CreatorName,
+		ResponsibleUserId:             params.ResponsibleUserId,
+		ResponsibleName:               params.ResponsibleName,
+		OrganizationBillingSessionId:  params.OrganizationBillingSessionId,
+		OrganizationBillingSessionKey: params.OrganizationBillingSessionKey,
+
+		CacheTokens:   0,
+		UsageSource:   LogUsageSourceText,
+		Outcome:       UsageOutcomeFailed,
+		DiscountRatio: common.NormalizeDiscountRatio(params.DiscountRatio),
+	}
+	NormalizeLogScope(log)
+	if err := createLog(log); err != nil {
+		logger.LogError(c, "failed to record usage failure log: "+err.Error())
 	}
 }
 
@@ -909,7 +991,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestId string, upstreamRequestId string, billingAccountType string, organizationId int) (logs []*Log, total int64, err error) {
 	var tx *gorm.DB
 	if logType == LogTypeUnknown {
-		tx = LOG_DB
+		tx = LOG_DB.Where("logs.type <> ?", LogTypeUsageFailure)
 	} else {
 		tx = LOG_DB.Where("logs.type = ?", logType)
 	}
@@ -1052,6 +1134,8 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 	tx := userLogScopeQuery(LOG_DB, userId, includeOrganization)
 	if logType != LogTypeUnknown {
 		tx = tx.Where("logs.type = ?", logType)
+	} else {
+		tx = tx.Where("logs.type <> ?", LogTypeUsageFailure)
 	}
 	if tx, err = applyUserLogFilters(tx, modelName, tokenName, group, requestId, upstreamRequestId, billingAccountType, organizationId, startTimestamp, endTimestamp, true); err != nil {
 		return nil, 0, err

@@ -62,8 +62,11 @@ type Midjourney struct {
 	FailReason  string `json:"fail_reason"`
 	ChannelId   int    `json:"channel_id"`
 	Quota       int    `json:"quota"`
-	Buttons     string `json:"buttons"`
-	Properties  string `json:"properties"`
+	// DiscountRatio 是提交时固化的用户×模型折扣率快照；0 表示未设置/待回填，
+	// 读路径把 <=0 归一为 1。
+	DiscountRatio float64 `json:"discount_ratio,omitempty" gorm:"default:0"`
+	Buttons       string  `json:"buttons"`
+	Properties    string  `json:"properties"`
 
 	TokenId          int    `json:"-" gorm:"default:0"`
 	BillingChannelId int    `json:"-" gorm:"default:0"`

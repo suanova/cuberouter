@@ -281,22 +281,23 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	midjResponse := &mjResp.Response
 	setMidjourneyUpstreamErrorAttribution(c, mjResp.StatusCode, midjResponse, false)
 	midjourneyTask := &model.Midjourney{
-		UserId:      info.UserId,
-		Code:        midjResponse.Code,
-		Action:      constant.MjActionSwapFace,
-		MjId:        midjResponse.Result,
-		Prompt:      "InsightFace",
-		PromptEn:    "",
-		Description: midjResponse.Description,
-		State:       "",
-		SubmitTime:  info.StartTime.UnixNano() / int64(time.Millisecond),
-		StartTime:   time.Now().UnixNano() / int64(time.Millisecond),
-		FinishTime:  0,
-		ImageUrl:    "",
-		Status:      "",
-		Progress:    "0%",
-		FailReason:  "",
-		ChannelId:   c.GetInt("channel_id"),
+		UserId:        info.UserId,
+		Code:          midjResponse.Code,
+		Action:        constant.MjActionSwapFace,
+		MjId:          midjResponse.Result,
+		Prompt:        "InsightFace",
+		PromptEn:      "",
+		Description:   midjResponse.Description,
+		State:         "",
+		SubmitTime:    info.StartTime.UnixNano() / int64(time.Millisecond),
+		StartTime:     time.Now().UnixNano() / int64(time.Millisecond),
+		FinishTime:    0,
+		ImageUrl:      "",
+		Status:        "",
+		Progress:      "0%",
+		FailReason:    "",
+		ChannelId:     c.GetInt("channel_id"),
+		DiscountRatio: common.NormalizeDiscountRatio(priceData.GroupRatioInfo.UserModelDiscount),
 	}
 	// 作用域必须在 PrepareMidjourneyTaskBilling 之前写入：Prepare 会按是否真正
 	// 扣到令牌额度来决定 task.TokenId 的存废，覆盖顺序反了会把组织令牌记成 0。
@@ -317,6 +318,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		}
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
 	}
+	common.SetContextKey(c, constant.ContextKeyMidjourneyTaskPersisted, true)
 	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(info, midjourneyTask, billingPrepared)
 	if billingErr != nil {
 		common.SysLog("error settling Midjourney quota: " + billingErr.Error())
@@ -630,22 +632,23 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	// 24-prompt包含敏感词 {"code":24,"description":"可能包含敏感词","properties":{"promptEn":"nude body","bannedWord":"nude"}}
 	// other: 提交错误，description为错误描述
 	midjourneyTask := &model.Midjourney{
-		UserId:      relayInfo.UserId,
-		Code:        midjResponse.Code,
-		Action:      midjRequest.Action,
-		MjId:        midjResponse.Result,
-		Prompt:      midjRequest.Prompt,
-		PromptEn:    "",
-		Description: midjResponse.Description,
-		State:       "",
-		SubmitTime:  time.Now().UnixNano() / int64(time.Millisecond),
-		StartTime:   0,
-		FinishTime:  0,
-		ImageUrl:    "",
-		Status:      "",
-		Progress:    "0%",
-		FailReason:  "",
-		ChannelId:   c.GetInt("channel_id"),
+		UserId:        relayInfo.UserId,
+		Code:          midjResponse.Code,
+		Action:        midjRequest.Action,
+		MjId:          midjResponse.Result,
+		Prompt:        midjRequest.Prompt,
+		PromptEn:      "",
+		Description:   midjResponse.Description,
+		State:         "",
+		SubmitTime:    time.Now().UnixNano() / int64(time.Millisecond),
+		StartTime:     0,
+		FinishTime:    0,
+		ImageUrl:      "",
+		Status:        "",
+		Progress:      "0%",
+		FailReason:    "",
+		ChannelId:     c.GetInt("channel_id"),
+		DiscountRatio: common.NormalizeDiscountRatio(priceData.GroupRatioInfo.UserModelDiscount),
 	}
 	// 作用域必须在 PrepareMidjourneyTaskBilling 之前写入，理由同 RelaySwapFace。
 	model.ApplyMidjourneyBillingScope(midjourneyTask, relayInfo)
@@ -711,6 +714,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			Description: "insert_midjourney_task_failed",
 		}
 	}
+	common.SetContextKey(c, constant.ContextKeyMidjourneyTaskPersisted, true)
 	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(relayInfo, midjourneyTask, billingPrepared)
 	if billingErr != nil {
 		common.SysLog("error settling Midjourney quota: " + billingErr.Error())
