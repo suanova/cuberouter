@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
@@ -274,16 +275,98 @@ func TestOrganizationLogsMemberOnlySeesOwnResponsibleLogs(t *testing.T) {
 	require.Equal(t, member.Id, logs[0].ResponsibleUserId)
 }
 
-func TestOrganizationLogsContentIsRedacted(t *testing.T) {
+func TestOrganizationLogsPreserveContent(t *testing.T) {
 	admin, _, organization, _, _ := createOrganizationLogFixture(t)
 
 	logs, _, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
 
 	require.NoError(t, err)
+	require.Len(t, logs, 2)
+	contents := []string{logs[0].Content, logs[1].Content}
+	require.ElementsMatch(t, []string{"member-secret", "admin-secret"}, contents)
+}
+
+func TestOrganizationLogsHideErrorContentFromNonAdmin(t *testing.T) {
+	_, member, organization, memberToken, _ := createOrganizationLogFixture(t)
+	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeError, 0, "status_code=400, raw upstream error", model.Log{})
+
+	logs, _, err := ListOrganizationLogs(member.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.Len(t, logs, 2)
+	for _, log := range logs {
+		if log.Type == model.LogTypeError {
+			require.Empty(t, log.Content)
+		} else {
+			require.NotEmpty(t, log.Content)
+		}
+	}
+
+	platformAdmin := createServiceTestUser(t, "org-log-error-content-admin", common.RoleAdminUser)
+	adminLogs, _, err := ListOrganizationLogs(platformAdmin.Id, organization.Id, OrganizationAccessModeAdmin, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.Len(t, adminLogs, 3)
+	require.Contains(t, []string{adminLogs[0].Content, adminLogs[1].Content, adminLogs[2].Content}, "status_code=400, raw upstream error")
+}
+
+func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
+	admin, _, organization, _, _ := createOrganizationLogFixture(t)
+	other := common.MapToJsonStr(map[string]interface{}{
+		"error_detail": map[string]interface{}{
+			"type":    "invalid_request_error",
+			"code":    "bad_request",
+			"param":   "temperature",
+			"message": "bad request",
+		},
+		"upstream_error": map[string]interface{}{
+			"status_code":  400,
+			"body_preview": `{"error":"bad"}`,
+			"endpoint":     "https://internal-upstream.example",
+			"headers":      map[string]interface{}{"Retry-After": "5"},
+		},
+		"admin_info": map[string]interface{}{"use_channel": []interface{}{"1"}},
+		"root_info":  map[string]interface{}{"upstream_task_id": "task-1"},
+		"audit_info": map[string]interface{}{"method": "POST"},
+	})
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("organization_id = ?", organization.Id).Updates(map[string]interface{}{"other": other}).Error)
+
+	logs, _, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
 	require.NotEmpty(t, logs)
 	for _, log := range logs {
-		require.Empty(t, log.Content)
+		parsed, err := common.StrToMap(log.Other)
+		require.NoError(t, err)
+		detail, ok := parsed["error_detail"].(map[string]interface{})
+		require.True(t, ok)
+		require.NotContains(t, detail, "message")
+		require.Equal(t, "temperature", detail["param"])
+		require.NotContains(t, parsed, "admin_info")
+		require.NotContains(t, parsed, "root_info")
+		require.NotContains(t, parsed, "audit_info")
+		upstream, ok := parsed["upstream_error"].(map[string]interface{})
+		require.True(t, ok)
+		require.NotContains(t, upstream, "endpoint")
+		require.NotContains(t, upstream, "headers")
+		require.NotContains(t, upstream, "body_preview")
+		require.EqualValues(t, 400, upstream["status_code"])
 	}
+
+	platformAdmin := createServiceTestUser(t, "org-log-platform-admin", common.RoleAdminUser)
+	adminLogs, _, err := ListOrganizationLogs(platformAdmin.Id, organization.Id, OrganizationAccessModeAdmin, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.NotEmpty(t, adminLogs)
+	parsed, err := common.StrToMap(adminLogs[0].Other)
+	require.NoError(t, err)
+	require.Contains(t, parsed, "admin_info")
+	require.Contains(t, parsed, "root_info")
+	require.Contains(t, parsed, "audit_info")
+	detail, ok := parsed["error_detail"].(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "bad request", detail["message"])
+	upstream, ok := parsed["upstream_error"].(map[string]interface{})
+	require.True(t, ok)
+	require.Contains(t, upstream, "endpoint")
+	require.Contains(t, upstream, "headers")
+	require.Equal(t, `{"error":"bad"}`, upstream["body_preview"])
 }
 
 func TestOrganizationLogsExcludePersonalLogs(t *testing.T) {

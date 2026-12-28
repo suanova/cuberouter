@@ -1,6 +1,8 @@
 package relayconvert
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -523,6 +525,141 @@ func TestConvertRequestResponsesToGeminiSkipsThoughtSignatureWhenDisabled(t *tes
 	require.Len(t, geminiReq.Contents[0].Parts, 1)
 	require.NotNil(t, geminiReq.Contents[0].Parts[0].FunctionCall)
 	assert.Empty(t, geminiReq.Contents[0].Parts[0].ThoughtSignature)
+}
+
+func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.T) {
+	SetMediaResolver(MediaResolver{
+		GetBase64Data: func(_ context.Context, source types.FileSource, _ ...string) (string, string, error) {
+			data := source.GetRawData()
+			if idx := strings.LastIndex(data, ","); idx >= 0 {
+				data = data[idx+1:]
+			}
+			return data, "image/png", nil
+		},
+		DecodeBase64FileData: defaultMediaResolver.DecodeBase64FileData,
+	})
+	t.Cleanup(func() {
+		SetMediaResolver(defaultMediaResolver)
+	})
+
+	info := &convmeta.Values{
+		ConversionChain:     []types.RelayFormat{types.RelayFormatOpenAIResponses},
+		ChannelMetaAttached: true,
+		UpstreamModelName:   "gemini-test",
+	}
+	tests := []struct {
+		name           string
+		output         any
+		wantResult     []any
+		wantInlineData []string
+	}{
+		{
+			name: "content part array",
+			output: []map[string]any{
+				{"type": "input_text", "text": "captured screenshots"},
+				{"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+				{"type": "input_image", "image_url": "data:image/png;base64,BBBB"},
+			},
+			wantResult:     []any{map[string]any{"type": "input_text", "text": "captured screenshots"}},
+			wantInlineData: []string{"AAAA", "BBBB"},
+		},
+		{
+			name: "image only content part array",
+			output: []map[string]any{
+				{"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+			},
+			wantResult:     []any{},
+			wantInlineData: []string{"AAAA"},
+		},
+		{
+			name:           "stringified content part array",
+			output:         `[{"type":"input_text","text":"captured screenshots"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]`,
+			wantResult:     []any{map[string]any{"type": "input_text", "text": "captured screenshots"}},
+			wantInlineData: []string{"AAAA"},
+		},
+		{
+			name: "text only content part array",
+			output: []map[string]any{
+				{"type": "input_text", "text": "captured screenshots"},
+			},
+			wantResult: []any{map[string]any{"type": "input_text", "text": "captured screenshots"}},
+		},
+		{
+			name:   "json object string",
+			output: `{"ok":true}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &dto.OpenAIResponsesRequest{
+				Model: "gemini-test",
+				Input: mustRawMessage(t, []map[string]any{
+					{
+						"type":      "function_call",
+						"call_id":   "call_1",
+						"name":      "screenshot",
+						"arguments": map[string]any{},
+					},
+					{
+						"type":    "function_call_output",
+						"call_id": "call_1",
+						"output":  tt.output,
+					},
+				}),
+			}
+
+			result, err := ConvertRequest(nil, info, types.RelayFormatGemini, req)
+
+			require.NoError(t, err)
+			geminiReq, ok := result.Value.(*dto.GeminiChatRequest)
+			require.True(t, ok)
+			require.Len(t, geminiReq.Contents, 2)
+			assert.Equal(t, "user", geminiReq.Contents[1].Role)
+			parts := geminiReq.Contents[1].Parts
+			require.Len(t, parts, 1+len(tt.wantInlineData))
+
+			functionResponse := parts[0].FunctionResponse
+			require.NotNil(t, functionResponse)
+			assert.Equal(t, "screenshot", functionResponse.Name)
+			if tt.wantResult != nil {
+				assert.Equal(t, tt.wantResult, functionResponse.Response["result"])
+			} else {
+				assert.Equal(t, map[string]any{"ok": true}, functionResponse.Response)
+			}
+			assert.Empty(t, functionResponse.Parts)
+
+			for i, want := range tt.wantInlineData {
+				inlineData := parts[1+i].InlineData
+				require.NotNil(t, inlineData)
+				assert.Equal(t, "image/png", inlineData.MimeType)
+				assert.Equal(t, want, inlineData.Data)
+			}
+		})
+	}
+}
+
+func TestConvertRequestResponsesToGeminiGemini4ReasoningEffort(t *testing.T) {
+	info := &convmeta.Values{
+		ConversionChain:     []types.RelayFormat{types.RelayFormatOpenAIResponses},
+		ChannelMetaAttached: true,
+		UpstreamModelName:   "gemini-4-carbon",
+	}
+	req := &dto.OpenAIResponsesRequest{
+		Model:     "gemini-4-carbon-o",
+		Input:     mustRawMessage(t, "Reply with OK."),
+		Reasoning: &dto.Reasoning{Effort: "high"},
+	}
+
+	result, err := ConvertRequest(nil, info, types.RelayFormatGemini, req)
+
+	require.NoError(t, err)
+	geminiReq, ok := result.Value.(*dto.GeminiChatRequest)
+	require.True(t, ok)
+	require.NotNil(t, geminiReq.GenerationConfig.ThinkingConfig)
+	assert.Equal(t, "high", geminiReq.GenerationConfig.ThinkingConfig.ThinkingLevel)
+	assert.Nil(t, geminiReq.GenerationConfig.ThinkingConfig.ThinkingBudget)
+	assert.Equal(t, "high", info.GetReasoningEffort())
 }
 
 func TestConvertRequestOpenAIChatToGeminiAddsThoughtSignatureForAdvancedCustom(t *testing.T) {

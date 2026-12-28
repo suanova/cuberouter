@@ -1,17 +1,32 @@
 package kitutil
 
 import (
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
 )
 
+const credentialValuePattern = `(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s'"]+)`
+
 var (
 	maskURLPattern    = regexp.MustCompile(`(http|https)://[^\s/$.?#].[^\s]*`)
 	maskDomainPattern = regexp.MustCompile(`\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}\b`)
 	maskIPPattern     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	// maskApiKeyPattern matches patterns like 'api_key:xxx' or "api_key:xxx" to mask the API key value
-	maskApiKeyPattern = regexp.MustCompile(`(['"]?)api_key:([^\s'"]+)(['"]?)`)
+	// maskAPIKeyPattern matches api_key / api-key / x-api-key assignments,
+	// including JSON-style quoted header names and values.
+	maskAPIKeyPattern = regexp.MustCompile(`(?i)\b((?:x-)?api[_-]?key['"]?\s*[:=]\s*)(` + credentialValuePattern + `)`)
+	// maskSecretFieldPattern masks values of common secret-bearing keys such as
+	// password, secret and token in plain or JSON-style key/value pairs.
+	maskSecretFieldPattern = regexp.MustCompile(`(?i)\b((?:(?:client|access|refresh|auth|id)[_-])?(?:password|passwd|pwd|secret(?:[_-]?key)?|token|credential)['"]?\s*[:=]\s*)(` + credentialValuePattern + `)`)
+	// maskAuthorizationPattern masks credentials after an Authorization header or
+	// assignment while preserving the scheme (e.g. "Authorization: Bearer ***").
+	maskAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization['"]?\s*[:=]\s*(?:[a-z]+\s+)?)(` + credentialValuePattern + `)`)
+	// maskBearerPattern matches a Bearer scheme case-insensitively; the token is
+	// validated in looksLikeBearerToken so ordinary prose stays intact.
+	maskBearerPattern = regexp.MustCompile(`(?i)\b(bearer\s+)([a-z0-9._~+/=-]+)`)
+	// maskSecretTokenPattern masks common sk- prefixed API keys.
+	maskSecretTokenPattern = regexp.MustCompile(`(?i)\bsk-[a-z0-9_-]+\b`)
 )
 
 // maskHostTail returns the tail parts of a domain/host that should be preserved.
@@ -30,14 +45,29 @@ func maskHostTail(parts []string) []string {
 }
 
 // maskHostForURL collapses subdomains and keeps only masked prefix + preserved tail.
-// Example: api.openai.com -> ***.com, sub.domain.co.uk -> ***.co.uk
+// IP literals are masked as a whole so URL hosts never keep part of the address.
+// Example: api.openai.com -> ***.com, sub.domain.co.uk -> ***.co.uk,
+// 192.168.1.1:8080 -> ***:8080
 func maskHostForURL(host string) string {
-	parts := strings.Split(host, ".")
+	hostname := host
+	port := ""
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		hostname, port = h, p
+	}
+	suffix := ""
+	if port != "" {
+		suffix = ":" + port
+	}
+	hostname = strings.Trim(hostname, "[]")
+	if net.ParseIP(hostname) != nil {
+		return "***" + suffix
+	}
+	parts := strings.Split(hostname, ".")
 	if len(parts) < 2 {
-		return "***"
+		return "***" + suffix
 	}
 	tail := maskHostTail(parts)
-	return "***." + strings.Join(tail, ".")
+	return "***." + strings.Join(tail, ".") + suffix
 }
 
 // maskHostForPlainDomain masks a plain domain and reflects subdomain depth with multiple ***.
@@ -56,21 +86,11 @@ func maskHostForPlainDomain(domain string) string {
 	return stars + "." + strings.Join(tail, ".")
 }
 
-// MaskSensitiveInfo masks sensitive information like URLs, IPs, and domain names in a string
-// Example:
-// http://example.com -> http://***.com
-// https://api.test.org/v1/users/123?key=secret -> https://***.org/***/***/?key=***
-// https://sub.domain.co.uk/path/to/resource -> https://***.co.uk/***/***
-// 192.168.1.1 -> ***.***.***.***
-// openai.com -> ***.com
-// www.openai.com -> ***.***.com
-// api.openai.com -> ***.***.com
-func MaskSensitiveInfo(str string) string {
-	// Mask URLs
-	str = maskURLPattern.ReplaceAllStringFunc(str, func(urlStr string) string {
+func maskURLs(str string) string {
+	return maskURLPattern.ReplaceAllStringFunc(str, func(urlStr string) string {
 		u, err := url.Parse(urlStr)
 		if err != nil {
-			return urlStr
+			return "***"
 		}
 
 		host := u.Host
@@ -118,17 +138,162 @@ func MaskSensitiveInfo(str string) string {
 
 		return result
 	})
+}
 
-	// Mask domain names without protocol (like openai.com, www.openai.com)
-	str = maskDomainPattern.ReplaceAllStringFunc(str, func(domain string) string {
+func maskDomains(str string) string {
+	return maskDomainPattern.ReplaceAllStringFunc(str, func(domain string) string {
 		return maskHostForPlainDomain(domain)
 	})
+}
 
-	// Mask IP addresses
-	str = maskIPPattern.ReplaceAllString(str, "***.***.***.***")
+func maskIPs(str string) string {
+	str = maskIPv6(str)
+	return maskIPPattern.ReplaceAllString(str, "***.***.***.***")
+}
 
-	// Mask API keys (e.g., "api_key:AIzaSyAAAaUooTUni8AdaOkSRMda30n_Q4vrV70" -> "api_key:***")
-	str = maskApiKeyPattern.ReplaceAllString(str, "${1}api_key:***${3}")
+func maskIPv6(str string) string {
+	var b strings.Builder
+	b.Grow(len(str))
+	for i := 0; i < len(str); {
+		if isIPv6TokenDelimiter(str[i]) {
+			b.WriteByte(str[i])
+			i++
+			continue
+		}
+		start := i
+		for i < len(str) && !isIPv6TokenDelimiter(str[i]) {
+			i++
+		}
+		token := str[start:i]
+		if masked, ok := maskIPv6Token(token); ok {
+			b.WriteString(masked)
+		} else {
+			b.WriteString(token)
+		}
+	}
+	return b.String()
+}
 
-	return str
+func isIPv6TokenDelimiter(b byte) bool {
+	if b <= ' ' || b >= 0x7f {
+		return true
+	}
+	switch b {
+	case ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`',
+		'=', '|', '\\', '/', '!', '?', '#', '%':
+		return true
+	}
+	return false
+}
+
+const maxIPv6LiteralBytes = 45
+
+func maskIPv6Token(token string) (string, bool) {
+	if !strings.Contains(token, ":") {
+		return token, false
+	}
+	if masked, ok := maskIPv6LiteralInToken(token); ok {
+		return masked, true
+	}
+	// Retry without trailing sentence punctuation. A valid compressed address
+	// ending in "::" already matched in the intact pass, so only periods and a
+	// single trailing colon are peeled here.
+	withoutPeriods := strings.TrimRight(token, ".")
+	if withoutPeriods != token {
+		if masked, ok := maskIPv6LiteralInToken(withoutPeriods); ok {
+			return masked + token[len(withoutPeriods):], true
+		}
+	}
+	trimmed := strings.TrimSuffix(withoutPeriods, ":")
+	if trimmed != withoutPeriods {
+		if masked, ok := maskIPv6LiteralInToken(trimmed); ok {
+			return masked + token[len(trimmed):], true
+		}
+	}
+	return token, false
+}
+
+func maskIPv6LiteralInToken(token string) (string, bool) {
+	// Candidate starts are the token start and each byte after a colon (to
+	// handle label prefixes like "ip:2001:db8::1"). Each candidate is bounded
+	// to the longest possible IPv6 literal so colon-heavy text stays linear.
+	for start := 0; start < len(token); {
+		end := start + maxIPv6LiteralBytes
+		if end > len(token) {
+			end = len(token)
+		}
+		candidate := token[start:end]
+		if strings.Contains(candidate, ":") &&
+			strings.ContainsAny(candidate, "0123456789abcdefABCDEF") &&
+			net.ParseIP(candidate) != nil {
+			return token[:start] + "***" + token[start+len(candidate):], true
+		}
+		next := strings.IndexByte(token[start:], ':')
+		if next < 0 {
+			break
+		}
+		start += next + 1
+	}
+	return token, false
+}
+
+func maskAPIKeys(str string) string {
+	str = replaceCredentialValues(str, maskAPIKeyPattern)
+	str = replaceCredentialValues(str, maskSecretFieldPattern)
+	str = replaceCredentialValues(str, maskAuthorizationPattern)
+	str = maskBearerPattern.ReplaceAllStringFunc(str, func(match string) string {
+		parts := maskBearerPattern.FindStringSubmatch(match)
+		if len(parts) != 3 || !looksLikeBearerToken(parts[2]) {
+			return match
+		}
+		return parts[1] + "***"
+	})
+	return maskSecretTokenPattern.ReplaceAllString(str, "***")
+}
+
+func replaceCredentialValues(str string, pattern *regexp.Regexp) string {
+	return pattern.ReplaceAllStringFunc(str, func(match string) string {
+		parts := pattern.FindStringSubmatch(match)
+		if len(parts) != 3 {
+			return match
+		}
+		value := parts[2]
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			quote := value[:1]
+			return parts[1] + quote + "***" + quote
+		}
+		return parts[1] + "***"
+	})
+}
+
+func looksLikeBearerToken(token string) bool {
+	if len(token) >= 8 {
+		return true
+	}
+	return strings.ContainsAny(token, "0123456789._~+/=-")
+}
+
+// MaskSensitiveInfo masks sensitive information like URLs, IPs, and domain names in a string
+// Example:
+// http://example.com -> http://***.com
+// https://api.test.org/v1/users/123?key=secret -> https://***.org/***/***/?key=***
+// https://sub.domain.co.uk/path/to/resource -> https://***.co.uk/***/***
+// 192.168.1.1 -> ***.***.***.***
+// openai.com -> ***.com
+// www.openai.com -> ***.***.com
+// api.openai.com -> ***.***.com
+func MaskSensitiveInfo(str string) string {
+	str = maskURLs(str)
+	str = maskAPIKeys(str)
+	str = maskDomains(str)
+	return maskIPs(str)
+}
+
+// MaskSensitiveURLsAndKeys masks URLs, IP addresses, and api_key values while
+// leaving bare dotted identifiers such as "response.format" intact. Use it for
+// structured fields whose dotted text is an identifier rather than a hostname.
+func MaskSensitiveURLsAndKeys(str string) string {
+	str = maskURLs(str)
+	str = maskAPIKeys(str)
+	return maskIPs(str)
 }

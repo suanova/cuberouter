@@ -262,9 +262,9 @@ export function organizationLogTokenName(row: OrganizationLogRow): string {
  * Adapt one organization log row to the shared usage-log row shape.
  *
  * The two endpoints return the same `model.Log`, but the organization view's
- * type omits fields it never displays and blanks `content` on the server. The
- * shared details dialog expects the full personal-row shape, so fill the
- * organization-owned defaults explicitly rather than casting.
+ * type omits fields it never displays. The shared details dialog expects the
+ * full personal-row shape, so fill the organization-owned defaults explicitly
+ * rather than casting.
  */
 export function organizationLogToUsageLog(row: OrganizationLogRow): UsageLog {
   const model = organizationLogModelInfo(row)

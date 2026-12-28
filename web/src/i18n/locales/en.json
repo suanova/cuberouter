@@ -6676,6 +6676,14 @@
     "Timeout": "Timeout",
     "TLS": "TLS",
     "Connection reset": "Connection reset",
-    "Source filter affects chart bars only; rate, summary and breakdown cover all sources.": "Source filter affects chart bars only; rate, summary and breakdown cover all sources."
+    "Source filter affects chart bars only; rate, summary and breakdown cover all sources.": "Source filter affects chart bars only; rate, summary and breakdown cover all sources.",
+    "Error Details": "Error Details",
+    "Error Source": "Error Source",
+    "Error Category": "Error Category",
+    "Failure Cause": "Failure Cause",
+    "Error Type": "Error Type",
+    "Error Code": "Error Code",
+    "Upstream Status Code": "Upstream Status Code",
+    "Response Headers": "Response Headers"
   }
 }

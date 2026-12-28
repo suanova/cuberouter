@@ -76,7 +76,7 @@
 
 **root_info**：仅 root 可见（非 root 经 `FormatAdminLogs` 剥离，`model/log.go:211`）。
 
-**错误（type=5）**（`controller/relay.go:425-451`）：`request_path`、`error_type`、`error_code`、`status_code`、`channel_id/name/type` + `admin_info`。
+**错误（type=5）**（`controller/relay.go`）：`request_path`、`error_type`、`error_code`、`status_code`、`error_source/error_category/failure_cause`、`error_detail`（上游错误对象的 `type/code/param/message`，各字段脱敏，覆盖 URL、IPv4/IPv6、畸形 URL 及 `api_key`/`Authorization`/`Bearer`/`sk-`/`password`/`secret`/`token` 等凭据字段；message 含截断标记总长不超过 2048 字节、其余 256 字节，`DEBUG=true` 也不放开上限）、`channel_id/name/type` + `admin_info` + `upstream_error`（上游状态码、request_id、响应头、endpoint、请求/上游模型、脱敏截断的 `body_preview`）。非管理员读取时 `admin_info`/`root_info`/`audit_info` 与 `upstream_error.endpoint/headers` 在服务端剥离（`model.StripUserHiddenLogFields`，个人 `/api/log/self` 与组织日志共用）；组织日志的非平台管理员读取还会额外剥离原始上游错误文本 `error_detail.message` 与 `upstream_error.body_preview`（`model.StripOrganizationRawErrorFields`）并清空错误日志的 `content`，个人 `/api/log/self` 与平台管理员保留。
 
 **审计/登录/充值**：`op`（action+params，前端 i18n 渲染）、`audit_info`（method/route/status）；充值另有 `admin_info.{server_ip,node_name,caller_ip,payment_method,callback_payment_method,version}`（`model/log.go:342-368`）。
 
@@ -101,7 +101,8 @@
 
 - `GET /api/log`（OpsAuth，全量）与 `GET /api/log/self`（UserAuth，个人）——`router/api-router.go:375-383`；聚合在 `model.GetAllLogs` / `model.GetUserLogs`（`model/log.go:777/873`），查 `LOG_DB`。
 - 个人视图用 `personalLogScopeQuery` 排除非 personal 作用域（`model/log.go:147-153`）——**组织消费不会出现在个人视图**。对渠道/模型总账用全量接口，不走 self。
-- 组织消费明细：`GET /api/organizations/:id/logs`（`service/organization_log.go`），查的是**同一张 `logs` 表**，过滤 `billing_account_type='organization' AND billing_account_id=orgId AND organization_id=orgId`（`:191`），且接口会清空 `content`（`:71`）。
+- `GET /api/log/token`（TokenAuthReadOnly，按密钥查 token 日志）：组织作用域 token 同样清空 `content` 并剥离 `error_detail.message`/`upstream_error.body_preview`（以及 `admin_info` 等），个人作用域 token 保留脱敏后的错误文本，口径与 `/api/log/self` 一致。
+- 组织消费明细：`GET /api/organizations/:id/logs`（`service/organization_log.go`），查的是**同一张 `logs` 表**，过滤 `billing_account_type='organization' AND billing_account_id=orgId AND organization_id=orgId`（`:191`）；返回行保留 `content`（与个人日志一致），非平台管理员访问时经 `model.StripUserHiddenLogFields` 剥离 `admin_info`/`root_info`/`audit_info` 与 `upstream_error.endpoint/headers`，经 `model.StripOrganizationRawErrorFields` 剥离 `error_detail.message`/`upstream_error.body_preview`，且错误日志（type=5）的 `content` 会被清空（其中包含同一份原始上游错误文本）。
 - 组织审计日志是**另一张表** `organization_audit_logs`（`service/organization_audit_query.go:71`，主库 `DB`），与消费日志无关。
 
 ## 6. 保留与清理

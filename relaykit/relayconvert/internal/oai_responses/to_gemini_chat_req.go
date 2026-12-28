@@ -146,11 +146,13 @@ func OpenAIResponsesRequestToGeminiChat(c context.Context, req *dto.OpenAIRespon
 			}
 			appendGeminiContentPart(geminiRequest, "model", part)
 		case ResponsesInputTypeFunctionCallOutput:
-			part, err := responsesFunctionOutputItemToGeminiPart(item, callNames)
+			parts, err := responsesFunctionOutputItemToGeminiParts(c, item, callNames)
 			if err != nil {
 				return nil, err
 			}
-			appendGeminiContentPart(geminiRequest, "user", part)
+			for _, part := range parts {
+				appendGeminiContentPart(geminiRequest, "user", part)
+			}
 		default:
 			role := responsesGeminiRole(item)
 			parts, err := responsesInputContentToGeminiParts(c, item["content"])
@@ -271,26 +273,108 @@ func responsesFunctionCallItemToGeminiPart(item map[string]any) (dto.GeminiPart,
 	}, callID, nil
 }
 
-func responsesFunctionOutputItemToGeminiPart(item map[string]any, callNames map[string]string) (dto.GeminiPart, error) {
+func responsesFunctionOutputItemToGeminiParts(c context.Context, item map[string]any, callNames map[string]string) ([]dto.GeminiPart, error) {
 	callID := CallID(item)
 	name := strings.TrimSpace(kitutil.Interface2String(item["name"]))
 	if name == "" {
 		name = callNames[callID]
 	}
+	responseContent, mediaParts, err := responsesFunctionOutputToGeminiContent(c, item["output"])
+	if err != nil {
+		return nil, err
+	}
 	response := &dto.GeminiFunctionResponse{
 		Name:     name,
-		Response: GeminiResponseMap(item["output"]),
+		Response: responseContent,
 	}
 	if callID != "" {
 		id, err := kitutil.Marshal(callID)
 		if err != nil {
-			return dto.GeminiPart{}, fmt.Errorf("failed to marshal function response ID: %w", err)
+			return nil, fmt.Errorf("failed to marshal function response ID: %w", err)
 		}
 		response.ID = id
 	}
-	return dto.GeminiPart{
-		FunctionResponse: response,
-	}, nil
+	parts := make([]dto.GeminiPart, 0, 1+len(mediaParts))
+	parts = append(parts, dto.GeminiPart{FunctionResponse: response})
+	return append(parts, mediaParts...), nil
+}
+
+// responsesFunctionOutputToGeminiContent 把 function_call_output.output 拆成
+// functionResponse.response 与紧随其后的 inlineData parts。工具输出可以是内容项
+// 数组（如截图工具返回 input_text + input_image）；媒体项若留在 response 里会被
+// Gemini 按文本分词，Base64 很快撑爆上下文。
+func responsesFunctionOutputToGeminiContent(c context.Context, output any) (map[string]any, []dto.GeminiPart, error) {
+	contentParts := responsesFunctionOutputContentParts(output)
+	if contentParts == nil {
+		return GeminiResponseMap(output), nil, nil
+	}
+
+	responseItems := make([]any, 0, len(contentParts))
+	mediaParts := make([]dto.GeminiPart, 0)
+	for _, contentPart := range contentParts {
+		partType := strings.TrimSpace(kitutil.Interface2String(contentPart["type"]))
+		if !isGeminiMediaPartType(partType) || ContentPartToFileSource(contentPart) == nil {
+			responseItems = append(responseItems, contentPart)
+			continue
+		}
+		nextParts, err := responsesContentPartToGeminiParts(c, contentPart)
+		if err != nil {
+			return nil, nil, err
+		}
+		mediaParts = append(mediaParts, nextParts...)
+	}
+	return map[string]any{"result": responseItems}, mediaParts, nil
+}
+
+// responsesFunctionOutputContentParts 识别带媒体项的内容项数组（含 JSON 字符串
+// 形式）；纯文本或非内容项数组返回 nil，沿用原有的 response 映射。
+func responsesFunctionOutputContentParts(output any) []map[string]any {
+	var items []map[string]any
+	switch typed := output.(type) {
+	case []map[string]any:
+		items = typed
+	case []any:
+		items = make([]map[string]any, 0, len(typed))
+		for _, rawItem := range typed {
+			item, ok := rawItem.(map[string]any)
+			if !ok {
+				return nil
+			}
+			items = append(items, item)
+		}
+	case string:
+		if err := kitutil.Unmarshal([]byte(typed), &items); err != nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	hasMedia := false
+	for _, item := range items {
+		partType := strings.TrimSpace(kitutil.Interface2String(item["type"]))
+		if partType == "" {
+			return nil
+		}
+		if isGeminiMediaPartType(partType) {
+			hasMedia = true
+		}
+	}
+	if !hasMedia {
+		return nil
+	}
+	return items
+}
+
+func isGeminiMediaPartType(partType string) bool {
+	switch partType {
+	case "input_image", "input_file", "input_audio", "input_video":
+		return true
+	default:
+		return false
+	}
 }
 
 func appendGeminiContentPart(req *dto.GeminiChatRequest, role string, part dto.GeminiPart) {
