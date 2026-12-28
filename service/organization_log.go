@@ -72,6 +72,7 @@ func ListOrganizationLogs(operatorUserId, organizationId int, accessMode string,
 		log.Content = ""
 		if accessMode != OrganizationAccessModeAdmin {
 			log.Other = model.StripUserHiddenLogFields(log.Other)
+			log.Other = model.StripOrganizationRawErrorFields(log.Other)
 		}
 		model.NormalizeLogScope(log)
 	}

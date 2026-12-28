@@ -290,7 +290,12 @@ func TestOrganizationLogsContentIsRedacted(t *testing.T) {
 func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
 	admin, _, organization, _, _ := createOrganizationLogFixture(t)
 	other := common.MapToJsonStr(map[string]interface{}{
-		"error_detail": map[string]interface{}{"message": "bad request"},
+		"error_detail": map[string]interface{}{
+			"type":    "invalid_request_error",
+			"code":    "bad_request",
+			"param":   "temperature",
+			"message": "bad request",
+		},
 		"upstream_error": map[string]interface{}{
 			"status_code":  400,
 			"body_preview": `{"error":"bad"}`,
@@ -309,7 +314,10 @@ func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
 	for _, log := range logs {
 		parsed, err := common.StrToMap(log.Other)
 		require.NoError(t, err)
-		require.Contains(t, parsed, "error_detail")
+		detail, ok := parsed["error_detail"].(map[string]interface{})
+		require.True(t, ok)
+		require.NotContains(t, detail, "message")
+		require.Equal(t, "temperature", detail["param"])
 		require.NotContains(t, parsed, "admin_info")
 		require.NotContains(t, parsed, "root_info")
 		require.NotContains(t, parsed, "audit_info")
@@ -317,7 +325,8 @@ func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
 		require.True(t, ok)
 		require.NotContains(t, upstream, "endpoint")
 		require.NotContains(t, upstream, "headers")
-		require.Equal(t, `{"error":"bad"}`, upstream["body_preview"])
+		require.NotContains(t, upstream, "body_preview")
+		require.EqualValues(t, 400, upstream["status_code"])
 	}
 
 	platformAdmin := createServiceTestUser(t, "org-log-platform-admin", common.RoleAdminUser)
@@ -329,10 +338,14 @@ func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
 	require.Contains(t, parsed, "admin_info")
 	require.Contains(t, parsed, "root_info")
 	require.Contains(t, parsed, "audit_info")
+	detail, ok := parsed["error_detail"].(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "bad request", detail["message"])
 	upstream, ok := parsed["upstream_error"].(map[string]interface{})
 	require.True(t, ok)
 	require.Contains(t, upstream, "endpoint")
 	require.Contains(t, upstream, "headers")
+	require.Equal(t, `{"error":"bad"}`, upstream["body_preview"])
 }
 
 func TestOrganizationLogsExcludePersonalLogs(t *testing.T) {

@@ -92,6 +92,16 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 			want:  "listen on ***",
 		},
 		{
+			name:  "ipv6 with zone",
+			input: "link fe80::1%eth0 down",
+			want:  "link ***%eth0 down",
+		},
+		{
+			name:  "labeled ipv6 with zone",
+			input: "ip:fe80::1%eth0",
+			want:  "ip:***%eth0",
+		},
+		{
 			name:  "ipv6 mapped ipv4",
 			input: "from ::ffff:192.168.1.1",
 			want:  "from ***",

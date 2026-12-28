@@ -155,23 +155,42 @@ describe('error log details', () => {
     expectRow('Response Headers', 'Retry-After: 5')
   })
 
-  test('shows the same structured error to an organization viewer', () => {
+  test('shows only safe structured error fields to an organization viewer', () => {
     renderErrorLog(
-      errorLog({
-        scope_type: 'organization',
-        billing_account_type: 'organization',
-        billing_account_id: 9,
-        organization_id: 9,
-        organization_name: 'Acme',
-        responsible_user_id: 7,
-        responsible_name: 'bob',
-      }),
+      errorLog(
+        {
+          scope_type: 'organization',
+          billing_account_type: 'organization',
+          billing_account_id: 9,
+          organization_id: 9,
+          organization_name: 'Acme',
+          responsible_user_id: 7,
+          responsible_name: 'bob',
+        },
+        {
+          error_detail: {
+            type: 'invalid_request_error',
+            code: 'decimal_above_max_value',
+            param: 'temperature',
+          },
+          upstream_error: {
+            status_code: 400,
+            request_id: 'upstream-req-1',
+            requested_model: 'gpt-4o',
+            upstream_model: 'gpt-4o-2024-11-20',
+          },
+        }
+      ),
       { organization: true }
     )
 
     expect(screen.getByText('Error Details')).toBeInTheDocument()
+    expectRow('Error Type', 'invalid_request_error')
+    expectRow('Error Code', 'decimal_above_max_value')
     expectRow('Parameter', 'temperature')
-    expect(screen.getByText('Upstream Response')).toBeInTheDocument()
+    expectRow('Upstream Status Code', '400')
+    expect(screen.queryByText('Error Message')).not.toBeInTheDocument()
+    expect(screen.queryByText('Upstream Response')).not.toBeInTheDocument()
     expect(screen.queryByText('Endpoint')).not.toBeInTheDocument()
   })
 
