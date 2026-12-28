@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -15,6 +16,17 @@ import (
 
 	"gorm.io/gorm"
 )
+
+// NormalizeDiscountRatio normalizes a user-model discount ratio into a usable
+// multiplier. Missing or out-of-range values (NaN, <= 0, > 1) mean "no
+// discount" and normalize to 1; valid discounts are kept verbatim so
+// four-decimal values such as 0.8575 keep their precision.
+func NormalizeDiscountRatio(ratio float64) float64 {
+	if math.IsNaN(ratio) || ratio <= 0 || ratio > 1 {
+		return 1
+	}
+	return ratio
+}
 
 func applyExplicitLogTextFilter(tx *gorm.DB, column string, value string) (*gorm.DB, error) {
 	if value == "" {
@@ -803,7 +815,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		CacheTokens:                   params.CacheTokens,
 		UsageSource:                   params.UsageSource,
 		Outcome:                       params.Outcome,
-		DiscountRatio:                 common.NormalizeDiscountRatio(params.DiscountRatio),
+		DiscountRatio:                 NormalizeDiscountRatio(params.DiscountRatio),
 		BillingEventKey:               billingEventKey,
 	}
 	NormalizeLogScope(log)
@@ -892,7 +904,7 @@ func RecordUsageFailureLog(c *gin.Context, userId int, params RecordConsumeLogPa
 		CacheTokens:   0,
 		UsageSource:   LogUsageSourceText,
 		Outcome:       UsageOutcomeFailed,
-		DiscountRatio: common.NormalizeDiscountRatio(params.DiscountRatio),
+		DiscountRatio: NormalizeDiscountRatio(params.DiscountRatio),
 	}
 	NormalizeLogScope(log)
 	if err := createLog(log); err != nil {

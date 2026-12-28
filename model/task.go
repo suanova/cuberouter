@@ -1183,7 +1183,7 @@ func (t *Task) fillRefundRetryDiscountRatio() {
 	}
 	ratio := 1.0
 	if bc := t.PrivateData.BillingContext; bc != nil {
-		ratio = common.NormalizeDiscountRatio(bc.UserModelDiscount)
+		ratio = NormalizeDiscountRatio(bc.UserModelDiscount)
 	}
 	t.DiscountRatio = ratio
 }
@@ -1201,7 +1201,7 @@ func (t *Task) EnsureRefundRetryMarker() error {
 	if ratioMissing {
 		ratio = 1.0
 		if bc := t.PrivateData.BillingContext; bc != nil {
-			ratio = common.NormalizeDiscountRatio(bc.UserModelDiscount)
+			ratio = NormalizeDiscountRatio(bc.UserModelDiscount)
 		}
 	}
 	updates := map[string]any{}

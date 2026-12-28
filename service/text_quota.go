@@ -41,7 +41,23 @@ func consumeDiscountRatio(relayInfo *relaycommon.RelayInfo) float64 {
 	if relayInfo == nil {
 		return 1
 	}
-	return common.NormalizeDiscountRatio(relayInfo.PriceData.GroupRatioInfo.UserModelDiscount)
+	return model.NormalizeDiscountRatio(relayInfo.PriceData.GroupRatioInfo.UserModelDiscount)
+}
+
+// attachSettleFailure records the settle-failed marker at the top level and
+// keeps the raw error under admin_info so personal log formatting strips it
+// from user-visible payloads.
+func attachSettleFailure(other map[string]interface{}, settleErr error) {
+	if other == nil || settleErr == nil {
+		return
+	}
+	other["settle_failed"] = true
+	adminInfo, ok := other["admin_info"].(map[string]interface{})
+	if !ok || adminInfo == nil {
+		adminInfo = map[string]interface{}{}
+		other["admin_info"] = adminInfo
+	}
+	adminInfo["settle_error"] = settleErr.Error()
 }
 
 // ToolSurchargeItem is one billable tool-call line for consume logs.
@@ -502,7 +518,8 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			relayInfo.RequestId, summary.ModelName, relayInfo.ChannelId, summary.Quota, settleErr,
 		))
 		// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
-		// 文案保持中性，并由 other.settle_failed/settle_error 保留对账信息。
+		// 文案保持中性，并由 other.settle_failed 保留对账标记；具体错误写入
+		// admin_info 供管理员对账，普通用户日志会剥离 admin_info。
 		extraContent = append(extraContent, "结算失败")
 	}
 	if ctx != nil && ctx.Request != nil && ctx.Request.Context().Err() != nil {
@@ -541,10 +558,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	} else {
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
-	if settleErr != nil {
-		other["settle_failed"] = true
-		other["settle_error"] = settleErr.Error()
-	}
+	attachSettleFailure(other, settleErr)
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
 	if adminRejectReason != "" {
 		other["reject_reason"] = adminRejectReason

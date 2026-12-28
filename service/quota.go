@@ -272,16 +272,14 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logContent += ", " + extraContent
 	}
 	// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
-	// 文案保持中性，是否实际扣减由 settle_error/对账信息判断。
+	// 文案保持中性，是否实际扣减由 settle_failed 标记判断；具体错误写入
+	// admin_info 供管理员对账，普通用户日志会剥离 admin_info。
 	if settleErr != nil {
 		logContent += ", 结算失败"
 	}
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
-	if settleErr != nil {
-		other["settle_failed"] = true
-		other["settle_error"] = settleErr.Error()
-	}
+	attachSettleFailure(other, settleErr)
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
@@ -433,16 +431,14 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logContent += ", " + extraContent
 	}
 	// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
-	// 文案保持中性，是否实际扣减由 settle_error/对账信息判断。
+	// 文案保持中性，是否实际扣减由 settle_failed 标记判断；具体错误写入
+	// admin_info 供管理员对账，普通用户日志会剥离 admin_info。
 	if settleErr != nil {
 		logContent += ", 结算失败"
 	}
 	other := GenerateAudioOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
-	if settleErr != nil {
-		other["settle_failed"] = true
-		other["settle_error"] = settleErr.Error()
-	}
+	attachSettleFailure(other, settleErr)
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}

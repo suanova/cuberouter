@@ -190,6 +190,9 @@ func buildOrganizationLogRealtimeStatsQuery(operatorUserId, organizationId int, 
 
 func applyOrganizationLogFilters(tx *gorm.DB, operatorUserId, organizationId int, actor *OrganizationActorContext, req OrganizationLogListRequest, includeTimeRange bool) (*gorm.DB, error) {
 	tx = tx.Where("billing_account_type = ? AND billing_account_id = ? AND organization_id = ?", model.AccountContextTypeOrganization, organizationId, organizationId)
+	// Type=8 rows are internal usage-accounting records and stay hidden from
+	// every log list, matching the admin and user log queries.
+	tx = tx.Where("type <> ?", model.LogTypeUsageFailure)
 	if !actor.Capabilities.CanViewOrganizationWideData {
 		tx = tx.Where("responsible_user_id = ?", operatorUserId)
 	} else if req.ResponsibleUserId > 0 {

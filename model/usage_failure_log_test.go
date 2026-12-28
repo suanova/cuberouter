@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -162,7 +163,11 @@ func TestRecordUsageFailureLogNormalizesDiscountRatio(t *testing.T) {
 	}{
 		{name: "discount preserved", input: 0.8575, want: 0.8575},
 		{name: "unset becomes one", input: 0, want: 1},
+		{name: "negative becomes one", input: -0.1, want: 1},
 		{name: "out of range becomes one", input: 1.2, want: 1},
+		{name: "positive infinity becomes one", input: math.Inf(1), want: 1},
+		{name: "negative infinity becomes one", input: math.Inf(-1), want: 1},
+		{name: "NaN becomes one", input: math.NaN(), want: 1},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

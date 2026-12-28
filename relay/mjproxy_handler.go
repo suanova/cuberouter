@@ -298,7 +298,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		Progress:      "0%",
 		FailReason:    "",
 		ChannelId:     c.GetInt("channel_id"),
-		DiscountRatio: common.NormalizeDiscountRatio(priceData.GroupRatioInfo.UserModelDiscount),
+		DiscountRatio: model.NormalizeDiscountRatio(priceData.GroupRatioInfo.UserModelDiscount),
 	}
 	// 作用域必须在 PrepareMidjourneyTaskBilling 之前写入：Prepare 会按是否真正
 	// 扣到令牌额度来决定 task.TokenId 的存废，覆盖顺序反了会把组织令牌记成 0。
@@ -650,7 +650,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		Progress:      "0%",
 		FailReason:    "",
 		ChannelId:     c.GetInt("channel_id"),
-		DiscountRatio: common.NormalizeDiscountRatio(priceData.GroupRatioInfo.UserModelDiscount),
+		DiscountRatio: model.NormalizeDiscountRatio(priceData.GroupRatioInfo.UserModelDiscount),
 	}
 	// 作用域必须在 PrepareMidjourneyTaskBilling 之前写入，理由同 RelaySwapFace。
 	model.ApplyMidjourneyBillingScope(midjourneyTask, relayInfo)

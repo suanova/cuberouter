@@ -171,9 +171,9 @@ func TestPostTextConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	assert.Equal(t, model.UsageOutcomeFailed, entry.Outcome)
 	assert.Greater(t, entry.Quota, 0, "日志仍如实记录应扣额度")
 	assert.Equal(t, true, other["settle_failed"])
-	settleError, ok := other["settle_error"].(string)
-	require.True(t, ok)
-	assert.Contains(t, settleError, "simulated funding settle failure")
+	_, hasTopLevelSettleError := other["settle_error"]
+	assert.False(t, hasTopLevelSettleError)
+	assert.NotContains(t, model.StripUserHiddenLogFields(entry.Other), "simulated funding settle failure")
 	assert.Contains(t, entry.Content, "结算失败")
 }
 
@@ -239,6 +239,9 @@ func TestPostAudioConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	assert.Equal(t, model.UsageOutcomeFailed, entry.Outcome)
 	assert.Greater(t, entry.Quota, 0, "日志仍如实记录应扣额度")
 	assert.Equal(t, true, other["settle_failed"])
+	_, hasTopLevelSettleError := other["settle_error"]
+	assert.False(t, hasTopLevelSettleError)
+	assert.NotContains(t, model.StripUserHiddenLogFields(entry.Other), "simulated funding settle failure")
 	assert.Contains(t, entry.Content, "结算失败")
 }
 
@@ -291,6 +294,9 @@ func TestPostWssConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	assert.Equal(t, model.UsageOutcomeFailed, entry.Outcome)
 	assert.Greater(t, entry.Quota, 0, "日志仍如实记录应扣额度")
 	assert.Equal(t, true, other["settle_failed"])
+	_, hasTopLevelSettleError := other["settle_error"]
+	assert.False(t, hasTopLevelSettleError)
+	assert.NotContains(t, model.StripUserHiddenLogFields(entry.Other), "simulated funding settle failure")
 	assert.Contains(t, entry.Content, "结算失败")
 }
 
@@ -326,4 +332,22 @@ func TestPostConsumeLogWritesOutcomeAndNormalizesDiscountRatio(t *testing.T) {
 			assert.Equal(t, tc.wantRatio, entry.DiscountRatio)
 		})
 	}
+}
+
+func TestListOrganizationLogsExcludesUsageFailureRows(t *testing.T) {
+	admin, _, organization, memberToken, _ := createOrganizationLogFixture(t)
+	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeUsageFailure, 0, "upstream failed", model.Log{RequestId: "org-usage-failure"})
+
+	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, total)
+	require.Len(t, logs, 2)
+	for _, log := range logs {
+		require.NotEqual(t, model.LogTypeUsageFailure, log.Type)
+	}
+
+	logs, total, err = ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, Type: model.LogTypeUsageFailure})
+	require.NoError(t, err)
+	require.Zero(t, total)
+	require.Empty(t, logs)
 }

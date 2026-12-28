@@ -2396,9 +2396,23 @@ func TestOrganizationSessionSettlementAdjustsChannelBatchUsage(t *testing.T) {
 
 func TestPendingSettlementClaimRaceReportsUnresolvedUntilCompleted(t *testing.T) {
 	setupServiceTestDB(t)
+	runPendingSettlementClaimRaceReportsUnresolvedUntilCompleted(t, "")
+}
+
+func TestPendingSettlementClaimRaceReportsUnresolvedUntilCompletedExternalDatabases(t *testing.T) {
+	if os.Getenv("TEST_MYSQL_DSN") == "" && os.Getenv("TEST_POSTGRES_DSN") == "" {
+		t.Skip("set TEST_MYSQL_DSN or TEST_POSTGRES_DSN to run the external-database settlement claim race test")
+	}
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Task{}))
+	runPendingSettlementClaimRaceReportsUnresolvedUntilCompleted(t, common.GetRandomString(6))
+}
+
+func runPendingSettlementClaimRaceReportsUnresolvedUntilCompleted(t *testing.T, suffix string) {
+	t.Helper()
 	task := &model.Task{
 		UserId:            13,
-		TaskID:            "settlement-claim-race",
+		TaskID:            "settlement-claim-race" + suffix,
 		Status:            model.TaskStatusFailure,
 		Quota:             100,
 		SettlementPending: true,
