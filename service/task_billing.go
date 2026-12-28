@@ -480,9 +480,10 @@ func retryPendingAsyncRefunds(ctx context.Context) (asyncRefundRetrySummary, err
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	settlementStaleBefore := common.GetTimestamp() - model.TaskSettlementClaimLeaseSeconds
 	var settlementCursor int64
 	for {
-		tasks, err := model.GetFailedTasksPendingSettlement(settlementCursor, asyncRefundRetryBatchSize)
+		tasks, err := model.GetFailedTasksPendingSettlement(settlementCursor, asyncRefundRetryBatchSize, settlementStaleBefore)
 		if err != nil {
 			return summary, fmt.Errorf("query pending task settlements: %w", err)
 		}
@@ -631,40 +632,52 @@ func applyMidjourneyBillingScope(params *model.RecordTaskBillingLogParams, task 
 	params.ResponsibleUserId = task.ResponsibleUserId
 }
 
+func applyTaskSettlementExactQuota(task *model.Task, charge TaskQuotaCharge, exactUsable bool) {
+	bc := task.PrivateData.BillingContext
+	if bc == nil {
+		return
+	}
+	switch {
+	case bc.ExactQuotaUnavailable:
+		// 提交时精确基线不可用：保持标记与空精确值，避免写入无法与
+		// 提交日志对账的精确值，也避免退款日志复用陈旧基线。
+	case exactUsable:
+		bc.ExactQuota = common.FormatExactQuotaState(charge.Exact)
+	default:
+		// 结算精确值不可用（钳制/缺失）：旧的 ExactQuota 已与新 quota
+		// 不匹配，清空并标记不可用。
+		bc.ExactQuota = ""
+		bc.ExactQuotaUnavailable = true
+	}
+}
+
 // RecalculateTaskQuota 通用的异步差额结算。
 // charge.Quota 是任务完成后的实际应扣整数额度，与预扣额度 (task.Quota) 做差额结算；
 // charge.Exact 是对应的取整前精确额度，写入任务快照与差额日志的 exact_quota。
 // reason 用于日志记录（例如 "token重算" 或 "adaptor调整"）。
 // clamps 可选：若计算 actualQuota 时发生额度饱和，将其记入日志 admin_info（仅管理员可见）。
-// 返回 false 表示结算副作用未能完整落库，调用方应恢复待结算标记。
+// 返回 (settled, retryable)：失败且 DB 事务已回滚时为 (false, true)，调用方释放结算 lease 后可重放。
 func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuotaCharge, reason string, clamps ...*common.QuotaClamp) (bool, bool) {
 	actualQuota := charge.Quota
 	if actualQuota < 0 {
 		return false, true
 	}
 	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
+	relayInfo := TaskBillingRelayInfo(task)
 
-	// 组织计费没有「资金来源差额」这一步：预扣就是一个账本会话，按实际金额
-	// 结算即可，多退少补都发生在组织那个事务里。个人额度与渠道用量同理，
-	// 组织请求从提交起就没碰过它们。
-	if handled, err := SettleAsyncTaskOrganizationQuota(task, actualQuota); handled {
+	// 组织账本会话：账本更新与任务 quota/标记落库在同一事务提交。
+	if task.OrganizationBillingSessionId > 0 && IsOrganizationBilling(relayInfo) {
+		err := (&OrganizationFunding{relayInfo: relayInfo}).SettleWithTokenActualAndThen(actualQuota, func(tx *gorm.DB) error {
+			applyTaskSettlementExactQuota(task, charge, exactUsable)
+			task.Quota = actualQuota
+			task.RefundPending = false
+			task.SettlementPending = false
+			task.SettlementClaimedAt = 0
+			return task.UpdateQuotaAndPrivateDataWithTx(tx)
+		})
 		if err != nil {
 			logger.LogError(ctx, fmt.Sprintf("组织账本差额结算失败 task %s: %s", task.TaskID, err.Error()))
 			return false, true
-		}
-		if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
-			if exactUsable {
-				bc.ExactQuota = common.FormatExactQuotaState(charge.Exact)
-			} else {
-				bc.ExactQuota = ""
-				bc.ExactQuotaUnavailable = true
-			}
-		}
-		task.RefundPending = false
-		task.SettlementPending = false
-		if err := task.UpdateQuotaAndPrivateData(); err != nil {
-			logger.LogError(ctx, fmt.Sprintf("组织差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
-			return false, false
 		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 组织账本结算：%s（%s）", task.TaskID, logger.LogQuota(actualQuota), reason))
 		return true, false
@@ -677,19 +690,16 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason))
-		persisted := false
+		needWrite := task.RefundPending || task.SettlementPending || task.SettlementClaimedAt != 0
+		task.RefundPending = false
+		task.SettlementPending = false
+		task.SettlementClaimedAt = 0
 		if exactUsable {
 			if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
 				formatted := common.FormatExactQuotaState(charge.Exact)
 				if bc.ExactQuota != formatted {
 					bc.ExactQuota = formatted
-					task.RefundPending = false
-					task.SettlementPending = false
-					if err := task.UpdateQuotaAndPrivateData(); err != nil {
-						logger.LogError(ctx, fmt.Sprintf("回写任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
-						return false, true
-					}
-					persisted = true
+					needWrite = true
 				}
 			}
 		} else if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
@@ -697,19 +707,11 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			// 当前结算，清空并标记不可用，避免后续退款日志复用陈旧值。
 			bc.ExactQuota = ""
 			bc.ExactQuotaUnavailable = true
-			task.RefundPending = false
-			task.SettlementPending = false
-			if err := task.UpdateQuotaAndPrivateData(); err != nil {
-				logger.LogError(ctx, fmt.Sprintf("清除任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
-				return false, true
-			}
-			persisted = true
+			needWrite = true
 		}
-		if !persisted && (task.RefundPending || task.SettlementPending) {
-			task.RefundPending = false
-			task.SettlementPending = false
+		if needWrite {
 			if err := task.UpdateQuotaAndPrivateData(); err != nil {
-				logger.LogError(ctx, fmt.Sprintf("清除任务预扣状态失败 task %s: %s", task.TaskID, err.Error()))
+				logger.LogError(ctx, fmt.Sprintf("回写任务结算状态失败 task %s: %s", task.TaskID, err.Error()))
 				return false, true
 			}
 		}
@@ -724,52 +726,127 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		reason,
 	))
 
-	// 调整资金来源
-	//
-	// 组织任务如果没留下账本会话（提交阶段没走到 PreConsumeBilling 的老任务），
-	// 差额也只能记到组织账上。绝不能落进 taskAdjustFunding——那条路走的是个人
-	// 钱包和订阅，会把组织的开销记到个人的账上。
-	if IsOrganizationBilling(TaskBillingRelayInfo(task)) {
-		if err := PostConsumeQuotaWithRequestCount(TaskBillingRelayInfo(task), quotaDelta, task.Quota, false, false); err != nil {
+	if IsOrganizationBilling(relayInfo) {
+		channelDeltas, err := model.TakeRefundBatchDeltas(ctx, 0, 0, task.ChannelId)
+		if err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.TaskID, err.Error()))
+			return false, true
+		}
+		err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+			if err := channelDeltas.ApplyTx(tx); err != nil {
+				return err
+			}
+			if err := consumeOrganizationAndTokenQuotaTx(tx, relayInfo, quotaDelta, false, nil); err != nil {
+				return err
+			}
+			if task.ChannelId > 0 {
+				if err := tx.Model(&model.Channel{}).Where("id = ?", task.ChannelId).
+					Update("used_quota", gorm.Expr("used_quota + ?", quotaDelta)).Error; err != nil {
+					return err
+				}
+			}
+			applyTaskSettlementExactQuota(task, charge, exactUsable)
+			task.Quota = actualQuota
+			task.RefundPending = false
+			task.SettlementPending = false
+			task.SettlementClaimedAt = 0
+			return task.UpdateQuotaAndPrivateDataWithTx(tx)
+		})
+		if err != nil {
+			model.RestoreRefundBatchDeltas(channelDeltas)
 			logger.LogError(ctx, fmt.Sprintf("组织差额结算失败 task %s: %s", task.TaskID, err.Error()))
 			return false, true
 		}
+		invalidateOrganizationTokenCaches(relayInfo.TokenKey)
 	} else {
-		if err := taskAdjustFunding(task, quotaDelta); err != nil {
-			logger.LogError(ctx, fmt.Sprintf("差额结算资金调整失败 task %s: %s", task.TaskID, err.Error()))
+		tokenId := task.PrivateData.TokenId
+		tokenRelayInfo := *relayInfo
+		tokenRelayInfo.TokenId = tokenId
+		tokenRelayInfo.TokenKey = task.TokenKey
+		tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
+		isSubscription := taskIsSubscription(task)
+
+		batchDeltas, err := model.TakeRefundBatchDeltas(ctx, task.UserId, tokenId, task.ChannelId)
+		if err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.TaskID, err.Error()))
 			return false, true
 		}
-
-		// 调整令牌额度
-		taskAdjustTokenQuota(ctx, task, quotaDelta)
-
-		// 提交阶段已经累计过一次请求；结算阶段只调整最终用量。
-		model.UpdateUserUsedQuota(task.UserId, quotaDelta)
-	}
-
-	task.Quota = actualQuota
-	if bc := task.PrivateData.BillingContext; bc != nil {
-		switch {
-		case bc.ExactQuotaUnavailable:
-			// 提交时精确基线不可用：保持标记与空精确值，避免写入无法与
-			// 提交日志对账的精确值，也避免退款日志复用陈旧基线。
-		case exactUsable:
-			bc.ExactQuota = common.FormatExactQuotaState(charge.Exact)
-		default:
-			// 结算精确值不可用（钳制/缺失）：旧的 ExactQuota 已与新 quota
-			// 不匹配，清空并标记不可用。
-			bc.ExactQuota = ""
-			bc.ExactQuotaUnavailable = true
+		tokenUpdated := false
+		err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+			if err := batchDeltas.ApplyTx(tx); err != nil {
+				return err
+			}
+			if isSubscription {
+				var sub model.UserSubscription
+				if err := model.LockForUpdate(tx).Where("id = ?", task.PrivateData.SubscriptionId).First(&sub).Error; err != nil {
+					return err
+				}
+				newUsed := sub.AmountUsed + int64(quotaDelta)
+				if newUsed < 0 {
+					newUsed = 0
+				}
+				sub.AmountUsed = newUsed
+				if err := tx.Save(&sub).Error; err != nil {
+					return err
+				}
+			} else {
+				if err := model.UpdateUserQuotaForSettlementTx(tx, task.UserId, -quotaDelta); err != nil {
+					return err
+				}
+			}
+			if tokenId > 0 {
+				var token model.Token
+				err := tx.Where("id = ?", tokenId).First(&token).Error
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					logger.LogWarn(ctx, fmt.Sprintf("任务 %s 的令牌已不存在，跳过令牌额度调整", task.TaskID))
+				} else if err != nil {
+					return err
+				} else {
+					updates := map[string]interface{}{"accessed_time": common.GetTimestamp()}
+					if quotaDelta > 0 {
+						updates["remain_quota"] = gorm.Expr("remain_quota - ?", quotaDelta)
+						updates["used_quota"] = gorm.Expr("used_quota + ?", quotaDelta)
+					} else {
+						refundQuota := -quotaDelta
+						updates["remain_quota"] = gorm.Expr("remain_quota + ?", refundQuota)
+						updates["used_quota"] = gorm.Expr("used_quota - ?", refundQuota)
+					}
+					if err := tx.Model(&model.Token{}).Where("id = ?", tokenId).Updates(updates).Error; err != nil {
+						return err
+					}
+					tokenUpdated = true
+					tokenRelayInfo.TokenKey = token.Key
+				}
+			}
+			if err := tx.Model(&model.User{}).Where("id = ?", task.UserId).
+				Update("used_quota", gorm.Expr("used_quota + ?", quotaDelta)).Error; err != nil {
+				return err
+			}
+			if task.ChannelId > 0 {
+				if err := tx.Model(&model.Channel{}).Where("id = ?", task.ChannelId).
+					Update("used_quota", gorm.Expr("used_quota + ?", quotaDelta)).Error; err != nil {
+					return err
+				}
+			}
+			applyTaskSettlementExactQuota(task, charge, exactUsable)
+			task.Quota = actualQuota
+			task.RefundPending = false
+			task.SettlementPending = false
+			task.SettlementClaimedAt = 0
+			return task.UpdateQuotaAndPrivateDataWithTx(tx)
+		})
+		if err != nil {
+			model.RestoreRefundBatchDeltas(batchDeltas)
+			logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
+			return false, true
+		}
+		if !isSubscription {
+			model.SyncUserQuotaCacheForDelta(task.UserId, -quotaDelta)
+		}
+		if tokenUpdated {
+			invalidateOrganizationTokenCaches(tokenRelayInfo.TokenKey)
 		}
 	}
-	task.RefundPending = false
-	task.SettlementPending = false
-	if err := task.UpdateQuotaAndPrivateData(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
-		return false, false
-	}
-
-	model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta)
 
 	var logType int
 	var logQuota int
@@ -812,9 +889,6 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	return true, false
 }
 
-// RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
-// 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
-// 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
 func planTaskQuotaByTokens(task *model.Task, totalTokens int) (TaskQuotaCharge, string, *common.QuotaClamp, bool) {
 	if totalTokens <= 0 {
 		return TaskQuotaCharge{}, "", nil, false

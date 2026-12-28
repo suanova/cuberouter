@@ -861,8 +861,8 @@ func executePendingFailureUsageSettlement(ctx context.Context, task *model.Task,
 	}
 	settled, retryable := RecalculateTaskQuota(ctx, task, charge, reason, clamps...)
 	if !settled && retryable {
-		if restoreErr := task.RestoreSettlementPending(); restoreErr != nil {
-			logger.LogWarn(ctx, fmt.Sprintf("恢复任务待结算标记失败 task %s: %s", task.TaskID, restoreErr.Error()))
+		if releaseErr := task.ReleaseSettlementClaim(); releaseErr != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("释放任务结算占用失败 task %s: %s", task.TaskID, releaseErr.Error()))
 		}
 	}
 	return true

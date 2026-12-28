@@ -1267,7 +1267,7 @@ func runTerminalRetryMarkerCases(t *testing.T, suffix string) {
 	require.Equal(t, 0.8575, storedTask.DiscountRatio)
 	require.True(t, storedTask.SettlementPending)
 	require.False(t, storedTask.RefundPending)
-	settlementRows, err := model.GetFailedTasksPendingSettlement(0, 1000)
+	settlementRows, err := model.GetFailedTasksPendingSettlement(0, 1000, 0)
 	require.NoError(t, err)
 	foundSettlement := false
 	for _, row := range settlementRows {
@@ -1315,6 +1315,25 @@ func runTerminalRetryMarkerCases(t *testing.T, suffix string) {
 	require.NoError(t, model.DB.First(&storedWhitespaceMJ, whitespaceMJ.Id).Error)
 	require.Equal(t, 1.0, storedWhitespaceMJ.DiscountRatio)
 	require.True(t, storedWhitespaceMJ.RefundPending)
+
+	nonTerminalProgressMJ := &model.Midjourney{
+		UserId:   user.Id,
+		MjId:     "terminal-retry-mj-progress-" + suffix,
+		Action:   "IMAGINE",
+		Status:   "SUBMITTED",
+		Progress: "50%",
+		Quota:    100,
+	}
+	require.NoError(t, model.DB.Create(nonTerminalProgressMJ).Error)
+	nonTerminalProgressMJ.Status = "FAILURE"
+	won, err = nonTerminalProgressMJ.UpdateWithStatus("SUBMITTED")
+	require.NoError(t, err)
+	require.True(t, won)
+	var storedProgressMJ model.Midjourney
+	require.NoError(t, model.DB.First(&storedProgressMJ, nonTerminalProgressMJ.Id).Error)
+	require.True(t, storedProgressMJ.RefundPending)
+	require.Equal(t, "50%", storedProgressMJ.Progress)
+
 	pendingRows, err := model.GetFailedMidjourneysPendingRefund(0, 1000)
 	require.NoError(t, err)
 	pendingIDs := make(map[int]bool)
@@ -1323,6 +1342,7 @@ func runTerminalRetryMarkerCases(t *testing.T, suffix string) {
 	}
 	require.True(t, pendingIDs[storedMJ.Id])
 	require.True(t, pendingIDs[storedWhitespaceMJ.Id])
+	require.True(t, pendingIDs[storedProgressMJ.Id])
 }
 
 func TestRetryPendingAsyncRefundsProcessesBeyondFirstBatch(t *testing.T) {
@@ -1438,6 +1458,17 @@ func TestRetryPendingAsyncRefundsSkipsSettledFailedTaskUsage(t *testing.T) {
 	require.True(t, storedTask.Status == model.TaskStatusFailure)
 	require.Equal(t, 80, storedTask.Quota)
 	require.Greater(t, storedTask.DiscountRatio, 0.0)
+	require.False(t, storedTask.SettlementPending)
+	require.False(t, storedTask.RefundPending)
+	require.False(t, model.HasPendingAsyncRefundRetries())
+
+	// Same-status updates (for example the realtime task fetch mirror) must
+	// preserve the persisted settlement/refund decision.
+	task.Progress = "90%"
+	_, err = task.UpdateWithStatus(model.TaskStatusFailure)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Equal(t, 80, storedTask.Quota)
 	require.False(t, storedTask.SettlementPending)
 	require.False(t, storedTask.RefundPending)
 	require.False(t, model.HasPendingAsyncRefundRetries())
@@ -1682,6 +1713,107 @@ func TestSettlementAndRefundRetryOwnership(t *testing.T) {
 	}
 }
 
+func TestPendingSettlementRecoversAfterExpiredClaim(t *testing.T) {
+	setupServiceTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	previousRatios := ratio_setting.ModelRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
+	})
+
+	user := createServiceTestUser(t, "settlement-lease-recovery", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+		Updates(map[string]any{"quota": 10000, "used_quota": 4000}).Error)
+	token := &model.Token{
+		UserId:      user.Id,
+		Key:         "sk-settlement-lease-recovery",
+		Name:        "lease-recovery",
+		Status:      common.TokenStatusEnabled,
+		RemainQuota: 6000,
+		UsedQuota:   4000,
+	}
+	require.NoError(t, model.DB.Create(token).Error)
+	channel := &model.Channel{
+		Name:      "settlement-lease-recovery",
+		Key:       "sk-test",
+		Status:    common.ChannelStatusEnabled,
+		UsedQuota: 4000,
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	task := &model.Task{
+		UserId:    user.Id,
+		ChannelId: channel.Id,
+		TaskID:    "settlement-lease-recovery-task",
+		Group:     "default",
+		Status:    model.TaskStatusInProgress,
+		Quota:     4000,
+		Properties: model.Properties{
+			OriginModelName: "test-model",
+		},
+		PrivateData: model.TaskPrivateData{
+			BillingSource: BillingSourceWallet,
+			TokenId:       token.Id,
+			BillingContext: &model.TaskBillingContext{
+				ModelPrice:      0.02,
+				GroupRatio:      1.0,
+				OriginModelName: "test-model",
+			},
+		},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	task.Status = model.TaskStatusFailure
+	prepareTaskSettlementSnapshot(task, &mockAdaptor{}, &relaycommon.TaskInfo{
+		Status:      string(model.TaskStatusFailure),
+		TotalTokens: 3000,
+	})
+	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	require.True(t, won)
+
+	// Simulate a poller that claimed ownership and then exited before settling.
+	claimed, err := task.ClaimSettlementOwnership()
+	require.NoError(t, err)
+	require.True(t, claimed)
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.True(t, storedTask.SettlementPending)
+	require.Greater(t, storedTask.SettlementClaimedAt, int64(0))
+
+	// A fresh claim must not be picked up by the retry worker yet.
+	summary, err := retryPendingAsyncRefunds(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, summary.SettlementsAttempted)
+	require.Zero(t, summary.TasksAttempted)
+
+	// After the lease expires the persisted settlement snapshot is replayed.
+	require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).
+		Update("settlement_claimed_at", common.GetTimestamp()-model.TaskSettlementClaimLeaseSeconds-1).Error)
+	summary, err = retryPendingAsyncRefunds(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, summary.SettlementsAttempted)
+	require.Equal(t, 1, summary.SettlementsResolved)
+	require.Zero(t, summary.Failed)
+
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Equal(t, 3000, storedTask.Quota)
+	require.False(t, storedTask.SettlementPending)
+	require.False(t, storedTask.RefundPending)
+	require.Zero(t, storedTask.SettlementClaimedAt)
+	var userAfter model.User
+	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+	require.Equal(t, 11000, userAfter.Quota)
+	require.Equal(t, 3000, userAfter.UsedQuota)
+	var tokenAfter model.Token
+	require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+	require.Equal(t, 7000, tokenAfter.RemainQuota)
+	require.Equal(t, 3000, tokenAfter.UsedQuota)
+	var channelAfter model.Channel
+	require.NoError(t, model.DB.First(&channelAfter, channel.Id).Error)
+	require.Equal(t, int64(3000), channelAfter.UsedQuota)
+}
+
 func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T) {
 	setupServiceTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
@@ -1758,32 +1890,51 @@ func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T) {
 
 	var storedTask model.Task
 	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
-	require.Equal(t, 4000, storedTask.Quota, "the failed persistence leaves the old quota")
-	require.False(t, storedTask.SettlementPending)
+	require.Equal(t, 4000, storedTask.Quota, "transaction rollback leaves the old quota")
+	require.True(t, storedTask.SettlementPending, "settlement stays pending for replay")
 	require.False(t, storedTask.RefundPending)
+	require.Zero(t, storedTask.SettlementClaimedAt)
 
-	// Funding was already adjusted by the settlement delta (-1000); the task
-	// must not be re-armed for a full 4000 refund.
+	// The funding/token/user/channel adjustments rolled back with the task write.
 	var userAfter model.User
 	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
-	require.Equal(t, 11000, userAfter.Quota)
-	require.Equal(t, 3000, userAfter.UsedQuota)
+	require.Equal(t, 10000, userAfter.Quota)
+	require.Equal(t, 4000, userAfter.UsedQuota)
 	var tokenAfter model.Token
 	require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
-	require.Equal(t, 7000, tokenAfter.RemainQuota)
-	require.Equal(t, 3000, tokenAfter.UsedQuota)
+	require.Equal(t, 6000, tokenAfter.RemainQuota)
+	require.Equal(t, 4000, tokenAfter.UsedQuota)
+	var channelAfter model.Channel
+	require.NoError(t, model.DB.First(&channelAfter, channel.Id).Error)
+	require.Equal(t, int64(4000), channelAfter.UsedQuota)
 
 	failing = false
 	summary, err := retryPendingAsyncRefunds(context.Background())
 	require.NoError(t, err)
-	require.Zero(t, summary.SettlementsAttempted)
+	require.Equal(t, 1, summary.SettlementsAttempted)
+	require.Equal(t, 1, summary.SettlementsResolved)
 	require.Zero(t, summary.TasksAttempted)
-	require.Zero(t, summary.TasksRefunded)
+	require.Zero(t, summary.Failed)
 	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
-	require.Equal(t, 4000, storedTask.Quota)
+	require.Equal(t, 3000, storedTask.Quota)
+	require.False(t, storedTask.SettlementPending)
+	require.False(t, storedTask.RefundPending)
 	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
 	require.Equal(t, 11000, userAfter.Quota)
 	require.Equal(t, 3000, userAfter.UsedQuota)
+	require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+	require.Equal(t, 7000, tokenAfter.RemainQuota)
+	require.Equal(t, 3000, tokenAfter.UsedQuota)
+	require.NoError(t, model.DB.First(&channelAfter, channel.Id).Error)
+	require.Equal(t, int64(3000), channelAfter.UsedQuota)
+
+	summary, err = retryPendingAsyncRefunds(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, summary.SettlementsAttempted)
+	require.Zero(t, summary.TasksAttempted)
+	require.Zero(t, summary.TasksRefunded)
+	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+	require.Equal(t, 11000, userAfter.Quota)
 }
 
 func createOrgRefundChannelForTest(t *testing.T) *model.Channel {

@@ -239,10 +239,7 @@ var midjourneyFailedStatuses = []string{
 // scheduled retry worker can finish the refund.
 func failedMidjourneysPendingRefundQuery() *gorm.DB {
 	return DB.Model(&Midjourney{}).
-		Where("progress = ? AND quota <> 0 AND refund_pending = ?", "100%", true).
-		// Use LENGTH rather than <> '' so whitespace-only fail_reason values
-		// still match under MySQL PAD SPACE collations (e.g. utf8mb4_general_ci).
-		Where("(UPPER(TRIM(COALESCE(status, ''))) IN ? OR LENGTH(COALESCE(fail_reason, '')) > 0)", midjourneyFailedStatuses)
+		Where("quota <> 0 AND refund_pending = ?", true)
 }
 
 func GetFailedMidjourneysPendingRefund(afterID int, limit int) ([]*Midjourney, error) {
@@ -436,11 +433,13 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
 // Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
-	if isMidjourneyFailureStatus(midjourney.Status) || midjourney.FailReason != "" {
-		midjourney.fillRefundRetryDiscountRatio()
-		midjourney.RefundPending = midjourney.Quota != 0
-	} else {
-		midjourney.RefundPending = false
+	if midjourney.Status != fromStatus || !isMidjourneyFailureStatus(fromStatus) {
+		if isMidjourneyFailureStatus(midjourney.Status) || midjourney.FailReason != "" {
+			midjourney.fillRefundRetryDiscountRatio()
+			midjourney.RefundPending = midjourney.Quota != 0
+		} else {
+			midjourney.RefundPending = false
+		}
 	}
 	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").Updates(midjourney)
 	if result.Error != nil {

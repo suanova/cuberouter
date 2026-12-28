@@ -244,6 +244,7 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.True(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "SettlementPending"))
+		require.True(t, db.Migrator().HasColumn(&Task{}, "SettlementClaimedAt"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 
@@ -261,12 +262,14 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		assert.Equal(t, 0.8575, reloadedLog.DiscountRatio)
 
 		legacyTask := &Task{UserId: 8, Quota: 100}
-		require.NoError(t, db.Omit("DiscountRatio", "RefundPending", "SettlementPending").Create(legacyTask).Error)
+		require.NoError(t, db.Omit("DiscountRatio", "RefundPending", "SettlementPending", "SettlementClaimedAt").Create(legacyTask).Error)
 		var storedTask Task
 		require.NoError(t, db.First(&storedTask, legacyTask.ID).Error)
 		assert.Zero(t, storedTask.DiscountRatio)
 		assert.False(t, storedTask.RefundPending)
 		assert.False(t, storedTask.SettlementPending)
+		assert.Zero(t, storedTask.SettlementClaimedAt)
+		assert.Zero(t, storedTask.SettlementClaimedAt)
 
 		legacyMJ := &Midjourney{UserId: 8, Quota: 100}
 		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyMJ).Error)
@@ -286,6 +289,7 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.NoError(t, db.Migrator().DropColumn(&Task{}, "DiscountRatio"))
 		require.NoError(t, db.Migrator().DropColumn(&Task{}, "RefundPending"))
 		require.NoError(t, db.Migrator().DropColumn(&Task{}, "SettlementPending"))
+		require.NoError(t, db.Migrator().DropColumn(&Task{}, "SettlementClaimedAt"))
 		require.NoError(t, db.Migrator().DropColumn(&Midjourney{}, "DiscountRatio"))
 		require.NoError(t, db.Migrator().DropColumn(&Midjourney{}, "RefundPending"))
 		require.False(t, db.Migrator().HasColumn(&Log{}, "Outcome"))
@@ -293,13 +297,14 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.False(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
 		require.False(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
 		require.False(t, db.Migrator().HasColumn(&Task{}, "SettlementPending"))
+		require.False(t, db.Migrator().HasColumn(&Task{}, "SettlementClaimedAt"))
 		require.False(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
 		require.False(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 
 		legacyLog := &Log{UserId: 21, Type: LogTypeConsume, RequestId: "legacy-log", Quota: 123}
 		require.NoError(t, db.Omit("Outcome", "DiscountRatio").Create(legacyLog).Error)
 		legacyTask := &Task{UserId: 21, RequestId: "legacy-task", Quota: 456}
-		require.NoError(t, db.Omit("DiscountRatio", "RefundPending", "SettlementPending").Create(legacyTask).Error)
+		require.NoError(t, db.Omit("DiscountRatio", "RefundPending", "SettlementPending", "SettlementClaimedAt").Create(legacyTask).Error)
 		legacyMJ := &Midjourney{UserId: 21, RequestId: "legacy-mj", Quota: 789}
 		require.NoError(t, db.Omit("DiscountRatio", "RefundPending").Create(legacyMJ).Error)
 
@@ -311,6 +316,7 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		require.True(t, db.Migrator().HasColumn(&Task{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "RefundPending"))
 		require.True(t, db.Migrator().HasColumn(&Task{}, "SettlementPending"))
+		require.True(t, db.Migrator().HasColumn(&Task{}, "SettlementClaimedAt"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "DiscountRatio"))
 		require.True(t, db.Migrator().HasColumn(&Midjourney{}, "RefundPending"))
 		assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_request_id"))
@@ -329,6 +335,7 @@ func runUsageOutcomeColumnsMigration(t *testing.T, db *gorm.DB) {
 		assert.Zero(t, storedTask.DiscountRatio)
 		assert.False(t, storedTask.RefundPending)
 		assert.False(t, storedTask.SettlementPending)
+		assert.Zero(t, storedTask.SettlementClaimedAt)
 
 		var storedMJ Midjourney
 		require.NoError(t, db.Where("request_id = ?", legacyMJ.RequestId).First(&storedMJ).Error)

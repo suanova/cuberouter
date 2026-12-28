@@ -70,6 +70,10 @@ type Task struct {
 	// not completed yet. The retry worker replays the persisted settlement
 	// snapshot before any refund can be authorized.
 	SettlementPending bool `json:"-" gorm:"default:false"`
+	// SettlementClaimedAt is the Unix timestamp when a settlement owner claimed
+	// the pending row. A zero value means unclaimed; stale claims are reclaimable
+	// after TaskSettlementClaimLeaseSeconds.
+	SettlementClaimedAt int64 `json:"-" gorm:"default:0"`
 	// OriginalQuota is the charge before the effective group ratio (which folds
 	// in the user-model discount). It is populated by the organization task list
 	// for display only; personal task endpoints leave it zero and omit it.
@@ -585,17 +589,22 @@ func HasFailedTasksPendingRefund() bool {
 	return err == nil && task.ID != 0
 }
 
-func failedTasksPendingSettlementQuery() *gorm.DB {
+// TaskSettlementClaimLeaseSeconds bounds how long a settlement claim blocks
+// other workers before a crashed owner can be replaced.
+const TaskSettlementClaimLeaseSeconds int64 = 60
+
+func failedTasksPendingSettlementQuery(staleBefore int64) *gorm.DB {
 	return DB.Model(&Task{}).
-		Where("status = ? AND quota <> 0 AND settlement_pending = ?", TaskStatusFailure, true)
+		Where("status = ? AND quota <> 0 AND settlement_pending = ?", TaskStatusFailure, true).
+		Where("(settlement_claimed_at = 0 OR settlement_claimed_at <= ?)", staleBefore)
 }
 
-func GetFailedTasksPendingSettlement(afterID int64, limit int) ([]*Task, error) {
+func GetFailedTasksPendingSettlement(afterID int64, limit int, staleBefore int64) ([]*Task, error) {
 	var tasks []*Task
 	if limit <= 0 {
 		return nil, nil
 	}
-	query := failedTasksPendingSettlementQuery()
+	query := failedTasksPendingSettlementQuery(staleBefore)
 	if afterID > 0 {
 		query = query.Where("id > ?", afterID)
 	}
@@ -610,7 +619,9 @@ func HasFailedTasksPendingSettlement() bool {
 		return false
 	}
 	var task Task
-	err := failedTasksPendingSettlementQuery().Select("id").Limit(1).Take(&task).Error
+	err := DB.Model(&Task{}).
+		Where("status = ? AND quota <> 0 AND settlement_pending = ?", TaskStatusFailure, true).
+		Select("id").Limit(1).Take(&task).Error
 	return err == nil && task.ID != 0
 }
 
@@ -880,26 +891,32 @@ func taskPrivateDataFieldSetExpr(key, rawJSON string) any {
 // only billing_context in private_data so concurrently written fields (such as
 // ResponsesBackground) and status are preserved.
 func (t *Task) UpdateQuotaAndPrivateData() error {
+	return t.UpdateQuotaAndPrivateDataWithTx(DB)
+}
+
+// UpdateQuotaAndPrivateDataWithTx persists quota, billing context and the
+// settlement marker columns inside the caller's transaction.
+func (t *Task) UpdateQuotaAndPrivateDataWithTx(tx *gorm.DB) error {
 	if t.ID == 0 {
 		return nil
 	}
-	if t.PrivateData.BillingContext == nil {
-		return DB.Model(&Task{}).Where("id = ?", t.ID).Updates(map[string]any{
-			"quota":              t.Quota,
-			"refund_pending":     t.RefundPending,
-			"settlement_pending": t.SettlementPending,
-		}).Error
+	if tx == nil {
+		tx = DB
 	}
-	raw, err := common.Marshal(t.PrivateData.BillingContext)
-	if err != nil {
-		return err
+	updates := map[string]any{
+		"quota":                 t.Quota,
+		"refund_pending":        t.RefundPending,
+		"settlement_pending":    t.SettlementPending,
+		"settlement_claimed_at": t.SettlementClaimedAt,
 	}
-	return DB.Model(&Task{}).Where("id = ?", t.ID).Updates(map[string]any{
-		"quota":              t.Quota,
-		"refund_pending":     t.RefundPending,
-		"settlement_pending": t.SettlementPending,
-		"private_data":       taskPrivateDataFieldSetExpr("billing_context", string(raw)),
-	}).Error
+	if t.PrivateData.BillingContext != nil {
+		raw, err := common.Marshal(t.PrivateData.BillingContext)
+		if err != nil {
+			return err
+		}
+		updates["private_data"] = taskPrivateDataFieldSetExpr("billing_context", string(raw))
+	}
+	return tx.Model(&Task{}).Where("id = ?", t.ID).Updates(updates).Error
 }
 
 // ClearRefundPending clears the explicit pending-refund marker without
@@ -926,7 +943,12 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	if tx == nil {
 		tx = DB
 	}
-	updates := map[string]any{"quota": 0, "refund_pending": false, "settlement_pending": false}
+	updates := map[string]any{
+		"quota":                 0,
+		"refund_pending":        false,
+		"settlement_pending":    false,
+		"settlement_claimed_at": 0,
+	}
 	if t.PrivateData.BillingContext != nil {
 		cleared := *t.PrivateData.BillingContext
 		cleared.ExactQuota = ""
@@ -945,6 +967,7 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	if result.RowsAffected > 0 {
 		t.RefundPending = false
 		t.SettlementPending = false
+		t.SettlementClaimedAt = 0
 		return true, nil
 	}
 	var persisted struct {
@@ -960,10 +983,10 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	return false, fmt.Errorf("task %d quota changed before refund: expected %d, current %d", t.ID, quota, persisted.Quota)
 }
 
-// ClaimSettlementOwnership atomically consumes a failed task's pending
-// settlement marker before settlement applies any funding or quota changes.
-// Both the poller and the retry worker must win this CAS before they can
-// decide the failure's final billing outcome.
+// ClaimSettlementOwnership atomically claims ownership of a failed task's
+// pending settlement using a time-limited lease. The pending marker stays set
+// until settlement commits, so a crashed owner's row becomes reclaimable after
+// TaskSettlementClaimLeaseSeconds instead of disappearing.
 func (t *Task) ClaimSettlementOwnership() (bool, error) {
 	if t == nil {
 		return false, nil
@@ -971,21 +994,44 @@ func (t *Task) ClaimSettlementOwnership() (bool, error) {
 	if !t.SettlementPending {
 		return true, nil
 	}
+	now := common.GetTimestamp()
 	if t.ID == 0 {
-		t.SettlementPending = false
+		t.SettlementClaimedAt = now
 		return true, nil
 	}
+	staleBefore := now - TaskSettlementClaimLeaseSeconds
 	result := DB.Model(&Task{}).
-		Where("id = ? AND status = ? AND quota = ? AND settlement_pending = ?", t.ID, TaskStatusFailure, t.Quota, true).
-		Updates(map[string]any{"settlement_pending": false})
+		Where("id = ? AND status = ? AND quota = ? AND settlement_pending = ? AND (settlement_claimed_at = 0 OR settlement_claimed_at <= ?)",
+			t.ID, TaskStatusFailure, t.Quota, true, staleBefore).
+		Updates(map[string]any{"settlement_claimed_at": now})
 	if result.Error != nil {
 		return false, result.Error
 	}
 	if result.RowsAffected == 0 {
 		return false, nil
 	}
-	t.SettlementPending = false
+	t.SettlementClaimedAt = now
 	return true, nil
+}
+
+// ReleaseSettlementClaim clears the lease timestamp after a retryable
+// settlement failure while keeping settlement_pending set for immediate replay.
+func (t *Task) ReleaseSettlementClaim() error {
+	if t == nil {
+		return nil
+	}
+	if t.ID == 0 {
+		t.SettlementClaimedAt = 0
+		return nil
+	}
+	result := DB.Model(&Task{}).
+		Where("id = ? AND settlement_pending = ?", t.ID, true).
+		Update("settlement_claimed_at", 0)
+	if result.Error != nil {
+		return result.Error
+	}
+	t.SettlementClaimedAt = 0
+	return nil
 }
 
 // AuthorizeRefundFromSettlement atomically changes a pending settlement into
@@ -1001,12 +1047,17 @@ func (t *Task) AuthorizeRefundFromSettlement() (bool, error) {
 	}
 	if t.ID == 0 {
 		t.SettlementPending = false
+		t.SettlementClaimedAt = 0
 		t.RefundPending = true
 		return true, nil
 	}
 	result := DB.Model(&Task{}).
 		Where("id = ? AND status = ? AND quota = ? AND settlement_pending = ?", t.ID, TaskStatusFailure, t.Quota, true).
-		Updates(map[string]any{"settlement_pending": false, "refund_pending": true})
+		Updates(map[string]any{
+			"settlement_pending":    false,
+			"settlement_claimed_at": 0,
+			"refund_pending":        true,
+		})
 	if result.Error != nil {
 		return false, result.Error
 	}
@@ -1014,24 +1065,9 @@ func (t *Task) AuthorizeRefundFromSettlement() (bool, error) {
 		return false, nil
 	}
 	t.SettlementPending = false
+	t.SettlementClaimedAt = 0
 	t.RefundPending = true
 	return true, nil
-}
-
-// RestoreSettlementPending re-arms the settlement marker after a claimed
-// settlement fails before persisting its result, so the retry worker can replay
-// the persisted settlement snapshot.
-func (t *Task) RestoreSettlementPending() error {
-	if t == nil {
-		return nil
-	}
-	t.SettlementPending = true
-	if t.ID == 0 {
-		return nil
-	}
-	return DB.Model(&Task{}).
-		Where("id = ? AND status = ? AND quota <> 0", t.ID, TaskStatusFailure).
-		Updates(map[string]any{"settlement_pending": true, "refund_pending": false}).Error
 }
 
 func (t *Task) fillRefundRetryDiscountRatio() {
@@ -1067,6 +1103,7 @@ func (t *Task) EnsureRefundRetryMarker() error {
 	}
 	if t.SettlementPending {
 		updates["settlement_pending"] = false
+		updates["settlement_claimed_at"] = 0
 	}
 	if ratioMissing {
 		updates["discount_ratio"] = ratio
@@ -1075,8 +1112,8 @@ func (t *Task) EnsureRefundRetryMarker() error {
 		return nil
 	}
 	query := DB.Model(&Task{}).
-		Where("id = ? AND quota = ? AND refund_pending = ? AND settlement_pending = ?",
-			t.ID, t.Quota, t.RefundPending, t.SettlementPending)
+		Where("id = ? AND quota = ? AND refund_pending = ? AND settlement_pending = ? AND settlement_claimed_at = ?",
+			t.ID, t.Quota, t.RefundPending, t.SettlementPending, t.SettlementClaimedAt)
 	if ratioMissing {
 		query = query.Where("discount_ratio <= 0")
 	}
@@ -1092,6 +1129,7 @@ func (t *Task) EnsureRefundRetryMarker() error {
 	}
 	t.RefundPending = true
 	t.SettlementPending = false
+	t.SettlementClaimedAt = 0
 	return nil
 }
 
@@ -1126,17 +1164,64 @@ func IncreaseUserQuotaForRefundTx(tx *gorm.DB, id int, quota int) error {
 	return ErrWalletQuotaLimitExceeded
 }
 
-// SyncUserQuotaCacheForRefund applies the post-commit Redis delta for a wallet
-// refund performed inside a database transaction.
-func SyncUserQuotaCacheForRefund(id int, quota int) {
-	if quota <= 0 {
+// UpdateUserQuotaForSettlementTx applies a signed wallet delta inside the
+// settlement transaction, preserving the wallet upper-bound guard for credits.
+func UpdateUserQuotaForSettlementTx(tx *gorm.DB, id int, delta int) error {
+	if delta == 0 {
+		return nil
+	}
+	if tx == nil {
+		tx = DB
+	}
+	if delta > 0 {
+		if err := common.ValidateWalletQuota(delta); err != nil {
+			return err
+		}
+		result := tx.Model(&User{}).
+			Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-delta).
+			Update("quota", gorm.Expr("quota + ?", delta))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 1 {
+			return nil
+		}
+		var count int64
+		if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return ErrWalletQuotaLimitExceeded
+	}
+	return tx.Model(&User{}).Where("id = ?", id).
+		Update("quota", gorm.Expr("quota + ?", delta)).Error
+}
+
+// SyncUserQuotaCacheForDelta applies the post-commit Redis delta for a wallet
+// change performed inside a database transaction.
+func SyncUserQuotaCacheForDelta(id int, delta int) {
+	if delta == 0 {
 		return
 	}
 	goQuotaCacheUpdate(func() {
-		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-			common.SysLog("failed to increase user quota: " + err.Error())
+		var err error
+		if delta > 0 {
+			err = cacheIncrUserQuota(id, int64(delta))
+		} else {
+			err = cacheDecrUserQuota(id, int64(-delta))
+		}
+		if err != nil {
+			common.SysLog("failed to sync user quota cache: " + err.Error())
 		}
 	})
+}
+
+// SyncUserQuotaCacheForRefund applies the post-commit Redis delta for a wallet
+// refund performed inside a database transaction.
+func SyncUserQuotaCacheForRefund(id int, quota int) {
+	SyncUserQuotaCacheForDelta(id, quota)
 }
 
 // SetTaskResponsesBackground marks a task's private_data.responses_background
@@ -1159,13 +1244,17 @@ func SetTaskResponsesBackground(id int64) error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	if t.Status == TaskStatusFailure {
-		t.fillRefundRetryDiscountRatio()
-		t.RefundPending = false
-		t.SettlementPending = t.Quota != 0
-	} else {
-		t.RefundPending = false
-		t.SettlementPending = false
+	if t.Status != fromStatus {
+		if t.Status == TaskStatusFailure {
+			t.fillRefundRetryDiscountRatio()
+			t.RefundPending = false
+			t.SettlementPending = t.Quota != 0
+			t.SettlementClaimedAt = 0
+		} else {
+			t.RefundPending = false
+			t.SettlementPending = false
+			t.SettlementClaimedAt = 0
+		}
 	}
 	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
 	if result.Error != nil {

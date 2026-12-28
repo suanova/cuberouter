@@ -677,6 +677,14 @@ func validateOrganizationSettledQuota(session model.OrganizationBillingSession, 
 }
 
 func (f *OrganizationFunding) SettleWithTokenActual(actualQuota int) error {
+	return f.SettleWithTokenActualAndThen(actualQuota, nil)
+}
+
+// SettleWithTokenActualAndThen runs afterSettlement inside the same
+// organization-billing transaction after the session is settled (or confirmed
+// as an idempotent replay). It lets async task settlement persist its own task
+// row atomically with the organization ledger update.
+func (f *OrganizationFunding) SettleWithTokenActualAndThen(actualQuota int, afterSettlement func(tx *gorm.DB) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -691,10 +699,10 @@ func (f *OrganizationFunding) SettleWithTokenActual(actualQuota int) error {
 	if err := validateOrganizationSettledQuota(*f.session, actualQuota); err != nil {
 		return err
 	}
-	return f.settleWithTokenActual(actualQuota)
+	return f.settleWithTokenActual(actualQuota, afterSettlement)
 }
 
-func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
+func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettlement func(tx *gorm.DB) error) error {
 	now := common.GetTimestamp()
 	priceAnchor, priceAnchorResolved := resolveOrganizationBillingPriceAnchorForSession(*f.session)
 	settledReplay := false
@@ -711,6 +719,9 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 			f.session = &session
 			f.tokenConsumed = session.TokenRemainDeductedQuota
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)
+			if afterSettlement != nil {
+				return afterSettlement(tx)
+			}
 			return nil
 		}
 		settledReplay = false
@@ -770,6 +781,9 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 		}
 		f.relayInfo.OrganizationId = tokenRelayInfo.OrganizationId
 		f.relayInfo.OrganizationQuota = tokenRelayInfo.OrganizationQuota
+		if afterSettlement != nil {
+			return afterSettlement(tx)
+		}
 		return nil
 	})
 	if err != nil {
