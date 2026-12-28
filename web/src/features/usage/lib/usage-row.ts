@@ -19,24 +19,14 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { SelfUsageRow } from '../types'
 
-type UsageCountRow = Pick<
-  SelfUsageRow,
-  'request_count' | 'success_count' | 'failure_count'
->
+type UsageCountRow = Pick<SelfUsageRow, 'success_count' | 'failure_count'>
 
-/**
- * The number the Success column shows.
- *
- * A row without failures reports every request as successful — including a
- * task that is still running and has not been counted as a success yet. Only
- * once a failure exists does the stored success count become the truthful
- * answer, because then request_count would hide the failed attempt.
- */
+/** The number the Success column shows: the stored success count. */
 export function usageSuccessValue(row: UsageCountRow): number {
-  return row.failure_count > 0 ? row.success_count : row.request_count
+  return row.success_count
 }
 
 /** The number the Failed column shows; zero is rendered as a dash. */
 export function usageFailureValue(row: UsageCountRow): number {
-  return row.failure_count > 0 ? row.failure_count : 0
+  return row.failure_count
 }

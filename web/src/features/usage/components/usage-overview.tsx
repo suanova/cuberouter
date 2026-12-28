@@ -21,8 +21,9 @@ import { UserRound } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { IconBadge } from '@/components/ui/icon-badge'
-import { formatLogQuota, formatNumber, formatQuota } from '@/lib/format'
+import { formatNumber, formatQuota } from '@/lib/format'
 
+import { formatUsageCost } from '../lib/format'
 import type { SelfUsageData, UsageOrganizationOption } from '../types'
 import { UsageOrganizationCard } from './usage-organization-card'
 
@@ -53,7 +54,7 @@ export function UsageOverview(props: UsageOverviewProps) {
         <div className='grid grid-cols-2 divide-x divide-y border-t sm:grid-cols-4'>
           <UsageMetric
             label={t('Cost')}
-            value={pending ? '—' : formatLogQuota(personal?.quota ?? 0)}
+            value={pending ? '—' : formatUsageCost(personal?.quota ?? 0)}
           />
           <UsageMetric
             label={t('Requests')}

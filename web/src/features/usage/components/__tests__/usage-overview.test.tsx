@@ -18,12 +18,37 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { render, screen } from '@testing-library/react'
-import { describe, expect, test } from 'vitest'
+import { beforeEach, describe, expect, test } from 'vitest'
 
 import { formatNumber } from '@/lib/format'
+import {
+  DEFAULT_CURRENCY_CONFIG,
+  useSystemConfigStore,
+  type CurrencyDisplayType,
+} from '@/stores/system-config-store'
 
 import type { SelfUsageData } from '../../types'
 import { UsageOverview } from '../usage-overview'
+
+function setDisplay(type: CurrencyDisplayType, rate = 1): void {
+  useSystemConfigStore.setState((state) => ({
+    config: {
+      ...state.config,
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: type,
+        usdExchangeRate: rate,
+        customCurrencyExchangeRate: rate,
+      },
+    },
+  }))
+}
+
+beforeEach(() => {
+  useSystemConfigStore.setState((state) => ({
+    config: { ...state.config, currency: { ...DEFAULT_CURRENCY_CONFIG } },
+  }))
+})
 
 function usageData(
   stat: Partial<SelfUsageData['overview']['personal']>
@@ -164,6 +189,38 @@ describe('UsageOverview', () => {
     expect(screen.queryByText('Input Tokens')).not.toBeInTheDocument()
     expect(screen.queryByText('Output Tokens')).not.toBeInTheDocument()
     expect(screen.queryByText('Cache Tokens')).not.toBeInTheDocument()
+  })
+
+  test('formats the personal and organization costs with exactly two decimals', () => {
+    setDisplay('CNY', 7.3)
+    const data = usageData({ quota: 821918 })
+    data.overview.organization = {
+      id: 9,
+      name: 'Acme',
+      request_count: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      cache_tokens: 0,
+      quota: 821918,
+      remaining_quota: 0,
+      member_quota_limit: 0,
+      member_used_quota: 0,
+      organization_quota: 0,
+      organization_used_quota: 0,
+    }
+
+    render(
+      <UsageOverview
+        data={data}
+        loading={false}
+        organizations={[{ id: 9, name: 'Acme' }]}
+        selectedOrganizationId={9}
+        onSelectOrganization={() => undefined}
+      />
+    )
+
+    expect(screen.getAllByText('¥12.00')).toHaveLength(2)
+    expect(screen.queryByText('¥12')).not.toBeInTheDocument()
   })
 
   test('shows placeholders instead of zeros while loading', () => {

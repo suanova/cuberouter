@@ -21,8 +21,9 @@ import type { PaginationState } from '@tanstack/react-table'
 import { useTranslation } from 'react-i18next'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
-import { formatLogQuota, formatNumber } from '@/lib/format'
+import { formatNumber } from '@/lib/format'
 
+import { formatUsageCost } from '../lib/format'
 import type {
   SelfUsageTotals,
   UsageExportGranularity,
@@ -122,7 +123,7 @@ function UsageTotalsStrip(props: { totals: SelfUsageTotals }) {
         props.totals.prompt_tokens + props.totals.completion_tokens
       ),
     },
-    { label: t('Cost'), value: formatLogQuota(props.totals.quota) },
+    { label: t('Actual Cost'), value: formatUsageCost(props.totals.quota) },
   ]
   return (
     <div className='flex flex-wrap items-baseline gap-x-6 gap-y-2 border-t px-3 py-3'>

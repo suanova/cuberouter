@@ -28,8 +28,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { formatLogQuota, formatNumber, formatQuota } from '@/lib/format'
+import { formatNumber, formatQuota } from '@/lib/format'
 
+import { formatUsageCost } from '../lib/format'
 import type {
   SelfUsageOrganizationStat,
   UsageOrganizationOption,
@@ -102,15 +103,11 @@ export function UsageOrganizationCard(props: UsageOrganizationCardProps) {
       <div className='grid grid-cols-2 divide-x divide-y border-t sm:grid-cols-4'>
         <UsageMetric
           label={t('Cost')}
-          value={placeholder ? '—' : formatLogQuota(overview?.quota ?? 0)}
+          value={placeholder ? '—' : formatUsageCost(overview?.quota ?? 0)}
         />
         <UsageMetric
           label={t('Requests')}
-          value={
-            placeholder
-              ? '—'
-              : formatNumber(overview?.request_count ?? 0)
-          }
+          value={placeholder ? '—' : formatNumber(overview?.request_count ?? 0)}
         />
         <UsageMetric
           label={t('Tokens')}
@@ -126,9 +123,7 @@ export function UsageOrganizationCard(props: UsageOrganizationCardProps) {
         <UsageMetric
           label={t('Available quota')}
           value={
-            placeholder
-              ? '—'
-              : formatQuota(overview?.remaining_quota ?? 0)
+            placeholder ? '—' : formatQuota(overview?.remaining_quota ?? 0)
           }
           title={breakdown}
         />
@@ -137,11 +132,7 @@ export function UsageOrganizationCard(props: UsageOrganizationCardProps) {
   )
 }
 
-function UsageMetric(props: {
-  label: string
-  value: string
-  title?: string
-}) {
+function UsageMetric(props: { label: string; value: string; title?: string }) {
   return (
     <div className='min-w-0 px-2.5 py-2.5 sm:px-5 sm:py-4' title={props.title}>
       <div className='text-muted-foreground truncate text-[11px] font-medium tracking-wider uppercase sm:text-xs'>

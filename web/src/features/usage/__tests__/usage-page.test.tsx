@@ -25,6 +25,11 @@ import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { getOrganizations } from '@/features/organization/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
+import {
+  DEFAULT_CURRENCY_CONFIG,
+  useSystemConfigStore,
+  type CurrencyDisplayType,
+} from '@/stores/system-config-store'
 
 import {
   exportSelfUsage,
@@ -34,6 +39,20 @@ import {
 } from '../api'
 import { UsagePage, type UsageSearch } from '../index'
 import type { SelfUsageData, SiteUsageData } from '../types'
+
+function setDisplay(type: CurrencyDisplayType, rate = 1): void {
+  useSystemConfigStore.setState((state) => ({
+    config: {
+      ...state.config,
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: type,
+        usdExchangeRate: rate,
+        customCurrencyExchangeRate: rate,
+      },
+    },
+  }))
+}
 
 vi.mock('../api', () => ({
   getSelfUsage: vi.fn(),
@@ -45,24 +64,37 @@ vi.mock('@/features/organization/api', () => ({ getOrganizations: vi.fn() }))
 vi.mock('../components/usage-date-range-picker', () => ({
   UsageDateRangePicker: () => <div data-testid='date-range-picker' />,
 }))
-vi.mock('../components/usage-overview', () => ({
-  UsageOverview: () => <div data-testid='usage-overview' />,
-}))
 vi.mock('../components/usage-charts', () => ({
-  UsageCharts: () => <div data-testid='usage-charts' />,
+  UsageCharts: (props: { points: SelfUsageData['charts'] }) => (
+    <div
+      data-testid='usage-charts'
+      data-points-total={props.points.reduce(
+        (sum, point) => sum + point.quota,
+        0
+      )}
+    />
+  ),
 }))
 vi.mock('../components/usage-table', () => ({
   UsageTable: (props: {
     data: SelfUsageData
     onExport: (granularity: 'day' | 'hour') => void
-  }) => (
-    <div data-testid='usage-table'>
-      {props.data.rows.items[0]?.model_name}
-      <button type='button' onClick={() => props.onExport('hour')}>
-        export-hour
-      </button>
-    </div>
-  ),
+  }) => {
+    const row = props.data.rows.items[0]
+    return (
+      <div
+        data-testid='usage-table'
+        data-total-quota={props.data.totals.quota}
+        data-row-original-quota={row?.original_quota}
+        data-row-discount-rate={row?.discount_rate}
+      >
+        {row?.model_name}
+        <button type='button' onClick={() => props.onExport('hour')}>
+          export-hour
+        </button>
+      </div>
+    )
+  },
 }))
 const exportFileMock = vi.hoisted(() => ({
   buildSelfUsageExportSheet: vi.fn(() => ({
@@ -119,6 +151,8 @@ function usageData(backfillComplete: boolean): SelfUsageData {
           completion_tokens: 0,
           cache_tokens: 0,
           quota: 0,
+          original_quota: 0,
+          discount_rate: 1,
         },
       ],
     },
@@ -189,6 +223,9 @@ function renderUsagePage(
 describe('UsagePage', () => {
   beforeEach(() => {
     useAuthStore.getState().auth.setUser(null)
+    useSystemConfigStore.setState((state) => ({
+      config: { ...state.config, currency: { ...DEFAULT_CURRENCY_CONFIG } },
+    }))
     vi.clearAllMocks()
   })
 
@@ -203,7 +240,7 @@ describe('UsagePage', () => {
     expect(
       await screen.findByText('History is still being prepared.')
     ).toBeInTheDocument()
-    expect(screen.queryByTestId('usage-overview')).not.toBeInTheDocument()
+    expect(screen.queryByText('Personal')).not.toBeInTheDocument()
     expect(screen.queryByTestId('usage-charts')).not.toBeInTheDocument()
     expect(screen.queryByTestId('usage-table')).not.toBeInTheDocument()
   })
@@ -221,7 +258,7 @@ describe('UsagePage', () => {
       screen.queryByText('History is still being prepared.')
     ).not.toBeInTheDocument()
     expect(table.closest('[aria-hidden="true"]')).toBeNull()
-    expect(screen.getByTestId('usage-overview')).toBeInTheDocument()
+    expect(screen.getByText('Personal')).toBeInTheDocument()
     expect(await screen.findByTestId('usage-charts')).toBeInTheDocument()
   })
 
@@ -251,7 +288,7 @@ describe('UsagePage', () => {
 
     expect(await screen.findByText('Failed to load')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
-    expect(screen.queryByTestId('usage-overview')).not.toBeInTheDocument()
+    expect(screen.queryByText('Personal')).not.toBeInTheDocument()
     expect(screen.queryByTestId('usage-charts')).not.toBeInTheDocument()
     expect(screen.queryByTestId('usage-table')).not.toBeInTheDocument()
   })
@@ -358,7 +395,7 @@ describe('UsagePage', () => {
 
     const table = await screen.findByTestId('usage-table')
     expect(table).toHaveTextContent('gpt-4o')
-    expect(screen.queryByTestId('usage-overview')).not.toBeInTheDocument()
+    expect(screen.queryByText('Personal')).not.toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute(
       'aria-selected',
       'true'
@@ -384,7 +421,7 @@ describe('UsagePage', () => {
       scope: 'self',
     })
 
-    expect(await screen.findByTestId('usage-overview')).toBeInTheDocument()
+    expect(await screen.findByText('Personal')).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Only Mine' })).toHaveAttribute(
       'aria-selected',
       'true'
@@ -463,5 +500,46 @@ describe('UsagePage', () => {
     expect(exportSiteUsageMock.mock.calls[0]?.[0]).not.toHaveProperty(
       'billing_account_type'
     )
+  })
+
+  test('renders the personal overview cost with exactly two decimals', async () => {
+    setDisplay('CNY', 7.3)
+    const data = usageData(true)
+    data.overview.personal.quota = 821_918
+    getSelfUsageMock.mockResolvedValue({ success: true, data })
+
+    renderUsagePage({ start: '2026-11-03', end: '2026-11-03' })
+
+    expect(await screen.findByText('¥12.00')).toBeInTheDocument()
+    expect(screen.queryByText('¥12')).not.toBeInTheDocument()
+  })
+
+  test('passes the shared totals and new cost fields to the chart and table', async () => {
+    const data = usageData(true)
+    data.rows.items[0] = {
+      ...data.rows.items[0],
+      quota: 500_000,
+      original_quota: 640_000,
+      discount_rate: 0.78125,
+    }
+    data.totals.quota = 500_000
+    data.charts = [
+      {
+        date: '2026-11-03',
+        model_name: 'gpt-4o',
+        request_count: 1,
+        quota: 500_000,
+      },
+    ]
+    getSelfUsageMock.mockResolvedValue({ success: true, data })
+
+    renderUsagePage({ start: '2026-11-03', end: '2026-11-03' })
+
+    const table = await screen.findByTestId('usage-table')
+    expect(table).toHaveAttribute('data-total-quota', '500000')
+    expect(table).toHaveAttribute('data-row-original-quota', '640000')
+    expect(table).toHaveAttribute('data-row-discount-rate', '0.78125')
+    const chart = await screen.findByTestId('usage-charts')
+    expect(chart).toHaveAttribute('data-points-total', '500000')
   })
 })
