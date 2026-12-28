@@ -1509,3 +1509,203 @@ func TestAsyncRefundRetryHandlerMarksQueryFailureAsFailedSystemTask(t *testing.T
 	require.True(t, stored.Status == model.SystemTaskStatusFailed)
 	require.Contains(t, stored.Error, "injected pending refund query failure")
 }
+
+func TestSettlementAndRefundRetryOwnership(t *testing.T) {
+	setupServiceTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	previousRatios := ratio_setting.ModelRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
+	})
+
+	cases := []struct {
+		name       string
+		key        string
+		retryFirst bool
+	}{
+		{name: "settlement claims before stale retry", key: "settle"},
+		{name: "retry claims before settlement", key: "retry", retryFirst: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			user := createServiceTestUser(t, "ownership-"+tc.key, common.RoleCommonUser)
+			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+				Updates(map[string]any{"quota": 10000, "used_quota": 4000}).Error)
+			token := &model.Token{
+				UserId:      user.Id,
+				Key:         "sk-ownership-" + tc.key,
+				Name:        "ownership",
+				Status:      common.TokenStatusEnabled,
+				RemainQuota: 6000,
+				UsedQuota:   4000,
+			}
+			require.NoError(t, model.DB.Create(token).Error)
+			channel := &model.Channel{
+				Name:      "ownership-" + tc.key,
+				Key:       "sk-test",
+				Status:    common.ChannelStatusEnabled,
+				UsedQuota: 4000,
+			}
+			require.NoError(t, model.DB.Create(channel).Error)
+
+			task := &model.Task{
+				UserId:    user.Id,
+				ChannelId: channel.Id,
+				TaskID:    "ownership-task-" + tc.key,
+				Group:     "default",
+				Status:    model.TaskStatusInProgress,
+				Quota:     4000,
+				Properties: model.Properties{
+					OriginModelName: "test-model",
+				},
+				PrivateData: model.TaskPrivateData{
+					BillingSource: BillingSourceWallet,
+					TokenId:       token.Id,
+					BillingContext: &model.TaskBillingContext{
+						ModelPrice:      0.02,
+						GroupRatio:      1.0,
+						OriginModelName: "test-model",
+					},
+				},
+			}
+			require.NoError(t, model.DB.Create(task).Error)
+			task.Status = model.TaskStatusFailure
+			won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+			require.NoError(t, err)
+			require.True(t, won)
+
+			pendingRows, err := model.GetFailedTasksPendingRefund(0, 1000)
+			require.NoError(t, err)
+			var staleRow *model.Task
+			for _, row := range pendingRows {
+				if row.ID == task.ID {
+					staleRow = row
+					break
+				}
+			}
+			require.NotNil(t, staleRow)
+			require.True(t, staleRow.RefundPending)
+
+			if tc.retryFirst {
+				require.True(t, RefundTaskQuota(context.Background(), staleRow, "retry wins"))
+				var afterRetry model.Task
+				require.NoError(t, model.DB.First(&afterRetry, task.ID).Error)
+				require.Zero(t, afterRetry.Quota)
+				require.False(t, afterRetry.RefundPending)
+				var userAfterRetry model.User
+				require.NoError(t, model.DB.First(&userAfterRetry, user.Id).Error)
+				require.Equal(t, 14000, userAfterRetry.Quota)
+
+				// The poller still holds its pre-settlement task snapshot and now
+				// runs settlement: ownership was claimed by the refund, so it must
+				// not apply a second adjustment or resurrect quota.
+				settled := settleTaskBillingOnComplete(context.Background(), &mockAdaptor{}, task,
+					&relaycommon.TaskInfo{Status: model.TaskStatusFailure, TotalTokens: 4000})
+				require.True(t, settled)
+
+				var afterSettle model.Task
+				require.NoError(t, model.DB.First(&afterSettle, task.ID).Error)
+				require.True(t, afterSettle.Status == model.TaskStatusFailure)
+				require.Zero(t, afterSettle.Quota)
+				require.False(t, afterSettle.RefundPending)
+				var userAfterSettle model.User
+				require.NoError(t, model.DB.First(&userAfterSettle, user.Id).Error)
+				require.Equal(t, 14000, userAfterSettle.Quota)
+				require.Zero(t, userAfterSettle.UsedQuota)
+				var tokenAfterSettle model.Token
+				require.NoError(t, model.DB.First(&tokenAfterSettle, token.Id).Error)
+				require.Equal(t, 10000, tokenAfterSettle.RemainQuota)
+				require.Zero(t, tokenAfterSettle.UsedQuota)
+				return
+			}
+
+			// Settlement runs on a task whose retained usage charge equals the
+			// pre-charge; a stale retry loaded before settlement must not refund it.
+			settled := settleTaskBillingOnComplete(context.Background(), &mockAdaptor{}, task,
+				&relaycommon.TaskInfo{Status: model.TaskStatusFailure, TotalTokens: 4000})
+			require.True(t, settled)
+			require.Equal(t, 4000, task.Quota)
+			var afterSettle model.Task
+			require.NoError(t, model.DB.First(&afterSettle, task.ID).Error)
+			require.Equal(t, 4000, afterSettle.Quota)
+			require.False(t, afterSettle.RefundPending)
+
+			require.True(t, RefundTaskQuota(context.Background(), staleRow, "stale retry"))
+			var afterStaleRetry model.Task
+			require.NoError(t, model.DB.First(&afterStaleRetry, task.ID).Error)
+			require.Equal(t, 4000, afterStaleRetry.Quota)
+			require.False(t, afterStaleRetry.RefundPending)
+			var userAfter model.User
+			require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+			require.Equal(t, 10000, userAfter.Quota)
+			require.Equal(t, 4000, userAfter.UsedQuota)
+			var tokenAfter model.Token
+			require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+			require.Equal(t, 6000, tokenAfter.RemainQuota)
+			require.Equal(t, 4000, tokenAfter.UsedQuota)
+		})
+	}
+}
+
+func TestMjBulkFailureTransitionsMarkRefundPending(t *testing.T) {
+	setupServiceTestDB(t)
+	user := createServiceTestUser(t, "mj-bulk-failure", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+		Updates(map[string]any{"quota": 1000, "used_quota": 200}).Error)
+
+	nullMJ := &model.Midjourney{
+		UserId:        user.Id,
+		MjId:          "mj-bulk-null",
+		Action:        "IMAGINE",
+		Status:        "SUBMITTED",
+		Progress:      "0%",
+		Quota:         100,
+		DiscountRatio: 0.8575,
+	}
+	channelMJ := &model.Midjourney{
+		UserId:        user.Id,
+		MjId:          "mj-bulk-channel",
+		Action:        "IMAGINE",
+		Status:        "SUBMITTED",
+		Progress:      "0%",
+		Quota:         100,
+		DiscountRatio: 0.8575,
+	}
+	require.NoError(t, model.DB.Create(nullMJ).Error)
+	require.NoError(t, model.DB.Create(channelMJ).Error)
+
+	require.NoError(t, model.MjBulkUpdateByTaskIds([]int{nullMJ.Id}, map[string]any{
+		"status":   "FAILURE",
+		"progress": "100%",
+	}))
+	require.NoError(t, model.MjBulkUpdate([]string{channelMJ.MjId}, map[string]any{
+		"fail_reason": "渠道信息获取失败",
+		"status":      "FAILURE",
+		"progress":    "100%",
+	}))
+
+	for _, id := range []int{nullMJ.Id, channelMJ.Id} {
+		var stored model.Midjourney
+		require.NoError(t, model.DB.First(&stored, id).Error)
+		require.True(t, stored.RefundPending)
+	}
+	require.True(t, model.HasPendingAsyncRefundRetries())
+
+	summary, err := retryPendingAsyncRefunds(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 2, summary.MidjourneysAttempted)
+	require.Equal(t, 2, summary.MidjourneysRefunded)
+	require.Zero(t, summary.Failed)
+
+	for _, id := range []int{nullMJ.Id, channelMJ.Id} {
+		var stored model.Midjourney
+		require.NoError(t, model.DB.First(&stored, id).Error)
+		require.Zero(t, stored.Quota)
+		require.False(t, stored.RefundPending)
+	}
+	var userAfter model.User
+	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+	require.Equal(t, 1200, userAfter.Quota)
+	require.Zero(t, userAfter.UsedQuota)
+}

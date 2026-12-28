@@ -562,6 +562,15 @@ func applyMidjourneyBillingScope(params *model.RecordTaskBillingLogParams, task 
 	params.ResponsibleUserId = task.ResponsibleUserId
 }
 
+func restoreRefundPendingAfterSettlementFailure(ctx context.Context, task *model.Task, claimed bool) {
+	if !claimed {
+		return
+	}
+	if err := task.RestoreRefundPending(); err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("恢复任务待退款标记失败 task %s: %s", task.TaskID, err.Error()))
+	}
+}
+
 // RecalculateTaskQuota 通用的异步差额结算。
 // charge.Quota 是任务完成后的实际应扣整数额度，与预扣额度 (task.Quota) 做差额结算；
 // charge.Exact 是对应的取整前精确额度，写入任务快照与差额日志的 exact_quota。
@@ -572,8 +581,21 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	if actualQuota < 0 {
 		return
 	}
-	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
 	pendingRefund := task.RefundPending
+	settlementClaimed := false
+	if task.Status == model.TaskStatusFailure && task.RefundPending {
+		claimed, err := task.ClaimSettlementOwnership()
+		if err != nil {
+			logger.LogError(ctx, fmt.Sprintf("任务 %s 占用结算所有权失败: %s", task.TaskID, err.Error()))
+			return
+		}
+		if !claimed {
+			logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由退款流程接管，跳过差额结算", task.TaskID))
+			return
+		}
+		settlementClaimed = true
+	}
+	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
 
 	// 组织计费没有「资金来源差额」这一步：预扣就是一个账本会话，按实际金额
 	// 结算即可，多退少补都发生在组织那个事务里。个人额度与渠道用量同理，
@@ -597,6 +619,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		task.RefundPending = false
 		if err := task.UpdateQuotaAndPrivateData(); err != nil {
 			task.RefundPending = pendingRefund
+			restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 			logger.LogError(ctx, fmt.Sprintf("组织差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
 		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 组织账本结算：%s（%s）", task.TaskID, logger.LogQuota(actualQuota), reason))
@@ -611,6 +634,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason))
 		persisted := false
+		persistFailed := false
 		if exactUsable {
 			if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
 				formatted := common.FormatExactQuotaState(charge.Exact)
@@ -618,7 +642,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 					bc.ExactQuota = formatted
 					task.RefundPending = false
 					if err := task.UpdateQuotaAndPrivateData(); err != nil {
+						persistFailed = true
 						task.RefundPending = pendingRefund
+						restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 						logger.LogError(ctx, fmt.Sprintf("回写任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
 					} else {
 						persisted = true
@@ -632,13 +658,15 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			bc.ExactQuotaUnavailable = true
 			task.RefundPending = false
 			if err := task.UpdateQuotaAndPrivateData(); err != nil {
+				persistFailed = true
 				task.RefundPending = pendingRefund
+				restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 				logger.LogError(ctx, fmt.Sprintf("清除任务精确额度失败 task %s: %s", task.TaskID, err.Error()))
 			} else {
 				persisted = true
 			}
 		}
-		if pendingRefund && !persisted {
+		if pendingRefund && !persisted && !persistFailed {
 			if err := task.ClearRefundPending(); err != nil {
 				logger.LogWarn(ctx, fmt.Sprintf("清除任务待退款标记失败 task %s: %s", task.TaskID, err.Error()))
 			}
@@ -661,11 +689,13 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	// 钱包和订阅，会把组织的开销记到个人的账上。
 	if IsOrganizationBilling(TaskBillingRelayInfo(task)) {
 		if err := PostConsumeQuotaWithRequestCount(TaskBillingRelayInfo(task), quotaDelta, task.Quota, false, false); err != nil {
+			restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 			logger.LogError(ctx, fmt.Sprintf("组织差额结算失败 task %s: %s", task.TaskID, err.Error()))
 			return
 		}
 	} else {
 		if err := taskAdjustFunding(task, quotaDelta); err != nil {
+			restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 			logger.LogError(ctx, fmt.Sprintf("差额结算资金调整失败 task %s: %s", task.TaskID, err.Error()))
 			return
 		}
@@ -695,6 +725,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	task.RefundPending = false
 	if err := task.UpdateQuotaAndPrivateData(); err != nil {
 		task.RefundPending = pendingRefund
+		restoreRefundPendingAfterSettlementFailure(ctx, task, settlementClaimed)
 		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
 	}
 

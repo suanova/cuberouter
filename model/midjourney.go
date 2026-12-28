@@ -386,7 +386,8 @@ func (midjourney *Midjourney) EnsureRefundRetryMarker() error {
 // ClaimRefundQuotaTx atomically clears the persisted quota inside the caller's
 // refund transaction. Coupling the claim with the funding refund makes an
 // interrupted refund roll back as a whole, while a reloaded or concurrent retry
-// skips the funding refund. Returns (false, nil) when quota is already cleared.
+// skips the funding refund. Returns (false, nil) when quota is already cleared
+// or the pending-refund marker was consumed by another owner.
 func (midjourney *Midjourney) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	if midjourney == nil || midjourney.Id == 0 {
 		return true, nil
@@ -394,7 +395,8 @@ func (midjourney *Midjourney) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, 
 	if tx == nil {
 		tx = DB
 	}
-	result := tx.Model(&Midjourney{}).Where("id = ? AND quota = ?", midjourney.Id, quota).
+	result := tx.Model(&Midjourney{}).
+		Where("id = ? AND quota = ? AND refund_pending = ?", midjourney.Id, quota, true).
 		Updates(map[string]any{"quota": 0, "refund_pending": false})
 	if result.Error != nil {
 		return false, result.Error
@@ -404,12 +406,13 @@ func (midjourney *Midjourney) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, 
 		return true, nil
 	}
 	var persisted struct {
-		Quota int
+		Quota         int
+		RefundPending bool
 	}
-	if err := tx.Model(&Midjourney{}).Select("quota").Where("id = ?", midjourney.Id).Take(&persisted).Error; err != nil {
+	if err := tx.Model(&Midjourney{}).Select("quota", "refund_pending").Where("id = ?", midjourney.Id).Take(&persisted).Error; err != nil {
 		return false, err
 	}
-	if persisted.Quota == 0 {
+	if persisted.Quota == 0 || !persisted.RefundPending {
 		return false, nil
 	}
 	return false, fmt.Errorf("midjourney %d quota changed before refund: expected %d, current %d", midjourney.Id, quota, persisted.Quota)
@@ -441,16 +444,38 @@ func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) 
 	return result.RowsAffected > 0, nil
 }
 
+func midjourneyFailureBulkUpdates(params map[string]any) map[string]any {
+	if len(params) == 0 {
+		return params
+	}
+	failure := false
+	if status, ok := params["status"]; ok && isMidjourneyFailureStatus(fmt.Sprint(status)) {
+		failure = true
+	}
+	if failReason, ok := params["fail_reason"]; ok && failReason != nil && fmt.Sprint(failReason) != "" {
+		failure = true
+	}
+	if !failure {
+		return params
+	}
+	updates := make(map[string]any, len(params)+1)
+	for key, value := range params {
+		updates[key] = value
+	}
+	updates["refund_pending"] = true
+	return updates
+}
+
 func MjBulkUpdate(mjIds []string, params map[string]any) error {
 	return DB.Model(&Midjourney{}).
 		Where("mj_id in (?)", mjIds).
-		Updates(params).Error
+		Updates(midjourneyFailureBulkUpdates(params)).Error
 }
 
 func MjBulkUpdateByTaskIds(taskIDs []int, params map[string]any) error {
 	return DB.Model(&Midjourney{}).
 		Where("id in (?)", taskIDs).
-		Updates(params).Error
+		Updates(midjourneyFailureBulkUpdates(params)).Error
 }
 
 // CountAllTasks returns total midjourney tasks for admin query

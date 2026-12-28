@@ -867,7 +867,9 @@ func (t *Task) ClearRefundPending() error {
 // snapshot) inside the caller's refund transaction. Coupling the claim with the
 // funding refund makes an interrupted refund roll back as a whole, while a
 // reloaded or concurrent retry sees quota=0 and skips the funding refund.
-// Returns (false, nil) when another caller already cleared the persisted quota.
+// The refund_pending predicate also rejects a stale retry after settlement has
+// taken ownership of the same task. Returns (false, nil) when another caller
+// already cleared the quota or settlement no longer leaves a refund pending.
 func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	if t == nil || t.ID == 0 {
 		return true, nil
@@ -885,7 +887,9 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 		}
 		updates["private_data"] = taskPrivateDataFieldSetExpr("billing_context", string(raw))
 	}
-	result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, quota).Updates(updates)
+	result := tx.Model(&Task{}).
+		Where("id = ? AND quota = ? AND refund_pending = ?", t.ID, quota, true).
+		Updates(updates)
 	if result.Error != nil {
 		return false, result.Error
 	}
@@ -894,15 +898,61 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 		return true, nil
 	}
 	var persisted struct {
-		Quota int
+		Quota         int
+		RefundPending bool
 	}
-	if err := tx.Model(&Task{}).Select("quota").Where("id = ?", t.ID).Take(&persisted).Error; err != nil {
+	if err := tx.Model(&Task{}).Select("quota", "refund_pending").Where("id = ?", t.ID).Take(&persisted).Error; err != nil {
 		return false, err
 	}
-	if persisted.Quota == 0 {
+	if persisted.Quota == 0 || !persisted.RefundPending {
 		return false, nil
 	}
 	return false, fmt.Errorf("task %d quota changed before refund: expected %d, current %d", t.ID, quota, persisted.Quota)
+}
+
+// ClaimSettlementOwnership atomically consumes a failed task's pending-refund
+// marker before settlement changes funding or quota. A concurrent refund claim
+// also requires refund_pending=true, so only one side can own the row: either
+// this claim loses (and settlement must abort) or the refund claim sees
+// refund_pending=false and skips.
+func (t *Task) ClaimSettlementOwnership() (bool, error) {
+	if t == nil {
+		return false, nil
+	}
+	if !t.RefundPending {
+		return true, nil
+	}
+	if t.ID == 0 {
+		t.RefundPending = false
+		return true, nil
+	}
+	result := DB.Model(&Task{}).
+		Where("id = ? AND status = ? AND quota = ? AND refund_pending = ?", t.ID, TaskStatusFailure, t.Quota, true).
+		Updates(map[string]any{"refund_pending": false})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return false, nil
+	}
+	t.RefundPending = false
+	return true, nil
+}
+
+// RestoreRefundPending re-arms the refund marker after a settlement that took
+// ownership fails before persisting its result, so the retry worker can pick
+// the row up again.
+func (t *Task) RestoreRefundPending() error {
+	if t == nil {
+		return nil
+	}
+	t.RefundPending = true
+	if t.ID == 0 {
+		return nil
+	}
+	return DB.Model(&Task{}).
+		Where("id = ? AND status = ? AND quota <> 0", t.ID, TaskStatusFailure).
+		Update("refund_pending", true).Error
 }
 
 func (t *Task) fillRefundRetryDiscountRatio() {
