@@ -238,42 +238,33 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
                 <TableHead>{t('Main error type')}</TableHead>
               </TableRow>
             </TableHeader>
-            <TableBody className='[&>tr[data-error-group]]:h-9'>
-              {dimension === 'category'
-                ? categoryGroups.flatMap((group) => [
-                    <TableRow
-                      key={`group-${group.source}`}
-                      data-error-group='true'
-                      className='bg-muted/40 hover:bg-muted/40'
+            {dimension === 'category' ? (
+              categoryGroups.map((group) => (
+                <TableBody
+                  key={`group-${group.source}`}
+                  className='[&>tr[data-error-group]]:h-9'
+                >
+                  <TableRow
+                    data-error-group='true'
+                    className='bg-muted/40 hover:bg-muted/40'
+                  >
+                    <TableHead
+                      scope='rowgroup'
+                      colSpan={6}
+                      className='h-auto py-1.5'
                     >
-                      <TableHead
-                        scope='rowgroup'
-                        colSpan={6}
-                        className='h-auto py-1.5'
-                      >
-                        <div className='flex items-center justify-between gap-2 text-xs'>
-                          <span className='font-medium'>
-                            {t(sourceLabelKey(group.source))}
-                          </span>
-                          <span className='text-muted-foreground font-mono tabular-nums'>
-                            {group.count} ·{' '}
-                            {errorSharePercent(group.count, total)}%
-                          </span>
-                        </div>
-                      </TableHead>
-                    </TableRow>,
-                    ...group.rows.map((row) => (
-                      <BreakdownDataRow
-                        key={row.key}
-                        row={row}
-                        total={total}
-                        dimension={dimension}
-                        onToggleNode={props.onToggleNode}
-                        onToggleChannel={props.onToggleChannel}
-                      />
-                    )),
-                  ])
-                : rows.map((row) => (
+                      <div className='flex items-center justify-between gap-2 text-xs'>
+                        <span className='font-medium'>
+                          {t(sourceLabelKey(group.source))}
+                        </span>
+                        <span className='text-muted-foreground font-mono tabular-nums'>
+                          {group.count} ·{' '}
+                          {errorSharePercent(group.count, total)}%
+                        </span>
+                      </div>
+                    </TableHead>
+                  </TableRow>
+                  {group.rows.map((row) => (
                     <BreakdownDataRow
                       key={row.key}
                       row={row}
@@ -283,7 +274,22 @@ export function ErrorBreakdownTable(props: Props): React.JSX.Element {
                       onToggleChannel={props.onToggleChannel}
                     />
                   ))}
-            </TableBody>
+                </TableBody>
+              ))
+            ) : (
+              <TableBody>
+                {rows.map((row) => (
+                  <BreakdownDataRow
+                    key={row.key}
+                    row={row}
+                    total={total}
+                    dimension={dimension}
+                    onToggleNode={props.onToggleNode}
+                    onToggleChannel={props.onToggleChannel}
+                  />
+                ))}
+              </TableBody>
+            )}
           </Table>
         </div>
       )}

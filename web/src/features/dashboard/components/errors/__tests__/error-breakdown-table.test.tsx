@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ComponentProps } from 'react'
 import { describe, expect, test, vi } from 'vitest'
@@ -193,11 +193,48 @@ describe('ErrorBreakdownTable', () => {
     expect(headers[2]).toHaveTextContent('7 · 58.3%')
   })
 
-  test('places unknown sources after the known sources', () => {
+  test('renders each source group in its own table body', () => {
+    renderTable()
+
+    const bodies = screen.getByRole('table').querySelectorAll('tbody')
+    expect(bodies).toHaveLength(3)
+    expect(within(bodies[0]).getAllByRole('rowheader')).toHaveLength(1)
+    expect(
+      within(bodies[0]).getByText('Client · Request error (invalid_request)')
+    ).toBeInTheDocument()
+    expect(
+      within(bodies[0]).queryByText('Gateway · DNS')
+    ).not.toBeInTheDocument()
+    expect(within(bodies[1]).getByText('Gateway · DNS')).toBeInTheDocument()
+    expect(
+      within(bodies[2]).getByText('Upstream · HTTP 502')
+    ).toBeInTheDocument()
+    expect(
+      within(bodies[2]).queryByText('Client · Request error (invalid_request)')
+    ).not.toBeInTheDocument()
+  })
+
+  test('keeps a single table body for non-category dimensions', async () => {
+    renderTable()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Node' }))
+
+    expect(screen.getByRole('table').querySelectorAll('tbody')).toHaveLength(1)
+  })
+
+  test('places unknown sources after the known sources alphabetically', () => {
     renderTable({
       breakdown: {
         ...EMPTY_BREAKDOWN,
         by_category: [
+          {
+            source: 'zeta',
+            category: 'internal',
+            code: 'custom',
+            count: 1,
+            first_ts: 1_760_000_000,
+            last_ts: 1_760_000_000,
+          },
           {
             source: 'partner',
             category: 'internal',
@@ -219,9 +256,10 @@ describe('ErrorBreakdownTable', () => {
     })
 
     const headers = screen.getAllByRole('rowheader')
-    expect(headers).toHaveLength(2)
+    expect(headers).toHaveLength(3)
     expect(headers[0]).toHaveTextContent('Upstream')
     expect(headers[1]).toHaveTextContent('partner')
+    expect(headers[2]).toHaveTextContent('zeta')
   })
 
   test('toggles the node filter from a named node row', async () => {

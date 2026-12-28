@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
+import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { getCapacityMetrics } from '@/features/performance-metrics/api'
@@ -28,9 +29,30 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { CapacityOverviewCard } from '../capacity-overview-card'
 
+const capturedCharts = vi.hoisted(() => ({
+  lineKeys: [] as Array<string | undefined>,
+  series: [] as unknown[],
+}))
+
 vi.mock('@/features/performance-metrics/api', () => ({
   getCapacityMetrics: vi.fn(),
 }))
+
+vi.mock('recharts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('recharts')>()
+  const { createElement } = await import('react')
+  return {
+    ...actual,
+    LineChart: (props: { data?: unknown; children?: ReactNode }) => {
+      capturedCharts.series.push(props.data)
+      return createElement('div', null, props.children)
+    },
+    Line: (props: { dataKey?: string }) => {
+      capturedCharts.lineKeys.push(props.dataKey)
+      return createElement('div', { 'data-line-key': props.dataKey })
+    },
+  }
+})
 
 const getCapacityMetricsMock = vi.mocked(getCapacityMetrics)
 
@@ -74,6 +96,8 @@ beforeEach(() => {
     .getState()
     .auth.setUser({ id: 1, username: 'admin', role: ROLE.ADMIN })
   getCapacityMetricsMock.mockReset()
+  capturedCharts.lineKeys.length = 0
+  capturedCharts.series.length = 0
 })
 
 afterEach(() => {
@@ -89,6 +113,19 @@ describe('CapacityOverviewCard', () => {
     expect(screen.getByText('Inflight peak')).toBeInTheDocument()
     expect(screen.queryByText('Rejected 503')).not.toBeInTheDocument()
     expect(screen.queryByText('Rate limit 429')).not.toBeInTheDocument()
+  })
+
+  test('plots rps and inflight peak series under the matching labels', async () => {
+    getCapacityMetricsMock.mockResolvedValue(capacityData())
+    renderCard()
+    await screen.findByText('RPS')
+
+    expect(capturedCharts.lineKeys).toEqual(['rps', 'inflight_peak'])
+    const expectedSeries = [
+      { tsMs: 1_760_000_000_000, rps: 2, inflight_peak: 8 },
+      { tsMs: 1_760_000_060_000, rps: 1, inflight_peak: 5 },
+    ]
+    expect(capturedCharts.series).toEqual([expectedSeries, expectedSeries])
   })
 
   test('shows two chart placeholders while loading', () => {

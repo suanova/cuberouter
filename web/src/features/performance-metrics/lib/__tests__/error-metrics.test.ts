@@ -121,15 +121,17 @@ describe('groupErrorCategoriesBySource', () => {
       row('client', 'request', 'invalid_request', 4),
       row('client', 'auth', 'b_code', 2),
       row('client', 'auth', 'a_code', 2),
+      row('client', 'cancelled', 'aa_code', 2),
     ])
 
     expect(groups[0]?.rows.map((item) => item.code)).toEqual([
       'invalid_request',
       'a_code',
       'b_code',
+      'aa_code',
       'request_cancelled',
     ])
-    expect(groups[0]?.count).toBe(9)
+    expect(groups[0]?.count).toBe(11)
   })
 
   it('returns no groups for empty input', () => {
