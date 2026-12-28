@@ -1814,6 +1814,124 @@ func TestPendingSettlementRecoversAfterExpiredClaim(t *testing.T) {
 	require.Equal(t, int64(3000), channelAfter.UsedQuota)
 }
 
+func TestExpiredSettlementClaimCannotDoubleApplyAfterRecovery(t *testing.T) {
+	setupServiceTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	previousRatios := ratio_setting.ModelRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
+	})
+
+	user := createServiceTestUser(t, "settlement-stale-worker", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+		Updates(map[string]any{"quota": 10000, "used_quota": 4000}).Error)
+	token := &model.Token{
+		UserId:      user.Id,
+		Key:         "sk-settlement-stale-worker",
+		Name:        "stale-worker",
+		Status:      common.TokenStatusEnabled,
+		RemainQuota: 6000,
+		UsedQuota:   4000,
+	}
+	require.NoError(t, model.DB.Create(token).Error)
+	channel := &model.Channel{
+		Name:      "settlement-stale-worker",
+		Key:       "sk-test",
+		Status:    common.ChannelStatusEnabled,
+		UsedQuota: 4000,
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	task := &model.Task{
+		UserId:    user.Id,
+		ChannelId: channel.Id,
+		TaskID:    "settlement-stale-worker-task",
+		Group:     "default",
+		Status:    model.TaskStatusInProgress,
+		Quota:     4000,
+		Properties: model.Properties{
+			OriginModelName: "test-model",
+		},
+		PrivateData: model.TaskPrivateData{
+			BillingSource: BillingSourceWallet,
+			TokenId:       token.Id,
+			BillingContext: &model.TaskBillingContext{
+				ModelPrice:      0.02,
+				GroupRatio:      1.0,
+				OriginModelName: "test-model",
+			},
+		},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	task.Status = model.TaskStatusFailure
+	prepareTaskSettlementSnapshot(task, &mockAdaptor{}, &relaycommon.TaskInfo{
+		Status:      string(model.TaskStatusFailure),
+		TotalTokens: 3000,
+	})
+	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	require.True(t, won)
+
+	// Worker A claims ownership, then pauses long enough for its lease to expire.
+	claimed, err := task.ClaimSettlementOwnership()
+	require.NoError(t, err)
+	require.True(t, claimed)
+	task.SettlementClaimedAt -= model.TaskSettlementClaimLeaseSeconds + 1
+	require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).
+		Update("settlement_claimed_at", task.SettlementClaimedAt).Error)
+
+	// Worker B loads the expired row, claims a new lease, and must not be
+	// released by A's stale claim handle.
+	taskB := &model.Task{}
+	require.NoError(t, model.DB.First(taskB, task.ID).Error)
+	claimed, err = taskB.ClaimSettlementOwnership()
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.Greater(t, taskB.SettlementClaimedAt, task.SettlementClaimedAt)
+	require.NoError(t, task.ReleaseSettlementClaim())
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Equal(t, taskB.SettlementClaimedAt, storedTask.SettlementClaimedAt)
+
+	// Worker B completes the settlement exactly once.
+	settled, retryable := RecalculateTaskQuota(context.Background(), taskB,
+		TaskQuotaCharge{Quota: 3000, Exact: decimal.NewFromInt(3000)}, "worker B")
+	require.True(t, settled)
+	require.False(t, retryable)
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Equal(t, 3000, storedTask.Quota)
+	require.False(t, storedTask.SettlementPending)
+	var userAfter model.User
+	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+	require.Equal(t, 11000, userAfter.Quota)
+	require.Equal(t, 3000, userAfter.UsedQuota)
+	var tokenAfter model.Token
+	require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+	require.Equal(t, 7000, tokenAfter.RemainQuota)
+	require.Equal(t, 3000, tokenAfter.UsedQuota)
+	var channelAfter model.Channel
+	require.NoError(t, model.DB.First(&channelAfter, channel.Id).Error)
+	require.Equal(t, int64(3000), channelAfter.UsedQuota)
+
+	// Worker A resumes with its stale pre-settlement quota; the transaction
+	// must reject ownership and roll back instead of refunding another 1000.
+	settled, retryable = RecalculateTaskQuota(context.Background(), task,
+		TaskQuotaCharge{Quota: 3000, Exact: decimal.NewFromInt(3000)}, "late worker A")
+	require.False(t, settled)
+	require.True(t, retryable)
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Equal(t, 3000, storedTask.Quota)
+	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+	require.Equal(t, 11000, userAfter.Quota)
+	require.Equal(t, 3000, userAfter.UsedQuota)
+	require.NoError(t, model.DB.First(&tokenAfter, token.Id).Error)
+	require.Equal(t, 7000, tokenAfter.RemainQuota)
+	require.Equal(t, 3000, tokenAfter.UsedQuota)
+	require.NoError(t, model.DB.First(&channelAfter, channel.Id).Error)
+	require.Equal(t, int64(3000), channelAfter.UsedQuota)
+}
+
 func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T) {
 	setupServiceTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
@@ -2113,6 +2231,63 @@ func TestPersonalRefundUnlimitedTokenRestoresRemainQuota(t *testing.T) {
 			require.Equal(t, 4000, storedToken.UsedQuota)
 		})
 	}
+}
+
+func TestOrganizationSessionSettlementAdjustsChannelBatchUsage(t *testing.T) {
+	_, member, organization := createOrganizationTokenTestOrg(t)
+	channel := createOrgRefundChannelForTest(t)
+	previousBatch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() {
+		_, _ = model.TakeRefundBatchDeltas(context.Background(), 0, 0, channel.Id)
+		common.BatchUpdateEnabled = previousBatch
+	})
+	token, err := insertOrganizationTokenForTest(t, organization, member, OrganizationTokenRequest{
+		Name:        "org-settlement-channel-key",
+		ExpiredTime: -1,
+		RemainQuota: 1000,
+	})
+	require.NoError(t, err)
+	relayInfo := organizationBillingRelayInfo(token, organization.Id)
+	relayInfo.RequestId = "org-settlement-channel"
+	_, apiErr := NewBillingSession(&gin.Context{}, relayInfo, 100)
+	require.Nil(t, apiErr)
+
+	task := &model.Task{
+		UserId:                        member.Id,
+		Quota:                         100,
+		TaskID:                        "org-settlement-channel-task",
+		ChannelId:                     channel.Id,
+		TokenId:                       token.Id,
+		TokenKey:                      token.Key,
+		TokenUnlimited:                token.UnlimitedQuota,
+		BillingAccountType:            model.AccountContextTypeOrganization,
+		BillingAccountId:              organization.Id,
+		OrganizationId:                organization.Id,
+		ScopeType:                     model.AccountContextTypeOrganization,
+		ScopeId:                       organization.Id,
+		ResponsibleUserId:             member.Id,
+		RequestId:                     relayInfo.RequestId,
+		OrganizationBillingSessionId:  relayInfo.OrganizationBillingSessionId,
+		OrganizationBillingSessionKey: relayInfo.OrganizationBillingSessionKey,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	// Submission already queued the pre-charge channel delta.
+	model.UpdateChannelUsedQuota(channel.Id, 100)
+
+	settled, _ := RecalculateTaskQuota(context.Background(), task,
+		TaskQuotaCharge{Quota: 60, Exact: decimal.NewFromInt(60)}, "test")
+	require.True(t, settled)
+
+	var storedChannel model.Channel
+	require.NoError(t, model.DB.First(&storedChannel, channel.Id).Error)
+	require.Equal(t, int64(60), storedChannel.UsedQuota)
+
+	remaining, err := model.TakeRefundBatchDeltas(context.Background(), 0, 0, channel.Id)
+	require.NoError(t, err)
+	require.NoError(t, remaining.ApplyTx(model.DB))
+	require.NoError(t, model.DB.First(&storedChannel, channel.Id).Error)
+	require.Equal(t, int64(60), storedChannel.UsedQuota)
 }
 
 func TestMjBulkFailureTransitionsMarkRefundPending(t *testing.T) {

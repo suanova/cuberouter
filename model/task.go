@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -593,6 +594,10 @@ func HasFailedTasksPendingRefund() bool {
 // other workers before a crashed owner can be replaced.
 const TaskSettlementClaimLeaseSeconds int64 = 60
 
+// ErrSettlementOwnershipLost is returned when a settlement transaction no
+// longer owns the row's lease and must roll back all of its adjustments.
+var ErrSettlementOwnershipLost = errors.New("settlement ownership lost")
+
 func failedTasksPendingSettlementQuery(staleBefore int64) *gorm.DB {
 	return DB.Model(&Task{}).
 		Where("status = ? AND quota <> 0 AND settlement_pending = ?", TaskStatusFailure, true).
@@ -1014,8 +1019,38 @@ func (t *Task) ClaimSettlementOwnership() (bool, error) {
 	return true, nil
 }
 
+// VerifySettlementOwnershipTx re-validates the lease inside the settlement
+// transaction and extends it. If another worker reclaimed or completed the row,
+// every funding/task update in this transaction must roll back.
+func (t *Task) VerifySettlementOwnershipTx(tx *gorm.DB) error {
+	if t == nil || !t.SettlementPending || t.ID == 0 {
+		return nil
+	}
+	if tx == nil {
+		tx = DB
+	}
+	var persisted struct {
+		Status              TaskStatus
+		Quota               int
+		SettlementPending   bool
+		SettlementClaimedAt int64
+	}
+	if err := lockForUpdate(tx).Model(&Task{}).
+		Select("status", "quota", "settlement_pending", "settlement_claimed_at").
+		Where("id = ?", t.ID).
+		Take(&persisted).Error; err != nil {
+		return err
+	}
+	if persisted.Status != TaskStatusFailure || persisted.Quota != t.Quota ||
+		!persisted.SettlementPending || persisted.SettlementClaimedAt != t.SettlementClaimedAt {
+		return ErrSettlementOwnershipLost
+	}
+	return nil
+}
+
 // ReleaseSettlementClaim clears the lease timestamp after a retryable
 // settlement failure while keeping settlement_pending set for immediate replay.
+// It only releases the lease owned by this caller.
 func (t *Task) ReleaseSettlementClaim() error {
 	if t == nil {
 		return nil
@@ -1025,12 +1060,14 @@ func (t *Task) ReleaseSettlementClaim() error {
 		return nil
 	}
 	result := DB.Model(&Task{}).
-		Where("id = ? AND settlement_pending = ?", t.ID, true).
+		Where("id = ? AND settlement_pending = ? AND settlement_claimed_at = ?", t.ID, true, t.SettlementClaimedAt).
 		Update("settlement_claimed_at", 0)
 	if result.Error != nil {
 		return result.Error
 	}
-	t.SettlementClaimedAt = 0
+	if result.RowsAffected > 0 {
+		t.SettlementClaimedAt = 0
+	}
 	return nil
 }
 

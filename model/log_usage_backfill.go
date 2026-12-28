@@ -170,7 +170,11 @@ func BackfillLogUsageFields() error {
 			}
 			updates := map[string]any{"cache_tokens": cacheTokens}
 			if logs[i].UsageSource != LogUsageSourceTest {
-				updates["usage_source"] = ClassifyLogUsageSource(logs[i].ModelName, other)
+				if logs[i].TokenId == 0 && logs[i].TokenName == "模型测试" && logs[i].Content == "模型测试" {
+					updates["usage_source"] = LogUsageSourceTest
+				} else {
+					updates["usage_source"] = ClassifyLogUsageSource(logs[i].ModelName, other)
+				}
 			}
 			if err := LOG_DB.Model(&Log{}).Where("id = ?", logs[i].Id).Updates(updates).Error; err != nil {
 				return err
@@ -194,6 +198,7 @@ ALTER TABLE logs UPDATE
   cache_tokens = JSONExtractInt(other, 'cache_tokens'),
   usage_source = multiIf(
     usage_source = 'test', 'test',
+    token_id = 0 AND token_name = '模型测试' AND content = '模型测试', 'test',
     startsWith(model_name, 'mj_') OR model_name = 'swap_face', 'mj',
     JSONExtractBool(other, 'is_task') OR JSONHas(other, 'pre_consumed_quota') OR JSONHas(other, 'task_id'), 'task',
     JSONExtractBool(other, 'violation_fee'), 'fee',

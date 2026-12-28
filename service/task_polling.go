@@ -861,8 +861,13 @@ func executePendingFailureUsageSettlement(ctx context.Context, task *model.Task,
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由其他结算/退款流程接管，跳过结算", task.TaskID))
 		return true
 	}
+	claimTimestamp := task.SettlementClaimedAt
 	settled, retryable := RecalculateTaskQuota(ctx, task, charge, reason, clamps...)
 	if !settled && retryable {
+		// The failed transaction rolled back the persisted markers; restore the
+		// in-memory ownership handle before releasing only our own lease.
+		task.SettlementPending = true
+		task.SettlementClaimedAt = claimTimestamp
 		if releaseErr := task.ReleaseSettlementClaim(); releaseErr != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("释放任务结算占用失败 task %s: %s", task.TaskID, releaseErr.Error()))
 		}

@@ -457,12 +457,26 @@ func TestBackfillLogUsageFieldsPreservesExplicitTestSource(t *testing.T) {
 
 	row := Log{UserId: 1, Type: LogTypeConsume, UsageSource: LogUsageSourceTest, ModelName: "gpt-4o", Other: `{"cache_tokens":15}`}
 	require.NoError(t, db.Create(&row).Error)
+	legacyChannelTest := Log{
+		UserId:      1,
+		Type:        LogTypeConsume,
+		UsageSource: LogUsageSourceText,
+		ModelName:   "gpt-4o",
+		TokenId:     0,
+		TokenName:   "模型测试",
+		Content:     "模型测试",
+		Other:       `{}`,
+	}
+	require.NoError(t, db.Create(&legacyChannelTest).Error)
 
 	require.NoError(t, BackfillLogUsageFields())
 	var got Log
 	require.NoError(t, db.First(&got, row.Id).Error)
 	assert.Equal(t, LogUsageSourceTest, got.UsageSource)
 	assert.Equal(t, 15, got.CacheTokens)
+	var gotLegacy Log
+	require.NoError(t, db.First(&gotLegacy, legacyChannelTest.Id).Error)
+	assert.Equal(t, LogUsageSourceTest, gotLegacy.UsageSource)
 }
 
 func TestTakeRefundBatchDeltasHonorsCanceledContextWhileFlushInFlight(t *testing.T) {

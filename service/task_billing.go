@@ -665,9 +665,31 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
 	relayInfo := TaskBillingRelayInfo(task)
 
-	// 组织账本会话：账本更新与任务 quota/标记落库在同一事务提交。
+	// 组织账本会话：账本更新、channel 差异与任务 quota/标记落库在同一事务提交。
 	if task.OrganizationBillingSessionId > 0 && IsOrganizationBilling(relayInfo) {
-		err := (&OrganizationFunding{relayInfo: relayInfo}).SettleWithTokenActualAndThen(actualQuota, func(tx *gorm.DB) error {
+		channelDeltas, err := model.TakeRefundBatchDeltas(ctx, 0, 0, task.ChannelId)
+		if err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.TaskID, err.Error()))
+			return false, true
+		}
+		channelDeltasApplied := false
+		delta := actualQuota - task.Quota
+		err = (&OrganizationFunding{relayInfo: relayInfo}).SettleWithTokenActualAndThen(actualQuota, func(tx *gorm.DB, replayed bool) error {
+			if err := task.VerifySettlementOwnershipTx(tx); err != nil {
+				return err
+			}
+			if !replayed {
+				if err := channelDeltas.ApplyTx(tx); err != nil {
+					return err
+				}
+				channelDeltasApplied = true
+				if task.ChannelId > 0 {
+					if err := tx.Model(&model.Channel{}).Where("id = ?", task.ChannelId).
+						Update("used_quota", gorm.Expr("used_quota + ?", delta)).Error; err != nil {
+						return err
+					}
+				}
+			}
 			applyTaskSettlementExactQuota(task, charge, exactUsable)
 			task.Quota = actualQuota
 			task.RefundPending = false
@@ -676,8 +698,12 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			return task.UpdateQuotaAndPrivateDataWithTx(tx)
 		})
 		if err != nil {
+			model.RestoreRefundBatchDeltas(channelDeltas)
 			logger.LogError(ctx, fmt.Sprintf("组织账本差额结算失败 task %s: %s", task.TaskID, err.Error()))
 			return false, true
+		}
+		if !channelDeltasApplied {
+			model.RestoreRefundBatchDeltas(channelDeltas)
 		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 组织账本结算：%s（%s）", task.TaskID, logger.LogQuota(actualQuota), reason))
 		return true, false
@@ -690,10 +716,8 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason))
+		settlementOwned := task.SettlementPending
 		needWrite := task.RefundPending || task.SettlementPending || task.SettlementClaimedAt != 0
-		task.RefundPending = false
-		task.SettlementPending = false
-		task.SettlementClaimedAt = 0
 		if exactUsable {
 			if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
 				formatted := common.FormatExactQuotaState(charge.Exact)
@@ -710,10 +734,33 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			needWrite = true
 		}
 		if needWrite {
-			if err := task.UpdateQuotaAndPrivateData(); err != nil {
-				logger.LogError(ctx, fmt.Sprintf("回写任务结算状态失败 task %s: %s", task.TaskID, err.Error()))
-				return false, true
+			if settlementOwned {
+				err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+					if err := task.VerifySettlementOwnershipTx(tx); err != nil {
+						return err
+					}
+					task.RefundPending = false
+					task.SettlementPending = false
+					task.SettlementClaimedAt = 0
+					return task.UpdateQuotaAndPrivateDataWithTx(tx)
+				})
+				if err != nil {
+					logger.LogError(ctx, fmt.Sprintf("回写任务结算状态失败 task %s: %s", task.TaskID, err.Error()))
+					return false, true
+				}
+			} else {
+				task.RefundPending = false
+				task.SettlementPending = false
+				task.SettlementClaimedAt = 0
+				if err := task.UpdateQuotaAndPrivateData(); err != nil {
+					logger.LogError(ctx, fmt.Sprintf("回写任务结算状态失败 task %s: %s", task.TaskID, err.Error()))
+					return false, true
+				}
 			}
+		} else {
+			task.RefundPending = false
+			task.SettlementPending = false
+			task.SettlementClaimedAt = 0
 		}
 		return true, false
 	}
@@ -733,6 +780,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			return false, true
 		}
 		err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+			if err := task.VerifySettlementOwnershipTx(tx); err != nil {
+				return err
+			}
 			if err := channelDeltas.ApplyTx(tx); err != nil {
 				return err
 			}
@@ -773,6 +823,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		}
 		tokenUpdated := false
 		err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+			if err := task.VerifySettlementOwnershipTx(tx); err != nil {
+				return err
+			}
 			if err := batchDeltas.ApplyTx(tx); err != nil {
 				return err
 			}
@@ -977,6 +1030,6 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	if !ok {
 		return false
 	}
-	RecalculateTaskQuota(ctx, task, charge, reason, clamp)
-	return true
+	settled, _ := RecalculateTaskQuota(ctx, task, charge, reason, clamp)
+	return settled
 }

@@ -684,7 +684,7 @@ func (f *OrganizationFunding) SettleWithTokenActual(actualQuota int) error {
 // organization-billing transaction after the session is settled (or confirmed
 // as an idempotent replay). It lets async task settlement persist its own task
 // row atomically with the organization ledger update.
-func (f *OrganizationFunding) SettleWithTokenActualAndThen(actualQuota int, afterSettlement func(tx *gorm.DB) error) error {
+func (f *OrganizationFunding) SettleWithTokenActualAndThen(actualQuota int, afterSettlement func(tx *gorm.DB, replayed bool) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -702,7 +702,7 @@ func (f *OrganizationFunding) SettleWithTokenActualAndThen(actualQuota int, afte
 	return f.settleWithTokenActual(actualQuota, afterSettlement)
 }
 
-func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettlement func(tx *gorm.DB) error) error {
+func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettlement func(tx *gorm.DB, replayed bool) error) error {
 	now := common.GetTimestamp()
 	priceAnchor, priceAnchorResolved := resolveOrganizationBillingPriceAnchorForSession(*f.session)
 	settledReplay := false
@@ -720,7 +720,7 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 			f.tokenConsumed = session.TokenRemainDeductedQuota
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)
 			if afterSettlement != nil {
-				return afterSettlement(tx)
+				return afterSettlement(tx, true)
 			}
 			return nil
 		}
@@ -782,7 +782,7 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 		f.relayInfo.OrganizationId = tokenRelayInfo.OrganizationId
 		f.relayInfo.OrganizationQuota = tokenRelayInfo.OrganizationQuota
 		if afterSettlement != nil {
-			return afterSettlement(tx)
+			return afterSettlement(tx, false)
 		}
 		return nil
 	})
