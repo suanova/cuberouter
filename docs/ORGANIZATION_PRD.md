@@ -592,7 +592,7 @@ Relay 产生的日志、任务、用量和账务必须能追溯到组织、Key�
 - 普通组织入口由 owner/admin 查看全组织日志；平台 `/api/admin/organizations/*` 入口由 platform admin/root 查看全组织日志。
 - platform admin/root 通过普通组织入口访问时，仍按其真实 organization role 判断：organization member 只能查看自己负责的日志，非成员拒绝访问。
 - member 只能查看自己负责的日志。
-- 日志列表默认不返回完整 content。
+- 日志列表返回的 content 与个人日志一致。
 - 查询和导出必须复用同一权限过滤。
 - dissolved 组织不允许导出。
 

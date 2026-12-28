@@ -493,7 +493,7 @@ export interface OrganizationLogRow {
   user_id: number
   created_at: number
   type: number
-  /** Blanked by the backend for organization reads; use the other fields. */
+  /** The same content string as the personal log endpoint returns. */
   content?: string
   username?: string
   token_name?: string
