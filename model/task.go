@@ -532,6 +532,34 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 	return tasks
 }
 
+// failedTasksPendingRefundQuery finds terminal failed tasks written with the
+// new discount snapshot that still carry a non-zero quota, i.e. refunds whose
+// transaction failed and need the scheduled retry worker.
+func failedTasksPendingRefundQuery() *gorm.DB {
+	return DB.Model(&Task{}).
+		Where("status = ? AND quota <> 0 AND discount_ratio > 0", TaskStatusFailure)
+}
+
+func GetFailedTasksPendingRefund(limit int) []*Task {
+	var tasks []*Task
+	if limit <= 0 {
+		return nil
+	}
+	if err := failedTasksPendingRefundQuery().Order("id").Limit(limit).Find(&tasks).Error; err != nil {
+		return nil
+	}
+	return tasks
+}
+
+func HasFailedTasksPendingRefund() bool {
+	if DB == nil {
+		return false
+	}
+	var task Task
+	err := failedTasksPendingRefundQuery().Select("id").Limit(1).Take(&task).Error
+	return err == nil && task.ID != 0
+}
+
 // unfinishedSyncTasksQuery is the shared predicate for async tasks that still
 // need polling. Keeping it in one place prevents the per-platform query path
 // from drifting away from the legacy global query.

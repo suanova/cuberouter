@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -391,6 +392,76 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		bc.ExactQuota = ""
 	}
 	return true
+}
+
+const asyncRefundRetryBatchSize = 100
+
+type asyncRefundRetrySummary struct {
+	TasksAttempted       int `json:"tasks_attempted"`
+	TasksRefunded        int `json:"tasks_refunded"`
+	MidjourneysAttempted int `json:"midjourneys_attempted"`
+	MidjourneysRefunded  int `json:"midjourneys_refunded"`
+	Failed               int `json:"failed"`
+}
+
+// asyncRefundRetryHandler periodically retries refunds for terminal failed
+// tasks/Midjourney rows whose quota is still non-zero, so a transient DB or
+// batch-persistence failure does not strand the user's refund across restarts.
+type asyncRefundRetryHandler struct{}
+
+func (asyncRefundRetryHandler) Type() string { return "async_refund_retry" }
+
+func (asyncRefundRetryHandler) Enabled() bool { return model.HasPendingAsyncRefundRetries() }
+
+func (asyncRefundRetryHandler) Interval() time.Duration { return 15 * time.Second }
+
+func (asyncRefundRetryHandler) NewPayload() any { return nil }
+
+func (asyncRefundRetryHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	summary := retryPendingAsyncRefunds(ctx)
+	status := model.SystemTaskStatusSucceeded
+	errMsg := ""
+	if summary.Failed > 0 {
+		status = model.SystemTaskStatusFailed
+		errMsg = fmt.Sprintf("%d async refund(s) failed; will retry", summary.Failed)
+	}
+	if err := model.FinishSystemTask(task.TaskID, runnerID, status, summary, errMsg); err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("async refund retry system task %s failed to finish: %s", task.TaskID, err.Error()))
+	}
+}
+
+func retryPendingAsyncRefunds(ctx context.Context) asyncRefundRetrySummary {
+	summary := asyncRefundRetrySummary{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, task := range model.GetFailedTasksPendingRefund(asyncRefundRetryBatchSize) {
+		if ctx.Err() != nil {
+			break
+		}
+		summary.TasksAttempted++
+		if RefundTaskQuota(ctx, task, "refund retry") {
+			summary.TasksRefunded++
+		} else {
+			summary.Failed++
+		}
+	}
+	for _, task := range model.GetFailedMidjourneysPendingRefund(asyncRefundRetryBatchSize) {
+		if ctx.Err() != nil {
+			break
+		}
+		summary.MidjourneysAttempted++
+		if RefundMidjourneyQuota(ctx, task, "refund retry") {
+			summary.MidjourneysRefunded++
+		} else {
+			summary.Failed++
+		}
+	}
+	return summary
+}
+
+func init() {
+	RegisterSystemTaskHandler(asyncRefundRetryHandler{})
 }
 
 // recordTaskRefundLog 记录一条异步任务退款日志。

@@ -225,6 +225,44 @@ func HasUnfinishedMidjourneyTasks() bool {
 	return err == nil && id != 0
 }
 
+var midjourneyFailedStatuses = []string{
+	"FAILURE", "FAILED", "FAIL", "CANCELED", "CANCELLED", "CANCEL",
+	"TIMEOUT", "TIMED_OUT", "TIME_OUT", "UNKNOWN",
+}
+
+// failedMidjourneysPendingRefundQuery finds terminal failed Midjourney rows
+// written with the new discount snapshot that still carry a non-zero quota so
+// the scheduled retry worker can finish the refund.
+func failedMidjourneysPendingRefundQuery() *gorm.DB {
+	return DB.Model(&Midjourney{}).
+		Where("progress = ? AND quota <> 0 AND discount_ratio > 0", "100%").
+		Where("UPPER(TRIM(status)) IN ?", midjourneyFailedStatuses)
+}
+
+func GetFailedMidjourneysPendingRefund(limit int) []*Midjourney {
+	var tasks []*Midjourney
+	if limit <= 0 {
+		return nil
+	}
+	if err := failedMidjourneysPendingRefundQuery().Order("id").Limit(limit).Find(&tasks).Error; err != nil {
+		return nil
+	}
+	return tasks
+}
+
+func HasFailedMidjourneysPendingRefund() bool {
+	if DB == nil {
+		return false
+	}
+	var task Midjourney
+	err := failedMidjourneysPendingRefundQuery().Select("id").Limit(1).Take(&task).Error
+	return err == nil && task.Id != 0
+}
+
+func HasPendingAsyncRefundRetries() bool {
+	return HasFailedTasksPendingRefund() || HasFailedMidjourneysPendingRefund()
+}
+
 func GetByOnlyMJId(mjId string) *Midjourney {
 	var mj *Midjourney
 	var err error

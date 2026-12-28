@@ -21,6 +21,7 @@ package service
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -32,6 +33,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // 源分支把这组断言挂在 EnsureRelayQuotaAvailable 上；cuberouter 的调用点统一走
@@ -970,4 +972,142 @@ func TestPersonalTaskRefundPersistsOwnPendingBatchDeltasAtomically(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, 600, storedToken.RemainQuota)
 	require.Zero(t, storedToken.UsedQuota)
+}
+
+func TestRetryPendingAsyncRefundsRecoversFromTransientFailure(t *testing.T) {
+	setupServiceTestDB(t)
+	user := createServiceTestUser(t, "async-refund-retry", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+		Updates(map[string]any{"quota": common.MaxWalletQuota, "used_quota": 200}).Error)
+	task := &model.Task{
+		UserId:        user.Id,
+		TaskID:        "task-retry-refund",
+		Status:        model.TaskStatusFailure,
+		Quota:         100,
+		DiscountRatio: 0.8575,
+		PrivateData:   model.TaskPrivateData{BillingSource: BillingSourceWallet},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	mj := &model.Midjourney{
+		UserId:        user.Id,
+		MjId:          "mj-retry-refund",
+		Action:        "IMAGINE",
+		Status:        "FAILURE",
+		Progress:      "100%",
+		Quota:         100,
+		DiscountRatio: 0.8575,
+	}
+	require.NoError(t, model.DB.Create(mj).Error)
+
+	require.True(t, model.HasPendingAsyncRefundRetries())
+	// Wallet at capacity makes both refunds fail before clearing persisted quota.
+	require.False(t, RefundTaskQuota(context.Background(), task, "forced failure"))
+	require.False(t, RefundMidjourneyQuota(context.Background(), mj, "forced failure"))
+	require.True(t, model.HasPendingAsyncRefundRetries())
+
+	// Once the transient failure clears, the durable retry worker picks up both
+	// failed rows from the database without needing the original pollers.
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 1000).Error)
+	summary := retryPendingAsyncRefunds(context.Background())
+	require.Equal(t, 1, summary.TasksRefunded)
+	require.Equal(t, 1, summary.MidjourneysRefunded)
+	require.Zero(t, summary.Failed)
+	require.False(t, model.HasPendingAsyncRefundRetries())
+
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Zero(t, storedTask.Quota)
+	var storedMJ model.Midjourney
+	require.NoError(t, model.DB.First(&storedMJ, mj.Id).Error)
+	require.Zero(t, storedMJ.Quota)
+	var storedUser model.User
+	require.NoError(t, model.DB.First(&storedUser, user.Id).Error)
+	require.Equal(t, 1200, storedUser.Quota)
+	require.Zero(t, storedUser.UsedQuota)
+}
+
+func TestAsyncRefundTokenUsedQuotaIsOrderIndependent(t *testing.T) {
+	setupServiceTestDB(t)
+	runAsyncRefundOrderCases(t, "")
+}
+
+func TestAsyncRefundTokenUsedQuotaIsOrderIndependentExternalDatabases(t *testing.T) {
+	if os.Getenv("TEST_MYSQL_DSN") == "" && os.Getenv("TEST_POSTGRES_DSN") == "" {
+		t.Skip("set TEST_MYSQL_DSN or TEST_POSTGRES_DSN to run the external-database refund ordering tests")
+	}
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Task{}, &model.Midjourney{}, &model.Log{}))
+	runAsyncRefundOrderCases(t, common.GetRandomString(6))
+}
+
+func runAsyncRefundOrderCases(t *testing.T, suffix string) {
+	t.Helper()
+	cases := []struct {
+		name       string
+		key        string
+		midjourney bool
+		debitFirst bool
+	}{
+		{name: "task-refund-before-debit", key: "trbd"},
+		{name: "task-debit-before-refund", key: "tdbr", debitFirst: true},
+		{name: "mj-refund-before-debit", key: "mrbd", midjourney: true},
+		{name: "mj-debit-before-refund", key: "mdbr", midjourney: true, debitFirst: true},
+	}
+	for _, tc := range cases {
+		caseName := tc.key + suffix
+		user := createServiceTestUser(t, "refund-order-"+caseName, common.RoleCommonUser)
+		require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+			Updates(map[string]any{"quota": 1000, "used_quota": 100}).Error)
+		token := &model.Token{
+			UserId:      user.Id,
+			Key:         "sk-refund-order-" + caseName,
+			Name:        "order",
+			Status:      common.TokenStatusEnabled,
+			RemainQuota: 600,
+		}
+		require.NoError(t, model.DB.Create(token).Error)
+		remain, used := 600, 0
+		if tc.debitFirst {
+			remain, used = 500, 100
+			require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).
+				Updates(map[string]any{"remain_quota": remain, "used_quota": used}).Error)
+		}
+		if tc.midjourney {
+			row := &model.Midjourney{
+				UserId:        user.Id,
+				MjId:          "mj-order-" + tc.name,
+				Action:        "IMAGINE",
+				Status:        "FAILURE",
+				Progress:      "100%",
+				Quota:         100,
+				TokenId:       token.Id,
+				DiscountRatio: 0.8575,
+			}
+			require.NoError(t, model.DB.Create(row).Error)
+			require.True(t, RefundMidjourneyQuota(context.Background(), row, "order test"))
+		} else {
+			row := &model.Task{
+				UserId:        user.Id,
+				TaskID:        "task-order-" + tc.name,
+				Status:        model.TaskStatusFailure,
+				Quota:         100,
+				DiscountRatio: 0.8575,
+				PrivateData:   model.TaskPrivateData{BillingSource: BillingSourceWallet, TokenId: token.Id},
+			}
+			require.NoError(t, model.DB.Create(row).Error)
+			require.True(t, RefundTaskQuota(context.Background(), row, "order test"))
+		}
+		if !tc.debitFirst {
+			// Another node's batch queue flushes the original token debit late.
+			require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).
+				Updates(map[string]any{
+					"remain_quota": gorm.Expr("remain_quota - ?", 100),
+					"used_quota":   gorm.Expr("used_quota + ?", 100),
+				}).Error)
+		}
+		storedToken, err := model.GetTokenById(token.Id)
+		require.NoError(t, err)
+		require.Equal(t, 600, storedToken.RemainQuota, tc.name)
+		require.Zero(t, storedToken.UsedQuota, tc.name)
+	}
 }
