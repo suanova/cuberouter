@@ -540,12 +540,16 @@ func failedTasksPendingRefundQuery() *gorm.DB {
 		Where("status = ? AND quota <> 0 AND discount_ratio > 0", TaskStatusFailure)
 }
 
-func GetFailedTasksPendingRefund(limit int) []*Task {
+func GetFailedTasksPendingRefund(afterID int64, limit int) []*Task {
 	var tasks []*Task
 	if limit <= 0 {
 		return nil
 	}
-	if err := failedTasksPendingRefundQuery().Order("id").Limit(limit).Find(&tasks).Error; err != nil {
+	query := failedTasksPendingRefundQuery()
+	if afterID > 0 {
+		query = query.Where("id > ?", afterID)
+	}
+	if err := query.Order("id").Limit(limit).Find(&tasks).Error; err != nil {
 		return nil
 	}
 	return tasks
@@ -883,6 +887,17 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	return false, fmt.Errorf("task %d quota changed before refund: expected %d, current %d", t.ID, quota, persisted.Quota)
 }
 
+func (t *Task) fillRefundRetryDiscountRatio() {
+	if t == nil || t.DiscountRatio > 0 {
+		return
+	}
+	ratio := 1.0
+	if bc := t.PrivateData.BillingContext; bc != nil {
+		ratio = common.NormalizeDiscountRatio(bc.UserModelDiscount)
+	}
+	t.DiscountRatio = ratio
+}
+
 // EnsureRefundRetryMarker stamps an explicit discount ratio when an old
 // pre-upgrade failed row (ratio 0) is being refunded, so the durable retry
 // worker can find it if this refund attempt fails. It never rewrites rows that
@@ -891,15 +906,8 @@ func (t *Task) EnsureRefundRetryMarker() error {
 	if t == nil || t.ID == 0 || t.DiscountRatio > 0 {
 		return nil
 	}
-	ratio := 1.0
-	if bc := t.PrivateData.BillingContext; bc != nil {
-		ratio = common.NormalizeDiscountRatio(bc.UserModelDiscount)
-	}
-	if err := DB.Model(&Task{}).Where("id = ? AND discount_ratio <= 0", t.ID).Update("discount_ratio", ratio).Error; err != nil {
-		return err
-	}
-	t.DiscountRatio = ratio
-	return nil
+	t.fillRefundRetryDiscountRatio()
+	return DB.Model(&Task{}).Where("id = ? AND discount_ratio <= 0", t.ID).Update("discount_ratio", t.DiscountRatio).Error
 }
 
 // IncreaseUserQuotaForRefundTx adds a wallet refund inside the caller's
@@ -966,6 +974,9 @@ func SetTaskResponsesBackground(id int64) error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
+	if t.Status == TaskStatusFailure {
+		t.fillRefundRetryDiscountRatio()
+	}
 	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
 	if result.Error != nil {
 		return false, result.Error

@@ -132,6 +132,7 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	}
 	if err := task.EnsureRefundRetryMarker(); err != nil {
 		logger.LogWarn(ctx, fmt.Sprintf("设置 Midjourney 退款重试标记失败 task %s: %s", task.MjId, err.Error()))
+		return false
 	}
 	relayInfo := MidjourneyBillingRelayInfo(task)
 
@@ -194,11 +195,15 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
 
 	billingChannelId := task.GetBillingChannelId()
-	batchDeltas := model.TakeRefundBatchDeltas(task.UserId, task.TokenId, billingChannelId)
+	batchDeltas, err := model.TakeRefundBatchDeltas(ctx, task.UserId, task.TokenId, billingChannelId)
+	if err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.MjId, err.Error()))
+		return false
+	}
 
 	var claimed bool
 	tokenUpdated := false
-	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+	err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var err error
 		claimed, err = task.ClaimRefundQuotaTx(tx, quota)
 		if err != nil || !claimed {

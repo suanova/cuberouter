@@ -22,6 +22,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -1215,4 +1216,109 @@ func TestRetryPendingAsyncRefundsCoversLegacyRowsAndFailReason(t *testing.T) {
 	require.Equal(t, 1200, storedUser.Quota)
 	require.Zero(t, storedUser.UsedQuota)
 	require.False(t, model.HasPendingAsyncRefundRetries())
+}
+
+func TestTerminalTransitionsPersistRefundRetryMarkers(t *testing.T) {
+	setupServiceTestDB(t)
+	user := createServiceTestUser(t, "terminal-retry-marker", common.RoleCommonUser)
+
+	task := &model.Task{
+		UserId: user.Id,
+		TaskID: "terminal-retry-task",
+		Status: model.TaskStatusInProgress,
+		Quota:  100,
+		PrivateData: model.TaskPrivateData{
+			BillingContext: &model.TaskBillingContext{UserModelDiscount: 0.8575},
+		},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	task.Status = model.TaskStatusFailure
+	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	require.True(t, won)
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.True(t, storedTask.Status == model.TaskStatusFailure)
+	require.Equal(t, 0.8575, storedTask.DiscountRatio)
+
+	mj := &model.Midjourney{
+		UserId:   user.Id,
+		MjId:     "terminal-retry-mj",
+		Action:   "IMAGINE",
+		Status:   "SUBMITTED",
+		Progress: "0%",
+		Quota:    100,
+	}
+	require.NoError(t, model.DB.Create(mj).Error)
+	mj.Progress = "100%"
+	mj.FailReason = "构图失败"
+	won, err = mj.UpdateWithStatus("SUBMITTED")
+	require.NoError(t, err)
+	require.True(t, won)
+	var storedMJ model.Midjourney
+	require.NoError(t, model.DB.First(&storedMJ, mj.Id).Error)
+	require.Equal(t, 1.0, storedMJ.DiscountRatio)
+
+	whitespaceMJ := &model.Midjourney{
+		UserId:   user.Id,
+		MjId:     "terminal-retry-mj-whitespace",
+		Action:   "IMAGINE",
+		Status:   "SUBMITTED",
+		Progress: "0%",
+		Quota:    100,
+	}
+	require.NoError(t, model.DB.Create(whitespaceMJ).Error)
+	whitespaceMJ.Progress = "100%"
+	whitespaceMJ.FailReason = "   "
+	won, err = whitespaceMJ.UpdateWithStatus("SUBMITTED")
+	require.NoError(t, err)
+	require.True(t, won)
+	var storedWhitespaceMJ model.Midjourney
+	require.NoError(t, model.DB.First(&storedWhitespaceMJ, whitespaceMJ.Id).Error)
+	require.Equal(t, 1.0, storedWhitespaceMJ.DiscountRatio)
+	pendingMJ := model.GetFailedMidjourneysPendingRefund(0, 10)
+	require.Len(t, pendingMJ, 2)
+}
+
+func TestRetryPendingAsyncRefundsProcessesBeyondFirstBatch(t *testing.T) {
+	setupServiceTestDB(t)
+	blockedUser := createServiceTestUser(t, "retry-batch-blocked", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", blockedUser.Id).
+		Update("quota", common.MaxWalletQuota).Error)
+	for i := 0; i < asyncRefundRetryBatchSize; i++ {
+		task := &model.Task{
+			UserId:        blockedUser.Id,
+			TaskID:        fmt.Sprintf("starve-task-%d", i),
+			Status:        model.TaskStatusFailure,
+			Quota:         100,
+			DiscountRatio: 0.8575,
+			PrivateData:   model.TaskPrivateData{BillingSource: BillingSourceWallet},
+		}
+		require.NoError(t, model.DB.Create(task).Error)
+	}
+	healthyUser := createServiceTestUser(t, "retry-batch-healthy", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", healthyUser.Id).
+		Updates(map[string]any{"quota": 1000, "used_quota": 100}).Error)
+	healthyTask := &model.Task{
+		UserId:        healthyUser.Id,
+		TaskID:        "starve-task-last",
+		Status:        model.TaskStatusFailure,
+		Quota:         100,
+		DiscountRatio: 0.8575,
+		PrivateData:   model.TaskPrivateData{BillingSource: BillingSourceWallet},
+	}
+	require.NoError(t, model.DB.Create(healthyTask).Error)
+
+	summary := retryPendingAsyncRefunds(context.Background())
+	require.Equal(t, asyncRefundRetryBatchSize+1, summary.TasksAttempted)
+	require.Equal(t, 1, summary.TasksRefunded)
+	require.Equal(t, asyncRefundRetryBatchSize, summary.Failed)
+
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, healthyTask.ID).Error)
+	require.Zero(t, storedTask.Quota)
+	var storedUser model.User
+	require.NoError(t, model.DB.First(&storedUser, healthyUser.Id).Error)
+	require.Equal(t, 1100, storedUser.Quota)
+	require.Zero(t, storedUser.UsedQuota)
 }

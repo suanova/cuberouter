@@ -245,6 +245,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	}
 	if err := task.EnsureRefundRetryMarker(); err != nil {
 		logger.LogWarn(ctx, fmt.Sprintf("设置任务退款重试标记失败 task %s: %s", task.TaskID, err.Error()))
+		return false
 	}
 	relayInfo := TaskBillingRelayInfo(task)
 
@@ -315,11 +316,15 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	// Take this refund's own pending batch deltas so they are persisted
 	// together with the refund instead of depending on an unrelated global
 	// batch flush (which could strand the refund on another entry's failure).
-	batchDeltas := model.TakeRefundBatchDeltas(task.UserId, tokenId, task.ChannelId)
+	batchDeltas, err := model.TakeRefundBatchDeltas(ctx, task.UserId, tokenId, task.ChannelId)
+	if err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.TaskID, err.Error()))
+		return false
+	}
 
 	var claimed bool
 	tokenUpdated := false
-	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+	err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var err error
 		claimed, err = task.ClaimRefundQuotaTx(tx, quota)
 		if err != nil || !claimed {
@@ -438,26 +443,48 @@ func retryPendingAsyncRefunds(ctx context.Context) asyncRefundRetrySummary {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	for _, task := range model.GetFailedTasksPendingRefund(asyncRefundRetryBatchSize) {
-		if ctx.Err() != nil {
+	var taskCursor int64
+	for {
+		tasks := model.GetFailedTasksPendingRefund(taskCursor, asyncRefundRetryBatchSize)
+		if len(tasks) == 0 {
 			break
 		}
-		summary.TasksAttempted++
-		if RefundTaskQuota(ctx, task, "refund retry") {
-			summary.TasksRefunded++
-		} else {
-			summary.Failed++
+		for _, task := range tasks {
+			if ctx.Err() != nil {
+				return summary
+			}
+			taskCursor = task.ID
+			summary.TasksAttempted++
+			if RefundTaskQuota(ctx, task, "refund retry") {
+				summary.TasksRefunded++
+			} else {
+				summary.Failed++
+			}
+		}
+		if len(tasks) < asyncRefundRetryBatchSize {
+			break
 		}
 	}
-	for _, task := range model.GetFailedMidjourneysPendingRefund(asyncRefundRetryBatchSize) {
-		if ctx.Err() != nil {
+	var midjourneyCursor int
+	for {
+		tasks := model.GetFailedMidjourneysPendingRefund(midjourneyCursor, asyncRefundRetryBatchSize)
+		if len(tasks) == 0 {
 			break
 		}
-		summary.MidjourneysAttempted++
-		if RefundMidjourneyQuota(ctx, task, "refund retry") {
-			summary.MidjourneysRefunded++
-		} else {
-			summary.Failed++
+		for _, task := range tasks {
+			if ctx.Err() != nil {
+				return summary
+			}
+			midjourneyCursor = task.Id
+			summary.MidjourneysAttempted++
+			if RefundMidjourneyQuota(ctx, task, "refund retry") {
+				summary.MidjourneysRefunded++
+			} else {
+				summary.Failed++
+			}
+		}
+		if len(tasks) < asyncRefundRetryBatchSize {
+			break
 		}
 	}
 	return summary

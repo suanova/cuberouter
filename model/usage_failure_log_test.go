@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -436,4 +437,26 @@ func TestBackfillLogUsageFieldsPreservesExplicitTestSource(t *testing.T) {
 	require.NoError(t, db.First(&got, row.Id).Error)
 	assert.Equal(t, LogUsageSourceTest, got.UsageSource)
 	assert.Equal(t, 15, got.CacheTokens)
+}
+
+func TestTakeRefundBatchDeltasHonorsCanceledContextWhileFlushInFlight(t *testing.T) {
+	batchUpdateMu.Lock()
+	previousInflight := batchInflightUsers
+	previousDone := batchFlushDone
+	done := make(chan struct{})
+	batchInflightUsers = map[int]struct{}{7: {}}
+	batchFlushDone = done
+	batchUpdateMu.Unlock()
+	t.Cleanup(func() {
+		batchUpdateMu.Lock()
+		batchInflightUsers = previousInflight
+		batchFlushDone = previousDone
+		batchUpdateMu.Unlock()
+		close(done)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := TakeRefundBatchDeltas(ctx, 7, 0, 0)
+	assert.ErrorIs(t, err, context.Canceled)
 }

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -29,7 +30,7 @@ var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
 var batchUpdateMu sync.Mutex
 var batchFlushMu sync.Mutex
-var batchQueueCond = sync.NewCond(&batchUpdateMu)
+var batchFlushDone chan struct{}
 var batchInflightUsers map[int]struct{}
 var batchInflightTokens map[int]struct{}
 var batchInflightChannels map[int]struct{}
@@ -99,24 +100,47 @@ func takeBatchDelta(type_ int, id int) int {
 	return delta
 }
 
+const refundBatchWaitTimeout = 5 * time.Second
+
 // TakeRefundBatchDeltas removes the pending batch deltas relevant to one
 // refund. Call RestoreRefundBatchDeltas if the refund transaction is not
-// committed, and ApplyTx inside the transaction otherwise.
-func TakeRefundBatchDeltas(userID, tokenID, channelID int) RefundBatchDeltas {
-	batchUpdateMu.Lock()
-	defer batchUpdateMu.Unlock()
-	for batchRefundKeyInFlightLocked(userID, tokenID, channelID) {
-		batchQueueCond.Wait()
+// committed, and ApplyTx inside the transaction otherwise. If the same keys
+// are currently in an in-flight batch flush, wait with cancellation/timeout.
+func TakeRefundBatchDeltas(ctx context.Context, userID, tokenID, channelID int) (RefundBatchDeltas, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return RefundBatchDeltas{
-		userID:           userID,
-		tokenID:          tokenID,
-		channelID:        channelID,
-		userQuota:        takeBatchDelta(BatchUpdateTypeUserQuota, userID),
-		userUsedQuota:    takeBatchDelta(BatchUpdateTypeUsedQuota, userID),
-		userRequestCount: takeBatchDelta(BatchUpdateTypeRequestCount, userID),
-		tokenQuota:       takeBatchDelta(BatchUpdateTypeTokenQuota, tokenID),
-		channelUsedQuota: takeBatchDelta(BatchUpdateTypeChannelUsedQuota, channelID),
+	for {
+		batchUpdateMu.Lock()
+		if !batchRefundKeyInFlightLocked(userID, tokenID, channelID) {
+			deltas := RefundBatchDeltas{
+				userID:           userID,
+				tokenID:          tokenID,
+				channelID:        channelID,
+				userQuota:        takeBatchDelta(BatchUpdateTypeUserQuota, userID),
+				userUsedQuota:    takeBatchDelta(BatchUpdateTypeUsedQuota, userID),
+				userRequestCount: takeBatchDelta(BatchUpdateTypeRequestCount, userID),
+				tokenQuota:       takeBatchDelta(BatchUpdateTypeTokenQuota, tokenID),
+				channelUsedQuota: takeBatchDelta(BatchUpdateTypeChannelUsedQuota, channelID),
+			}
+			batchUpdateMu.Unlock()
+			return deltas, nil
+		}
+		done := batchFlushDone
+		batchUpdateMu.Unlock()
+		if done == nil {
+			return RefundBatchDeltas{}, fmt.Errorf("batch flush in-flight without completion signal")
+		}
+		timer := time.NewTimer(refundBatchWaitTimeout)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+			return RefundBatchDeltas{}, ctx.Err()
+		case <-timer.C:
+			return RefundBatchDeltas{}, fmt.Errorf("timed out waiting for in-flight batch flush")
+		}
 	}
 }
 
@@ -233,6 +257,8 @@ func batchUpdate() error {
 	batchInflightUsers = make(map[int]struct{})
 	batchInflightTokens = make(map[int]struct{})
 	batchInflightChannels = make(map[int]struct{})
+	doneCh := make(chan struct{})
+	batchFlushDone = doneCh
 	for key := range stores[BatchUpdateTypeUserQuota] {
 		batchInflightUsers[key] = struct{}{}
 	}
@@ -322,7 +348,10 @@ func batchUpdate() error {
 	batchInflightUsers = nil
 	batchInflightTokens = nil
 	batchInflightChannels = nil
-	batchQueueCond.Broadcast()
+	if batchFlushDone == doneCh {
+		close(doneCh)
+		batchFlushDone = nil
+	}
 	batchUpdateMu.Unlock()
 	common.SysLog("batch update finished")
 	return firstErr
