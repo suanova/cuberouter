@@ -1068,6 +1068,27 @@ func (t *Task) ClaimSettlementOwnership() (bool, error) {
 	return true, nil
 }
 
+// SettlementStillPending reloads the task and reports whether a failed task
+// still awaits settlement after losing a claim race. It lets callers distinguish
+// an active owner/lease from an already-completed settlement.
+func (t *Task) SettlementStillPending() (bool, error) {
+	if t == nil || t.ID == 0 {
+		return false, nil
+	}
+	var persisted struct {
+		Status            TaskStatus
+		Quota             int
+		SettlementPending bool
+	}
+	if err := DB.Model(&Task{}).
+		Select("status", "quota", "settlement_pending").
+		Where("id = ?", t.ID).
+		Take(&persisted).Error; err != nil {
+		return false, err
+	}
+	return persisted.Status == TaskStatusFailure && persisted.Quota != 0 && persisted.SettlementPending, nil
+}
+
 // VerifySettlementOwnershipTx re-validates the lease inside the settlement
 // transaction and extends it. If another worker reclaimed or completed the row,
 // every funding/task update in this transaction must roll back.

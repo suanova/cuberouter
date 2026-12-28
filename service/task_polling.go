@@ -950,7 +950,16 @@ func executePendingFailureUsageSettlementResult(ctx context.Context, task *model
 		return true, false
 	}
 	if !claimed {
-		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由其他结算/退款流程接管，跳过结算", task.TaskID))
+		stillPending, lookupErr := task.SettlementStillPending()
+		if lookupErr != nil {
+			logger.LogError(ctx, fmt.Sprintf("任务 %s 查询结算状态失败: %s", task.TaskID, lookupErr.Error()))
+			return true, false
+		}
+		if stillPending {
+			logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由其他结算/退款流程接管，跳过结算", task.TaskID))
+			return true, false
+		}
+		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 结算已由其他流程完成，跳过结算", task.TaskID))
 		return true, true
 	}
 	claimTimestamp := task.SettlementClaimedAt

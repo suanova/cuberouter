@@ -436,7 +436,6 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
 // Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
-	sameStatus := midjourney.Status == fromStatus
 	loadedQuota := midjourney.Quota
 	loadedRefundPending := midjourney.RefundPending
 	if midjourney.Status != fromStatus || !isMidjourneyFailureStatus(fromStatus) {
@@ -449,13 +448,11 @@ func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) 
 			midjourney.RefundPending = false
 		}
 	}
-	query := DB.Model(midjourney).Where("status = ?", fromStatus)
-	if sameStatus {
-		// Fence poll-mirror writes on the loaded billing state so a stale
-		// response cannot restore quota or refund markers already cleared by the
-		// retry worker.
-		query = query.Where("quota = ? AND refund_pending = ?", loadedQuota, loadedRefundPending)
-	}
+	// Fence every poll write on the loaded billing state so a stale response
+	// cannot move FAILURE to another failure status or restore quota/refund
+	// markers already cleared by the retry worker.
+	query := DB.Model(midjourney).
+		Where("status = ? AND quota = ? AND refund_pending = ?", fromStatus, loadedQuota, loadedRefundPending)
 	result := query.Select("*").Updates(midjourney)
 	if result.Error != nil {
 		return false, result.Error

@@ -1355,6 +1355,35 @@ func runTerminalRetryMarkerCases(t *testing.T, suffix string) {
 	require.True(t, storedProgressMJ.RefundPending)
 	require.Equal(t, "50%", storedProgressMJ.Progress)
 
+	staleStatusMJ := &model.Midjourney{
+		UserId:   user.Id,
+		MjId:     "terminal-retry-mj-stale-status" + suffix,
+		Action:   "IMAGINE",
+		Status:   "SUBMITTED",
+		Progress: "50%",
+		Quota:    100,
+	}
+	require.NoError(t, model.DB.Create(staleStatusMJ).Error)
+	staleStatusMJ.Status = "FAILURE"
+	staleStatusMJ.FailReason = "stale status check"
+	won, err = staleStatusMJ.UpdateWithStatus("SUBMITTED")
+	require.NoError(t, err)
+	require.True(t, won)
+	loadedStaleMJ := &model.Midjourney{}
+	require.NoError(t, model.DB.First(loadedStaleMJ, staleStatusMJ.Id).Error)
+	require.NoError(t, model.DB.Model(&model.Midjourney{}).Where("id = ?", staleStatusMJ.Id).
+		Updates(map[string]any{"quota": 0, "refund_pending": false}).Error)
+	loadedStaleMJ.Status = "FAILED"
+	loadedStaleMJ.Progress = "100%"
+	won, err = loadedStaleMJ.UpdateWithStatus("FAILURE")
+	require.NoError(t, err)
+	require.False(t, won)
+	var storedStaleMJ model.Midjourney
+	require.NoError(t, model.DB.First(&storedStaleMJ, staleStatusMJ.Id).Error)
+	require.Equal(t, "FAILURE", storedStaleMJ.Status)
+	require.Zero(t, storedStaleMJ.Quota)
+	require.False(t, storedStaleMJ.RefundPending)
+
 	pendingRows, err := model.GetFailedMidjourneysPendingRefund(0, 1000)
 	require.NoError(t, err)
 	pendingIDs := make(map[int]bool)
@@ -1969,6 +1998,22 @@ func runExpiredSettlementClaimCannotDoubleApplyAfterRecovery(t *testing.T, suffi
 
 func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T) {
 	setupServiceTestDB(t)
+	runSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t, "")
+}
+
+func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefundExternalDatabases(t *testing.T) {
+	if os.Getenv("TEST_MYSQL_DSN") == "" && os.Getenv("TEST_POSTGRES_DSN") == "" {
+		t.Skip("set TEST_MYSQL_DSN or TEST_POSTGRES_DSN to run the external-database settlement persistence test")
+	}
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Task{}, &model.Midjourney{}, &model.Channel{}, &model.Log{}))
+	require.NoError(t, db.Exec("DELETE FROM tasks").Error)
+	require.NoError(t, db.Exec("DELETE FROM midjourneys").Error)
+	runSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t, common.GetRandomString(6))
+}
+
+func runSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T, suffix string) {
+	t.Helper()
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
 	previousRatios := ratio_setting.ModelRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
@@ -1976,21 +2021,21 @@ func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T) {
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
 	})
 
-	user := createServiceTestUser(t, "settlement-persist-failure", common.RoleCommonUser)
+	user := createServiceTestUser(t, "settlement-persist-failure"+suffix, common.RoleCommonUser)
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
 		Updates(map[string]any{"quota": 10000, "used_quota": 4000}).Error)
 	token := &model.Token{
 		UserId:      user.Id,
-		Key:         "sk-settlement-persist-failure",
-		Name:        "persist-failure",
+		Key:         "sk-settlement-persist-failure" + suffix,
+		Name:        "persist-failure" + suffix,
 		Status:      common.TokenStatusEnabled,
 		RemainQuota: 6000,
 		UsedQuota:   4000,
 	}
 	require.NoError(t, model.DB.Create(token).Error)
 	channel := &model.Channel{
-		Name:      "settlement-persist-failure",
-		Key:       "sk-test",
+		Name:      "settlement-persist-failure" + suffix,
+		Key:       "sk-test" + suffix,
 		Status:    common.ChannelStatusEnabled,
 		UsedQuota: 4000,
 	}
@@ -1999,7 +2044,7 @@ func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T) {
 	task := &model.Task{
 		UserId:    user.Id,
 		ChannelId: channel.Id,
-		TaskID:    "settlement-persist-failure-task",
+		TaskID:    "settlement-persist-failure-task" + suffix,
 		Group:     "default",
 		Status:    model.TaskStatusInProgress,
 		Quota:     4000,
@@ -2028,7 +2073,7 @@ func TestSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T) {
 
 	failing := true
 	taskUpdates := 0
-	callbackName := "test:settlement-persist-failure"
+	callbackName := "test:settlement-persist-failure" + suffix
 	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
 		if failing && tx.Statement != nil && tx.Statement.Table == "tasks" {
 			taskUpdates++
@@ -2347,6 +2392,47 @@ func TestOrganizationSessionSettlementAdjustsChannelBatchUsage(t *testing.T) {
 	require.NoError(t, remaining.ApplyTx(model.DB))
 	require.NoError(t, model.DB.First(&storedChannel, channel.Id).Error)
 	require.Equal(t, int64(60), storedChannel.UsedQuota)
+}
+
+func TestPendingSettlementClaimRaceReportsUnresolvedUntilCompleted(t *testing.T) {
+	setupServiceTestDB(t)
+	task := &model.Task{
+		UserId:            13,
+		TaskID:            "settlement-claim-race",
+		Status:            model.TaskStatusFailure,
+		Quota:             100,
+		SettlementPending: true,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	owner := &model.Task{}
+	require.NoError(t, model.DB.First(owner, task.ID).Error)
+	claimed, err := owner.ClaimSettlementOwnership()
+	require.NoError(t, err)
+	require.True(t, claimed)
+
+	cases := []struct {
+		name        string
+		clear       bool
+		wantResolve bool
+	}{
+		{name: "active owner keeps settlement pending", clear: false, wantResolve: false},
+		{name: "completed settlement resolves", clear: true, wantResolve: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.clear {
+				require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).
+					Updates(map[string]any{"settlement_pending": false, "settlement_claimed_at": 0}).Error)
+			}
+			handled, resolved := executePendingFailureUsageSettlementResult(
+				context.Background(), task,
+				TaskQuotaCharge{Quota: 100, Exact: decimal.NewFromInt(100)}, "claim race",
+			)
+			require.True(t, handled)
+			require.Equal(t, tc.wantResolve, resolved)
+		})
+	}
 }
 
 func TestPendingSettlementPlanFreezesChargeAcrossPricingChange(t *testing.T) {

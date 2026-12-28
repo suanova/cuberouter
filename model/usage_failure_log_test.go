@@ -437,6 +437,32 @@ func TestSameStatusUpdatesDoNotRestoreCommittedBillingState(t *testing.T) {
 	assert.Zero(t, storedMJ.Quota)
 	assert.False(t, storedMJ.RefundPending)
 	assert.Equal(t, "50%", storedMJ.Progress)
+
+	staleStatusMJ := &Midjourney{
+		UserId:        12,
+		MjId:          "stale-status-mj",
+		Action:        "IMAGINE",
+		Status:        "FAILURE",
+		Progress:      "50%",
+		Quota:         100,
+		RefundPending: true,
+		DiscountRatio: 0.8575,
+	}
+	require.NoError(t, DB.Create(staleStatusMJ).Error)
+	loadedStatusMJ := &Midjourney{}
+	require.NoError(t, DB.First(loadedStatusMJ, staleStatusMJ.Id).Error)
+	require.NoError(t, DB.Model(&Midjourney{}).Where("id = ?", staleStatusMJ.Id).
+		Updates(map[string]any{"quota": 0, "refund_pending": false}).Error)
+	loadedStatusMJ.Status = "FAILED"
+	loadedStatusMJ.Progress = "100%"
+	won, err = loadedStatusMJ.UpdateWithStatus("FAILURE")
+	require.NoError(t, err)
+	assert.False(t, won)
+	var storedStatusMJ Midjourney
+	require.NoError(t, DB.First(&storedStatusMJ, staleStatusMJ.Id).Error)
+	assert.Equal(t, "FAILURE", storedStatusMJ.Status)
+	assert.Zero(t, storedStatusMJ.Quota)
+	assert.False(t, storedStatusMJ.RefundPending)
 }
 
 func TestUsageOutcomeColumnsInClickHouseLogDDL(t *testing.T) {
