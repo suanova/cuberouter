@@ -21,6 +21,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -1110,4 +1111,52 @@ func runAsyncRefundOrderCases(t *testing.T, suffix string) {
 		require.Equal(t, 600, storedToken.RemainQuota, tc.name)
 		require.Zero(t, storedToken.UsedQuota, tc.name)
 	}
+}
+
+func TestDurableRefundRetryRestoresPendingBatchDeltasAfterApplyFailure(t *testing.T) {
+	setupServiceTestDB(t)
+	previousBatchEnabled := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = previousBatchEnabled })
+
+	user := createServiceTestUser(t, "refund-batch-fail", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 1000).Error)
+	task := &model.Task{
+		UserId:        user.Id,
+		TaskID:        "task-refund-batch-fail",
+		Status:        model.TaskStatusFailure,
+		Quota:         100,
+		DiscountRatio: 0.8575,
+		PrivateData:   model.TaskPrivateData{BillingSource: BillingSourceWallet},
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+	// Simulate the task submission's used-quota increment still in the batch queue.
+	model.UpdateUserUsedQuota(user.Id, 100)
+
+	failing := true
+	callbackName := "test:refund-batch-delta-failure"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
+		if failing && tx.Statement != nil && tx.Statement.Table == "users" {
+			_ = tx.AddError(errors.New("injected batch delta persistence failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callbackName) })
+
+	require.False(t, RefundTaskQuota(context.Background(), task, "injected failure"))
+	require.True(t, model.HasPendingAsyncRefundRetries())
+	var storedTask model.Task
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Equal(t, 100, storedTask.Quota)
+
+	failing = false
+	summary := retryPendingAsyncRefunds(context.Background())
+	require.Equal(t, 1, summary.TasksRefunded)
+	require.Zero(t, summary.Failed)
+
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.Zero(t, storedTask.Quota)
+	var storedUser model.User
+	require.NoError(t, model.DB.First(&storedUser, user.Id).Error)
+	require.Equal(t, 1100, storedUser.Quota)
+	require.Zero(t, storedUser.UsedQuota)
 }
