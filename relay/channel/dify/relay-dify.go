@@ -98,6 +98,7 @@ func uploadDifyFile(c *gin.Context, info *relaycommon.RelayInfo, user string, me
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", info.ApiKey))
 
 		// Send request
+		common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
 		client := service.GetHttpClient()
 		resp, err := client.Do(req)
 		if err != nil {

@@ -801,13 +801,14 @@ func (f *OrganizationFunding) RefundWithToken() error {
 }
 
 // RefundWithTokenAndThen runs afterRefund inside the same transaction after the
-// session is marked refunded (including the already-refunded replay), so callers
-// can atomically clear related task state such as the persisted quota.
-func (f *OrganizationFunding) RefundWithTokenAndThen(afterRefund func(tx *gorm.DB) error) error {
+// session is marked refunded (or already was refunded). The callback receives
+// whether the session was already refunded so it can reject a stale caller
+// whose task quota was cleared without owning the refund.
+func (f *OrganizationFunding) RefundWithTokenAndThen(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
 	return f.refundWithToken(afterRefund)
 }
 
-func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB) error) error {
+func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -827,7 +828,7 @@ func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB) erro
 			f.tokenConsumed = 0
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)
 			if afterRefund != nil {
-				return afterRefund(tx)
+				return afterRefund(tx, true)
 			}
 			return nil
 		}
@@ -916,7 +917,7 @@ func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB) erro
 		f.relayInfo.OrganizationId = tokenRelayInfo.OrganizationId
 		f.relayInfo.OrganizationQuota = tokenRelayInfo.OrganizationQuota
 		if afterRefund != nil {
-			return afterRefund(tx)
+			return afterRefund(tx, false)
 		}
 		return nil
 	})

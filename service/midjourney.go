@@ -134,9 +134,15 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 
 	if IsOrganizationBilling(relayInfo) {
 		if task.OrganizationBillingSessionId > 0 {
-			err := (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB) error {
-				_, err := task.ClaimRefundQuotaTx(tx, quota)
-				return err
+			err := (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
+				claimed, err := task.ClaimRefundQuotaTx(tx, quota)
+				if err != nil {
+					return err
+				}
+				if !claimed && !alreadyRefunded {
+					return fmt.Errorf("midjourney %s quota already cleared without organization refund", task.MjId)
+				}
+				return nil
 			})
 			if err != nil {
 				logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
@@ -166,14 +172,14 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		return true
 	}
 
-	tokenKey := ""
-	if task.TokenId > 0 {
-		tokenKey = resolveTokenKey(ctx, task.TokenId, task.MjId)
-	}
 	tokenRelayInfo := *relayInfo
 	tokenRelayInfo.TokenId = task.TokenId
-	tokenRelayInfo.TokenKey = tokenKey
+	tokenRelayInfo.TokenKey = ""
 	tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
+
+	if common.BatchUpdateEnabled {
+		model.FlushPendingBatchUpdates()
+	}
 
 	var claimed bool
 	tokenRefunded := 0
@@ -187,12 +193,17 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		if err := model.IncreaseUserQuotaForRefundTx(tx, task.UserId, quota); err != nil {
 			return err
 		}
-		if task.TokenId > 0 && tokenKey != "" {
+		if task.TokenId > 0 {
 			refunded, err := increaseTokenQuotaWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited)
 			if err != nil {
-				return err
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					logger.LogWarn(ctx, fmt.Sprintf("Midjourney 任务 %s 的令牌已不存在，跳过令牌额度退还", task.MjId))
+				} else {
+					return err
+				}
+			} else {
+				tokenRefunded = refunded
 			}
-			tokenRefunded = refunded
 		}
 		if err := tx.Model(&model.User{}).Where("id = ?", task.UserId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
 			return err

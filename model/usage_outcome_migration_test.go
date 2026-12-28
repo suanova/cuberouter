@@ -128,3 +128,18 @@ func TestUsageOutcomeColumns(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageOutcomeColumnsInClickHouseLogDDL(t *testing.T) {
+	// CREATE TABLE IF NOT EXISTS leaves deployed tables untouched, so the
+	// startup ALTER path must also declare the usage outcome columns.
+	ddl := make(map[string]string, len(clickHouseLogScopeColumns))
+	for _, column := range clickHouseLogScopeColumns {
+		ddl[column.name] = column.ddl
+	}
+	assert.Equal(t, "String DEFAULT ''", ddl["outcome"])
+	assert.Equal(t, "Float64 DEFAULT 0", ddl["discount_ratio"])
+
+	createSQL := clickHouseLogCreateTableSQL(0)
+	assert.Contains(t, createSQL, "outcome String DEFAULT ''")
+	assert.Contains(t, createSQL, "discount_ratio Float64 DEFAULT 0")
+}

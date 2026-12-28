@@ -760,8 +760,7 @@ func midjourneyUsageFailureMode(relayMode int) bool {
 	switch relayMode {
 	case relayconstant.RelayModeMidjourneyNotify,
 		relayconstant.RelayModeMidjourneyTaskFetch,
-		relayconstant.RelayModeMidjourneyTaskFetchByCondition,
-		relayconstant.RelayModeMidjourneyTaskImageSeed:
+		relayconstant.RelayModeMidjourneyTaskFetchByCondition:
 		return false
 	default:
 		return true

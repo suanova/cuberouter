@@ -899,6 +899,15 @@ func SyncUserQuotaCacheForRefund(id int, quota int) {
 	})
 }
 
+// FlushPendingBatchUpdates persists queued in-memory batch deltas
+// synchronously so a refund transaction can be applied on top of the
+// pre-consume debits instead of racing the next periodic batch flush.
+func FlushPendingBatchUpdates() {
+	if common.BatchUpdateEnabled {
+		batchUpdate()
+	}
+}
+
 // SetTaskResponsesBackground marks a task's private_data.responses_background
 // without overwriting concurrently updated BillingContext fields.
 func SetTaskResponsesBackground(id int64) error {

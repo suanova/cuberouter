@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -245,9 +246,15 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 
 	if IsOrganizationBilling(relayInfo) {
 		if task.OrganizationBillingSessionId > 0 {
-			err := (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB) error {
-				_, err := task.ClaimRefundQuotaTx(tx, quota)
-				return err
+			err := (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
+				claimed, err := task.ClaimRefundQuotaTx(tx, quota)
+				if err != nil {
+					return err
+				}
+				if !claimed && !alreadyRefunded {
+					return fmt.Errorf("task %s quota already cleared without organization refund", task.TaskID)
+				}
+				return nil
 			})
 			if err != nil {
 				logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.TaskID, err.Error()))
@@ -285,14 +292,17 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 
 	isSubscription := taskIsSubscription(task)
 	tokenId := task.PrivateData.TokenId
-	tokenKey := ""
-	if tokenId > 0 {
-		tokenKey = resolveTokenKey(ctx, tokenId, task.TaskID)
-	}
 	tokenRelayInfo := *relayInfo
 	tokenRelayInfo.TokenId = tokenId
-	tokenRelayInfo.TokenKey = tokenKey
+	tokenRelayInfo.TokenKey = ""
 	tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
+
+	if common.BatchUpdateEnabled {
+		// Persist any queued pre-consume/user/token deltas before applying the
+		// refund directly in the transaction; otherwise a crash before the next
+		// batch flush would leave the refund persisted without the matching debit.
+		model.FlushPendingBatchUpdates()
+	}
 
 	var claimed bool
 	tokenRefunded := 0
@@ -320,12 +330,17 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 				return err
 			}
 		}
-		if tokenId > 0 && tokenKey != "" {
+		if tokenId > 0 {
 			refunded, err := increaseTokenQuotaWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited)
 			if err != nil {
-				return err
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					logger.LogWarn(ctx, fmt.Sprintf("任务 %s 的令牌已不存在，跳过令牌额度退还", task.TaskID))
+				} else {
+					return err
+				}
+			} else {
+				tokenRefunded = refunded
 			}
-			tokenRefunded = refunded
 		}
 		if err := tx.Model(&model.User{}).Where("id = ?", task.UserId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
 			return err
