@@ -902,6 +902,18 @@ func (t *Task) UpdateQuotaAndPrivateData() error {
 // UpdateQuotaAndPrivateDataWithTx persists quota, billing context and the
 // settlement marker columns inside the caller's transaction.
 func (t *Task) UpdateQuotaAndPrivateDataWithTx(tx *gorm.DB) error {
+	return t.updateQuotaAndPrivateDataWithTx(tx, false, 0, 0)
+}
+
+// UpdateQuotaAndPrivateDataWithClaimTx persists a claimed settlement result only
+// while the row still carries the expected precharge quota and settlement lease.
+// A concurrent refund authorization (or another settlement owner) clears the
+// lease, so this CAS loses and the caller's transaction must roll back.
+func (t *Task) UpdateQuotaAndPrivateDataWithClaimTx(tx *gorm.DB, expectedQuota int, claimedAt int64) error {
+	return t.updateQuotaAndPrivateDataWithTx(tx, true, expectedQuota, claimedAt)
+}
+
+func (t *Task) updateQuotaAndPrivateDataWithTx(tx *gorm.DB, fenceOnClaim bool, expectedQuota int, claimedAt int64) error {
 	if t.ID == 0 {
 		return nil
 	}
@@ -921,7 +933,21 @@ func (t *Task) UpdateQuotaAndPrivateDataWithTx(tx *gorm.DB) error {
 		}
 		updates["private_data"] = taskPrivateDataFieldSetExpr("billing_context", string(raw))
 	}
-	return tx.Model(&Task{}).Where("id = ?", t.ID).Updates(updates).Error
+	query := tx.Model(&Task{}).Where("id = ?", t.ID)
+	if fenceOnClaim {
+		query = query.Where(
+			"status = ? AND quota = ? AND settlement_pending = ? AND settlement_claimed_at = ?",
+			TaskStatusFailure, expectedQuota, true, claimedAt,
+		)
+	}
+	result := query.Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if fenceOnClaim && result.RowsAffected == 0 {
+		return ErrSettlementOwnershipLost
+	}
+	return nil
 }
 
 // ClearRefundPending clears the explicit pending-refund marker without

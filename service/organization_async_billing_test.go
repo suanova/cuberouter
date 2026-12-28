@@ -1278,6 +1278,18 @@ func runTerminalRetryMarkerCases(t *testing.T, suffix string) {
 	}
 	require.True(t, foundSettlement)
 
+	claimed, err := storedTask.ClaimSettlementOwnership()
+	require.NoError(t, err)
+	require.True(t, claimed)
+	settled, retryable := RecalculateTaskQuota(context.Background(), &storedTask,
+		TaskQuotaCharge{Quota: 100, Exact: decimal.NewFromInt(100)}, "claim fence check")
+	require.True(t, settled)
+	require.False(t, retryable)
+	require.NoError(t, model.DB.First(&storedTask, task.ID).Error)
+	require.False(t, storedTask.SettlementPending)
+	require.Zero(t, storedTask.SettlementClaimedAt)
+	require.False(t, storedTask.RefundPending)
+
 	mj := &model.Midjourney{
 		UserId:   user.Id,
 		MjId:     "terminal-retry-mj" + suffix,
@@ -2174,11 +2186,14 @@ func TestOrganizationRefundReconcilesPendingChannelBatchDelta(t *testing.T) {
 
 func TestPersonalRefundUnlimitedTokenRestoresRemainQuota(t *testing.T) {
 	cases := []struct {
-		name  string
-		batch bool
+		name            string
+		batch           bool
+		switchToLimited bool
 	}{
 		{name: "batch disabled"},
 		{name: "batch enabled", batch: true},
+		{name: "switched to limited after debit", switchToLimited: true},
+		{name: "switched to limited after debit with batch", batch: true, switchToLimited: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2187,7 +2202,7 @@ func TestPersonalRefundUnlimitedTokenRestoresRemainQuota(t *testing.T) {
 			common.BatchUpdateEnabled = tc.batch
 			t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
 
-			key := fmt.Sprintf("unlimited-refund-%t", tc.batch)
+			key := fmt.Sprintf("unlimited-refund-%t-%t", tc.batch, tc.switchToLimited)
 			user := createServiceTestUser(t, key, common.RoleCommonUser)
 			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
 				Updates(map[string]any{"quota": 1000, "used_quota": 100}).Error)
@@ -2208,6 +2223,10 @@ func TestPersonalRefundUnlimitedTokenRestoresRemainQuota(t *testing.T) {
 			reserved, err := model.TryReserveTokenQuota(token.Id, token.Key, 100, true)
 			require.NoError(t, err)
 			require.True(t, reserved)
+			if tc.switchToLimited {
+				require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).
+					Update("unlimited_quota", false).Error)
+			}
 
 			task := &model.Task{
 				UserId:         user.Id,

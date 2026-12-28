@@ -664,6 +664,15 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 	}
 	exactUsable := taskQuotaChargeExactUsable(charge, clamps)
 	relayInfo := TaskBillingRelayInfo(task)
+	preConsumedQuota := task.Quota
+	settlementClaimed := task.SettlementPending
+	settlementClaimedAt := task.SettlementClaimedAt
+	persistTaskTx := func(tx *gorm.DB) error {
+		if settlementClaimed {
+			return task.UpdateQuotaAndPrivateDataWithClaimTx(tx, preConsumedQuota, settlementClaimedAt)
+		}
+		return task.UpdateQuotaAndPrivateDataWithTx(tx)
+	}
 
 	// 组织账本会话：账本更新、channel 差异与任务 quota/标记落库在同一事务提交。
 	if task.OrganizationBillingSessionId > 0 && IsOrganizationBilling(relayInfo) {
@@ -673,7 +682,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			return false, true
 		}
 		channelDeltasApplied := false
-		delta := actualQuota - task.Quota
+		delta := actualQuota - preConsumedQuota
 		err = (&OrganizationFunding{relayInfo: relayInfo}).SettleWithTokenActualAndThen(actualQuota, func(tx *gorm.DB, replayed bool) error {
 			if err := task.VerifySettlementOwnershipTx(tx); err != nil {
 				return err
@@ -695,7 +704,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			task.RefundPending = false
 			task.SettlementPending = false
 			task.SettlementClaimedAt = 0
-			return task.UpdateQuotaAndPrivateDataWithTx(tx)
+			return persistTaskTx(tx)
 		})
 		if err != nil {
 			model.RestoreRefundBatchDeltas(channelDeltas)
@@ -709,14 +718,12 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		return true, false
 	}
 
-	preConsumedQuota := task.Quota
 	quotaDelta := actualQuota - preConsumedQuota
 	preExact, preExactOK := taskBillingPrechargeExact(task)
 
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason))
-		settlementOwned := task.SettlementPending
 		needWrite := task.RefundPending || task.SettlementPending || task.SettlementClaimedAt != 0
 		if exactUsable {
 			if bc := task.PrivateData.BillingContext; bc != nil && !bc.ExactQuotaUnavailable {
@@ -734,7 +741,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			needWrite = true
 		}
 		if needWrite {
-			if settlementOwned {
+			if settlementClaimed {
 				err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 					if err := task.VerifySettlementOwnershipTx(tx); err != nil {
 						return err
@@ -742,7 +749,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 					task.RefundPending = false
 					task.SettlementPending = false
 					task.SettlementClaimedAt = 0
-					return task.UpdateQuotaAndPrivateDataWithTx(tx)
+					return persistTaskTx(tx)
 				})
 				if err != nil {
 					logger.LogError(ctx, fmt.Sprintf("回写任务结算状态失败 task %s: %s", task.TaskID, err.Error()))
@@ -800,7 +807,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			task.RefundPending = false
 			task.SettlementPending = false
 			task.SettlementClaimedAt = 0
-			return task.UpdateQuotaAndPrivateDataWithTx(tx)
+			return persistTaskTx(tx)
 		})
 		if err != nil {
 			model.RestoreRefundBatchDeltas(channelDeltas)
@@ -886,7 +893,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			task.RefundPending = false
 			task.SettlementPending = false
 			task.SettlementClaimedAt = 0
-			return task.UpdateQuotaAndPrivateDataWithTx(tx)
+			return persistTaskTx(tx)
 		})
 		if err != nil {
 			model.RestoreRefundBatchDeltas(batchDeltas)

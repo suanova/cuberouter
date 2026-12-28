@@ -353,6 +353,39 @@ func TestUsageOutcomeColumns(t *testing.T) {
 	}
 }
 
+func TestTaskSettlementUpdateRejectsStaleClaimAfterRefundAuthorization(t *testing.T) {
+	setupModelTestDB(t)
+	task := &Task{
+		UserId:              9,
+		TaskID:              "stale-claim-fence",
+		Status:              TaskStatusFailure,
+		Quota:               4000,
+		SettlementPending:   true,
+		SettlementClaimedAt: 1234,
+	}
+	require.NoError(t, DB.Create(task).Error)
+
+	authorized, err := task.AuthorizeRefundFromSettlement()
+	require.NoError(t, err)
+	require.True(t, authorized)
+
+	// The settlement owner verified its lease before the refund authorization
+	// and now tries to persist its stale result with the old claim snapshot.
+	task.Quota = 3000
+	task.RefundPending = false
+	task.SettlementPending = false
+	task.SettlementClaimedAt = 0
+	err = task.UpdateQuotaAndPrivateDataWithClaimTx(DB, 4000, 1234)
+	require.ErrorIs(t, err, ErrSettlementOwnershipLost)
+
+	var stored Task
+	require.NoError(t, DB.First(&stored, task.ID).Error)
+	assert.Equal(t, 4000, stored.Quota)
+	assert.True(t, stored.RefundPending)
+	assert.False(t, stored.SettlementPending)
+	assert.Zero(t, stored.SettlementClaimedAt)
+}
+
 func TestUsageOutcomeColumnsInClickHouseLogDDL(t *testing.T) {
 	// CREATE TABLE IF NOT EXISTS leaves deployed tables untouched, so the
 	// startup ALTER path must also declare the usage outcome columns.
