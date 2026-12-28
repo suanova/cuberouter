@@ -525,6 +525,103 @@ func TestConvertRequestResponsesToGeminiSkipsThoughtSignatureWhenDisabled(t *tes
 	assert.Empty(t, geminiReq.Contents[0].Parts[0].ThoughtSignature)
 }
 
+func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.T) {
+	info := &convmeta.Values{
+		ConversionChain:     []types.RelayFormat{types.RelayFormatOpenAIResponses},
+		ChannelMetaAttached: true,
+		UpstreamModelName:   "gemini-test",
+	}
+	tests := []struct {
+		name           string
+		output         any
+		wantResult     []any
+		wantInlineData int
+	}{
+		{
+			name: "content part array",
+			output: []map[string]any{
+				{"type": "input_text", "text": "captured screenshots"},
+				{"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+				{"type": "input_image", "image_url": "data:image/png;base64,BBBB"},
+			},
+			wantResult:     []any{map[string]any{"type": "input_text", "text": "captured screenshots"}},
+			wantInlineData: 2,
+		},
+		{
+			name: "image only content part array",
+			output: []map[string]any{
+				{"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+			},
+			wantResult:     []any{},
+			wantInlineData: 1,
+		},
+		{
+			name:           "stringified content part array",
+			output:         `[{"type":"input_text","text":"captured screenshots"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]`,
+			wantResult:     []any{map[string]any{"type": "input_text", "text": "captured screenshots"}},
+			wantInlineData: 1,
+		},
+		{
+			name: "text only content part array",
+			output: []map[string]any{
+				{"type": "input_text", "text": "captured screenshots"},
+			},
+			wantResult: []any{map[string]any{"type": "input_text", "text": "captured screenshots"}},
+		},
+		{
+			name:   "json object string",
+			output: `{"ok":true}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &dto.OpenAIResponsesRequest{
+				Model: "gemini-test",
+				Input: mustRawMessage(t, []map[string]any{
+					{
+						"type":      "function_call",
+						"call_id":   "call_1",
+						"name":      "screenshot",
+						"arguments": map[string]any{},
+					},
+					{
+						"type":    "function_call_output",
+						"call_id": "call_1",
+						"output":  tt.output,
+					},
+				}),
+			}
+
+			result, err := ConvertRequest(nil, info, types.RelayFormatGemini, req)
+
+			require.NoError(t, err)
+			geminiReq, ok := result.Value.(*dto.GeminiChatRequest)
+			require.True(t, ok)
+			require.Len(t, geminiReq.Contents, 2)
+			assert.Equal(t, "user", geminiReq.Contents[1].Role)
+			parts := geminiReq.Contents[1].Parts
+			require.Len(t, parts, 1+tt.wantInlineData)
+
+			functionResponse := parts[0].FunctionResponse
+			require.NotNil(t, functionResponse)
+			assert.Equal(t, "screenshot", functionResponse.Name)
+			if tt.wantResult != nil {
+				assert.Equal(t, tt.wantResult, functionResponse.Response["result"])
+			} else {
+				assert.Equal(t, map[string]any{"ok": true}, functionResponse.Response)
+			}
+			assert.Empty(t, functionResponse.Parts)
+
+			for i := 1; i <= tt.wantInlineData; i++ {
+				require.NotNil(t, parts[i].InlineData)
+				assert.Equal(t, "image/png", parts[i].InlineData.MimeType)
+				assert.Equal(t, "aGVsbG8=", parts[i].InlineData.Data)
+			}
+		})
+	}
+}
+
 func TestConvertRequestOpenAIChatToGeminiAddsThoughtSignatureForAdvancedCustom(t *testing.T) {
 	assistantMessage := dto.Message{Role: "assistant", Content: ""}
 	assistantMessage.SetToolCalls([]dto.ToolCallRequest{
