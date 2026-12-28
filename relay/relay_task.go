@@ -638,7 +638,13 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	}
 
 	if !snap.Equal(task.Snapshot()) {
-		_, _ = task.UpdateWithStatus(snap.Status)
+		terminalTransition := snap.Status != task.Status &&
+			(task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure)
+		// 用户 fetch 只镜像非终态进度；终态必须交给轮询流程持久化并完成结算/退款，
+		// 否则 realtime 响应里的 usage 不会进入 PendingSettlement 快照，重试会按空快照处理。
+		if !terminalTransition {
+			_, _ = task.UpdateWithStatus(snap.Status)
+		}
 	}
 
 	// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理

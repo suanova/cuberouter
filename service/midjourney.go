@@ -146,6 +146,7 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 			}
 			channelDeltasApplied := false
 			err = (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
+				channelDeltasApplied = false
 				claimed, err := task.ClaimRefundQuotaTx(tx, quota)
 				if err != nil {
 					return err

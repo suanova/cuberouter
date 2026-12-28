@@ -226,10 +226,33 @@ type TaskPrivateData struct {
 // inputs. Settlement recovery must produce the same retained usage charge as
 // the poller without needing the original upstream response.
 type TaskPendingSettlement struct {
-	TotalTokens      int            `json:"total_tokens,omitempty"`
-	CompletionTokens int            `json:"completion_tokens,omitempty"`
-	UsageFacts       map[string]any `json:"usage_facts,omitempty"`
-	AdjustedQuota    int            `json:"adjusted_quota,omitempty"`
+	TotalTokens      int                        `json:"total_tokens,omitempty"`
+	CompletionTokens int                        `json:"completion_tokens,omitempty"`
+	UsageFacts       map[string]any             `json:"usage_facts,omitempty"`
+	AdjustedQuota    int                        `json:"adjusted_quota,omitempty"`
+	Plan             *TaskPendingSettlementPlan `json:"plan,omitempty"`
+}
+
+// TaskPendingSettlementPlan freezes the failure settlement decision computed
+// before the terminal CAS so retries replay the same charge even if live model
+// or group ratios change in the meantime.
+type TaskPendingSettlementPlan struct {
+	Settle           bool                        `json:"settle,omitempty"`
+	Quota            int                         `json:"quota,omitempty"`
+	ExactQuota       string                      `json:"exact_quota,omitempty"`
+	ExactUnavailable bool                        `json:"exact_unavailable,omitempty"`
+	Reason           string                      `json:"reason,omitempty"`
+	Clamp            *TaskPendingSettlementClamp `json:"clamp,omitempty"`
+}
+
+// TaskPendingSettlementClamp stores quota saturation metadata in JSON-safe
+// form so NaN/Inf clamp inputs do not make the task row unwritable. Original
+// keeps the exact strconv.FormatFloat representation for replay.
+type TaskPendingSettlementClamp struct {
+	Op       string                `json:"op"`
+	Kind     common.QuotaClampKind `json:"kind"`
+	Original string                `json:"original,omitempty"`
+	Clamped  int                   `json:"clamped"`
 }
 
 type TaskExecutionSnapshot struct {
@@ -1307,7 +1330,12 @@ func SetTaskResponsesBackground(id int64) error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	if t.Status != fromStatus {
+	sameStatus := t.Status == fromStatus
+	loadedQuota := t.Quota
+	loadedRefundPending := t.RefundPending
+	loadedSettlementPending := t.SettlementPending
+	loadedSettlementClaimedAt := t.SettlementClaimedAt
+	if !sameStatus {
 		if t.Status == TaskStatusFailure {
 			t.fillRefundRetryDiscountRatio()
 			t.RefundPending = false
@@ -1319,7 +1347,17 @@ func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
 			t.SettlementClaimedAt = 0
 		}
 	}
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
+	query := DB.Model(t).Where("status = ?", fromStatus)
+	if sameStatus {
+		// Fence same-status progress/result mirror writes on the billing state
+		// that was loaded, so a stale poller/realtime fetch cannot restore quota
+		// or markers already committed by settlement or refund.
+		query = query.Where(
+			"quota = ? AND refund_pending = ? AND settlement_pending = ? AND settlement_claimed_at = ?",
+			loadedQuota, loadedRefundPending, loadedSettlementPending, loadedSettlementClaimedAt,
+		)
+	}
+	result := query.Select("*").Updates(t)
 	if result.Error != nil {
 		return false, result.Error
 	}

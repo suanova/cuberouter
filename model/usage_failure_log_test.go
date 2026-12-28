@@ -386,6 +386,59 @@ func TestTaskSettlementUpdateRejectsStaleClaimAfterRefundAuthorization(t *testin
 	assert.Zero(t, stored.SettlementClaimedAt)
 }
 
+func TestSameStatusUpdatesDoNotRestoreCommittedBillingState(t *testing.T) {
+	setupModelTestDB(t)
+
+	task := &Task{
+		UserId:            10,
+		TaskID:            "same-status-task",
+		Status:            TaskStatusFailure,
+		Progress:          "50%",
+		Quota:             4000,
+		SettlementPending: true,
+		DiscountRatio:     0.8575,
+	}
+	require.NoError(t, DB.Create(task).Error)
+	staleTask := &Task{}
+	require.NoError(t, DB.First(staleTask, task.ID).Error)
+	require.NoError(t, DB.Model(&Task{}).Where("id = ?", task.ID).
+		Updates(map[string]any{"quota": 3000, "settlement_pending": false}).Error)
+	staleTask.Progress = "100%"
+	won, err := staleTask.UpdateWithStatus(TaskStatusFailure)
+	require.NoError(t, err)
+	assert.False(t, won)
+	var storedTask Task
+	require.NoError(t, DB.First(&storedTask, task.ID).Error)
+	assert.Equal(t, 3000, storedTask.Quota)
+	assert.False(t, storedTask.SettlementPending)
+	assert.Equal(t, "50%", storedTask.Progress)
+
+	mj := &Midjourney{
+		UserId:        11,
+		MjId:          "same-status-mj",
+		Action:        "IMAGINE",
+		Status:        "FAILURE",
+		Progress:      "50%",
+		Quota:         100,
+		RefundPending: true,
+		DiscountRatio: 0.8575,
+	}
+	require.NoError(t, DB.Create(mj).Error)
+	staleMJ := &Midjourney{}
+	require.NoError(t, DB.First(staleMJ, mj.Id).Error)
+	require.NoError(t, DB.Model(&Midjourney{}).Where("id = ?", mj.Id).
+		Updates(map[string]any{"quota": 0, "refund_pending": false}).Error)
+	staleMJ.Progress = "100%"
+	won, err = staleMJ.UpdateWithStatus("FAILURE")
+	require.NoError(t, err)
+	assert.False(t, won)
+	var storedMJ Midjourney
+	require.NoError(t, DB.First(&storedMJ, mj.Id).Error)
+	assert.Zero(t, storedMJ.Quota)
+	assert.False(t, storedMJ.RefundPending)
+	assert.Equal(t, "50%", storedMJ.Progress)
+}
+
 func TestUsageOutcomeColumnsInClickHouseLogDDL(t *testing.T) {
 	// CREATE TABLE IF NOT EXISTS leaves deployed tables untouched, so the
 	// startup ALTER path must also declare the usage outcome columns.

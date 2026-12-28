@@ -258,6 +258,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 			}
 			channelDeltasApplied := false
 			err = (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
+				channelDeltasApplied = false
 				claimed, err := task.ClaimRefundQuotaTx(tx, quota)
 				if err != nil {
 					return err
@@ -566,11 +567,14 @@ func recoverPendingTaskSettlement(ctx context.Context, task *model.Task) bool {
 	if task == nil {
 		return true
 	}
-	billingSettled := settleTaskFromSnapshot(ctx, task)
-	if task.Status == model.TaskStatusFailure && !billingSettled && task.Quota != 0 {
-		return RefundTaskQuota(ctx, task, task.FailReason)
+	handled, resolved := settleTaskFromSnapshotResult(ctx, task)
+	if !handled {
+		if task.Status == model.TaskStatusFailure && task.Quota != 0 {
+			return RefundTaskQuota(ctx, task, task.FailReason)
+		}
+		return true
 	}
-	return true
+	return resolved
 }
 
 func init() {
@@ -684,6 +688,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 		channelDeltasApplied := false
 		delta := actualQuota - preConsumedQuota
 		err = (&OrganizationFunding{relayInfo: relayInfo}).SettleWithTokenActualAndThen(actualQuota, func(tx *gorm.DB, replayed bool) error {
+			channelDeltasApplied = false
 			if err := task.VerifySettlementOwnershipTx(tx); err != nil {
 				return err
 			}

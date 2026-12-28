@@ -141,6 +141,22 @@ func TestPostTextConsumeQuotaOutcomeNilUsage(t *testing.T) {
 	assert.Contains(t, entry.Content, "上游无计费信息")
 }
 
+func TestPostTextConsumeQuotaOutcomeNilUsageWithToolSurchargeIsSuccess(t *testing.T) {
+	setupServiceTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	user := createServiceTestUser(t, "text_outcome_nil_usage_surcharge", common.RoleCommonUser)
+	ctx, info := newSettleLogTestContext(t, user)
+	ctx.Set("claude_web_search_requests", 1)
+	info.FinalPreConsumedQuota = 5000
+
+	PostTextConsumeQuota(ctx, info, nil, nil)
+
+	entry, _ := loadLatestConsumeLogOther(t)
+	assert.Equal(t, model.UsageOutcomeSuccess, entry.Outcome)
+	assert.Greater(t, entry.Quota, 0)
+}
+
 func TestPostTextConsumeQuotaOutcomeSettleFailure(t *testing.T) {
 	setupServiceTestDB(t)
 	gin.SetMode(gin.TestMode)

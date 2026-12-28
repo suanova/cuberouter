@@ -23,6 +23,27 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// ConsumeOutcome classifies a consume log row for usage-page accounting.
+// Settlement failures, abnormal stream settlements, and requests without
+// billable usage are failed; everything else (including admin reject reasons
+// that still settle normally) is success.
+func ConsumeOutcome(settleFailed, abnormalSettled, hasBillableUsage bool) string {
+	if settleFailed || abnormalSettled || !hasBillableUsage {
+		return model.UsageOutcomeFailed
+	}
+	return model.UsageOutcomeSuccess
+}
+
+// consumeDiscountRatio returns the user×model discount snapshot for the log.
+// Missing or invalid values normalize to 1 so new rows always carry an
+// explicit ratio while preserving four-decimal discounts such as 0.8575.
+func consumeDiscountRatio(relayInfo *relaycommon.RelayInfo) float64 {
+	if relayInfo == nil {
+		return 1
+	}
+	return common.NormalizeDiscountRatio(relayInfo.PriceData.GroupRatioInfo.UserModelDiscount)
+}
+
 // ToolSurchargeItem is one billable tool-call line for consume logs.
 type ToolSurchargeItem struct {
 	Name  string  `json:"name"`
@@ -577,7 +598,12 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	attachQuotaSaturation(ctx, relayInfo, other)
 
-	hasBillableUsage := originUsage != nil && summary.hasBillableUsage()
+	// nil usage means the upstream returned no billing payload; keep that
+	// failure even when the pre-request prompt estimate made the summary
+	// non-zero. A tool-call surcharge is a real billable fact independent of the
+	// upstream usage payload, so it still counts as billable.
+	hasBillableUsage := summary.hasBillableUsage() &&
+		(originUsage != nil || !summary.ToolCallSurchargeQuota.IsZero())
 	model.RecordConsumeLog(ctx, relayInfo.UserId, RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     summary.PromptTokens,

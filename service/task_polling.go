@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -101,6 +102,7 @@ func failAndRefundTasks(ctx context.Context, tasks []*model.Task, reason string,
 			task.Quota = 0
 		} else {
 			task.FailReason = reason
+			prepareTaskSettlementSnapshot(task, nil, relaycommon.FailTaskInfo(reason))
 		}
 
 		won, err := task.UpdateWithStatus(oldStatus)
@@ -809,6 +811,90 @@ func (a completionSnapshotAdaptor) AdjustBillingOnComplete(*model.Task, *relayco
 	return a.quota
 }
 
+func pendingFailureSettlePlan(charge TaskQuotaCharge, reason string, clamp *common.QuotaClamp) *model.TaskPendingSettlementPlan {
+	exactUsable := taskQuotaChargeExactUsable(charge, []*common.QuotaClamp{clamp})
+	plan := &model.TaskPendingSettlementPlan{
+		Settle:           true,
+		Quota:            charge.Quota,
+		ExactUnavailable: !exactUsable,
+		Reason:           reason,
+	}
+	if exactUsable {
+		plan.ExactQuota = common.FormatExactQuotaState(charge.Exact)
+	}
+	if clamp != nil {
+		plan.Clamp = &model.TaskPendingSettlementClamp{
+			Op:       clamp.Op,
+			Kind:     clamp.Kind,
+			Original: strconv.FormatFloat(clamp.Original, 'g', -1, 64),
+			Clamped:  clamp.Clamped,
+		}
+	}
+	return plan
+}
+
+// planPendingFailureSettlement freezes the failure billing decision before the
+// terminal CAS. Recovery replays this plan instead of re-reading live pricing.
+func planPendingFailureSettlement(task *model.Task, taskResult *relaycommon.TaskInfo, adjustedQuota int) *model.TaskPendingSettlementPlan {
+	refundOnly := &model.TaskPendingSettlementPlan{}
+	if task == nil {
+		return refundOnly
+	}
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.TieredSnapshot != nil {
+		return refundOnly
+	}
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
+		if bc.AutoDuration && !IsOrganizationBilling(TaskBillingRelayInfo(task)) {
+			if charge, clamp, ok := autoDurationAdjustedQuota(bc, task, taskResult); ok {
+				return pendingFailureSettlePlan(charge, "自动时长按实际时长结算", clamp)
+			}
+		}
+		return refundOnly
+	}
+	if adjustedQuota > 0 {
+		return pendingFailureSettlePlan(TaskQuotaCharge{Quota: adjustedQuota, ExactUnavailable: true}, "adaptor计费调整", nil)
+	}
+	tokens := 0
+	if taskResult != nil {
+		tokens = taskResult.TotalTokens
+		if tokens == 0 && taskResult.CompletionTokens > 0 {
+			tokens = taskResult.CompletionTokens
+		}
+	}
+	if tokens > 0 {
+		if charge, reason, clamp, ok := planTaskQuotaByTokens(task, tokens); ok {
+			return pendingFailureSettlePlan(charge, reason, clamp)
+		}
+	}
+	return refundOnly
+}
+
+func pendingFailurePlanCharge(plan *model.TaskPendingSettlementPlan) (TaskQuotaCharge, *common.QuotaClamp) {
+	charge := TaskQuotaCharge{Quota: plan.Quota, ExactUnavailable: plan.ExactUnavailable}
+	if !plan.ExactUnavailable {
+		exact, err := decimal.NewFromString(plan.ExactQuota)
+		if err == nil && !exact.IsNegative() {
+			charge.Exact = exact
+		} else {
+			charge.ExactUnavailable = true
+		}
+	}
+	var clamp *common.QuotaClamp
+	if plan.Clamp != nil {
+		original, err := strconv.ParseFloat(plan.Clamp.Original, 64)
+		if err != nil {
+			original = 0
+		}
+		clamp = &common.QuotaClamp{
+			Op:       plan.Clamp.Op,
+			Kind:     plan.Clamp.Kind,
+			Original: original,
+			Clamped:  plan.Clamp.Clamped,
+		}
+	}
+	return charge, clamp
+}
+
 func prepareTaskSettlementSnapshot(task *model.Task, adaptor TaskPollingAdaptor, taskResult *relaycommon.TaskInfo) {
 	if task == nil || task.Status != model.TaskStatusFailure {
 		return
@@ -830,12 +916,18 @@ func prepareTaskSettlementSnapshot(task *model.Task, adaptor TaskPollingAdaptor,
 			snapshot.UsageFacts = facts
 		}
 	}
+	snapshot.Plan = planPendingFailureSettlement(task, taskResult, snapshot.AdjustedQuota)
 	task.PrivateData.PendingSettlement = snapshot
 }
 
 func settleTaskFromSnapshot(ctx context.Context, task *model.Task) bool {
+	handled, _ := settleTaskFromSnapshotResult(ctx, task)
+	return handled
+}
+
+func settleTaskFromSnapshotResult(ctx context.Context, task *model.Task) (bool, bool) {
 	if task == nil {
-		return true
+		return true, true
 	}
 	adaptor := completionSnapshotAdaptor{}
 	taskResult := relaycommon.FailTaskInfo(task.FailReason)
@@ -848,18 +940,18 @@ func settleTaskFromSnapshot(ctx context.Context, task *model.Task) bool {
 			UsageFacts:       snapshot.UsageFacts,
 		}
 	}
-	return settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	return settleTaskBillingOnCompleteResult(ctx, adaptor, task, taskResult)
 }
 
-func executePendingFailureUsageSettlement(ctx context.Context, task *model.Task, charge TaskQuotaCharge, reason string, clamps ...*common.QuotaClamp) bool {
+func executePendingFailureUsageSettlementResult(ctx context.Context, task *model.Task, charge TaskQuotaCharge, reason string, clamps ...*common.QuotaClamp) (bool, bool) {
 	claimed, err := task.ClaimSettlementOwnership()
 	if err != nil {
 		logger.LogError(ctx, fmt.Sprintf("任务 %s 占用结算所有权失败: %s", task.TaskID, err.Error()))
-		return true
+		return true, false
 	}
 	if !claimed {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由其他结算/退款流程接管，跳过结算", task.TaskID))
-		return true
+		return true, true
 	}
 	claimTimestamp := task.SettlementClaimedAt
 	settled, retryable := RecalculateTaskQuota(ctx, task, charge, reason, clamps...)
@@ -872,25 +964,37 @@ func executePendingFailureUsageSettlement(ctx context.Context, task *model.Task,
 			logger.LogWarn(ctx, fmt.Sprintf("释放任务结算占用失败 task %s: %s", task.TaskID, releaseErr.Error()))
 		}
 	}
-	return true
+	return true, settled
 }
 
-func authorizePendingFailureRefund(ctx context.Context, task *model.Task) bool {
+func authorizePendingFailureRefundResult(ctx context.Context, task *model.Task) (bool, bool) {
 	authorized, err := task.AuthorizeRefundFromSettlement()
 	if err != nil {
 		logger.LogError(ctx, fmt.Sprintf("任务 %s 授权退款失败: %s", task.TaskID, err.Error()))
-		return true
+		return true, false
 	}
 	if !authorized {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由其他结算/退款流程接管，跳过退款", task.TaskID))
-		return true
+		return true, true
 	}
-	return false
+	return false, true
 }
 
-func settlePendingFailureTask(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) bool {
+func settlePendingFailureTaskResult(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) (bool, bool) {
+	if snapshot := task.PrivateData.PendingSettlement; snapshot != nil && snapshot.Plan != nil {
+		plan := snapshot.Plan
+		if !plan.Settle {
+			return authorizePendingFailureRefundResult(ctx, task)
+		}
+		charge, clamp := pendingFailurePlanCharge(plan)
+		if clamp != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("任务 %s 结算额度发生饱和: %+v", task.TaskID, clamp))
+			return executePendingFailureUsageSettlementResult(ctx, task, charge, plan.Reason, clamp)
+		}
+		return executePendingFailureUsageSettlementResult(ctx, task, charge, plan.Reason)
+	}
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.TieredSnapshot != nil {
-		return authorizePendingFailureRefund(ctx, task)
+		return authorizePendingFailureRefundResult(ctx, task)
 	}
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
 		if bc.AutoDuration && !IsOrganizationBilling(TaskBillingRelayInfo(task)) {
@@ -898,15 +1002,15 @@ func settlePendingFailureTask(ctx context.Context, adaptor TaskPollingAdaptor, t
 				if clamp != nil {
 					logger.LogWarn(ctx, fmt.Sprintf("任务 %s 自动时长结算额度发生饱和: %+v", task.TaskID, clamp))
 				}
-				return executePendingFailureUsageSettlement(ctx, task, charge, "自动时长按实际时长结算", clamp)
+				return executePendingFailureUsageSettlementResult(ctx, task, charge, "自动时长按实际时长结算", clamp)
 			}
 		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 按次计费，跳过差额结算", task.TaskID))
-		return authorizePendingFailureRefund(ctx, task)
+		return authorizePendingFailureRefundResult(ctx, task)
 	}
 	if adaptor != nil && taskResult != nil {
 		if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {
-			return executePendingFailureUsageSettlement(ctx, task, TaskQuotaCharge{Quota: actualQuota, ExactUnavailable: true}, "adaptor计费调整")
+			return executePendingFailureUsageSettlementResult(ctx, task, TaskQuotaCharge{Quota: actualQuota, ExactUnavailable: true}, "adaptor计费调整")
 		}
 	}
 	tokens := 0
@@ -918,10 +1022,10 @@ func settlePendingFailureTask(ctx context.Context, adaptor TaskPollingAdaptor, t
 	}
 	if tokens > 0 {
 		if charge, reason, clamp, ok := planTaskQuotaByTokens(task, tokens); ok {
-			return executePendingFailureUsageSettlement(ctx, task, charge, reason, clamp)
+			return executePendingFailureUsageSettlementResult(ctx, task, charge, reason, clamp)
 		}
 	}
-	return authorizePendingFailureRefund(ctx, task)
+	return authorizePendingFailureRefundResult(ctx, task)
 }
 
 // settleTaskBillingOnComplete 任务完成时的统一计费调整。
@@ -930,13 +1034,18 @@ func settlePendingFailureTask(ctx context.Context, adaptor TaskPollingAdaptor, t
 //
 // 表达式求值失败会保留预扣额度，因此也视为已接管，避免错误全退。
 func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) bool {
+	handled, _ := settleTaskBillingOnCompleteResult(ctx, adaptor, task, taskResult)
+	return handled
+}
+
+func settleTaskBillingOnCompleteResult(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) (bool, bool) {
 	if task.Status == model.TaskStatusFailure && task.SettlementPending {
-		return settlePendingFailureTask(ctx, adaptor, task, taskResult)
+		return settlePendingFailureTaskResult(ctx, adaptor, task, taskResult)
 	}
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.TieredSnapshot != nil {
 		// 用量表达式结算只适用于成功任务；失败任务由调用方全额退款。
 		if task.Status == model.TaskStatusFailure {
-			return false
+			return false, true
 		}
 		usageFacts := make(map[string]any, len(bc.TieredSnapshot.UsageFacts)+len(taskResult.UsageFacts))
 		for key, value := range bc.TieredSnapshot.UsageFacts {
@@ -948,15 +1057,15 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		result, err := billingexpr.ComputeTieredQuotaWithRequest(bc.TieredSnapshot, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: usageFacts})
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("任务 %s 表达式结算失败，保留预扣额度: %v", task.TaskID, err))
-			return true
+			return true, true
 		}
 		if result.Clamp != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("任务 %s 表达式结算额度发生饱和: %+v", task.TaskID, result.Clamp))
 		}
 		bc.TieredSnapshot.UsageFacts = usageFacts
 		bc.TieredSnapshot.EstimatedTier = result.MatchedTier
-		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: result.ActualQuotaAfterGroup, Exact: result.ActualQuotaAfterGroupExact}, "任务用量表达式结算", result.Clamp)
-		return true
+		settled, _ := RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: result.ActualQuotaAfterGroup, Exact: result.ActualQuotaAfterGroupExact}, "任务用量表达式结算", result.Clamp)
+		return true, settled
 	}
 	// 按次计费的成功任务保持预扣；失败任务由调用方全额退款。
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
@@ -974,19 +1083,19 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 				if clamp != nil {
 					logger.LogWarn(ctx, fmt.Sprintf("任务 %s 自动时长结算额度发生饱和: %+v", task.TaskID, clamp))
 				}
-				RecalculateTaskQuota(ctx, task, charge, "自动时长按实际时长结算", clamp)
-				return true
+				settled, _ := RecalculateTaskQuota(ctx, task, charge, "自动时长按实际时长结算", clamp)
+				return true, settled
 			}
 		}
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 按次计费，跳过差额结算", task.TaskID))
-		return false
+		return false, true
 	}
 	// 优先让 adaptor 决定最终额度。
 	if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {
 		// Adaptor 契约只返回整数 quota，不能还原取整前精确值；按未知 exact
 		// 结算，避免日志与任务状态伪造精确金额。
-		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, ExactUnavailable: true}, "adaptor计费调整")
-		return true
+		settled, _ := RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, ExactUnavailable: true}, "adaptor计费调整")
+		return true, settled
 	}
 	// 回退到 token 重算。
 	tokens := taskResult.TotalTokens
@@ -994,9 +1103,10 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		tokens = taskResult.CompletionTokens
 	}
 	if tokens > 0 {
-		return RecalculateTaskQuotaByTokens(ctx, task, tokens)
+		settled := RecalculateTaskQuotaByTokens(ctx, task, tokens)
+		return settled, settled
 	}
-	return false
+	return false, true
 }
 
 const (
