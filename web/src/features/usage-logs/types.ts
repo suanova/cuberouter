@@ -265,6 +265,28 @@ export interface LogOtherData {
   fee_quota?: number
   // Reject / intercept reason (admin)
   reject_reason?: string
+  // Error log (type=5) structured attribution and upstream diagnostics
+  error_source?: string
+  error_category?: string
+  failure_cause?: string
+  error_type?: string
+  error_code?: string
+  status_code?: number
+  error_detail?: {
+    type?: string
+    code?: string
+    param?: string
+    message?: string
+  }
+  upstream_error?: {
+    status_code?: number
+    request_id?: string
+    body_preview?: string
+    headers?: Record<string, string>
+    endpoint?: string
+    requested_model?: string
+    upstream_model?: string
+  }
   // Task-related fields (for refund logs, type=6)
   is_task?: boolean
   task_id?: string

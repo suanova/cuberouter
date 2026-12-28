@@ -236,6 +236,43 @@ func StripUserHiddenLogFields(other string) string {
 	delete(otherMap, "admin_info")
 	delete(otherMap, "root_info")
 	delete(otherMap, "audit_info")
+	stripUpstreamErrorAdminFields(otherMap)
+	return common.MapToJsonStr(otherMap)
+}
+
+func stripUpstreamErrorAdminFields(otherMap map[string]interface{}) {
+	upstream, ok := otherMap["upstream_error"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	delete(upstream, "endpoint")
+	delete(upstream, "headers")
+	if len(upstream) == 0 {
+		delete(otherMap, "upstream_error")
+	}
+}
+
+// StripOrganizationRawErrorFields removes raw upstream error text
+// (error_detail.message and upstream_error.body_preview) from a log's Other
+// JSON for organization readers without platform-admin access. It returns the
+// input unchanged when the JSON cannot be parsed.
+func StripOrganizationRawErrorFields(other string) string {
+	otherMap, _ := common.StrToMap(other)
+	if otherMap == nil {
+		return other
+	}
+	if detail, ok := otherMap["error_detail"].(map[string]interface{}); ok {
+		delete(detail, "message")
+		if len(detail) == 0 {
+			delete(otherMap, "error_detail")
+		}
+	}
+	if upstream, ok := otherMap["upstream_error"].(map[string]interface{}); ok {
+		delete(upstream, "body_preview")
+		if len(upstream) == 0 {
+			delete(otherMap, "upstream_error")
+		}
+	}
 	return common.MapToJsonStr(otherMap)
 }
 
