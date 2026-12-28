@@ -157,14 +157,39 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 			want:  "Bearer ***",
 		},
 		{
+			name:  "lowercase bearer credential",
+			input: "bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+			want:  "bearer ***",
+		},
+		{
 			name:  "short sk token",
 			input: "sk-1234567",
 			want:  "***",
 		},
 		{
 			name:  "ordinary bearer prose preserved",
-			input: "the bearer of bad news",
-			want:  "the bearer of bad news",
+			input: "the bearer of bad news and Bearer of bad news",
+			want:  "the bearer of bad news and Bearer of bad news",
+		},
+		{
+			name:  "password field masked",
+			input: "password: hunter2",
+			want:  "password: ***",
+		},
+		{
+			name:  "quoted password field masked",
+			input: `{"password":"hunter2","user":"alice"}`,
+			want:  `{"password":"***","user":"alice"}`,
+		},
+		{
+			name:  "prefixed secret fields masked",
+			input: "client_secret=abc123 access_token: tok_123",
+			want:  "client_secret=*** access_token: ***",
+		},
+		{
+			name:  "token counters preserved",
+			input: "usage: prompt_tokens=12 total_tokens: 34",
+			want:  "usage: prompt_tokens=12 total_tokens: 34",
 		},
 		{
 			name:  "timestamp preserved",

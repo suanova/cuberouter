@@ -76,7 +76,7 @@
 
 **root_info**：仅 root 可见（非 root 经 `FormatAdminLogs` 剥离，`model/log.go:211`）。
 
-**错误（type=5）**（`controller/relay.go`）：`request_path`、`error_type`、`error_code`、`status_code`、`error_source/error_category/failure_cause`、`error_detail`（上游错误对象的 `type/code/param/message`，各字段脱敏，覆盖 URL、IPv4/IPv6、畸形 URL 及 `api_key`/`Authorization`/`Bearer`/`sk-` 凭据；message 含截断标记总长不超过 2048 字节、其余 256 字节，`DEBUG=true` 也不放开上限）、`channel_id/name/type` + `admin_info` + `upstream_error`（上游状态码、request_id、响应头、endpoint、请求/上游模型、脱敏截断的 `body_preview`）。非管理员读取时 `admin_info`/`root_info`/`audit_info` 与 `upstream_error.endpoint/headers` 在服务端剥离（`model.StripUserHiddenLogFields`，个人 `/api/log/self` 与组织日志共用）。
+**错误（type=5）**（`controller/relay.go`）：`request_path`、`error_type`、`error_code`、`status_code`、`error_source/error_category/failure_cause`、`error_detail`（上游错误对象的 `type/code/param/message`，各字段脱敏，覆盖 URL、IPv4/IPv6、畸形 URL 及 `api_key`/`Authorization`/`Bearer`/`sk-`/`password`/`secret`/`token` 等凭据字段；message 含截断标记总长不超过 2048 字节、其余 256 字节，`DEBUG=true` 也不放开上限）、`channel_id/name/type` + `admin_info` + `upstream_error`（上游状态码、request_id、响应头、endpoint、请求/上游模型、脱敏截断的 `body_preview`）。非管理员读取时 `admin_info`/`root_info`/`audit_info` 与 `upstream_error.endpoint/headers` 在服务端剥离（`model.StripUserHiddenLogFields`，个人 `/api/log/self` 与组织日志共用）。
 
 **审计/登录/充值**：`op`（action+params，前端 i18n 渲染）、`audit_info`（method/route/status）；充值另有 `admin_info.{server_ip,node_name,caller_ip,payment_method,callback_payment_method,version}`（`model/log.go:342-368`）。
 

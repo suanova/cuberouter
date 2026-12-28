@@ -13,13 +13,16 @@ var (
 	maskIPPattern     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	// maskAPIKeyPattern matches api_key / api-key / x-api-key assignments,
 	// including JSON-style quoted header names and values.
-	maskAPIKeyPattern = regexp.MustCompile(`(?i)\b((?:x-)?api[_-]?key['"]?\s*[:=]\s*['"]?)((?:[^"'\\\s]|\\.)+)`)
+	maskAPIKeyPattern = regexp.MustCompile(`(?i)\b((?:x-)?api[_-]?key['"]?\s*[:=]\s*['"]?)((?:[^"'\\\s,;})\]]|\\.)+)`)
+	// maskSecretFieldPattern masks values of common secret-bearing keys such as
+	// password, secret and token in plain or JSON-style key/value pairs.
+	maskSecretFieldPattern = regexp.MustCompile(`(?i)\b((?:(?:client|access|refresh|auth|id)[_-])?(?:password|passwd|pwd|secret(?:[_-]?key)?|token|credential)['"]?\s*[:=]\s*['"]?)((?:[^"'\\\s,;})\]]|\\.)+)`)
 	// maskAuthorizationPattern masks credentials after an Authorization header or
 	// assignment while preserving the scheme (e.g. "Authorization: Bearer ***").
-	maskAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization['"]?\s*[:=]\s*['"]?)([a-z]+\s+)?((?:[^"'\\\s]|\\.)+)`)
-	// maskBearerPattern masks standalone Bearer tokens (capitalized scheme only,
-	// so prose like "bearer of bad news" is left alone).
-	maskBearerPattern = regexp.MustCompile(`\b(Bearer\s+)([A-Za-z0-9._~+/=-]+)`)
+	maskAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization['"]?\s*[:=]\s*['"]?)([a-z]+\s+)?((?:[^"'\\\s,;})\]]|\\.)+)`)
+	// maskBearerPattern matches a Bearer scheme case-insensitively; the token is
+	// validated in looksLikeBearerToken so ordinary prose stays intact.
+	maskBearerPattern = regexp.MustCompile(`(?i)\b(bearer\s+)([a-z0-9._~+/=-]+)`)
 	// maskSecretTokenPattern masks common sk- prefixed API keys.
 	maskSecretTokenPattern = regexp.MustCompile(`(?i)\bsk-[a-z0-9_-]+\b`)
 )
@@ -234,9 +237,23 @@ func maskIPv6LiteralInToken(token string) (string, bool) {
 
 func maskAPIKeys(str string) string {
 	str = maskAPIKeyPattern.ReplaceAllString(str, "${1}***")
+	str = maskSecretFieldPattern.ReplaceAllString(str, "${1}***")
 	str = maskAuthorizationPattern.ReplaceAllString(str, "${1}${2}***")
-	str = maskBearerPattern.ReplaceAllString(str, "${1}***")
+	str = maskBearerPattern.ReplaceAllStringFunc(str, func(match string) string {
+		parts := maskBearerPattern.FindStringSubmatch(match)
+		if len(parts) != 3 || !looksLikeBearerToken(parts[2]) {
+			return match
+		}
+		return parts[1] + "***"
+	})
 	return maskSecretTokenPattern.ReplaceAllString(str, "***")
+}
+
+func looksLikeBearerToken(token string) bool {
+	if len(token) >= 8 {
+		return true
+	}
+	return strings.ContainsAny(token, "0123456789._~+/=-")
 }
 
 // MaskSensitiveInfo masks sensitive information like URLs, IPs, and domain names in a string
