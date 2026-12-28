@@ -815,7 +815,9 @@ func prepareTaskSettlementSnapshot(task *model.Task, adaptor TaskPollingAdaptor,
 	}
 	snapshot := &model.TaskPendingSettlement{}
 	if taskResult != nil {
-		if adaptor != nil {
+		bc := task.PrivateData.BillingContext
+		needsAdaptorAdjust := bc == nil || (bc.TieredSnapshot == nil && !bc.PerCallBilling)
+		if adaptor != nil && needsAdaptorAdjust {
 			snapshot.AdjustedQuota = adaptor.AdjustBillingOnComplete(task, taskResult)
 		}
 		snapshot.TotalTokens = taskResult.TotalTokens
