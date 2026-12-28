@@ -2054,6 +2054,67 @@ func TestOrganizationRefundReconcilesPendingChannelBatchDelta(t *testing.T) {
 	}
 }
 
+func TestPersonalRefundUnlimitedTokenRestoresRemainQuota(t *testing.T) {
+	cases := []struct {
+		name  string
+		batch bool
+	}{
+		{name: "batch disabled"},
+		{name: "batch enabled", batch: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupServiceTestDB(t)
+			previousBatch := common.BatchUpdateEnabled
+			common.BatchUpdateEnabled = tc.batch
+			t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
+
+			key := fmt.Sprintf("unlimited-refund-%t", tc.batch)
+			user := createServiceTestUser(t, key, common.RoleCommonUser)
+			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+				Updates(map[string]any{"quota": 1000, "used_quota": 100}).Error)
+			token := &model.Token{
+				UserId:         user.Id,
+				Key:            "sk-" + key,
+				Name:           key,
+				Status:         common.TokenStatusEnabled,
+				RemainQuota:    6000,
+				UsedQuota:      4000,
+				UnlimitedQuota: true,
+			}
+			require.NoError(t, model.DB.Create(token).Error)
+			t.Cleanup(func() {
+				_, _ = model.TakeRefundBatchDeltas(context.Background(), user.Id, token.Id, 0)
+			})
+
+			reserved, err := model.TryReserveTokenQuota(token.Id, token.Key, 100, true)
+			require.NoError(t, err)
+			require.True(t, reserved)
+
+			task := &model.Task{
+				UserId:         user.Id,
+				TaskID:         "unlimited-refund-task-" + key,
+				Status:         model.TaskStatusFailure,
+				Quota:          100,
+				DiscountRatio:  0.8575,
+				TokenId:        token.Id,
+				TokenUnlimited: true,
+				PrivateData: model.TaskPrivateData{
+					BillingSource: BillingSourceWallet,
+					TokenId:       token.Id,
+				},
+			}
+			require.NoError(t, model.DB.Create(task).Error)
+			require.True(t, RefundTaskQuota(context.Background(), task, "test"))
+
+			var storedToken model.Token
+			require.NoError(t, model.DB.First(&storedToken, token.Id).Error)
+			require.Equal(t, 6000, storedToken.RemainQuota)
+			require.Equal(t, 4000, storedToken.UsedQuota)
+		})
+	}
+}
+
 func TestMjBulkFailureTransitionsMarkRefundPending(t *testing.T) {
 	setupServiceTestDB(t)
 	user := createServiceTestUser(t, "mj-bulk-failure", common.RoleCommonUser)

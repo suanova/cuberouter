@@ -594,21 +594,21 @@ func IncreaseTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota i
 }
 
 func increaseTokenQuotaWithSnapshotTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota bool) (int, error) {
-	return increaseTokenQuotaTxMode(tx, relayInfo, quota, &unlimitedQuota, true)
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, &unlimitedQuota, true, false)
 }
 
 // increaseTokenQuotaForAsyncRefundWithSnapshotTx uses additive (unclamped)
 // used_quota semantics so an async task refund commutes with a debit still
 // sitting in another node's batch queue.
 func increaseTokenQuotaForAsyncRefundWithSnapshotTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota bool) (int, error) {
-	return increaseTokenQuotaTxMode(tx, relayInfo, quota, &unlimitedQuota, false)
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, &unlimitedQuota, false, true)
 }
 
 func increaseTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota *bool) (int, error) {
-	return increaseTokenQuotaTxMode(tx, relayInfo, quota, unlimitedQuota, true)
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, unlimitedQuota, true, false)
 }
 
-func increaseTokenQuotaTxMode(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota *bool, clampUsedQuota bool) (int, error) {
+func increaseTokenQuotaTxMode(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota *bool, clampUsedQuota bool, restoreUnlimitedRemain bool) (int, error) {
 	if quota < 0 {
 		return 0, errors.New("quota 不能为负数！")
 	}
@@ -633,7 +633,7 @@ func increaseTokenQuotaTxMode(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quo
 	if clampUsedQuota {
 		usedQuotaExpr = gorm.Expr("CASE WHEN used_quota - ? < 0 THEN 0 ELSE used_quota - ? END", quota, quota)
 	}
-	if isUnlimited {
+	if isUnlimited && !restoreUnlimitedRemain {
 		result := tx.Model(&model.Token{}).Where("id = ?", token.Id).Updates(map[string]interface{}{
 			"used_quota":    usedQuotaExpr,
 			"accessed_time": common.GetTimestamp(),
@@ -649,6 +649,9 @@ func increaseTokenQuotaTxMode(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quo
 	)
 	if result.Error != nil {
 		return 0, result.Error
+	}
+	if isUnlimited {
+		return 0, nil
 	}
 	return quota, nil
 }
