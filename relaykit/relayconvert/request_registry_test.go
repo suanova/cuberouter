@@ -1,6 +1,8 @@
 package relayconvert
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -526,6 +528,20 @@ func TestConvertRequestResponsesToGeminiSkipsThoughtSignatureWhenDisabled(t *tes
 }
 
 func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.T) {
+	SetMediaResolver(MediaResolver{
+		GetBase64Data: func(_ context.Context, source types.FileSource, _ ...string) (string, string, error) {
+			data := source.GetRawData()
+			if idx := strings.LastIndex(data, ","); idx >= 0 {
+				data = data[idx+1:]
+			}
+			return data, "image/png", nil
+		},
+		DecodeBase64FileData: defaultMediaResolver.DecodeBase64FileData,
+	})
+	t.Cleanup(func() {
+		SetMediaResolver(defaultMediaResolver)
+	})
+
 	info := &convmeta.Values{
 		ConversionChain:     []types.RelayFormat{types.RelayFormatOpenAIResponses},
 		ChannelMetaAttached: true,
@@ -535,7 +551,7 @@ func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.
 		name           string
 		output         any
 		wantResult     []any
-		wantInlineData int
+		wantInlineData []string
 	}{
 		{
 			name: "content part array",
@@ -545,7 +561,7 @@ func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.
 				{"type": "input_image", "image_url": "data:image/png;base64,BBBB"},
 			},
 			wantResult:     []any{map[string]any{"type": "input_text", "text": "captured screenshots"}},
-			wantInlineData: 2,
+			wantInlineData: []string{"AAAA", "BBBB"},
 		},
 		{
 			name: "image only content part array",
@@ -553,13 +569,13 @@ func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.
 				{"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
 			},
 			wantResult:     []any{},
-			wantInlineData: 1,
+			wantInlineData: []string{"AAAA"},
 		},
 		{
 			name:           "stringified content part array",
 			output:         `[{"type":"input_text","text":"captured screenshots"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]`,
 			wantResult:     []any{map[string]any{"type": "input_text", "text": "captured screenshots"}},
-			wantInlineData: 1,
+			wantInlineData: []string{"AAAA"},
 		},
 		{
 			name: "text only content part array",
@@ -601,7 +617,7 @@ func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.
 			require.Len(t, geminiReq.Contents, 2)
 			assert.Equal(t, "user", geminiReq.Contents[1].Role)
 			parts := geminiReq.Contents[1].Parts
-			require.Len(t, parts, 1+tt.wantInlineData)
+			require.Len(t, parts, 1+len(tt.wantInlineData))
 
 			functionResponse := parts[0].FunctionResponse
 			require.NotNil(t, functionResponse)
@@ -613,10 +629,11 @@ func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.
 			}
 			assert.Empty(t, functionResponse.Parts)
 
-			for i := 1; i <= tt.wantInlineData; i++ {
-				require.NotNil(t, parts[i].InlineData)
-				assert.Equal(t, "image/png", parts[i].InlineData.MimeType)
-				assert.Equal(t, "aGVsbG8=", parts[i].InlineData.Data)
+			for i, want := range tt.wantInlineData {
+				inlineData := parts[1+i].InlineData
+				require.NotNil(t, inlineData)
+				assert.Equal(t, "image/png", inlineData.MimeType)
+				assert.Equal(t, want, inlineData.Data)
 			}
 		})
 	}
