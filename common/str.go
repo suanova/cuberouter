@@ -24,13 +24,17 @@ func LocalLogPreview(content string) string {
 	return formatLogPreviewTruncation(content, LocalLogContentLimit)
 }
 
-// BoundedLogPreview always applies a UTF-8-safe byte limit, even when debug
-// logging is enabled, for previews persisted in structured log fields.
+// BoundedLogPreview always applies a UTF-8-safe total byte limit, including
+// the truncation marker, even when debug logging is enabled.
 func BoundedLogPreview(content string, limit int) string {
 	if len(content) <= limit {
 		return content
 	}
-	return formatLogPreviewTruncation(content, limit)
+	suffix := fmt.Sprintf("... [truncated, original_length=%d, limit=%d]", len(content), limit)
+	if len(suffix) >= limit {
+		return TruncateUTF8Bytes(content, limit)
+	}
+	return TruncateUTF8Bytes(content, limit-len(suffix)) + suffix
 }
 
 func formatLogPreviewTruncation(content string, limit int) string {

@@ -1,6 +1,7 @@
 package kitutil
 
 import (
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -60,7 +61,7 @@ func maskURLs(str string) string {
 	return maskURLPattern.ReplaceAllStringFunc(str, func(urlStr string) string {
 		u, err := url.Parse(urlStr)
 		if err != nil {
-			return urlStr
+			return "***"
 		}
 
 		host := u.Host
@@ -117,7 +118,57 @@ func maskDomains(str string) string {
 }
 
 func maskIPs(str string) string {
+	str = maskIPv6(str)
 	return maskIPPattern.ReplaceAllString(str, "***.***.***.***")
+}
+
+func maskIPv6(str string) string {
+	var b strings.Builder
+	b.Grow(len(str))
+	for i := 0; i < len(str); {
+		if isIPv6TokenDelimiter(str[i]) {
+			b.WriteByte(str[i])
+			i++
+			continue
+		}
+		start := i
+		for i < len(str) && !isIPv6TokenDelimiter(str[i]) {
+			i++
+		}
+		token := str[start:i]
+		if masked, ok := maskIPv6Token(token); ok {
+			b.WriteString(masked)
+		} else {
+			b.WriteString(token)
+		}
+	}
+	return b.String()
+}
+
+func isIPv6TokenDelimiter(b byte) bool {
+	if b <= ' ' || b >= 0x7f {
+		return true
+	}
+	switch b {
+	case ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`',
+		'=', '|', '\\', '/', '!', '?', '#', '%':
+		return true
+	}
+	return false
+}
+
+func maskIPv6Token(token string) (string, bool) {
+	if !strings.Contains(token, ":") {
+		return token, false
+	}
+	trimmed := strings.TrimRight(token, ".")
+	if trimmed == "" || !strings.ContainsAny(trimmed, "0123456789abcdefABCDEF") {
+		return token, false
+	}
+	if net.ParseIP(trimmed) == nil {
+		return token, false
+	}
+	return "***" + token[len(trimmed):], true
 }
 
 func maskAPIKeys(str string) string {

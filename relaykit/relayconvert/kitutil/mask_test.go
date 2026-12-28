@@ -1,0 +1,97 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package kitutil
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "valid url",
+			input: "see https://api.test.org/v1/users/123?key=secret",
+			want:  "see https://***.org/***/***/***?key=***",
+		},
+		{
+			name:  "malformed url masks whole value",
+			input: "bad url https://internal.example.com/%zz/secret?token=abc done",
+			want:  "bad url *** done",
+		},
+		{
+			name:  "ipv4",
+			input: "dial 192.168.1.1:8080 failed",
+			want:  "dial ***.***.***.***:8080 failed",
+		},
+		{
+			name:  "ipv6 compressed",
+			input: "addr 2001:db8::1 down",
+			want:  "addr *** down",
+		},
+		{
+			name:  "ipv6 loopback",
+			input: "listen on ::1",
+			want:  "listen on ***",
+		},
+		{
+			name:  "ipv6 mapped ipv4",
+			input: "from ::ffff:192.168.1.1",
+			want:  "from ***",
+		},
+		{
+			name:  "ipv6 bracketed",
+			input: "proxy [2001:db8::1]:8080",
+			want:  "proxy [***]:8080",
+		},
+		{
+			name:  "timestamp preserved",
+			input: "at 12:34:56 and 2026-12-28T01:52:33Z",
+			want:  "at 12:34:56 and 2026-12-28T01:52:33Z",
+		},
+		{
+			name:  "cpp-like identifiers preserved",
+			input: "std::vector and std::bad_alloc",
+			want:  "std::vector and std::bad_alloc",
+		},
+		{
+			name:  "mac address preserved",
+			input: "mac 00:1A:2B:3C:4D:5E ok",
+			want:  "mac 00:1A:2B:3C:4D:5E ok",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, MaskSensitiveInfo(tt.input))
+		})
+	}
+}
+
+func TestMaskSensitiveURLsAndKeysPreservesIdentifiers(t *testing.T) {
+	assert.Equal(t, "response.format", MaskSensitiveURLsAndKeys("response.format"))
+	assert.Equal(t, "***", MaskSensitiveURLsAndKeys("https://internal.example.com/%zz/secret?token=abc"))
+	assert.Equal(t, "addr ***", MaskSensitiveURLsAndKeys("addr 2001:db8::1"))
+	assert.Equal(t, "api_key:***", MaskSensitiveURLsAndKeys("api_key:secret"))
+}

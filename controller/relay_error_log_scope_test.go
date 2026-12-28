@@ -338,3 +338,22 @@ func TestAppendErrorDetailMasksStructuredFields(t *testing.T) {
 	assert.Contains(t, detail["param"], "response.format")
 	assert.NotContains(t, detail["param"], "internal.example.com")
 }
+
+func TestAppendErrorDetailMasksMalformedURLAndIPv6(t *testing.T) {
+	malformedURL := "https://internal.example.com/%zz/secret?token=abc"
+	other := map[string]interface{}{}
+	appendErrorDetail(other, &types.NewAPIError{
+		RelayError: types.OpenAIError{
+			Message: "bad addr 2001:db8::1 url " + malformedURL,
+			Code:    malformedURL,
+			Param:   "host 2001:db8::1",
+		},
+	})
+
+	detail, ok := other["error_detail"].(map[string]string)
+	require.True(t, ok)
+	assert.NotContains(t, detail["message"], "token=abc")
+	assert.NotContains(t, detail["message"], "2001:db8::1")
+	assert.Equal(t, "***", detail["code"])
+	assert.NotContains(t, detail["param"], "2001:db8::1")
+}

@@ -45,9 +45,19 @@ func TestBoundedLogPreviewIgnoresDebugLogging(t *testing.T) {
 	DebugEnabled = true
 	t.Cleanup(func() { DebugEnabled = oldDebug })
 
+	content := strings.Repeat("a", 60) + "温度"
+	preview := BoundedLogPreview(content, 64)
+
+	assert.True(t, utf8.ValidString(preview))
+	assert.LessOrEqual(t, len(preview), 64)
+	assert.Contains(t, preview, "[truncated, original_length=66, limit=64]")
+}
+
+func TestBoundedLogPreviewKeepsTinyLimitWithinBounds(t *testing.T) {
 	content := strings.Repeat("a", 7) + "温度"
 	preview := BoundedLogPreview(content, 8)
 
 	assert.True(t, utf8.ValidString(preview))
-	assert.Contains(t, preview, "[truncated, original_length=13, limit=8]")
+	assert.LessOrEqual(t, len(preview), 8)
+	assert.NotContains(t, preview, "truncated")
 }

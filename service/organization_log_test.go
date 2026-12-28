@@ -297,6 +297,9 @@ func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
 			"endpoint":     "https://internal-upstream.example",
 			"headers":      map[string]interface{}{"Retry-After": "5"},
 		},
+		"admin_info": map[string]interface{}{"use_channel": []interface{}{"1"}},
+		"root_info":  map[string]interface{}{"upstream_task_id": "task-1"},
+		"audit_info": map[string]interface{}{"method": "POST"},
 	})
 	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("organization_id = ?", organization.Id).Updates(map[string]interface{}{"other": other}).Error)
 
@@ -307,6 +310,9 @@ func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
 		parsed, err := common.StrToMap(log.Other)
 		require.NoError(t, err)
 		require.Contains(t, parsed, "error_detail")
+		require.NotContains(t, parsed, "admin_info")
+		require.NotContains(t, parsed, "root_info")
+		require.NotContains(t, parsed, "audit_info")
 		upstream, ok := parsed["upstream_error"].(map[string]interface{})
 		require.True(t, ok)
 		require.NotContains(t, upstream, "endpoint")
@@ -320,6 +326,9 @@ func TestOrganizationLogsStripAdminUpstreamDiagnostics(t *testing.T) {
 	require.NotEmpty(t, adminLogs)
 	parsed, err := common.StrToMap(adminLogs[0].Other)
 	require.NoError(t, err)
+	require.Contains(t, parsed, "admin_info")
+	require.Contains(t, parsed, "root_info")
+	require.Contains(t, parsed, "audit_info")
 	upstream, ok := parsed["upstream_error"].(map[string]interface{})
 	require.True(t, ok)
 	require.Contains(t, upstream, "endpoint")
