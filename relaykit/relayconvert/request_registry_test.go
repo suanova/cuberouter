@@ -639,6 +639,29 @@ func TestConvertRequestResponsesToGeminiExtractsFunctionOutputImages(t *testing.
 	}
 }
 
+func TestConvertRequestResponsesToGeminiGemini4ReasoningEffort(t *testing.T) {
+	info := &convmeta.Values{
+		ConversionChain:     []types.RelayFormat{types.RelayFormatOpenAIResponses},
+		ChannelMetaAttached: true,
+		UpstreamModelName:   "gemini-4-carbon",
+	}
+	req := &dto.OpenAIResponsesRequest{
+		Model:     "gemini-4-carbon-o",
+		Input:     mustRawMessage(t, "Reply with OK."),
+		Reasoning: &dto.Reasoning{Effort: "high"},
+	}
+
+	result, err := ConvertRequest(nil, info, types.RelayFormatGemini, req)
+
+	require.NoError(t, err)
+	geminiReq, ok := result.Value.(*dto.GeminiChatRequest)
+	require.True(t, ok)
+	require.NotNil(t, geminiReq.GenerationConfig.ThinkingConfig)
+	assert.Equal(t, "high", geminiReq.GenerationConfig.ThinkingConfig.ThinkingLevel)
+	assert.Nil(t, geminiReq.GenerationConfig.ThinkingConfig.ThinkingBudget)
+	assert.Equal(t, "high", info.GetReasoningEffort())
+}
+
 func TestConvertRequestOpenAIChatToGeminiAddsThoughtSignatureForAdvancedCustom(t *testing.T) {
 	assistantMessage := dto.Message{Role: "assistant", Content: ""}
 	assistantMessage.SetToolCalls([]dto.ToolCallRequest{
