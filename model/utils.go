@@ -27,6 +27,7 @@ const (
 
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
+var batchUpdateMu sync.Mutex
 
 func init() {
 	for i := 0; i < BatchUpdateTypeCount; i++ {
@@ -65,7 +66,10 @@ func addNewRecord(type_ int, id int, value int) {
 	batchUpdateStores[type_][id] = sum
 }
 
-func batchUpdate() {
+func batchUpdate() error {
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+
 	// check if there's any data to update
 	hasData := false
 	for i := 0; i < BatchUpdateTypeCount; i++ {
@@ -79,7 +83,7 @@ func batchUpdate() {
 	}
 
 	if !hasData {
-		return
+		return nil
 	}
 
 	common.SysLog("batch update started")
@@ -91,6 +95,7 @@ func batchUpdate() {
 		batchUpdateLocks[i].Unlock()
 	}
 
+	var firstErr error
 	for i, store := range stores {
 		if i == BatchUpdateTypeUserQuota || i == BatchUpdateTypeUsedQuota || i == BatchUpdateTypeRequestCount {
 			continue
@@ -114,6 +119,9 @@ func batchUpdate() {
 				// 幻影——DB 从此偏高，之后每次水合都把丢掉的扣减复活成可用余额。
 				common.SysError(fmt.Sprintf("failed to batch update (type=%d id=%d delta=%d, will retry): %s", i, key, value, err.Error()))
 				addNewRecord(i, key, value)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
 	}
@@ -148,9 +156,13 @@ func batchUpdate() {
 			if requestCount != 0 {
 				addNewRecord(BatchUpdateTypeRequestCount, key, requestCount)
 			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	common.SysLog("batch update finished")
+	return firstErr
 }
 
 func RecordExist(err error) (bool, error) {

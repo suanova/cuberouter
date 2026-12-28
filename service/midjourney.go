@@ -142,6 +142,13 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 				if !claimed && !alreadyRefunded {
 					return fmt.Errorf("midjourney %s quota already cleared without organization refund", task.MjId)
 				}
+				if claimed {
+					if billingChannelId := task.GetBillingChannelId(); billingChannelId > 0 {
+						if err := tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+							return err
+						}
+					}
+				}
 				return nil
 			})
 			if err != nil {
@@ -159,7 +166,13 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 			if err != nil || !claimed {
 				return err
 			}
-			return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false, &task.TokenUnlimited)
+			if err := consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false, &task.TokenUnlimited); err != nil {
+				return err
+			}
+			if billingChannelId := task.GetBillingChannelId(); billingChannelId > 0 {
+				return tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error
+			}
+			return nil
 		})
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
@@ -174,15 +187,16 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 
 	tokenRelayInfo := *relayInfo
 	tokenRelayInfo.TokenId = task.TokenId
-	tokenRelayInfo.TokenKey = ""
+	tokenRelayInfo.TokenKey = task.TokenKey
 	tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
 
-	if common.BatchUpdateEnabled {
-		model.FlushPendingBatchUpdates()
+	if err := model.FlushPendingBatchUpdates(); err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("持久化批量预扣失败 task %s: %s", task.MjId, err.Error()))
+		return false
 	}
 
 	var claimed bool
-	tokenRefunded := 0
+	tokenUpdated := false
 	billingChannelId := task.GetBillingChannelId()
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var err error
@@ -194,15 +208,14 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 			return err
 		}
 		if task.TokenId > 0 {
-			refunded, err := increaseTokenQuotaWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited)
-			if err != nil {
+			if _, err := increaseTokenQuotaWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited); err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					logger.LogWarn(ctx, fmt.Sprintf("Midjourney 任务 %s 的令牌已不存在，跳过令牌额度退还", task.MjId))
 				} else {
 					return err
 				}
 			} else {
-				tokenRefunded = refunded
+				tokenUpdated = true
 			}
 		}
 		if err := tx.Model(&model.User{}).Where("id = ?", task.UserId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
@@ -225,7 +238,7 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		return true
 	}
 
-	if tokenRefunded > 0 {
+	if tokenUpdated {
 		invalidateOrganizationTokenCaches(tokenRelayInfo.TokenKey)
 	}
 	model.SyncUserQuotaCacheForRefund(task.UserId, quota)
