@@ -233,27 +233,47 @@ func taskModelName(task *model.Task) string {
 
 // RefundTaskQuota 统一的任务失败退款逻辑。
 // 当异步任务失败时，退还资金与令牌额度，并回减用户和渠道用量。
-// 返回资金来源是否已成功退还；失败时保留 quota，供显式重试或人工对账。
+// 退款前先原子清理持久化的 quota 作为退款占位，重试或并发调用看到 quota=0
+// 会直接跳过，避免清理回写失败后重复退款；资金退款失败时恢复 quota 供重试。
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool {
 	quota := task.Quota
 	if quota == 0 {
 		return true
 	}
 
+	claimed, err := task.ClaimRefundQuota(quota)
+	if err != nil {
+		logger.LogError(ctx, fmt.Sprintf("占用任务退款标记失败 task %s: %s", task.TaskID, err.Error()))
+		return false
+	}
+	if !claimed {
+		logger.LogInfo(ctx, fmt.Sprintf("任务 %s quota 已清理，跳过重复退款", task.TaskID))
+		task.Quota = 0
+		if bc := task.PrivateData.BillingContext; bc != nil {
+			bc.ExactQuota = ""
+		}
+		return true
+	}
+
 	// 0. 组织计费走组织账本：它的预扣是账本会话，钱和组织用量在同一个事务里
-	//    回滚，个人钱包/订阅一分未动，下面的个人退款步骤必须整体跳过，只保留
-	//    末尾共用的计费标记清理。账目痕迹由账本自己的 refund 记录给出，调用方
-	//    还会再写一条系统日志。
+	//    回滚，个人钱包/订阅一分未动，下面的个人退款步骤必须整体跳过。
+	//    账目痕迹由账本自己的 refund 记录给出，调用方还会再写一条系统日志。
 	handled, err := RefundTaskOrganizationQuota(task)
 	if handled {
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.TaskID, err.Error()))
+			if restoreErr := task.RestoreRefundQuota(quota); restoreErr != nil {
+				logger.LogError(ctx, fmt.Sprintf("恢复任务额度失败 task %s: %s", task.TaskID, restoreErr.Error()))
+			}
 			return false
 		}
 	} else {
 		// 1. 退还资金来源（钱包或订阅）
 		if err := taskAdjustFunding(task, -quota); err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
+			if restoreErr := task.RestoreRefundQuota(quota); restoreErr != nil {
+				logger.LogError(ctx, fmt.Sprintf("恢复任务额度失败 task %s: %s", task.TaskID, restoreErr.Error()))
+			}
 			return false
 		}
 
@@ -268,16 +288,11 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		recordTaskRefundLog(ctx, task, reason, quota)
 	}
 
-	// 5. 资金退款完成后再清除持久化标记（quota 与精确快照一起更新）。
-	// 组织退款同样必须清零，否则失败任务会继续按原 quota 被统计为已花费。
-	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
+	// 5. 持久化的 quota 与精确快照已在 ClaimRefundQuota 中原子清理，这里只
+	//    同步内存对象，后续以 reload 的 quota=0 重试会直接跳过。
 	task.Quota = 0
 	if bc := task.PrivateData.BillingContext; bc != nil {
 		bc.ExactQuota = ""
-	}
-	if err := task.UpdateQuotaAndPrivateData(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("退款成功但清除 task quota/private_data 失败 task %s: %s", task.TaskID, err.Error()))
-		return false
 	}
 	return true
 }

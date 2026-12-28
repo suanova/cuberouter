@@ -119,6 +119,7 @@ func TestOrganizationTaskRefundReturnsQuotaToOrganizationAndToken(t *testing.T) 
 	require.NoError(t, model.DB.Create(task).Error)
 	relayInfo := TaskBillingRelayInfo(task)
 	require.NoError(t, PostConsumeQuota(relayInfo, 100, 0, false))
+	staleTask := *task
 
 	require.True(t, RefundTaskQuota(context.Background(), task, "test"))
 
@@ -146,6 +147,17 @@ func TestOrganizationTaskRefundReturnsQuotaToOrganizationAndToken(t *testing.T) 
 	require.NotNil(t, storedTask.PrivateData.BillingContext)
 	require.Empty(t, storedTask.PrivateData.BillingContext.ExactQuota)
 	require.Equal(t, common.BillingRuleVersionA1, storedTask.PrivateData.BillingContext.BillingRuleVersion)
+	require.Zero(t, countLogs(t))
+
+	// A reloaded/stale copy carrying the old nonzero quota must not refund twice.
+	require.True(t, RefundTaskQuota(context.Background(), &staleTask, "stale retry"))
+	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)
+	require.Equal(t, organization.UsedQuota, storedOrg.UsedQuota)
+	require.Equal(t, organization.RequestCount+1, storedOrg.RequestCount)
+	storedToken, err = model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 1000, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
 	require.Zero(t, countLogs(t))
 
 	var recordsBefore int64
@@ -375,6 +387,7 @@ func TestOrganizationMidjourneyRefundReturnsQuotaToOrganizationAndToken(t *testi
 	require.NoError(t, model.DB.Create(task).Error)
 	relayInfo := MidjourneyBillingRelayInfo(task)
 	require.NoError(t, PostConsumeQuota(relayInfo, 100, 0, false))
+	staleTask := *task
 
 	require.True(t, RefundMidjourneyQuota(context.Background(), task, "test"))
 
@@ -398,6 +411,16 @@ func TestOrganizationMidjourneyRefundReturnsQuotaToOrganizationAndToken(t *testi
 	require.NoError(t, model.DB.First(&storedTask, task.Id).Error)
 	require.Zero(t, storedTask.Quota)
 	require.Equal(t, token.Id, storedTask.TokenId)
+	require.Zero(t, countLogs(t))
+
+	require.True(t, RefundMidjourneyQuota(context.Background(), &staleTask, "stale retry"))
+	require.NoError(t, model.DB.First(&storedOrg, organization.Id).Error)
+	require.Equal(t, organization.UsedQuota, storedOrg.UsedQuota)
+	require.Equal(t, organization.RequestCount+1, storedOrg.RequestCount)
+	storedToken, err = model.GetTokenById(token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 1000, storedToken.RemainQuota)
+	require.Zero(t, storedToken.UsedQuota)
 	require.Zero(t, countLogs(t))
 
 	var recordsBefore int64
@@ -778,12 +801,19 @@ func TestPersonalLegacyTaskRefundStillReturnsQuotaToUser(t *testing.T) {
 	task := &model.Task{UserId: user.Id, Quota: 100, TaskID: "legacy-personal-task"}
 	require.NoError(t, model.DB.Create(task).Error)
 	require.NoError(t, PostConsumeQuota(TaskBillingRelayInfo(task), 100, 0, false))
+	staleTask := *task
 
 	require.True(t, RefundTaskQuota(context.Background(), task, "test"))
 
 	var stored model.User
 	require.NoError(t, model.DB.First(&stored, user.Id).Error)
 	require.Equal(t, 1000, stored.Quota)
+	logsAfterRefund := countLogs(t)
+
+	require.True(t, RefundTaskQuota(context.Background(), &staleTask, "stale retry"))
+	require.NoError(t, model.DB.First(&stored, user.Id).Error)
+	require.Equal(t, 1000, stored.Quota)
+	require.Equal(t, logsAfterRefund, countLogs(t))
 }
 
 // TestPersonalBillingUntouchedByPrecedingOrganizationRequest 是组织计费上线前

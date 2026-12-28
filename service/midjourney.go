@@ -122,9 +122,22 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 }
 
 // RefundMidjourneyQuota reverses every accounting element recorded for a billed legacy task.
+// 退款前先原子清理持久化的 quota 作为退款占位，重试或并发调用看到 quota=0 直接
+// 跳过，避免退款后回写失败导致的重复退款；资金退款失败时恢复 quota 供重试。
 func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason string) bool {
 	quota := task.Quota
 	if quota == 0 {
+		return true
+	}
+
+	claimed, err := task.ClaimRefundQuota(quota)
+	if err != nil {
+		logger.LogError(ctx, fmt.Sprintf("占用 Midjourney 退款标记失败 task %s: %s", task.MjId, err.Error()))
+		return false
+	}
+	if !claimed {
+		logger.LogInfo(ctx, fmt.Sprintf("Midjourney 任务 %s quota 已清理，跳过重复退款", task.MjId))
+		task.Quota = 0
 		return true
 	}
 
@@ -135,11 +148,17 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	if handled {
 		if err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
+			if restoreErr := task.RestoreRefundQuota(quota); restoreErr != nil {
+				logger.LogError(ctx, fmt.Sprintf("恢复 Midjourney 额度失败 task %s: %s", task.MjId, restoreErr.Error()))
+			}
 			return false
 		}
 	} else {
 		if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 用户额度失败 task %s: %s", task.MjId, err.Error()))
+			if restoreErr := task.RestoreRefundQuota(quota); restoreErr != nil {
+				logger.LogError(ctx, fmt.Sprintf("恢复 Midjourney 额度失败 task %s: %s", task.MjId, restoreErr.Error()))
+			}
 			return false
 		}
 
@@ -173,11 +192,8 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		model.RecordTaskBillingLog(refundLogParams)
 	}
 
+	// 持久化的 quota 已在 ClaimRefundQuota 中原子清理，这里只同步内存对象。
 	task.Quota = 0
-	if err := task.UpdateBillingState(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("Midjourney 退款成功但清除 quota 失败 task %s: %s", task.MjId, err.Error()))
-		return false
-	}
 	return true
 }
 

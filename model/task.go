@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -811,6 +812,67 @@ func (t *Task) UpdateQuotaAndPrivateData() error {
 		"quota":        t.Quota,
 		"private_data": taskPrivateDataFieldSetExpr("billing_context", string(raw)),
 	}).Error
+}
+
+// ClaimRefundQuota atomically clears the persisted quota (and the exact-quota
+// snapshot) before refund side effects run. A concurrent or reloaded retry then
+// sees quota=0 and skips the funding refund instead of crediting it twice.
+// Returns (false, nil) when another caller already cleared the persisted quota.
+func (t *Task) ClaimRefundQuota(quota int) (bool, error) {
+	if t == nil || t.ID == 0 {
+		return true, nil
+	}
+	updates := map[string]any{"quota": 0}
+	if t.PrivateData.BillingContext != nil {
+		cleared := *t.PrivateData.BillingContext
+		cleared.ExactQuota = ""
+		raw, err := common.Marshal(&cleared)
+		if err != nil {
+			return false, err
+		}
+		updates["private_data"] = taskPrivateDataFieldSetExpr("billing_context", string(raw))
+	}
+	result := DB.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, quota).Updates(updates)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected > 0 {
+		return true, nil
+	}
+	var persisted struct {
+		Quota int
+	}
+	if err := DB.Model(&Task{}).Select("quota").Where("id = ?", t.ID).Take(&persisted).Error; err != nil {
+		return false, err
+	}
+	if persisted.Quota == 0 {
+		return false, nil
+	}
+	return false, fmt.Errorf("task %d quota changed before refund: expected %d, current %d", t.ID, quota, persisted.Quota)
+}
+
+// RestoreRefundQuota undoes ClaimRefundQuota when the refund side effects fail,
+// so the task keeps its original quota and exact snapshot for an explicit retry.
+func (t *Task) RestoreRefundQuota(quota int) error {
+	if t == nil || t.ID == 0 {
+		return nil
+	}
+	updates := map[string]any{"quota": quota}
+	if t.PrivateData.BillingContext != nil {
+		raw, err := common.Marshal(t.PrivateData.BillingContext)
+		if err != nil {
+			return err
+		}
+		updates["private_data"] = taskPrivateDataFieldSetExpr("billing_context", string(raw))
+	}
+	result := DB.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, 0).Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("task %d quota was already changed before restore", t.ID)
+	}
+	return nil
 }
 
 // SetTaskResponsesBackground marks a task's private_data.responses_background
