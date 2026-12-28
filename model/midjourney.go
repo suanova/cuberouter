@@ -237,7 +237,9 @@ var midjourneyFailedStatuses = []string{
 func failedMidjourneysPendingRefundQuery() *gorm.DB {
 	return DB.Model(&Midjourney{}).
 		Where("progress = ? AND quota <> 0 AND discount_ratio > 0", "100%").
-		Where("(UPPER(TRIM(COALESCE(status, ''))) IN ? OR COALESCE(fail_reason, '') <> '')", midjourneyFailedStatuses)
+		// Use LENGTH rather than <> '' so whitespace-only fail_reason values
+		// still match under MySQL PAD SPACE collations (e.g. utf8mb4_general_ci).
+		Where("(UPPER(TRIM(COALESCE(status, ''))) IN ? OR LENGTH(COALESCE(fail_reason, '')) > 0)", midjourneyFailedStatuses)
 }
 
 func GetFailedMidjourneysPendingRefund(afterID int, limit int) []*Midjourney {

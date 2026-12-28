@@ -1227,8 +1227,13 @@ func TestTerminalTransitionsPersistRefundRetryMarkersExternalDatabases(t *testin
 	if os.Getenv("TEST_MYSQL_DSN") == "" && os.Getenv("TEST_POSTGRES_DSN") == "" {
 		t.Skip("set TEST_MYSQL_DSN or TEST_POSTGRES_DSN to run the external-database marker tests")
 	}
-	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	db, databaseType := setupOrganizationExternalConcurrencyDB(t)
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Task{}, &model.Midjourney{}, &model.Log{}))
+	if databaseType == "mysql" {
+		// Exercise a PAD SPACE collation like MySQL 5.7's default: whitespace-only
+		// fail_reason values must still match the retry predicate.
+		require.NoError(t, db.Exec("ALTER TABLE midjourneys MODIFY fail_reason LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci").Error)
+	}
 	runTerminalRetryMarkerCases(t, common.GetRandomString(6))
 }
 
