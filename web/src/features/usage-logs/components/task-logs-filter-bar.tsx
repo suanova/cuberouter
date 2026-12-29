@@ -198,7 +198,7 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
         ? { ...(filters as TaskLogFilters), organizationId: undefined }
         : filters
     const filterParams = buildSearchParams(filtersForParams, props.logCategory)
-    const search = { ...filterParams, page: 1 }
+    const search = { ...filterParams, page: 1, pageSize: searchParams.pageSize }
     // A new URL fetches its own results. Only refresh the active query on a repeat search.
     const repeat = logSearchKey(searchParams) === logSearchKey(search)
     queryClient.invalidateQueries({
@@ -222,12 +222,13 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
       params: { section: props.logCategory },
       search: {
         page: 1,
+        pageSize: searchParams.pageSize,
         startTime: start.getTime(),
         endTime: end.getTime(),
       },
     })
     queryClient.invalidateQueries({ queryKey: ['logs'], refetchType: 'none' })
-  }, [navigate, props.logCategory, queryClient])
+  }, [navigate, props.logCategory, queryClient, searchParams.pageSize])
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {

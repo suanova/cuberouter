@@ -93,7 +93,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     onPaginationChange,
     ensurePageInRange,
   } = useTableUrlState({
-    search: route.useSearch(),
+    search: searchParams,
     navigate: route.useNavigate(),
     pagination: { defaultPage: 1, defaultPageSize: isMobile ? 20 : 100 },
     globalFilter: { enabled: false },
@@ -131,7 +131,6 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       viewAccess,
       pagination.pageIndex + 1,
       pagination.pageSize,
-      columnFilters,
       searchParams,
       t,
     ],
@@ -142,7 +141,9 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
-        columnFilters,
+        // Like the stats query, read the URL directly. The table mirrors
+        // it in an effect, so its column filters can still be one search behind.
+        columnFilters: [],
       })
 
       if (!result?.success) {

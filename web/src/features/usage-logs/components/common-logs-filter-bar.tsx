@@ -226,7 +226,12 @@ export function CommonLogsFilterBar<TData>(
         : appliedFilters,
       'common'
     )
-    const search = { ...filterParams, type: [logType], page: 1 }
+    const search = {
+      ...filterParams,
+      type: [logType],
+      page: 1,
+      pageSize: searchParams.pageSize,
+    }
     // A new URL fetches its own results. Only refresh the active query on a repeat search.
     const repeat = logSearchKey(searchParams) === logSearchKey(search)
     const refetchType = repeat ? 'active' : 'none'
@@ -262,6 +267,7 @@ export function CommonLogsFilterBar<TData>(
       params: { section: 'common' },
       search: {
         page: 1,
+        pageSize: searchParams.pageSize,
         ...resetSearch,
       },
     })
@@ -270,7 +276,7 @@ export function CommonLogsFilterBar<TData>(
       queryKey: ['usage-logs-stats'],
       refetchType: 'none',
     })
-  }, [navigate, queryClient])
+  }, [navigate, queryClient, searchParams.pageSize])
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {

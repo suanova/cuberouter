@@ -17,16 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  QueryClient,
-  QueryClientProvider,
-  QueryObserver,
-} from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
-import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
@@ -36,6 +32,7 @@ import { getAllLogs, getLogStats } from '../../api'
 import { CommonLogsFilterBar } from '../common-logs-filter-bar'
 import { TaskLogsFilterBar } from '../task-logs-filter-bar'
 import { UsageLogsProvider, useUsageLogsContext } from '../usage-logs-provider'
+import { UsageLogsTable } from '../usage-logs-table'
 
 const routeState = vi.hoisted(() => ({
   search: {} as Record<string, unknown>,
@@ -51,8 +48,13 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 vi.mock('@/components/data-table', () => ({
   DataTableViewOptions: () => null,
+  DataTablePage: ({ toolbar }: { toolbar: ReactNode }) => toolbar,
+  useDataTable: () => ({ table: {} }),
 }))
-vi.mock('../common-logs-stats', () => ({ CommonLogsStats: () => null }))
+vi.mock('../../lib/columns', () => ({ useColumnsByCategory: () => [] }))
+vi.mock('../usage-logs-mobile-card', () => ({
+  UsageLogsMobileList: () => null,
+}))
 vi.mock('@/features/organization/api', () => ({
   getOrganizations: vi.fn().mockResolvedValue({ data: [] }),
 }))
@@ -149,48 +151,58 @@ test('a common log search shows one notification per distinct list or stats erro
 })
 
 describe('log filter bars', () => {
+  const adapter = api.defaults.adapter
+  const requests: URL[] = []
+  afterEach(() => {
+    api.defaults.adapter = adapter
+  })
+
   beforeEach(() => {
     routeState.search = {}
     navigateMock.mockClear()
+    requests.length = 0
+    api.defaults.adapter = async (config) => {
+      requests.push(new URL(config.url ?? '', 'http://localhost'))
+      return {
+        config,
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        data: { success: true, data: { items: [], total: 0 } },
+      }
+    }
     useAuthStore.getState().auth.setUser(null)
   })
 
   test.each(['common', 'task', 'drawing'] as const)(
-    '%s refreshes an unchanged search with empty URL fields exactly once',
+    '%s refreshes unchanged filters in place with empty fields and a shared page size',
     async (section) => {
       routeState.search = {
         startTime: 1700000000000,
         endTime: 1700003600000,
         page: 1,
+        pageSize: 50,
         type: [],
         channel: '',
         ...(section === 'common' ? { model: 'astra' } : { filter: '354' }),
       }
       const client = new QueryClient()
-      const keys = [['logs', section, routeState.search]]
-      if (section === 'common') {
-        keys.push(['usage-logs-stats', routeState.search])
-      }
-      const observers = keys.map((queryKey) => {
-        const queryFn = vi.fn().mockResolvedValue([])
-        const observer = new QueryObserver(client, {
-          queryKey,
-          queryFn,
-          initialData: [],
-          staleTime: Infinity,
-        })
-        return { queryFn, unsubscribe: observer.subscribe(() => {}) }
-      })
-      try {
-        renderBar(client, section)
-        await userEvent.click(screen.getByRole('button', { name: 'Search' }))
-        for (const { queryFn } of observers) {
-          expect(queryFn).toHaveBeenCalledTimes(1)
-        }
-        expect(navigateMock).not.toHaveBeenCalled()
-      } finally {
-        for (const { unsubscribe } of observers) unsubscribe()
-      }
+      render(
+        <QueryClientProvider client={client}>
+          <UsageLogsProvider>
+            <UsageLogsTable logCategory={section} />
+          </UsageLogsProvider>
+        </QueryClientProvider>
+      )
+      const count = section === 'common' ? 2 : 1
+      await waitFor(() => expect(requests).toHaveLength(count))
+      const initial = requests.splice(0)
+      const list = initial.find((url) => !url.pathname.endsWith('/stat'))
+      expect(list?.searchParams.get('page_size')).toBe('50')
+      await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+      expect(navigateMock).not.toHaveBeenCalled()
+      await waitFor(() => expect(requests).toHaveLength(count))
+      expect(requests.map(String).sort()).toEqual(initial.map(String).sort())
     }
   )
 
@@ -203,54 +215,60 @@ describe('log filter bars', () => {
         startTime: 1700000000000,
         endTime: 1700003600000,
         page: 2,
+        pageSize: 50,
         ...filters,
       }
       renderBar(new QueryClient(), section)
       await userEvent.click(screen.getByRole('button', { name: 'Search' }))
       expect(navigateMock).toHaveBeenCalledWith(
         expect.objectContaining({
-          search: expect.objectContaining({ ...filters, page: 1 }),
+          search: expect.objectContaining({
+            ...filters,
+            page: 1,
+            pageSize: 50,
+          }),
         })
       )
     }
   )
 
-  test('changing the search does not refetch the previous filter, but repeating it does', async () => {
+  test('changing the model sends only the new list and stats requests', async () => {
     const client = new QueryClient()
-    const fetchPrevious = vi.fn().mockResolvedValue([])
     routeState.search = {
       startTime: 1700000000000,
       endTime: 1700003600000,
       page: 1,
+      pageSize: 50,
       type: ['0'],
       model: 'astra',
     }
-    const observer = new QueryObserver(client, {
-      queryKey: ['logs', 'common', routeState.search],
-      queryFn: fetchPrevious,
-      initialData: [],
-      staleTime: Infinity,
-    })
-    const unsubscribe = observer.subscribe(() => {})
-    try {
-      renderBar(client)
-      const search = screen.getByRole('button', { name: 'Search' })
-      await userEvent.click(search)
-      expect(fetchPrevious).toHaveBeenCalledTimes(1)
-      await userEvent.click(screen.getByRole('button', { name: /Expand/ }))
-      const model = screen.getByPlaceholderText('Model Name')
-      await userEvent.clear(model)
-      await userEvent.type(model, 'video')
-      await userEvent.click(search)
-      expect(navigateMock).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          search: expect.objectContaining({ model: 'video' }),
-        })
-      )
-      expect(fetchPrevious).toHaveBeenCalledTimes(1)
-    } finally {
-      unsubscribe()
+    const table = () => (
+      <QueryClientProvider client={client}>
+        <UsageLogsProvider>
+          <UsageLogsTable logCategory='common' />
+        </UsageLogsProvider>
+      </QueryClientProvider>
+    )
+    const view = render(table())
+    await waitFor(() => expect(requests).toHaveLength(2))
+    requests.length = 0
+    await userEvent.click(screen.getByRole('button', { name: /Expand/ }))
+    const model = screen.getByPlaceholderText('Model Name')
+    await userEvent.clear(model)
+    await userEvent.type(model, 'video')
+    await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+    expect(navigateMock).toHaveBeenCalledTimes(1)
+    routeState.search = navigateMock.mock.calls[0][0].search
+    view.rerender(table())
+    await waitFor(() => expect(client.isFetching()).toBe(0))
+    expect(requests.map((url) => url.pathname).sort()).toEqual([
+      '/api/log/self',
+      '/api/log/self/stat',
+    ])
+    for (const url of requests) {
+      expect(url.searchParams.get('model_name')).toBe('video')
     }
+    expect(routeState.search.pageSize).toBe(50)
   })
 
   test('explains partial matching before the user opens advanced filters', () => {
