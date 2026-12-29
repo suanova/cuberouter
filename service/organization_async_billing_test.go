@@ -35,6 +35,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -1267,7 +1268,7 @@ func runTerminalRetryMarkerCases(t *testing.T, suffix string) {
 	require.Equal(t, 0.8575, storedTask.DiscountRatio)
 	require.True(t, storedTask.SettlementPending)
 	require.False(t, storedTask.RefundPending)
-	settlementRows, err := model.GetFailedTasksPendingSettlement(0, 1000, 0)
+	settlementRows, err := model.GetTasksPendingSettlement(0, 1000, 0)
 	require.NoError(t, err)
 	foundSettlement := false
 	for _, row := range settlementRows {
@@ -1492,14 +1493,14 @@ func TestRetryPendingAsyncRefundsSkipsSettledFailedTaskUsage(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Create(task).Error)
 	task.Status = model.TaskStatusFailure
+	require.NoError(t, prepareTaskSettlementSnapshot(context.Background(), task, &mockAdaptor{}, &relaycommon.TaskInfo{Status: model.TaskStatusFailure, TotalTokens: 80}))
 	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
 	require.NoError(t, err)
 	require.True(t, won)
 
 	// The poller settles failed tasks that report token usage and retains the
 	// usage charge instead of refunding the pre-charge.
-	settled := settleTaskBillingOnComplete(context.Background(), &mockAdaptor{}, task,
-		&relaycommon.TaskInfo{Status: model.TaskStatusFailure, TotalTokens: 80})
+	settled := settleTaskFromSnapshot(context.Background(), task)
 	require.True(t, settled)
 	require.Equal(t, 80, task.Quota)
 
@@ -1669,7 +1670,7 @@ func TestSettlementAndRefundRetryOwnership(t *testing.T) {
 				Status:      string(model.TaskStatusFailure),
 				TotalTokens: tc.totalTokens,
 			}
-			prepareTaskSettlementSnapshot(task, &mockAdaptor{}, taskResult)
+			require.NoError(t, prepareTaskSettlementSnapshot(context.Background(), task, &mockAdaptor{}, taskResult))
 			won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
 			require.NoError(t, err)
 			require.True(t, won)
@@ -1814,10 +1815,10 @@ func TestPendingSettlementRecoversAfterExpiredClaim(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Create(task).Error)
 	task.Status = model.TaskStatusFailure
-	prepareTaskSettlementSnapshot(task, &mockAdaptor{}, &relaycommon.TaskInfo{
+	require.NoError(t, prepareTaskSettlementSnapshot(context.Background(), task, &mockAdaptor{}, &relaycommon.TaskInfo{
 		Status:      string(model.TaskStatusFailure),
 		TotalTokens: 3000,
-	})
+	}))
 	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
 	require.NoError(t, err)
 	require.True(t, won)
@@ -1929,10 +1930,10 @@ func runExpiredSettlementClaimCannotDoubleApplyAfterRecovery(t *testing.T, suffi
 	}
 	require.NoError(t, model.DB.Create(task).Error)
 	task.Status = model.TaskStatusFailure
-	prepareTaskSettlementSnapshot(task, &mockAdaptor{}, &relaycommon.TaskInfo{
+	require.NoError(t, prepareTaskSettlementSnapshot(context.Background(), task, &mockAdaptor{}, &relaycommon.TaskInfo{
 		Status:      string(model.TaskStatusFailure),
 		TotalTokens: 3000,
-	})
+	}))
 	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
 	require.NoError(t, err)
 	require.True(t, won)
@@ -2063,10 +2064,10 @@ func runSettlementPersistenceFailureDoesNotAuthorizeFullRefund(t *testing.T, suf
 	}
 	require.NoError(t, model.DB.Create(task).Error)
 	task.Status = model.TaskStatusFailure
-	prepareTaskSettlementSnapshot(task, &mockAdaptor{}, &relaycommon.TaskInfo{
+	require.NoError(t, prepareTaskSettlementSnapshot(context.Background(), task, &mockAdaptor{}, &relaycommon.TaskInfo{
 		Status:      string(model.TaskStatusFailure),
 		TotalTokens: 3000,
-	})
+	}))
 	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
 	require.NoError(t, err)
 	require.True(t, won)
@@ -2439,7 +2440,7 @@ func runPendingSettlementClaimRaceReportsUnresolvedUntilCompleted(t *testing.T, 
 				require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).
 					Updates(map[string]any{"settlement_pending": false, "settlement_claimed_at": 0}).Error)
 			}
-			handled, resolved := executePendingFailureUsageSettlementResult(
+			handled, resolved := executePendingTaskSettlement(
 				context.Background(), task,
 				TaskQuotaCharge{Quota: 100, Exact: decimal.NewFromInt(100)}, "claim race",
 			)
@@ -2500,10 +2501,10 @@ func TestPendingSettlementPlanFreezesChargeAcrossPricingChange(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Create(task).Error)
 	task.Status = model.TaskStatusFailure
-	prepareTaskSettlementSnapshot(task, &mockAdaptor{}, &relaycommon.TaskInfo{
+	require.NoError(t, prepareTaskSettlementSnapshot(context.Background(), task, &mockAdaptor{}, &relaycommon.TaskInfo{
 		Status:      string(model.TaskStatusFailure),
 		TotalTokens: 3000,
-	})
+	}))
 	require.NotNil(t, task.PrivateData.PendingSettlement)
 	require.NotNil(t, task.PrivateData.PendingSettlement.Plan)
 	require.True(t, task.PrivateData.PendingSettlement.Plan.Settle)
@@ -2633,4 +2634,26 @@ func TestMjBulkFailureTransitionsMarkRefundPending(t *testing.T) {
 	require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
 	require.Equal(t, 1200, userAfter.Quota)
 	require.Zero(t, userAfter.UsedQuota)
+}
+
+func TestFailedTaskZeroPrechargeRetainsReportedUsage(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+	seedUser(t, 586, 1000)
+	task := makeTask(586, 0, 0, 0, BillingSourceWallet, 0)
+	require.NoError(t, model.DB.Create(task).Error)
+	task.Status = model.TaskStatusFailure
+	require.NoError(t, prepareTaskSettlementSnapshot(ctx, task, &mockAdaptor{adjustReturn: 80}, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}))
+	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	require.True(t, won)
+	summary, err := retryPendingAsyncRefunds(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.SettlementsResolved)
+	assert.Zero(t, summary.TasksAttempted)
+	stored := reloadTask(t, task.ID)
+	assert.Equal(t, 80, stored.Quota)
+	assert.False(t, stored.SettlementPending)
+	assert.False(t, stored.RefundPending)
+	assert.Equal(t, 920, getUserQuota(t, task.UserId))
 }

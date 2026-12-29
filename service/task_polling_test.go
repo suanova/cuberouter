@@ -269,7 +269,6 @@ func TestSettleTaskBillingOnCompleteTieredUsesExactAfterGroup(t *testing.T) {
 	expression := `tier("base", u("units") * 0.000001)`
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 	task.TaskID = "task_tiered_exact_complete"
-	task.Status = model.TaskStatusSuccess
 	task.PrivateData.BillingContext.BillingRuleVersion = common.BillingRuleVersionA1
 	task.PrivateData.BillingContext.ExactQuota = "1"
 	task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
@@ -291,7 +290,7 @@ func TestSettleTaskBillingOnCompleteTieredUsesExactAfterGroup(t *testing.T) {
 		UsageFacts: map[string]any{"units": float64(3)},
 	}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	// 3 × 0.000001 × 500000 × 1.3 = 1.95 → 2；差额 exact = 1.95 - 1 = 0.95。
 	require.True(t, settled)
@@ -794,11 +793,12 @@ func TestSweepTimedOutTasksHonorsRefundRolloutBoundary(t *testing.T) {
 }
 
 type scriptedPollingAdaptor struct {
-	statusCode int
-	body       []byte
-	fetchErr   error
-	parse      *relaycommon.TaskInfo
-	parseErr   error
+	adjustReturn int
+	statusCode   int
+	body         []byte
+	fetchErr     error
+	parse        *relaycommon.TaskInfo
+	parseErr     error
 }
 
 func (a *scriptedPollingAdaptor) Init(*relaycommon.RelayInfo) {}
@@ -826,7 +826,7 @@ func (a *scriptedPollingAdaptor) ParseTaskResult(*model.Task, *http.Response, []
 	return &relaycommon.TaskInfo{Status: model.TaskStatusInProgress}, nil
 }
 func (a *scriptedPollingAdaptor) AdjustBillingOnComplete(*model.Task, *relaycommon.TaskInfo) int {
-	return 0
+	return a.adjustReturn
 }
 
 type scriptedBatchPollingAdaptor struct {

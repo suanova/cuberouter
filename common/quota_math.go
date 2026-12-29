@@ -63,10 +63,16 @@ func (c *QuotaClamp) AuditMap() map[string]interface{} {
 	if c == nil {
 		return nil
 	}
+	// JSON cannot encode non-finite floats. Preserve the original value for
+	// audit without making the entire settlement log unwritable.
+	var original any = c.Original
+	if math.IsNaN(c.Original) || math.IsInf(c.Original, 0) {
+		original = fmt.Sprint(c.Original)
+	}
 	return map[string]interface{}{
 		"op":       c.Op,
 		"kind":     c.Kind,
-		"original": c.Original,
+		"original": original,
 		"clamped":  c.Clamped,
 	}
 }

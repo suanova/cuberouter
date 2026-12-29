@@ -171,9 +171,9 @@
 
 ### 3.3 异步任务成功后的差额
 
-- 任务成功进入 `settleTaskBillingOnComplete`：
+- 任务轮询成功后按下列规则结算：
   - 个人任务：tiered_expr 按成功任务 usage facts 结算、自动时长按实际上游时长折算、adaptor `AdjustBillingOnComplete` 调整、token 重算
-  - **组织任务限制**：组织任务在提交落库后已按提交额度完成组织账本结算；完成阶段 `settleTaskBillingOnComplete` 对组织自动时长任务明确跳过折算，且已结算的组织会话不能以不同金额再次结算（`organization idempotency conflict`）。因此**不能承诺组织任务按完成时实际金额退补**，通常保持提交时的预扣/结算额；对账按提交阶段结算额核对。
+  - **组织任务限制**：组织任务在提交落库后已按提交额度完成组织账本结算；完成阶段对组织自动时长任务明确跳过折算，且已结算的组织会话不能以不同金额再次结算（`organization idempotency conflict`）。因此**不能承诺组织任务按完成时实际金额退补**，通常保持提交时的预扣/结算额；对账按提交阶段结算额核对。
 - 个人任务 `RecalculateTaskQuota` 计算 `actualQuota - preConsumedQuota`：
   - 负数：退差额，写 `LogTypeRefund` 退款日志（`pre_consumed_quota` / `actual_quota`）
   - 正数：补扣差额，写消费日志
@@ -298,7 +298,13 @@
 
 `RecalculateTaskQuota` 负差额写退款日志（type=6），正差额补扣。
 
-**组织任务限制**：组织任务在提交落库后已按提交时额度完成组织账本结算。完成阶段 `settleTaskBillingOnComplete` 对组织自动时长任务明确跳过折算（`IsOrganizationBilling` 分支），且已结算的组织会话不能以不同金额再次结算（`organization idempotency conflict`；tiered/adaptor 调整若金额不同也可能失败并保留原结算）。因此**不能承诺组织任务按实际用量退补**，对账按提交阶段的组织结算额核对。
+轮询拿到成功结果后，在写入 `SUCCESS` 的同一次条件更新中保存结算计划和待结算标记。计划包含目标额度、精确值可用性、用量和饱和信息。固定价格等无需调整的任务直接保留预扣。零预扣任务如有实际费用，也会进入结算。
+
+首次结算与后台重试使用同一份计划。进程中断或数据库写入失败时，`async_refund_retry` 可在租约释放或过期后接管，无需重新请求上游或读取最新价格。成功任务只处理差额，不能进入失败任务的整笔退款流程。历史上没有待结算标记的成功任务不会被批量重新扣费。
+
+资金、令牌、渠道用量和任务状态在同一事务提交。使用主库记录差额日志时，日志写入失败也会回滚该事务。独立日志库沿用提交后写入方式，单独的日志写入失败不会触发重复扣退。使用组织会话时以组织账本为准。
+
+**组织任务限制**：组织任务在提交落库后已按提交时额度完成组织账本结算。完成阶段对组织自动时长任务明确跳过折算（`IsOrganizationBilling` 分支），且已结算的组织会话不能以不同金额再次结算（`organization idempotency conflict`；tiered/adaptor 调整若金额不同也可能失败并保留原结算）。因此**不能承诺组织任务按实际用量退补**，对账按提交阶段的组织结算额核对。
 
 ### 5.4 Midjourney 任务
 

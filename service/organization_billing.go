@@ -664,6 +664,12 @@ func (f *OrganizationFunding) SettleWithToken(delta int) error {
 	return f.SettleWithTokenActual(f.session.PreConsumedQuota + delta)
 }
 
+var (
+	errOrganizationSettlementConflict = errors.New("organization idempotency conflict")
+	errOrganizationSessionRefunded    = errors.New("organization billing session already refunded")
+	errOrganizationRepairSuperseded   = errors.New("organization repair superseded by task settlement")
+)
+
 // validateOrganizationSettledQuota 让重复结算变成幂等操作：
 // 结算过且金额一致就直接放行，金额不一致说明同一把幂等键被用来结两笔不同的账，报错。
 func validateOrganizationSettledQuota(session model.OrganizationBillingSession, actualQuota int) error {
@@ -671,7 +677,7 @@ func validateOrganizationSettledQuota(session model.OrganizationBillingSession, 
 		return nil
 	}
 	if session.SettledQuota != actualQuota {
-		return errors.New("organization idempotency conflict")
+		return errOrganizationSettlementConflict
 	}
 	return nil
 }
@@ -726,7 +732,7 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 		}
 		settledReplay = false
 		if session.Status == model.OrganizationBillingSessionStatusRefunded {
-			return errors.New("organization billing session already refunded")
+			return errOrganizationSessionRefunded
 		}
 		tokenRelayInfo := organizationBillingTokenQuotaRelayInfo(&session, f.relayInfo)
 		delta := actualQuota - session.PreConsumedQuota
@@ -811,7 +817,7 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 // 已结算的会话要按 settled 而不是预扣金额退——中间那次结算可能已经改过账。
 // RefundedQuota 让重复调用只退差额，令牌额度则靠 TokenRefunded 标志保证只退一次。
 func (f *OrganizationFunding) RefundWithToken() error {
-	return f.refundWithToken(nil)
+	return f.refundWithToken(false, nil)
 }
 
 // RefundWithTokenAndThen runs afterRefund inside the same transaction after the
@@ -819,10 +825,10 @@ func (f *OrganizationFunding) RefundWithToken() error {
 // whether the session was already refunded so it can reject a stale caller
 // whose task quota was cleared without owning the refund.
 func (f *OrganizationFunding) RefundWithTokenAndThen(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
-	return f.refundWithToken(afterRefund)
+	return f.refundWithToken(false, afterRefund)
 }
 
-func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
+func (f *OrganizationFunding) refundWithToken(repair bool, afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -836,6 +842,24 @@ func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB, alre
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
 			return err
+		}
+		if repair {
+			// Re-check under the session lock. The task may have completed or
+			// gained a durable settlement plan since the repair worker claimed it.
+			if session.Status != model.OrganizationBillingSessionStatusRepairing {
+				return errOrganizationRepairSuperseded
+			}
+			var pending model.Task
+			result := model.LockForUpdate(tx).Select("id").
+				Where("organization_billing_session_id = ? AND organization_billing_session_key = ?", session.Id, session.IdempotencyKey).
+				Where("status = ? AND settlement_pending = ?", model.TaskStatusSuccess, true).
+				Limit(1).Find(&pending)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 0 {
+				return errOrganizationRepairSuperseded
+			}
 		}
 		if session.Status == model.OrganizationBillingSessionStatusRefunded {
 			f.session = &session
@@ -1074,7 +1098,10 @@ func RepairOrganizationBillingSessions(sessions []model.OrganizationBillingSessi
 		}
 		relayInfo := organizationBillingRelayInfoFromSession(&session)
 		funding := &OrganizationFunding{relayInfo: relayInfo, session: &session, tokenConsumed: session.TokenRemainDeductedQuota}
-		if err := funding.RefundWithToken(); err != nil {
+		if err := funding.refundWithToken(true, nil); err != nil {
+			if errors.Is(err, errOrganizationRepairSuperseded) {
+				continue
+			}
 			if firstErr == nil {
 				firstErr = err
 			}

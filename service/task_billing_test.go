@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -1257,56 +1258,19 @@ func TestRecalculate_Subscription_NegativeDelta(t *testing.T) {
 
 // ===========================================================================
 // CAS + Billing integration tests
-// Simulates the flow in updateVideoSingleTask (service/task_polling.go)
 // ===========================================================================
 
-// simulatePollBilling reproduces the CAS + billing logic from updateVideoSingleTask.
-// It takes a persisted task (already in DB), applies the new status, and performs
-// the conditional update + billing exactly as the polling loop does.
-func simulatePollBilling(ctx context.Context, task *model.Task, newStatus model.TaskStatus, actualQuota int) {
-	snap := task.Snapshot()
-
-	shouldRefund := false
-	shouldSettle := false
-	quota := task.Quota
-
-	task.Status = newStatus
-	switch string(newStatus) {
-	case model.TaskStatusSuccess:
-		task.Progress = "100%"
-		task.FinishTime = 9999
-		shouldSettle = true
-	case model.TaskStatusFailure:
-		task.Progress = "100%"
-		task.FinishTime = 9999
-		task.FailReason = "upstream error"
-		if quota != 0 {
-			shouldRefund = true
-		}
-	default:
-		task.Progress = "50%"
+func pollTaskForBillingTest(t *testing.T, ctx context.Context, task *model.Task, newStatus model.TaskStatus, actualQuota int) {
+	t.Helper()
+	info := &relaycommon.TaskInfo{Status: string(newStatus)}
+	if newStatus == model.TaskStatusFailure {
+		info.Reason = "upstream error"
+	} else if newStatus == model.TaskStatusInProgress {
+		info.Progress = "50%"
 	}
-
-	isDone := task.Status == model.TaskStatus(model.TaskStatusSuccess) || task.Status == model.TaskStatus(model.TaskStatusFailure)
-	if isDone && snap.Status != task.Status {
-		won, err := task.UpdateWithStatus(snap.Status)
-		if err != nil {
-			shouldRefund = false
-			shouldSettle = false
-		} else if !won {
-			shouldRefund = false
-			shouldSettle = false
-		}
-	} else if !snap.Equal(task.Snapshot()) {
-		_, _ = task.UpdateWithStatus(snap.Status)
-	}
-
-	if shouldSettle && actualQuota > 0 {
-		RecalculateTaskQuota(ctx, task, TaskQuotaCharge{Quota: actualQuota, Exact: decimal.NewFromInt(int64(actualQuota))}, "test settle")
-	}
-	if shouldRefund {
-		RefundTaskQuota(ctx, task, task.FailReason)
-	}
+	adaptor := &scriptedPollingAdaptor{parse: info, adjustReturn: actualQuota}
+	channel := &model.Channel{Id: task.ChannelId, Type: constant.ChannelTypeKling}
+	require.NoError(t, updateVideoSingleTask(ctx, adaptor, channel, task.TaskID, map[string]*model.Task{task.TaskID: task}))
 }
 
 func TestCASGuardedRefund_Win(t *testing.T) {
@@ -1326,7 +1290,7 @@ func TestCASGuardedRefund_Win(t *testing.T) {
 	task.Status = model.TaskStatus(model.TaskStatusInProgress)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusFailure), 0)
+	pollTaskForBillingTest(t, ctx, task, model.TaskStatus(model.TaskStatusFailure), 0)
 
 	// CAS wins: task in DB should now be FAILURE
 	var reloaded model.Task
@@ -1370,7 +1334,7 @@ func TestCASGuardedRefund_Lose(t *testing.T) {
 
 	// Our process still has the old in-memory state (IN_PROGRESS) and tries to transition
 	// task.Status is still IN_PROGRESS in the snapshot
-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusFailure), 0)
+	pollTaskForBillingTest(t, ctx, task, model.TaskStatus(model.TaskStatusFailure), 0)
 
 	// CAS lost: user quota should NOT change (no double refund)
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -1402,7 +1366,7 @@ func TestCASGuardedSettle_Win(t *testing.T) {
 	task.Status = model.TaskStatus(model.TaskStatusInProgress)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusSuccess), actualQuota)
+	pollTaskForBillingTest(t, ctx, task, model.TaskStatus(model.TaskStatusSuccess), actualQuota)
 
 	// CAS wins: task should be SUCCESS
 	var reloaded model.Task
@@ -1437,7 +1401,7 @@ func TestNonTerminalUpdate_NoBilling(t *testing.T) {
 	require.NoError(t, model.DB.Create(task).Error)
 
 	// Simulate a non-terminal poll update (still IN_PROGRESS, progress changed)
-	simulatePollBilling(ctx, task, model.TaskStatus(model.TaskStatusInProgress), 0)
+	pollTaskForBillingTest(t, ctx, task, model.TaskStatus(model.TaskStatusInProgress), 0)
 
 	// User quota should NOT change
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -1452,7 +1416,7 @@ func TestNonTerminalUpdate_NoBilling(t *testing.T) {
 }
 
 // ===========================================================================
-// Mock adaptor for settleTaskBillingOnComplete tests
+// Mock adaptor for task completion tests
 // ===========================================================================
 
 type mockAdaptor struct {
@@ -1470,8 +1434,29 @@ func (m *mockAdaptor) AdjustBillingOnComplete(_ *model.Task, _ *relaycommon.Task
 	return m.adjustReturn
 }
 
+// Exercise the same durable transition and lease as the poller. Tests may
+// supply a persisted in-progress task when they also check its stored fields.
+func completeTaskForBillingTest(t *testing.T, ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, result *relaycommon.TaskInfo) bool {
+	t.Helper()
+	if task.ID == 0 {
+		task.Status = model.TaskStatusInProgress
+		require.NoError(t, model.DB.Create(task).Error)
+	}
+	task.Status = model.TaskStatus(result.Status)
+	require.NoError(t, prepareTaskSettlementSnapshot(ctx, task, adaptor, result))
+	won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	require.True(t, won)
+	if !task.SettlementPending {
+		return false
+	}
+	handled, resolved := settleTaskFromSnapshotResult(ctx, task)
+	require.True(t, resolved)
+	return handled
+}
+
 // ===========================================================================
-// PerCallBilling tests — settleTaskBillingOnComplete
+// PerCallBilling tests — task completion
 // ===========================================================================
 
 // 自动时长（duration:-1）任务：提交时只能按兜底 5 秒预扣，上游实际产出
@@ -1500,7 +1485,7 @@ func TestSettle_PerCallAutoDurationScalesByActualSeconds(t *testing.T) {
 	adaptor := &mockAdaptor{}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	// 实际 10 秒 = 预扣 5 秒的两倍：补扣 5000。
 	assert.True(t, settled)
@@ -1536,7 +1521,7 @@ func TestSettle_PerCallAutoDurationRefundsLongerEstimate(t *testing.T) {
 	adaptor := &mockAdaptor{}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(4)}}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	assert.True(t, settled)
 	assert.Equal(t, initQuota+(preConsumed-2000), getUserQuota(t, userID))
@@ -1573,7 +1558,7 @@ func TestSettle_PerCallAutoDurationUsesExactPrecharge(t *testing.T) {
 	adaptor := &mockAdaptor{}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	// 5000.25 × 10 / 5 = 10000.5 → 单次 round 为 10001（旧实现 round(5000×2)=10000）。
 	require.True(t, settled)
@@ -1623,7 +1608,7 @@ func TestSettle_PerCallAutoDurationLegacyWithReconstructableSnapshotKeepsInteger
 	adaptor := &mockAdaptor{}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	// 钱包：旧整数折算 round(5000×10/5)=10000，差额 5000。
 	require.True(t, settled)
@@ -1676,7 +1661,7 @@ func TestSettle_PerCallAutoDurationLegacyWithoutExactSnapshotFallsBack(t *testin
 	adaptor := &mockAdaptor{}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	require.True(t, settled)
 	assert.Equal(t, 2*preConsumed, task.Quota)
@@ -1717,7 +1702,7 @@ func TestSettle_PerCallWithoutAutoDurationKeepsPreCharge(t *testing.T) {
 	adaptor := &mockAdaptor{}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"seconds": float64(10)}}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	assert.False(t, settled)
 	assert.Equal(t, initQuota, getUserQuota(t, userID))
@@ -1750,7 +1735,7 @@ func TestSettle_PerCallAutoDurationRejectsInvalidSeconds(t *testing.T) {
 			task.PrivateData.BillingContext.AutoDuration = true
 			task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
 
-			settled := settleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{
+			settled := completeTaskForBillingTest(t, ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{
 				Status:     model.TaskStatusSuccess,
 				UsageFacts: testCase.facts,
 			})
@@ -1779,7 +1764,7 @@ func TestSettle_PerCallAutoDurationSkipsOrganizationBilling(t *testing.T) {
 	task.PrivateData.BillingContext.AutoDuration = true
 	task.PrivateData.BillingContext.OtherRatios = map[string]float64{"seconds": 5}
 
-	settled := settleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{
+	settled := completeTaskForBillingTest(t, ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{
 		Status:     model.TaskStatusSuccess,
 		UsageFacts: map[string]any{"seconds": float64(10)},
 	})
@@ -1807,7 +1792,7 @@ func TestSettle_PerCallBilling_SkipsAdaptorAdjust(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: 2000}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	// Per-call: no adjustment despite adaptor returning 2000
 	assert.False(t, settled)
@@ -1835,7 +1820,7 @@ func TestSettle_PerCallBilling_SkipsTotalTokens(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: 0}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, TotalTokens: 9999}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	// Per-call: no recalculation by tokens
 	assert.False(t, settled)
@@ -1864,7 +1849,7 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
 	adaptor := &mockAdaptor{adjustReturn: adaptorQuota}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
 
-	settled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
+	settled := completeTaskForBillingTest(t, ctx, adaptor, task, taskResult)
 
 	// Non-per-call: adaptor adjustment applies (refund 2000)
 	assert.True(t, settled)
@@ -1899,9 +1884,10 @@ func TestSettle_TieredEvaluationFailureKeepsPreConsumedCharge(t *testing.T) {
 		TaskUsageBilling: true,
 	}
 
-	settled := settleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusFailure})
+	settled := completeTaskForBillingTest(t, ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
 
-	assert.True(t, settled)
+	assert.False(t, settled)
+	assert.False(t, model.HasPendingAsyncRefundRetries())
 	assert.Equal(t, preConsumed, task.Quota)
 	assert.Equal(t, initialQuota, getUserQuota(t, userID))
 	assert.Equal(t, int64(0), countLogs(t))
@@ -1929,7 +1915,7 @@ func TestSettle_TieredFailureReturnsFalseForCallerRefund(t *testing.T) {
 		EstimatedTier:    "base",
 	}
 
-	settled := settleTaskBillingOnComplete(
+	settled := completeTaskForBillingTest(t,
 		ctx,
 		&mockAdaptor{adjustReturn: 1},
 		task,
@@ -1966,7 +1952,7 @@ func TestSettle_TieredSuccessStillRecomputes(t *testing.T) {
 		EstimatedTier:    "base",
 	}
 
-	settled := settleTaskBillingOnComplete(
+	settled := completeTaskForBillingTest(t,
 		ctx,
 		&mockAdaptor{adjustReturn: 1},
 		task,
@@ -2039,7 +2025,7 @@ func TestSettle_TieredUsageFactsMergeCompletionOverSubmission(t *testing.T) {
 				EstimatedTier:    "base",
 			}
 
-			settled := settleTaskBillingOnComplete(
+			settled := completeTaskForBillingTest(t,
 				context.Background(),
 				&mockAdaptor{},
 				task,
@@ -2088,7 +2074,7 @@ func TestSettle_TieredSnapshotWriteBackUsesSettledFactsAndMatchedTier(t *testing
 		EstimatedTier:    "720P",
 	}
 
-	settled := settleTaskBillingOnComplete(
+	settled := completeTaskForBillingTest(t,
 		context.Background(),
 		&mockAdaptor{},
 		task,
@@ -2164,7 +2150,7 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			seedChannel(t, channelID)
 
 			task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
-			settled := settleTaskBillingOnComplete(
+			settled := completeTaskForBillingTest(t,
 				context.Background(),
 				&mockAdaptor{},
 				task,
