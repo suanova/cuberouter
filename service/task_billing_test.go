@@ -837,6 +837,8 @@ func TestInsertMidjourneyTaskTokenFailureKeepsFundingRefundable(t *testing.T) {
 		},
 	}
 	task := &model.Midjourney{UserId: userID, MjId: "mj-token-failure", ChannelId: channelID}
+	model.ApplyMidjourneyBillingScope(task, relayInfo)
+	require.Equal(t, tokenID, task.TokenId)
 	prepared, err := PrepareMidjourneyTaskBilling(relayInfo, task, chargedQuota, true)
 	require.NoError(t, err)
 	require.True(t, prepared)
@@ -866,7 +868,7 @@ func TestInsertMidjourneyTaskTokenFailureKeepsFundingRefundable(t *testing.T) {
 	assert.Zero(t, persisted.TokenId)
 	assert.Equal(t, channelID, persisted.BillingChannelId)
 
-	assert.True(t, RefundMidjourneyQuota(ctx, task, "token settlement failed"))
+	assert.True(t, RefundMidjourneyQuota(ctx, &persisted, "token settlement failed"))
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
 	usedQuota, requestCount := getUserUsageAccounting(t, userID)

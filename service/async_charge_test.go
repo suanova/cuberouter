@@ -366,11 +366,11 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string, pending bool) {
 	if scenario == "reserve" || scenario == "reserve-rollback" {
 		initial = 80
 	}
-	session, apiErr := NewBillingSession(ctx, info, initial)
 	charged := 0
 	if scenario == "rollback" {
+		apiErr := PreConsumeBilling(ctx, initial, info)
 		require.NotNil(t, apiErr)
-		require.Nil(t, session)
+		require.Nil(t, info.Billing, "the submission defer must not refund a failed precharge again")
 		if pending {
 			assert.ErrorIs(t, apiErr, ErrTaskBillingReconciliation)
 			assert.NotContains(t, apiErr.Error(), "injected")
@@ -378,6 +378,7 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string, pending bool) {
 			assert.NotErrorIs(t, apiErr, ErrTaskBillingReconciliation)
 		}
 	} else {
+		session, apiErr := NewBillingSession(ctx, info, initial)
 		require.Nil(t, apiErr)
 		var err error
 		switch scenario {
