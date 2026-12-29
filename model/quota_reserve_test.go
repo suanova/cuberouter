@@ -2,13 +2,14 @@ package model
 
 import (
 	"context"
-	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	redisserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -322,8 +323,8 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 		assert.Equal(t, 50, tok.RemainQuota)
 		assert.Equal(t, 100, tok.UsedQuota)
 	})
-	for _, rehydrate := range []bool{false, true} {
-		t.Run(fmt.Sprintf("rehydrate=%t", rehydrate), func(t *testing.T) {
+	for _, scenario := range []string{"hot", "rehydrate", "track-error", "publish-error", "replacement-publish-error"} {
+		t.Run(scenario, func(t *testing.T) {
 			resetBatchUpdateTestState(t)
 			server := useUserCacheMiniRedis(t)
 			user := createReserveTestUser(t, 150)
@@ -346,6 +347,10 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 				if err := ApplyTokenQuotaDeltaTx(tx, token.Id, -100); err != nil {
 					return err
 				}
+				if scenario == "track-error" {
+					server.SetError("ERR tracking unavailable")
+					defer server.SetError("")
+				}
 				walletChange = TrackUserQuotaCache(ctx, user.Id)
 				tokenChange = TrackTokenQuotaCache(ctx, token.Id, token.Key)
 				return nil
@@ -353,7 +358,7 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 			// Even after renewal stops, a delayed publication must skip a
 			// replacement hash populated from an already committed balance.
 			cancel()
-			if rehydrate {
+			if scenario == "rehydrate" || scenario == "replacement-publish-error" {
 				server.Del(getUserCacheKey(user.Id))
 				server.Del(getTokenCacheKey(token.Key))
 				require.NoError(t, populateUserCache(user))
@@ -368,8 +373,46 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 				_, err = GetTokenByKey(token.Key, true)
 				require.NoError(t, err)
 			}
+			if scenario == "publish-error" || scenario == "replacement-publish-error" {
+				// Redis rejects publication and the first repair for each key.
+				// Let the worker through without relying on wall-clock timing.
+				var walletFailures, tokenFailures atomic.Int32
+				server.Server().SetPreHook(func(peer *redisserver.Peer, cmd string, args ...string) bool {
+					if cmd != "EVAL" || len(args) < 3 {
+						return false
+					}
+					if (args[2] == getUserCacheKey(user.Id) && walletFailures.Add(1) <= 2) ||
+						(args[2] == getTokenCacheKey(token.Key) && tokenFailures.Add(1) <= 2) {
+						peer.WriteError("ERR cache temporarily unavailable")
+						return true
+					}
+					return false
+				})
+			}
 			walletChange.Apply(-100)
 			tokenChange.Apply(-100)
+			WaitForQuotaCacheWorkers()
+			server.Server().SetPreHook(nil)
+			if scenario == "track-error" || scenario == "publish-error" {
+				// Neither an old cache nor a reader holding a pre-commit
+				// snapshot may admit a reservation against the old 150.
+				require.NoError(t, populateUserCache(user))
+				_, err = cacheInitToken(token)
+				require.NoError(t, err)
+				assert.False(t, server.Exists(getUserCacheKey(user.Id)))
+				assert.False(t, server.Exists(getTokenCacheKey(token.Key)))
+				reserved, err := TryReserveUserQuota(user.Id, 51)
+				require.NoError(t, err)
+				assert.False(t, reserved)
+				reserved, err = TryReserveTokenQuota(token.Id, token.Key, 51, false)
+				require.NoError(t, err)
+				assert.False(t, reserved)
+				server.FastForward((tokenCacheFenceSeconds + 1) * time.Second)
+				_, err = GetUserCache(user.Id)
+				require.NoError(t, err)
+				_, err = GetTokenByKey(token.Key, true)
+				require.NoError(t, err)
+			}
 			cachedUser, err := cacheGetUserBase(user.Id)
 			require.NoError(t, err)
 			assert.Equal(t, 50, cachedUser.Quota)

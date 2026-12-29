@@ -155,6 +155,7 @@ type QuotaCacheChange struct {
 	key, generation string
 	id              int
 	token           bool
+	trackingFailed  bool
 }
 
 func TrackUserQuotaCache(ctx context.Context, id int) QuotaCacheChange {
@@ -186,8 +187,10 @@ return redis.call('HGET', KEYS[1], 'QuotaGeneration')`
 	generation, err := common.RDB.Eval(context.Background(), script, []string{key, key + ":quota-fence"},
 		tokenCacheFenceSeconds, field, common.GetUUID()).Text()
 	if err != nil {
-		common.SysLog("failed to track quota cache: " + err.Error())
-		return QuotaCacheChange{}
+		// We cannot tell a live stale hash from a cold miss. Only invalidate
+		// after the caller confirms SQL committed, never on rollback.
+		common.SysError("failed to track quota cache: " + err.Error())
+		return QuotaCacheChange{key: key, id: id, token: token, trackingFailed: true}
 	}
 	// A blocked COMMIT can outlive a single lease. Keep cold fills fenced
 	// until the caller finishes publication. On process loss the TTL still
@@ -214,16 +217,48 @@ return redis.call('HGET', KEYS[1], 'QuotaGeneration')`
 
 // Apply publishes a committed change, preserving unrelated Redis reservations.
 func (c QuotaCacheChange) Apply(delta int) {
-	if c.generation == "" || delta == 0 {
+	if delta == 0 || (c.generation == "" && !c.trackingFailed) {
 		return
 	}
-	script, arg := userQuotaDeltaScript, int64(userCacheSchemaVersion)
-	if c.token {
-		script, arg = tokenQuotaDeltaScript, common.GetTimestamp()
+	client := common.RDB
+	if !c.trackingFailed {
+		script, arg := userQuotaDeltaScript, int64(userCacheSchemaVersion)
+		if c.token {
+			script, arg = tokenQuotaDeltaScript, common.GetTimestamp()
+		}
+		err := client.Eval(context.Background(), script, []string{c.key}, delta, c.id, arg, c.generation).Err()
+		if err == nil {
+			return
+		}
+		common.SysError("failed to sync task quota cache: " + err.Error())
 	}
-	if err := common.RDB.Eval(context.Background(), script, []string{c.key}, delta, c.id, arg, c.generation).Err(); err != nil {
-		common.SysLog("failed to sync task quota cache: " + err.Error())
+
+	// An EVAL response can be lost after the delta was applied. Retry only
+	// invalidation, never the additive change. Fence late pre-commit snapshots
+	// and leave a known replacement generation (and its reservations) alone.
+	const invalidate = `
+if ARGV[1] ~= '' and redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[2], 1, 'EX', ARGV[2])
+return redis.call('DEL', KEYS[1])`
+	repair := func() error {
+		return client.Eval(context.Background(), invalidate, []string{c.key, c.key + ":quota-fence"},
+			c.generation, tokenCacheFenceSeconds).Err()
 	}
+	if err := repair(); err == nil {
+		return
+	}
+	goQuotaCacheUpdate(func() {
+		var err error
+		for _, delay := range []time.Duration{100 * time.Millisecond, time.Second, 3 * time.Second} {
+			time.Sleep(delay)
+			if err = repair(); err == nil {
+				return
+			}
+		}
+		common.SysError(fmt.Sprintf("failed to invalidate committed task quota cache (id=%d token=%t): %v", c.id, c.token, err))
+	})
 }
 
 func reserveUserQuotaDB(id int, quota int) (bool, error) {
