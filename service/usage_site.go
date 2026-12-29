@@ -276,7 +276,12 @@ func GetSiteUsage(query SiteUsageQuery) (dto.SiteUsageData, error) {
 		return dto.SiteUsageData{}, errors.New("时间范围无效")
 	}
 
-	merged, err := collectSiteUsageRows(query, model.SelfUsageDaySeconds)
+	chartGranularity, chartBucketSeconds := resolveUsageChartGranularity(query.ChartGranularity, query.StartTs, query.EndTs)
+	collectBucketSeconds := model.SelfUsageDaySeconds
+	if chartGranularity == SelfUsageGranularityHour {
+		collectBucketSeconds = chartBucketSeconds
+	}
+	merged, err := collectSiteUsageRows(query, collectBucketSeconds)
 	if err != nil {
 		return dto.SiteUsageData{}, err
 	}
@@ -302,40 +307,27 @@ func GetSiteUsage(query SiteUsageQuery) (dto.SiteUsageData, error) {
 			filtered = append(filtered, row)
 		}
 	}
-	chartGranularity, chartBucketSeconds := normalizeSelfUsageGranularity(query.ChartGranularity)
 	chartRows := filtered
+	tableRows := filtered
 	if chartGranularity == SelfUsageGranularityHour {
-		if !selfUsageRangeIsSingleDay(query.StartTs, query.EndTs) {
-			chartGranularity = SelfUsageGranularityDay
-		} else {
-			hourlyMerged, err := collectSiteUsageRows(query, chartBucketSeconds)
-			if err != nil {
-				return dto.SiteUsageData{}, err
-			}
-			chartRows = make([]usageRow, 0, len(hourlyMerged))
-			for _, row := range hourlyMerged {
-				if siteUsageMatchesFilters(row, query) {
-					chartRows = append(chartRows, row)
-				}
-			}
-		}
+		tableRows = collapseHourlyUsageRowsToDays(filtered)
 	}
-	totals := sumSelfUsageTotals(filtered)
-	sortSelfUsageRows(filtered)
+	totals := sumSelfUsageTotals(tableRows)
+	sortSelfUsageRows(tableRows)
 	page, pageSize := normalizeSelfUsagePagination(query.Page, query.PageSize)
-	start := len(filtered)
-	if page-1 <= len(filtered)/pageSize {
+	start := len(tableRows)
+	if page-1 <= len(tableRows)/pageSize {
 		start = (page - 1) * pageSize
 	}
-	if start > len(filtered) {
-		start = len(filtered)
+	if start > len(tableRows) {
+		start = len(tableRows)
 	}
 	end := start + pageSize
-	if end > len(filtered) {
-		end = len(filtered)
+	if end > len(tableRows) {
+		end = len(tableRows)
 	}
 	items := make([]dto.SelfUsageRow, 0, end-start)
-	for _, row := range filtered[start:end] {
+	for _, row := range tableRows[start:end] {
 		items = append(items, toSiteUsageDTO(row))
 	}
 
@@ -350,7 +342,7 @@ func GetSiteUsage(query SiteUsageQuery) (dto.SiteUsageData, error) {
 		Rows: dto.SelfUsageRows{
 			Page:     page,
 			PageSize: pageSize,
-			Total:    len(filtered),
+			Total:    len(tableRows),
 			Items:    items,
 		},
 		Totals:        totals,

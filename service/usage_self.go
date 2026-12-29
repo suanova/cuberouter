@@ -204,6 +204,54 @@ func mergeSelfUsageRows(
 	return rows
 }
 
+// collapseHourlyUsageRowsToDays folds hourly rows into local-day buckets so a
+// single-day hourly chart and the daily table share one database snapshot.
+func collapseHourlyUsageRowsToDays(rows []usageRow) []usageRow {
+	if len(rows) == 0 {
+		return nil
+	}
+	hoursPerDay := model.SelfUsageDaySeconds / model.SelfUsageHourSeconds
+	byKey := make(map[usageRowKey]*usageRow, len(rows))
+	for _, row := range rows {
+		dayBucket := row.BucketKey / hoursPerDay
+		key := usageRowKey{
+			BucketKey:          dayBucket,
+			Type:               row.Type,
+			BillingAccountType: row.BillingAccountType,
+			OrganizationID:     row.OrganizationID,
+			OrganizationName:   row.OrganizationName,
+			ResponsibleUserID:  row.ResponsibleUserID,
+			TokenID:            row.TokenID,
+			TokenName:          row.TokenName,
+			ModelName:          row.ModelName,
+		}
+		target := byKey[key]
+		if target == nil {
+			cloned := row
+			cloned.BucketKey = dayBucket
+			byKey[key] = &cloned
+			continue
+		}
+		if target.ResponsibleName == "" && row.ResponsibleName != "" {
+			target.ResponsibleName = row.ResponsibleName
+		}
+		target.RequestCount += row.RequestCount
+		target.SuccessCount += row.SuccessCount
+		target.FailureCount += row.FailureCount
+		target.PromptTokens += row.PromptTokens
+		target.CompletionTokens += row.CompletionTokens
+		target.CacheTokens += row.CacheTokens
+		target.Quota += row.Quota
+		target.DiscountableQuota += row.DiscountableQuota
+		target.OriginalQuota += row.OriginalQuota
+	}
+	result := make([]usageRow, 0, len(byKey))
+	for _, row := range byKey {
+		result = append(result, *row)
+	}
+	return result
+}
+
 func buildSelfUsageOverview(rows []usageRow, personalQuota, organizationID int) dto.SelfUsageOverview {
 	var overview dto.SelfUsageOverview
 	overview.Personal.RemainingQuota = personalQuota
@@ -585,7 +633,12 @@ func GetSelfUsage(query SelfUsageQuery) (dto.SelfUsageData, error) {
 		return dto.SelfUsageData{}, errors.New("时间范围无效")
 	}
 
-	merged, err := collectSelfUsageRows(query, model.SelfUsageDaySeconds)
+	chartGranularity, chartBucketSeconds := resolveUsageChartGranularity(query.ChartGranularity, query.StartTs, query.EndTs)
+	collectBucketSeconds := model.SelfUsageDaySeconds
+	if chartGranularity == SelfUsageGranularityHour {
+		collectBucketSeconds = chartBucketSeconds
+	}
+	merged, err := collectSelfUsageRows(query, collectBucketSeconds)
 	if err != nil {
 		return dto.SelfUsageData{}, err
 	}
@@ -611,42 +664,29 @@ func GetSelfUsage(query SelfUsageQuery) (dto.SelfUsageData, error) {
 			filtered = append(filtered, row)
 		}
 	}
-	chartGranularity, chartBucketSeconds := normalizeSelfUsageGranularity(query.ChartGranularity)
 	chartRows := filtered
+	tableRows := filtered
 	if chartGranularity == SelfUsageGranularityHour {
-		if !selfUsageRangeIsSingleDay(query.StartTs, query.EndTs) {
-			chartGranularity = SelfUsageGranularityDay
-		} else {
-			hourlyMerged, err := collectSelfUsageRows(query, chartBucketSeconds)
-			if err != nil {
-				return dto.SelfUsageData{}, err
-			}
-			chartRows = make([]usageRow, 0, len(hourlyMerged))
-			for _, row := range hourlyMerged {
-				if selfUsageMatchesFilters(row, query) {
-					chartRows = append(chartRows, row)
-				}
-			}
-		}
+		tableRows = collapseHourlyUsageRowsToDays(filtered)
 	}
-	totals := sumSelfUsageTotals(filtered)
-	sortSelfUsageRows(filtered)
+	totals := sumSelfUsageTotals(tableRows)
+	sortSelfUsageRows(tableRows)
 	page, pageSize := normalizeSelfUsagePagination(query.Page, query.PageSize)
 	// Guard the multiplication: a huge page number would overflow into a
 	// negative start and panic the slice below.
-	start := len(filtered)
-	if page-1 <= len(filtered)/pageSize {
+	start := len(tableRows)
+	if page-1 <= len(tableRows)/pageSize {
 		start = (page - 1) * pageSize
 	}
-	if start > len(filtered) {
-		start = len(filtered)
+	if start > len(tableRows) {
+		start = len(tableRows)
 	}
 	end := start + pageSize
-	if end > len(filtered) {
-		end = len(filtered)
+	if end > len(tableRows) {
+		end = len(tableRows)
 	}
 	items := make([]dto.SelfUsageRow, 0, end-start)
-	for _, row := range filtered[start:end] {
+	for _, row := range tableRows[start:end] {
 		items = append(items, toSelfUsageDTO(row))
 	}
 
@@ -662,7 +702,7 @@ func GetSelfUsage(query SelfUsageQuery) (dto.SelfUsageData, error) {
 		Rows: dto.SelfUsageRows{
 			Page:     page,
 			PageSize: pageSize,
-			Total:    len(filtered),
+			Total:    len(tableRows),
 			Items:    items,
 		},
 		Totals:        totals,
@@ -721,6 +761,17 @@ func normalizeSelfUsageGranularity(value string) (string, int64) {
 		return SelfUsageGranularityHour, model.SelfUsageHourSeconds
 	}
 	return SelfUsageGranularityDay, model.SelfUsageDaySeconds
+}
+
+// resolveUsageChartGranularity picks the primary read bucket for a usage query.
+// A single-day hourly chart reads hourly rows once and folds them to days for
+// the table, so the chart and table totals share one snapshot.
+func resolveUsageChartGranularity(value string, startTs, endTs int64) (string, int64) {
+	granularity, bucketSeconds := normalizeSelfUsageGranularity(value)
+	if granularity == SelfUsageGranularityHour && !selfUsageRangeIsSingleDay(startTs, endTs) {
+		return SelfUsageGranularityDay, model.SelfUsageDaySeconds
+	}
+	return granularity, bucketSeconds
 }
 
 // selfUsageRangeIsSingleDay reports whether both ends fall on the same local

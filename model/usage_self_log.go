@@ -123,9 +123,9 @@ func usageLogRowAggregateSelect() (string, []any) {
 		"COALESCE(SUM(CASE WHEN type = ? THEN completion_tokens ELSE 0 END), 0) AS completion_tokens, " +
 		"COALESCE(SUM(CASE WHEN type = ? THEN cache_tokens ELSE 0 END), 0) AS cache_tokens, " +
 		"COALESCE(SUM(CASE WHEN type = ? AND usage_source = ? AND COALESCE(other, '') LIKE ? THEN 0 " +
-		"WHEN type = ? THEN quota WHEN type = ? THEN -quota ELSE 0 END), 0) AS quota, " +
-		"COALESCE(SUM(" + billableExpr + " THEN quota ELSE 0 END), 0) AS discountable_quota, " +
-		"COALESCE(SUM(" + billableExpr + " THEN quota * 1.0 / (CASE WHEN discount_ratio > 0 THEN discount_ratio ELSE 1 END) ELSE 0 END), 0) AS original_quota"
+		"WHEN type = ? THEN logs.quota WHEN type = ? THEN -logs.quota ELSE 0 END), 0) AS quota, " +
+		"COALESCE(SUM(" + billableExpr + " THEN logs.quota ELSE 0 END), 0) AS discountable_quota, " +
+		"COALESCE(SUM(" + billableExpr + " THEN logs.quota * 1.0 / (CASE WHEN discount_ratio > 0 THEN discount_ratio ELSE 1 END) ELSE 0 END), 0) AS original_quota"
 
 	args := make([]any, 0, 30)
 	args = append(args, successArgs...)

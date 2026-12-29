@@ -198,11 +198,11 @@
 - 执行时机：全部节点升级完成后（保证新写入与新列就绪）；执行前备份相关表或快照，准备回滚 SQL。
 - **outcome（2026-10-08 起至部署前 cutoff）**：
   - `type=2 AND usage_source='text'`：`other LIKE '%"partial_settled":true%'` 或 `LIKE '%"settle_failed":true%'` 或 `content LIKE '%上游没有返回计费信息%'` / `'%上游无计费信息%'` / `'%（可能是上游超时）%'`（覆盖文本/音频/WSS 的零 token 分支）→ `failed`；其余 → `success`（`reject_reason` 按 success；渠道测试行可标 `excluded` 或保持不计入，按最终实现统一）。
-  - error 失败：在 `created_at BETWEEN outcome_start AND rollout_cutoff_ts`（`outcome_start` 起至 `rollout_cutoff_ts`，含端点；`rollout_cutoff_ts` 在全部节点升级完成后、回填开始前捕获）范围内，对每个非空 `request_id`：若不存在同 `request_id` 且 `outcome IN ('success','failed')` 的任意行（包括新写 `type=8` 失败记录与 consume 行）、不存在同 `request_id` 的任意 text consume 行（`type=2 AND usage_source='text'`，含 `outcome=''`）、不存在同 `request_id` 的 task/MJ 非 fee 计费行（`type IN (2,6) AND usage_source IN ('task','mj')`）且不存在同 `request_id` 的 `tasks`/`midjourneys` 行，取一条 `type=5` 行（如 MIN(id)）标 `failed`；多条重试只标一条；已有结果（consume/task/MJ 计费行或任务/MJ 表行）的 error 行不标。`rollout_cutoff_ts` 防止回填把新部署后已带 outcome 的请求再标一次，重复执行幂等。
+  - error 失败：在 `created_at BETWEEN outcome_start AND rollout_cutoff_ts`（`outcome_start` 起至 `rollout_cutoff_ts`，含端点；`rollout_cutoff_ts` 在全部节点升级完成后、回填开始前捕获）范围内，对每个非空 `request_id`：若不存在同 `request_id` 且 `outcome IN ('success','failed')` 的任意行（包括新写 `type=8` 失败记录与 consume 行）、不存在同 `request_id` 的任意 text consume 行（`type=2 AND usage_source='text'`，含 `outcome=''`）、不存在同 `request_id` 的 task/MJ 非 fee 计费行（`type IN (2,6) AND usage_source IN ('task','mj')`）且不存在同 `request_id` 的 `tasks`/`midjourneys` 行，取一条 `type=5` 行（如 MIN(id)）标 `failed`，同时把 `usage_source` 置为 `'text'`（历史 `mj_*`/`swap_face` error-only 行可能已被 Go 回填标为 `mj`，不改回 `text` 会被用量聚合排除；已有 tasks/midjourneys 行或计费行的请求已由上述排除条件跳过）；多条重试只标一条；已有结果（consume/task/MJ 计费行或任务/MJ 表行）的 error 行不标。`rollout_cutoff_ts` 防止回填把新部署后已带 outcome 的请求再标一次，重复执行幂等。
   - 限制：WSS/音频历史 `SettleBilling` 失败没有标记（新写入会补 `settle_failed`），历史无法区分，按现状成功处理。
 - **discount_ratio（2026-12-01 起）**：
-  - logs：text consume 取 `other->>'group_ratio'`（已验证与用户折扣一致；缺失按 1）；条件 `discount_ratio <= 0`（新列默认 0，新写入已显式落正值，回填过的行不再命中）；
-  - tasks：取 `private_data->'billing_context'->>'user_model_discount'`（12 月 100% 有 BillingContext；缺失/0 按 1）；条件 `discount_ratio <= 0`；
+  - logs：text consume 取 `other->>'group_ratio'`（已验证与用户折扣一致；PG 需先 `NULLIF(...,'')::numeric` 再 `NULLIF(...,0)`/`COALESCE(...,1)`；缺失/0 按 1）；条件 `discount_ratio <= 0`（新列默认 0，新写入已显式落正值，回填过的行不再命中）；
+  - tasks：取 `private_data->'billing_context'->>'user_model_discount'`（12 月 100% 有 BillingContext；缺失/0 按 1，PG 同样先转 numeric 再 `NULLIF(...,0)`/`COALESCE(...,1)`）；条件 `discount_ratio <= 0`；
   - midjourneys：12 月无数据；如有则从 MJ 计费日志按 `request_id` 关联 `group_ratio`。
   - 12-01 之前不补（已对账；新列默认 0 读路径按 1，旧区间原始费用退化为=实际，符合范围）。
 - **组织失败任务清理**：cn 12 月 27 条（quota 2,917,736 ≈¥42.60）把 `tasks.quota` 置 0；若存在 `billing_context.exact_quota` 同步清空。

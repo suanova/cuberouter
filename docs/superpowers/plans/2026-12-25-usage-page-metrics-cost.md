@@ -335,12 +335,12 @@
 - 参数：`@rollout_cutoff_ts`（全部节点升级完成后、回填开始前的 Unix 秒）、`@outcome_start=2026-10-08 00:00 +08`、`@dec_start=2026-12-01 00:00 +08`、`@dec_cutoff` 当前部署/回填时间。
 - 回填 SQL（PG 主版本；附 SQLite/MySQL 说明）：
   1. `logs` outcome consume：`type=2 AND usage_source='text' AND created_at BETWEEN @outcome_start AND @rollout_cutoff_ts AND outcome=''`；failed 条件 `other LIKE '%"partial_settled":true%' OR other LIKE '%"settle_failed":true%' OR content LIKE '%上游没有返回计费信息%' OR content LIKE '%上游无计费信息%' OR content LIKE '%（可能是上游超时）%'`；其余 success；渠道测试行按最终实现（可标 excluded 或留空，但必须被排除条件命中）。
-  2. `logs` outcome error-only：`type=5 AND created_at BETWEEN @outcome_start AND @rollout_cutoff_ts AND outcome='' AND request_id <> ''`；对每个 request_id 且 `NOT EXISTS (SELECT 1 FROM logs x WHERE x.request_id=e.request_id AND x.outcome IN ('success','failed'))` 选 `MIN(id)` 标 failed；重跑幂等。
-  3. `logs.discount_ratio`（>= @dec_start 且 < @rollout_cutoff_ts）：`type=2 AND usage_source='text' AND discount_ratio <= 0` → `COALESCE(NULLIF(other::jsonb->>'group_ratio',''), 1)`。
-  4. `tasks.discount_ratio`（>= @dec_start）：`discount_ratio <= 0` → `COALESCE(NULLIF(private_data->'billing_context'->>'user_model_discount',''), 1)`（缺失/0 → 1）。
+  2. `logs` outcome error-only：`type=5 AND created_at BETWEEN @outcome_start AND @rollout_cutoff_ts AND outcome='' AND request_id <> ''`；对每个 `request_id`，只有同时满足以下条件才选 `MIN(id)` 标 `outcome='failed'` 并置 `usage_source='text'`：不存在同 `request_id` 且 `outcome IN ('success','failed')` 的任意行；不存在同 `request_id` 的 text consume 行（`type=2 AND usage_source='text'`，含 `outcome=''`）；不存在同 `request_id` 的 task/MJ 非 fee 计费行（`type IN (2,6) AND usage_source IN ('task','mj')`）；不存在同 `request_id` 的 `tasks`/`midjourneys` 行。历史 `mj_*`/`swap_face` error-only 行可能已被 Go 回填为 `usage_source='mj'`，不改回 `text` 会被聚合排除；重跑幂等。
+  3. `logs.discount_ratio`（>= @dec_start 且 < @rollout_cutoff_ts）：`type=2 AND usage_source='text' AND discount_ratio <= 0` → `COALESCE(NULLIF(NULLIF(other::jsonb->>'group_ratio', '')::numeric, 0), 1)`（PG 中 `->>` 返回 text，必须先转 numeric 再 `NULLIF(...,0)`/`COALESCE(...,1)`）。
+  4. `tasks.discount_ratio`（>= @dec_start）：`discount_ratio <= 0` → `COALESCE(NULLIF(NULLIF(private_data->'billing_context'->>'user_model_discount', '')::numeric, 0), 1)`（缺失/0 → 1）。
   5. `tasks.quota` 组织失败清理：`status='FAILURE' AND billing_account_type='organization' AND quota > 0 AND submit_time/created_at >= @dec_start AND < @rollout_cutoff_ts` → `quota=0`，并清 `private_data->'billing_context'->>'exact_quota'`（如存在；PG `jsonb_set`/移除键）。
   6. `midjourneys`：12 月无数据；如需，按 `request_id` 关联 MJ 计费日志补 `discount_ratio`，失败行 quota 清零规则同 tasks。
-- 验收查询：12 月 `logs` outcome 分布、error-with-consume 去重、渠道测试排除、`tasks` 失败 quota=0、每行 `request=success+failure` 抽样校验。
+- 验收查询：12 月 `logs` outcome 分布、error-with-consume 去重、重试后已有 `tasks`/`midjourneys` 行的 error-only 请求不额外标 failed、渠道测试排除、`tasks` 失败 quota=0、每行 `request=success+failure` 抽样校验。
 
 - [ ] **Step 1: 写 runbook 文件**：包含备份命令（`CREATE TABLE ..._backup_20261225 AS SELECT ...` 或 pg_dump）、幂等执行顺序、回滚 SQL、上线后验证查询。
 - [ ] **Step 2: 在本地测试库验证 SQL 语法与幂等**（SQLite 用 sqlite3 或 Go 测试 fixture 模拟转化；若有本地 PG 则用 psql 实测；记录结果）。Expected: 第二次执行影响 0 行，抽样计数符合预期。

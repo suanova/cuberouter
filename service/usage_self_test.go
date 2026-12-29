@@ -582,6 +582,51 @@ func TestGetSelfUsageChartsUseHourlyBucketsForSingleDay(t *testing.T) {
 	}, multi.Charts)
 }
 
+func TestGetSelfUsageHourlyChartUsesSingleTaskSnapshot(t *testing.T) {
+	db := newSelfUsageTestDB(t)
+	day := time.Date(2026, 11, 3, 0, 0, 0, 0, time.Local)
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
+	require.NoError(t, db.Create(&model.Model{ModelName: "wan3.0-video", Tags: "视频生成"}).Error)
+	require.NoError(t, db.Create(&model.Task{
+		TaskID: "task-transition", UserId: 7, ActorUserId: 7, BillingAccountType: "personal",
+		Status: model.TaskStatusInProgress, Quota: 40, DiscountRatio: 0.6,
+		SubmitTime: day.Add(10*time.Hour + 30*time.Minute).Unix(),
+		Properties: model.Properties{OriginModelName: "wan3.0-video"},
+	}).Error)
+
+	// Simulate a task transitioning after the task query completes. The table
+	// and hourly chart must both come from the same snapshot.
+	callbackName := "test:usage-task-transition-after-query"
+	fired := false
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if fired || tx.Statement.Table != "tasks" {
+			return
+		}
+		fired = true
+		require.NoError(t, db.Exec("UPDATE tasks SET status = ? WHERE task_id = ?", model.TaskStatusSuccess, "task-transition").Error)
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(callbackName) })
+
+	got, err := GetSelfUsage(SelfUsageQuery{
+		ActorUserId:      7,
+		StartTs:          day.Unix(),
+		EndTs:            day.Add(24*time.Hour - time.Second).Unix(),
+		ChartGranularity: SelfUsageGranularityHour,
+		Page:             1,
+		PageSize:         20,
+	})
+	require.NoError(t, err)
+	chartQuota, chartRequests := 0, 0
+	for _, point := range got.Charts {
+		chartQuota += point.Quota
+		chartRequests += point.RequestCount
+	}
+	assert.Equal(t, got.Totals.Quota, chartQuota)
+	assert.Equal(t, got.Totals.RequestCount, chartRequests)
+	assert.Zero(t, got.Totals.Quota)
+	assert.Zero(t, got.Totals.RequestCount)
+}
+
 func TestGetSelfUsageActualCostMatchesTokenUsageSummary(t *testing.T) {
 	db := newSelfUsageTestDB(t)
 	now := common.GetTimestamp()
