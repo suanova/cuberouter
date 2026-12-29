@@ -61,6 +61,9 @@ func runLogTextSearchAssertions(t *testing.T) {
 	q.ChannelID = "1"
 	assert.EqualValues(t, 1, CountAllTasks(q))
 	require.Len(t, GetAllTasks(0, 10, q), 1)
+	q = TaskQueryParams{MjID: " J "}
+	require.Error(t, q.ValidateTextFilters())
+	assert.Zero(t, CountAllTasks(q))
 }
 
 func TestLogTextSearchClickHouse(t *testing.T) {
@@ -119,7 +122,7 @@ func assertLogTextSearch(t *testing.T) {
 		{"explicit prefix", LogTextFilters{ModelName: "GpT%", TokenName: `team_!\a%`}, 3},
 		{"explicit suffix", LogTextFilters{ModelName: "%ASTRA", RequestID: "%BETA"}, 1},
 		{"anchor is significant", LogTextFilters{ModelName: "astra%"}, 0},
-		{"single literal underscore", LogTextFilters{ModelName: "astra", TokenName: "_"}, 3},
+		{"literal underscore", LogTextFilters{ModelName: "astra", TokenName: "M_"}, 3},
 		{"blank ignored", LogTextFilters{ModelName: "astra", Group: "  ", RequestID: "\t"}, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,7 +146,7 @@ func assertLogTextSearch(t *testing.T) {
 			assert.Equal(t, stat.Tpm, self.Tpm)
 		})
 	}
-	for _, pattern := range []string{"%%", " % ", "a%", "a%b%c%d", "_%"} {
+	for _, pattern := range []string{"%%", " % ", "a%", "a%b%c%d", "_%", " a ", "_"} {
 		_, _, err := GetAllLogs(LogTypeUnknown, 0, 0, "", "", "", 0, 10, 0, "", pattern, "", "", 0)
 		require.Error(t, err, pattern)
 		_, err = SumUsedQuota(LogTypeUnknown, 0, 0, LogTextFilters{RequestID: pattern}, 0, "", 0)

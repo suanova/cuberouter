@@ -57,17 +57,19 @@ func textMatchSQL(expression string, dialect common.DatabaseType) string {
 	}
 }
 
-// Validate before escaping or wrapping. Only an explicit % changes the anchoring.
-func (filter textFilter) condition(dialect common.DatabaseType) (string, string, error) {
-	value := strings.TrimSpace(filter.value)
-	if value == "" {
-		return "", "", nil
-	}
-	if err := validateLikePattern(value); err != nil {
-		return "", "", err
-	}
-	if !strings.Contains(value, "%") {
+// Implicit and explicit wildcards share the same minimum keyword length.
+func logSearchPattern(input string) (string, error) {
+	value := strings.TrimSpace(input)
+	if value != "" && !strings.Contains(value, "%") {
 		value = "%" + value + "%"
+	}
+	return value, validateLikePattern(value)
+}
+
+func (filter textFilter) condition(dialect common.DatabaseType) (string, string, error) {
+	value, err := logSearchPattern(filter.value)
+	if err != nil || value == "" {
+		return "", "", err
 	}
 	if dialect == common.DatabaseTypeClickHouse {
 		value = strings.NewReplacer(`\`, `\\`, "_", `\_`).Replace(value)

@@ -150,7 +150,8 @@ type TaskQueryParams struct {
 }
 
 func (params TaskQueryParams) ValidateTextFilters() error {
-	return validateLikePattern(strings.TrimSpace(params.MjID))
+	_, err := logSearchPattern(params.MjID)
+	return err
 }
 
 func (params TaskQueryParams) ApplyTextFilters(db *gorm.DB) (*gorm.DB, error) {

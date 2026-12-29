@@ -119,6 +119,9 @@ func TestGetAllTaskRejectsMalformedWildcard(t *testing.T) {
 		response := getAllTaskQuery(t, key+"=a%25%25")
 		require.False(t, response.Success, key)
 		require.Contains(t, response.Message, "连续的 %", key)
+		response = getAllTaskQuery(t, key+"=%20a%20")
+		require.False(t, response.Success, key)
+		require.Contains(t, response.Message, "至少为 2", key)
 	}
 }
 

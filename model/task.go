@@ -402,11 +402,12 @@ func (params SyncTaskQueryParams) textFilters() []textFilter {
 // Task list/count APIs do not return errors. Validate at the HTTP boundary.
 func (params SyncTaskQueryParams) ValidateTextFilters() error {
 	for _, f := range params.textFilters() {
-		if err := validateLikePattern(strings.TrimSpace(f.value)); err != nil {
+		if _, err := logSearchPattern(f.value); err != nil {
 			return err
 		}
 	}
-	return validateLikePattern(strings.TrimSpace(params.Username))
+	_, err := logSearchPattern(params.Username)
+	return err
 }
 
 // ApplyTextFilters is shared by organization, personal and admin task queries.
