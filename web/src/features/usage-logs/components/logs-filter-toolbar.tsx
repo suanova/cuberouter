@@ -96,7 +96,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
   const textSearchHint =
     props.showTextSearchHint !== false
       ? t(
-          'Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.'
+          'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly.'
         )
       : null
   const hasAdvancedFilters = props.advancedFilters != null
@@ -215,8 +215,8 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
             <DrawerHeader className='border-border/70 border-b px-4 py-3 text-left'>
               <DrawerTitle>{t('Filter')}</DrawerTitle>
               <DrawerDescription>
-                {textSearchHint ??
-                  t('Adjust filters, then search to refresh the logs.')}
+                {textSearchHint && `${textSearchHint} `}
+                {t('Adjust filters, then search to refresh the logs.')}
               </DrawerDescription>
             </DrawerHeader>
             <div className='flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-4 py-3'>

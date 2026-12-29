@@ -237,7 +237,7 @@ describe('log filter bars', () => {
 
     expect(
       screen.getByText(
-        'Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.'
+        'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly.'
       )
     ).toBeVisible()
   })
@@ -254,7 +254,7 @@ describe('log filter bars', () => {
       renderBar()
       await userEvent.click(screen.getByRole('button', { name: 'Filter' }))
       expect(await screen.findByRole('dialog')).toHaveAccessibleDescription(
-        'Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.'
+        'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly. Adjust filters, then search to refresh the logs.'
       )
     } finally {
       media.mockRestore()

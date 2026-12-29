@@ -6688,6 +6688,6 @@
     "Upstream Status Code": "上游狀態碼",
     "Response Headers": "回應標頭",
     "Available rewards are below the minimum transfer amount": "可用獎勵低於最低轉移金額",
-    "Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.": "文字篩選支援部分比對，不區分大小寫，可用 % 作為萬用字元。數字 ID 須完全相符。"
+    "Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly.": "文字至少輸入 2 個字元，支援部分比對，不區分大小寫，可用 % 作為萬用字元。數字 ID 須完全相符。"
   }
 }
