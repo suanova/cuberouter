@@ -129,7 +129,7 @@ func StreamOrganizationUsageExportLogs(organizationId, responsibleUserId int, st
 // match GetSiteUsageLogRowsByBucket.
 func StreamSiteUsageExportLogs(filter SiteUsageFilter, startTs, endTs int64, fn func(UsageExportLogRow) error) error {
 	query := LOG_DB.Table("logs").
-		Select(usageExportLogBaseColumns+", COALESCE(actor_user_id,0) AS responsible_user_id")
+		Select(usageExportLogBaseColumns + ", COALESCE(actor_user_id,0) AS responsible_user_id")
 	query = filter.apply(query)
 	query = applySelfUsageLogRowConditions(query, startTs, endTs)
 	return streamUsageExportLogs(query, fn)
