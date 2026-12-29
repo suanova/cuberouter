@@ -73,18 +73,40 @@ func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
 			return errors.New("task cost exceeds reserved organization quota")
 		}
 		inserted = *task
-		if inserted.Status == model.TaskStatusSuccess {
+		switch inserted.Status {
+		case model.TaskStatusSuccess:
 			inserted.PrivateData.PendingSettlement = taskSubmissionSettlement(task)
 			inserted.SettlementPending = true
+		case model.TaskStatusFailure:
+			// The plugin reported failure without billable usage. A submit
+			// price adjustment cannot replace the outstanding precharge.
+			inserted.Quota = session.PreConsumedQuota
+			if inserted.Quota > 0 {
+				inserted.PrivateData.PendingSettlement = &model.TaskPendingSettlement{Plan: &model.TaskPendingSettlementPlan{}}
+				inserted.SettlementPending = true
+			}
+		}
+		postChannelQuota := inserted.ChannelId > 0 && inserted.Quota > 0
+		if postChannelQuota {
+			bc := model.TaskBillingContext{}
+			if inserted.PrivateData.BillingContext != nil {
+				bc = *inserted.PrivateData.BillingContext
+			}
+			bc.ChannelQuotaRecorded = true
+			inserted.PrivateData.BillingContext = &bc
 		}
 		if err := tx.WithContext(ctx).Create(&inserted).Error; err != nil {
 			return err
 		}
-		// Immediate failures never enter success recovery. Keep their
-		// original channel accounting after submit-time settlement.
-		if inserted.Status != model.TaskStatusFailure && inserted.ChannelId > 0 && inserted.Quota > 0 {
-			return tx.Model(&model.Channel{}).Where("id = ?", inserted.ChannelId).
-				Update("used_quota", gorm.Expr("used_quota + ?", inserted.Quota)).Error
+		if postChannelQuota {
+			result := tx.Model(&model.Channel{}).Where("id = ?", inserted.ChannelId).
+				Update("used_quota", gorm.Expr("used_quota + ?", inserted.Quota))
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return errors.New("task billing channel not found")
+			}
 		}
 		return nil
 	})
@@ -97,6 +119,12 @@ func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
 // SettleSubmittedTask preserves the submit barrier. An immediate SUCCESS
 // keeps its plan on failure and uses normal lease fencing on success.
 func SettleSubmittedTask(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) error {
+	if task.Status == model.TaskStatusFailure && task.SettlementPending {
+		if !recoverPendingTaskSettlement(c, task) {
+			return errors.New("immediate task failure pending refund")
+		}
+		return nil
+	}
 	if err := SettleBilling(c, info, task.Quota); err != nil {
 		return err
 	}
@@ -109,6 +137,9 @@ func SettleSubmittedTask(c *gin.Context, info *relaycommon.RelayInfo, task *mode
 // LogTaskConsumption 记录任务消费日志和统计信息（仅记录，不涉及实际扣费）。
 // 实际扣费已由 BillingSession（PreConsumeBilling + SettleBilling）完成。
 func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) {
+	if task.OrganizationBillingSessionId > 0 && task.Status == model.TaskStatusFailure {
+		return
+	}
 	tokenName := c.GetString("token_name")
 	logContent := fmt.Sprintf("操作 %s", info.Action)
 	// 支持任务仅按次计费
@@ -179,7 +210,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	if !IsOrganizationBilling(info) {
 		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
 	}
-	if task.OrganizationBillingSessionId == 0 || task.Status == model.TaskStatusFailure {
+	if task.OrganizationBillingSessionId == 0 {
 		model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
 	}
 }
@@ -733,10 +764,29 @@ func reconcileRefundedOrganizationTask(task *model.Task) {
 		bc = *task.PrivateData.BillingContext
 	}
 	bc.OrganizationSessionRefunded = true
+	bc.ChannelQuotaRecorded = false
 	bc.ExactQuota = ""
 	bc.ExactQuotaUnavailable = true
 	task.PrivateData.BillingContext = &bc
 	task.Quota = 0
+}
+
+// Call only after winning the terminal or settlement CAS, using the original
+// task. The enclosing transaction rolls back the CAS if the reversal fails.
+func reverseRefundedTaskChannelTx(tx *gorm.DB, task *model.Task) error {
+	bc := task.PrivateData.BillingContext
+	if bc == nil || !bc.ChannelQuotaRecorded || task.Quota <= 0 || task.ChannelId <= 0 {
+		return nil
+	}
+	result := tx.Model(&model.Channel{}).Where("id = ?", task.ChannelId).
+		Update("used_quota", gorm.Expr("used_quota - ?", task.Quota))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("refunded task billing channel not found")
+	}
+	return nil
 }
 
 func applyTaskSettlementExactQuota(task *model.Task, charge TaskQuotaCharge, exactUsable bool) {
@@ -841,7 +891,16 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 				}
 				final.SettlementPending = false
 				final.SettlementClaimedAt = 0
-				if persistErr := persistTaskTx(model.DB); persistErr != nil {
+				persistErr := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+					if saveErr := persistTaskTx(tx); saveErr != nil {
+						return saveErr
+					}
+					if errors.Is(err, errOrganizationSessionRefunded) {
+						return reverseRefundedTaskChannelTx(tx, task)
+					}
+					return nil
+				})
+				if persistErr != nil {
 					logger.LogError(ctx, fmt.Sprintf("组织任务 %s 回写结算状态失败: %s", task.TaskID, persistErr))
 					return false, true
 				}

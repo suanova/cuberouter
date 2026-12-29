@@ -303,6 +303,9 @@ type TaskBillingContext struct {
 	// A late success cannot reopen a refunded organization ledger. Keep the
 	// discrepancy on the task for reconciliation even after retries stop.
 	OrganizationSessionRefunded bool `json:"organization_session_refunded,omitempty"`
+	// Only newer organization tasks post the channel baseline in the same
+	// transaction as the task. A legacy precharge alone is not proof of posting.
+	ChannelQuotaRecorded bool `json:"channel_quota_recorded,omitempty"`
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）
@@ -1014,6 +1017,7 @@ func (t *Task) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
 	if t.PrivateData.BillingContext != nil {
 		cleared := *t.PrivateData.BillingContext
 		cleared.ExactQuota = ""
+		cleared.ChannelQuotaRecorded = false
 		raw, err := common.Marshal(&cleared)
 		if err != nil {
 			return false, err

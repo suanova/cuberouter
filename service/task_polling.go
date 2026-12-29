@@ -705,6 +705,9 @@ func commitPolledTaskStatus(task *model.Task, fromStatus model.TaskStatus) (bool
 			}
 		}
 		won, err = terminal.UpdateWithStatusTx(tx, fromStatus)
+		if err == nil && won && session.Status == model.OrganizationBillingSessionStatusRefunded {
+			return reverseRefundedTaskChannelTx(tx, task)
+		}
 		return err
 	})
 	if err == nil && won {
