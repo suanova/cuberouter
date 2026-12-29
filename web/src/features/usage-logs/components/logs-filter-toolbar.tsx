@@ -95,7 +95,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
 
   const textSearchHint = props.showTextSearchHint
     ? t(
-        'Text filters match partial values regardless of case. Use % as a wildcard.'
+        'Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.'
       )
     : null
   const hasAdvancedFilters = props.advancedFilters != null

@@ -23,8 +23,12 @@ import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { formatQuota } from '@/lib/format'
 
-import { listOrganizationTasks } from '../../api'
+import {
+  listOrganizationTasks,
+  listOrganizationMidjourneyTasks,
+} from '../../api'
 import type { OrganizationTaskRow } from '../../types'
+import { OrganizationMidjourneyTaskList } from '../organization-midjourney-task-list'
 import { OrganizationTasksSection } from '../organization-tasks-section'
 
 // The URL is the page's state, not this section's; the harness supplies a fixed
@@ -40,6 +44,7 @@ vi.mock('../organization-page-provider', async (importOriginal) => ({
 vi.mock('../../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../api')>()),
   listOrganizationTasks: vi.fn(),
+  listOrganizationMidjourneyTasks: vi.fn(),
 }))
 
 const listTasksMock = vi.mocked(listOrganizationTasks)
@@ -171,4 +176,35 @@ describe('organization tasks section', () => {
       screen.queryByRole('button', { name: /Export/ })
     ).not.toBeInTheDocument()
   })
+})
+
+describe('organization drawing filters', () => {
+  test.each([true, false])(
+    'clarifies exact channel IDs for wide access (%s)',
+    async (canViewWideData) => {
+      vi.mocked(listOrganizationMidjourneyTasks).mockResolvedValue({
+        success: true,
+        data: { page: 1, page_size: 20, total: 0, items: [] },
+      })
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <OrganizationMidjourneyTaskList
+            organizationId={ORGANIZATION_ID}
+            canViewWideData={canViewWideData}
+            onForbidden={() => undefined}
+          />
+        </QueryClientProvider>
+      )
+
+      expect(await screen.findByPlaceholderText('Task ID')).toBeVisible()
+      if (canViewWideData) {
+        expect(screen.getByPlaceholderText('Channel ID')).toBeVisible()
+        expect(screen.getByText(/Numeric IDs match exactly/)).toBeVisible()
+      } else {
+        expect(
+          screen.queryByPlaceholderText('Channel ID')
+        ).not.toBeInTheDocument()
+      }
+    }
+  )
 })

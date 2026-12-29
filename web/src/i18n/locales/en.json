@@ -6687,6 +6687,6 @@
     "Error Code": "Error Code",
     "Upstream Status Code": "Upstream Status Code",
     "Response Headers": "Response Headers",
-    "Text filters match partial values regardless of case. Use % as a wildcard.": "Text filters match partial values regardless of case. Use % as a wildcard."
+    "Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.": "Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly."
   }
 }

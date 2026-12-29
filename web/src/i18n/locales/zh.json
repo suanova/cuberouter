@@ -6687,6 +6687,6 @@
     "Error Code": "错误码",
     "Upstream Status Code": "上游状态码",
     "Response Headers": "响应头",
-    "Text filters match partial values regardless of case. Use % as a wildcard.": "文本筛选支持部分匹配，不区分大小写。可用 % 作为通配符。"
+    "Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.": "文本筛选支持部分匹配，不区分大小写，可用 % 作为通配符。数字 ID 精确匹配。"
   }
 }

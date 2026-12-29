@@ -110,7 +110,7 @@ describe('CommonLogsFilterBar billing filter visibility', () => {
 
     expect(
       screen.getByText(
-        'Text filters match partial values regardless of case. Use % as a wildcard.'
+        'Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.'
       )
     ).toBeVisible()
   })
@@ -127,7 +127,7 @@ describe('CommonLogsFilterBar billing filter visibility', () => {
       renderBar()
       await userEvent.click(screen.getByRole('button', { name: 'Filter' }))
       expect(await screen.findByRole('dialog')).toHaveAccessibleDescription(
-        'Text filters match partial values regardless of case. Use % as a wildcard.'
+        'Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.'
       )
     } finally {
       media.mockRestore()

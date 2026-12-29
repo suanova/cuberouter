@@ -236,7 +236,7 @@ export function OrganizationMidjourneyTaskList(
                 // channel id and nothing else; this is not a name search.
                 <OrganizationTextFilter
                   value={filters.channel_id}
-                  placeholder={t('Channel')}
+                  placeholder={t('Channel ID')}
                   onChange={(value) =>
                     setOrganizationTextFilter(
                       onColumnFiltersChange,
