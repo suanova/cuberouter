@@ -71,6 +71,7 @@ func TestLogTextSearchClickHouse(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TEST_CLICKHOUSE_DSN is not configured")
 	}
+	setupTaskQueryFilterTestDB(t)
 	db, err := gorm.Open(clickhouse.Open(normalizeClickHouseDSN(dsn)), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
@@ -96,6 +97,27 @@ func TestLogTextSearchClickHouse(t *testing.T) {
 	schema = strings.Replace(schema, "CREATE TABLE IF NOT EXISTS logs", "CREATE TEMPORARY TABLE logs", 1)
 	require.NoError(t, db.Exec(schema).Error)
 	assertLogTextSearch(t)
+	t.Run("separate users and shared zero log IDs", func(t *testing.T) {
+		owner := User{Username: "current-owner", DisplayName: "Atlas Member", AffCode: "ch-owner"}
+		require.NoError(t, DB.Create(&owner).Error)
+		require.NoError(t, LOG_DB.Create(&[]Log{
+			{ResponsibleUserId: owner.Id, RequestId: "live", Quota: 10},
+			{ResponsibleName: "Atlas Archive", RequestId: "snapshot", Quota: 20},
+			{ResponsibleUserId: owner.Id, ResponsibleName: "Atlas", RequestId: "both", Quota: 40},
+			{ResponsibleName: "Unrelated", RequestId: "neither", Quota: 80},
+		}).Error)
+		var quota int
+		err := ForEachResponsibleLogBatch(LOG_DB.Model(&Log{}), "TLaS", func(query *gorm.DB) error {
+			var sum int
+			if err := query.Select("SUM(quota)").Scan(&sum).Error; err != nil {
+				return err
+			}
+			quota += sum
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 70, quota)
+	})
 }
 
 func assertLogTextSearch(t *testing.T) {

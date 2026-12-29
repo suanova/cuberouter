@@ -99,12 +99,11 @@ type LogTextFilters struct {
 	Group             string
 	RequestID         string
 	UpstreamRequestID string
-	ResponsibleName   string
 }
 
 func (f LogTextFilters) Apply(tx *gorm.DB) (*gorm.DB, error) {
 	dialect := common.LogDatabaseType()
-	tx, err := applyTextFilters(tx, dialect,
+	return applyTextFilters(tx, dialect,
 		textFilter{"logs.model_name", f.ModelName},
 		textFilter{"logs.username", f.Username},
 		textFilter{"logs.token_name", f.TokenName},
@@ -112,33 +111,88 @@ func (f LogTextFilters) Apply(tx *gorm.DB) (*gorm.DB, error) {
 		textFilter{"logs.request_id", f.RequestID},
 		textFilter{"logs.upstream_request_id", f.UpstreamRequestID},
 	)
-	if err != nil || strings.TrimSpace(f.ResponsibleName) == "" {
-		return tx, err
+}
+
+// ForEachResponsibleLogBatch visits disjoint ranges in list order, so callers can
+// page and aggregate without materializing every matching user from a separate DB.
+func ForEachResponsibleLogBatch(tx *gorm.DB, name string, visit func(*gorm.DB) error) error {
+	if strings.TrimSpace(name) == "" {
+		return visit(tx)
 	}
 
-	// Match snapshots as well as current names. A separate log database has no users table.
-	live, pattern, err := (textFilter{"username", f.ResponsibleName}).condition(common.MainDatabaseType())
+	live, pattern, err := (textFilter{"username", name}).condition(common.MainDatabaseType())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	display := textMatchSQL("display_name", common.MainDatabaseType())
-	users := DB.Model(&User{}).Where(live+" OR "+display, pattern, pattern)
-	username, snapshotPattern, err := (textFilter{"logs.username", f.ResponsibleName}).condition(dialect)
+	users := DB.Model(&User{}).Where(live+" OR "+display, pattern, pattern).Session(&gorm.Session{})
+	dialect := common.LogDatabaseType()
+	username, snapshotPattern, err := (textFilter{"logs.username", name}).condition(dialect)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	snapshot := textMatchSQL("logs.responsible_name", dialect)
-	names := tx.Session(&gorm.Session{NewDB: true}).Where(username, snapshotPattern).Or(snapshot, snapshotPattern)
+	names := tx.Session(&gorm.Session{NewDB: true}).Where(username, snapshotPattern).Or(snapshot, snapshotPattern).Session(&gorm.Session{})
 	if DB == LOG_DB {
-		names = names.Or("logs.responsible_user_id IN (?)", users.Select("id"))
-	} else {
-		var ids []int
-		if err := users.Pluck("id", &ids).Error; err != nil {
-			return nil, err
+		return visit(tx.Where(names.Or("logs.responsible_user_id IN (?)", users.Select("id"))))
+	}
+
+	// Only look up users on logs in the caller's filtered scope. ClickHouse
+	// rows can share ID 0, so page those by time. Keep ties for the same user together.
+	sortKey := "logs.id"
+	if dialect == common.DatabaseTypeClickHouse {
+		sortKey = "logs.created_at"
+	}
+	const batchSize = 500
+	const owner = "COALESCE(logs.responsible_user_id, 0)"
+	base := tx.Session(&gorm.Session{})
+	var beforeKey int64
+	var beforeOwner int
+	for first := true; ; first = false {
+		batch := base
+		if !first {
+			batch = base.Where("("+sortKey+" < ? OR ("+sortKey+" = ? AND "+owner+" < ?))", beforeKey, beforeKey, beforeOwner).Session(&gorm.Session{})
 		}
+		var keys []struct {
+			SortKey int64
+			Owner   int
+		}
+		err := batch.Select(sortKey + " AS sort_key, " + owner + " AS owner").Order(sortKey + " DESC, " + owner + " DESC").Limit(batchSize).Find(&keys).Error
+		if err != nil || len(keys) == 0 {
+			return err
+		}
+
+		candidates := make([]int, 0, len(keys))
+		seen := make(map[int]bool)
+		for _, key := range keys {
+			if key.Owner > 0 && !seen[key.Owner] {
+				seen[key.Owner] = true
+				candidates = append(candidates, key.Owner)
+			}
+		}
+		var ids []int
+		if len(candidates) > 0 {
+			if err := users.Where("id IN ?", candidates).Pluck("id", &ids).Error; err != nil {
+				return err
+			}
+		}
+		matches := names
 		if len(ids) > 0 {
-			names = names.Or("logs.responsible_user_id IN ?", ids)
+			matches = names.Or("logs.responsible_user_id IN ?", ids)
+		}
+		// An insert after the first lookup must not enter the page without
+		// its live name having been checked.
+		if first {
+			batch = batch.Where("("+sortKey+" < ? OR ("+sortKey+" = ? AND "+owner+" <= ?))", keys[0].SortKey, keys[0].SortKey, keys[0].Owner)
+		}
+		last := keys[len(keys)-1]
+		beforeKey, beforeOwner = last.SortKey, last.Owner
+		batch = batch.Where("("+sortKey+" > ? OR ("+sortKey+" = ? AND "+owner+" >= ?))", beforeKey, beforeKey, beforeOwner)
+		if err := visit(batch.Where(matches)); err != nil {
+			return err
+		}
+		if len(keys) < batchSize {
+			return nil
 		}
 	}
-	return tx.Where(names), nil
 }
