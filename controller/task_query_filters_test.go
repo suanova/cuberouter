@@ -112,7 +112,7 @@ func TestGetAllTaskFiltersQueryParams(t *testing.T) {
 	}
 }
 
-func TestGetAllTaskRejectsMalformedWildcard(t *testing.T) {
+func TestGetAllTaskRejectsInvalidTextFilters(t *testing.T) {
 	setupTaskQueryFilterControllerTestDB(t)
 
 	for _, key := range []string{"model_name", "username", "task_id", "platform", "token_name", "group", "request_id"} {
@@ -122,6 +122,9 @@ func TestGetAllTaskRejectsMalformedWildcard(t *testing.T) {
 		response = getAllTaskQuery(t, key+"=%20a%20")
 		require.False(t, response.Success, key)
 		require.Contains(t, response.Message, "至少为 2", key)
+		response = getAllTaskQuery(t, key+"=%00ab")
+		require.False(t, response.Success, key)
+		require.Contains(t, response.Message, "NUL", key)
 	}
 }
 

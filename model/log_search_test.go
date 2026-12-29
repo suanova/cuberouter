@@ -177,7 +177,7 @@ func assertLogTextSearch(t *testing.T) {
 			assert.Equal(t, stat.Tpm, self.Tpm)
 		})
 	}
-	for _, pattern := range []string{"%%", " % ", "a%", "a%b%c%d", "_%", " a ", "_"} {
+	for _, pattern := range []string{"%%", " % ", "a%", "a%b%c%d", "_%", " a ", "_", "\x00Alp", "Req%\x00Beta"} {
 		_, _, err := GetAllLogs(LogTypeUnknown, 0, 0, "", "", "", 0, 10, 0, "", pattern, "", "", 0)
 		require.Error(t, err, pattern)
 		_, err = SumUsedQuota(LogTypeUnknown, 0, 0, LogTextFilters{RequestID: pattern}, 0, "", 0)

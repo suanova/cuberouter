@@ -21,6 +21,7 @@ package model
 
 import (
 	"database/sql/driver"
+	"errors"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -59,6 +60,10 @@ func textMatchSQL(expression string, dialect common.DatabaseType) string {
 
 // Implicit and explicit wildcards share the same minimum keyword length.
 func logSearchPattern(input string) (string, error) {
+	// SQLite LIKE stops at NUL, which can reduce a contains pattern to just "%".
+	if strings.IndexByte(input, 0) >= 0 {
+		return "", errors.New("搜索模式中不允许包含 NUL 字符")
+	}
 	value := strings.TrimSpace(input)
 	if value != "" && !strings.Contains(value, "%") {
 		value = "%" + value + "%"
