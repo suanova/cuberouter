@@ -150,4 +150,25 @@ func assertLogTextSearch(t *testing.T) {
 		require.Error(t, err, pattern)
 	}
 
+	t.Run("text filters split usage by responsibility across time windows", func(t *testing.T) {
+		org := target
+		org.UserId = user + 1
+		org.ScopeType, org.BillingAccountType = AccountContextTypeOrganization, AccountContextTypeOrganization
+		org.OrganizationId, org.BillingAccountId, org.ScopeId = 7, 7, 7
+		org.ResponsibleUserId = user
+		org.Quota = 70
+		org.CreatedAt = now - 3600
+		other := org
+		other.UserId, other.ResponsibleUserId = user, user+1
+		other.CreatedAt = now
+		require.NoError(t, LOG_DB.Create(&[]Log{org, other}).Error)
+
+		stat, err := GetUserLogStats(user, LogTypeConsume, 0, 0, "AsTrA", "team_", "", "Alp", "BLU", true, "", 0)
+		require.NoError(t, err)
+		assert.Equal(t, UserLogStat{Quota: 100, PersonalQuota: 30, OrganizationQuota: 70, Rpm: 1, Tpm: 24}, stat)
+
+		stat, err = GetUserLogStats(user, LogTypeConsume, now-3700, now-3500, "AsTrA", "team_", "", "Alp", "BLU", true, "", 0)
+		require.NoError(t, err)
+		assert.Equal(t, UserLogStat{Quota: 70, OrganizationQuota: 70, Rpm: 1, Tpm: 24}, stat)
+	})
 }

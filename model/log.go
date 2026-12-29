@@ -132,15 +132,6 @@ func NormalizeLogScope(log *Log) {
 	}
 }
 
-// personalLogScopeQuery 把查询收窄到个人作用域的日志。
-//
-// scope_type 为空的老行也算个人：历史日志是在作用域字段存在之前写的，
-// 不把空串一并算上，升级后每个用户的日志列表都会凭空少一截。
-// 组织日志因此天然被排除——个人看板不该出现组织的消费。
-func personalLogScopeQuery(db *gorm.DB) *gorm.DB {
-	return db.Where("(logs.scope_type = ? OR logs.scope_type = '')", AccountContextTypePersonal)
-}
-
 // applyLogBillingFilter narrows an admin log query to a billing account type
 // and/or one organization. Legacy rows with an empty billing_account_type are
 // personal: the column predates scoped billing, so an exact match on
@@ -1140,18 +1131,24 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 
 const logSearchCountLimit = 10000
 
+// Legacy personal rows predate scope_type. Keep the list and the conditional
+// sums on the same predicates, including rows triggered by another member.
+const (
+	personalLogScope                = "(logs.user_id = ? AND (logs.scope_type = ? OR logs.scope_type = ''))"
+	responsibleOrganizationLogScope = "(logs.billing_account_type = ? AND logs.responsible_user_id = ?)"
+)
+
 // userLogScopeQuery returns the caller's own rows: personal-billed rows always,
 // plus organization-billed rows the caller is responsible for when
 // includeOrganization is set. Responsibility is the billing responsibility
 // snapshot on the row, not the caller, so a row another member triggered still
 // belongs here when this user is the responsible person.
 func userLogScopeQuery(db *gorm.DB, userId int, includeOrganization bool) *gorm.DB {
-	personal := "(logs.user_id = ? AND (logs.scope_type = ? OR logs.scope_type = ''))"
 	if !includeOrganization {
-		return db.Where(personal, userId, AccountContextTypePersonal)
+		return db.Where(personalLogScope, userId, AccountContextTypePersonal)
 	}
 	return db.Where(
-		"("+personal+" OR (logs.billing_account_type = ? AND logs.responsible_user_id = ?))",
+		"("+personalLogScope+" OR "+responsibleOrganizationLogScope+")",
 		userId, AccountContextTypePersonal, AccountContextTypeOrganization, userId,
 	)
 }
@@ -1217,17 +1214,6 @@ type UserLogStat struct {
 func GetUserLogStats(userId, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, group string, requestId string, upstreamRequestId string, includeOrganization bool, billingAccountType string, organizationId int) (UserLogStat, error) {
 	var stat UserLogStat
 
-	sumQuota := func(tx *gorm.DB) (int, error) {
-		var row struct {
-			Quota int
-		}
-		err := tx.Model(&Log{}).
-			Where("logs.type = ?", LogTypeConsume).
-			Select("COALESCE(SUM(logs.quota), 0) AS quota").
-			Scan(&row).Error
-		return row.Quota, err
-	}
-
 	scopeQuery := func() *gorm.DB {
 		return userLogScopeQuery(LOG_DB, userId, includeOrganization)
 	}
@@ -1239,37 +1225,23 @@ func GetUserLogStats(userId, logType int, startTimestamp int64, endTimestamp int
 	if logType != LogTypeUnknown && logType != LogTypeConsume {
 		return stat, nil
 	}
-	if stat.Quota, err = sumQuota(totalQuery); err != nil {
+	// Match the selected range once. The rate query below uses its own 60-second window.
+	totalQuery = totalQuery.Model(&Log{}).Where("logs.type = ?", LogTypeConsume)
+	const totalQuota = "COALESCE(SUM(logs.quota), 0) AS quota"
+	if includeOrganization {
+		totalQuery = totalQuery.Select(totalQuota+
+			", COALESCE(SUM(CASE WHEN "+personalLogScope+" THEN logs.quota ELSE 0 END), 0) AS personal_quota"+
+			", COALESCE(SUM(CASE WHEN "+responsibleOrganizationLogScope+" THEN logs.quota ELSE 0 END), 0) AS organization_quota",
+			userId, AccountContextTypePersonal, AccountContextTypeOrganization, userId)
+	} else {
+		totalQuery = totalQuery.Select(totalQuota)
+	}
+	if err = totalQuery.Scan(&stat).Error; err != nil {
 		common.SysError("failed to query user log quota: " + err.Error())
 		return stat, errors.New("查询统计数据失败")
 	}
-
-	personalQuery, err := applyUserLogFilters(
-		personalLogScopeQuery(LOG_DB.Where("logs.user_id = ?", userId)),
-		modelName, tokenName, group, requestId, upstreamRequestId, billingAccountType, organizationId,
-		startTimestamp, endTimestamp, true,
-	)
-	if err != nil {
-		return stat, err
-	}
-	if stat.PersonalQuota, err = sumQuota(personalQuery); err != nil {
-		common.SysError("failed to query personal log quota: " + err.Error())
-		return stat, errors.New("查询统计数据失败")
-	}
-
-	if includeOrganization {
-		organizationQuery, err := applyUserLogFilters(
-			LOG_DB.Where("logs.billing_account_type = ? AND logs.responsible_user_id = ?", AccountContextTypeOrganization, userId),
-			modelName, tokenName, group, requestId, upstreamRequestId, billingAccountType, organizationId,
-			startTimestamp, endTimestamp, true,
-		)
-		if err != nil {
-			return stat, err
-		}
-		if stat.OrganizationQuota, err = sumQuota(organizationQuery); err != nil {
-			common.SysError("failed to query organization log quota: " + err.Error())
-			return stat, errors.New("查询统计数据失败")
-		}
+	if !includeOrganization {
+		stat.PersonalQuota = stat.Quota
 	}
 
 	rpmTpmQuery, err := applyUserLogFilters(scopeQuery(), modelName, tokenName, group, requestId, upstreamRequestId, billingAccountType, organizationId, 0, 0, false)
