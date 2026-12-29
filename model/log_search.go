@@ -160,6 +160,24 @@ func ForEachResponsibleLogBatch(tx *gorm.DB, name string, visit func(*gorm.DB) e
 	if err := users.Limit(batchSize+1).Pluck("id", &matchingIDs).Error; err != nil {
 		return err
 	}
+	const owner = "COALESCE(logs.responsible_user_id, 0)"
+	if len(matchingIDs) > batchSize {
+		// A common name across the site can still have very few owners in this
+		// organization and time window. Resolve those owners once, not per log page.
+		var scoped []int
+		err := tx.Session(&gorm.Session{}).Select("DISTINCT " + owner).Limit(batchSize + 1).Find(&scoped).Error
+		if err != nil || len(scoped) == 0 {
+			return err
+		}
+		if len(scoped) <= batchSize {
+			// Keep snapshot-only rows (including owner 0), but exclude any owners
+			// arriving after discovery, whose live names we have not checked.
+			tx = tx.Where(owner+" IN ?", scoped)
+			if err := users.Where("id IN ?", scoped).Pluck("id", &matchingIDs).Error; err != nil {
+				return err
+			}
+		}
+	}
 	if len(matchingIDs) <= batchSize {
 		if len(matchingIDs) > 0 {
 			names = names.Or("logs.responsible_user_id IN ?", matchingIDs)
@@ -173,7 +191,6 @@ func ForEachResponsibleLogBatch(tx *gorm.DB, name string, visit func(*gorm.DB) e
 	if dialect == common.DatabaseTypeClickHouse {
 		sortKey = "logs.created_at"
 	}
-	const owner = "COALESCE(logs.responsible_user_id, 0)"
 	base := tx.Session(&gorm.Session{})
 	var beforeKey int64
 	var beforeOwner int

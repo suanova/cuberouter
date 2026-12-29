@@ -138,6 +138,13 @@ func TestLogTextSearchClickHouse(t *testing.T) {
 			tied[i] = Log{ResponsibleUserId: owner.Id, CreatedAt: 200, Quota: 1}
 		}
 		require.NoError(t, LOG_DB.Create(&tied).Error)
+		// Keep more than 500 distinct owners in scope so this exercises the
+		// ordered fallback even when most rows share one owner and timestamp.
+		others := make([]Log, 501)
+		for i := range others {
+			others[i] = Log{ResponsibleUserId: owner.Id + 1 + i, CreatedAt: 50, Quota: 80}
+		}
+		require.NoError(t, LOG_DB.Create(&others).Error)
 		require.NoError(t, LOG_DB.Create(&[]Log{
 			{ResponsibleName: "Atlas Archive", CreatedAt: 100, RequestId: "snapshot", Quota: 20},
 			{ResponsibleUserId: owner.Id, CreatedAt: 100, ResponsibleName: "Atlas", RequestId: "both", Quota: 40},

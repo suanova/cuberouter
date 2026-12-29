@@ -289,6 +289,21 @@ func TestOrganizationLogsResponsibleNameAcrossPages(t *testing.T) {
 	stats, err := GetOrganizationLogStats(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
 	require.NoError(t, err)
 	assert.Equal(t, OrganizationLogStats{Quota: 502, Rpm: 502, Tpm: 1004}, stats)
+
+	// A common current name with only a few owners in scope must include
+	// owners beyond the first 500 and retain snapshot-only rows.
+	req.Offset, req.Limit, req.RequestId = 0, 3, "batch-50"
+	page, total, err = ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	require.Len(t, page, 3)
+	assert.EqualValues(t, 3, total)
+	assert.Equal(t, "batch-501", page[0].RequestId)
+	assert.Equal(t, "batch-500", page[1].RequestId)
+	assert.Equal(t, "batch-50", page[2].RequestId)
+	req.RequestId = "batch-1"
+	stats, err = GetOrganizationLogStats(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	assert.Equal(t, OrganizationLogStats{Quota: 111, Rpm: 111, Tpm: 222}, stats)
 }
 
 func TestOrganizationLogsMemberCannotBypassResponsibleNameFilter(t *testing.T) {
