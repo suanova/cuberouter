@@ -30,6 +30,7 @@ import (
 type taskSubmissionTestBilling struct {
 	events    *[]string
 	settleErr error
+	refundErr error
 	onSettle  func()
 	refunds   int
 }
@@ -42,9 +43,10 @@ func (b *taskSubmissionTestBilling) Settle(int) error {
 	return b.settleErr
 }
 
-func (b *taskSubmissionTestBilling) Refund(*gin.Context) {
+func (b *taskSubmissionTestBilling) Refund(*gin.Context) error {
 	*b.events = append(*b.events, "refund")
 	b.refunds++
+	return b.refundErr
 }
 
 func (b *taskSubmissionTestBilling) NeedsRefund() bool        { return b.refunds == 0 }
@@ -173,6 +175,52 @@ func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *t
 	require.NoError(t, database.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
 	assert.Equal(t, int64(1), count)
 	assert.False(t, c.Writer.Written())
+}
+
+func TestExecuteTaskSubmissionReportsUnconfirmedCredit(t *testing.T) {
+	for _, stage := range []string{"precharge", "refund", "settle"} {
+		t.Run(stage, func(t *testing.T) {
+			var events []string
+			db := setupTaskSubmissionDatabase(t, stage != "refund", &events)
+			billing := &taskSubmissionTestBilling{events: &events}
+			info := taskSubmissionRelayInfo(billing)
+			internal := errors.Join(service.ErrTaskBillingReconciliation, errors.New("private DB failure"))
+			switch stage {
+			case "precharge":
+				info.Billing = nil
+			case "refund":
+				billing.refundErr = internal
+			case "settle":
+				billing.settleErr = internal
+			}
+			c := taskSubmissionTestContext()
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				events = append(events, "submit")
+				if stage == "precharge" {
+					return nil, service.TaskErrorWrapper(internal, "update_data_error", http.StatusInternalServerError)
+				}
+				return &relay.TaskSubmitResult{UpstreamTaskID: "private", Platform: constant.TaskPlatform("plugin")}, nil
+			})
+			assert.Nil(t, outcome)
+			require.NotNil(t, taskErr)
+			assert.Equal(t, http.StatusInternalServerError, taskErr.StatusCode)
+			assert.Equal(t, "task_billing_reconciliation_required", taskErr.Code)
+			assert.True(t, taskErr.LocalError)
+			assert.NotContains(t, taskErr.Message, "private")
+			assert.False(t, c.Writer.Written())
+			switch stage {
+			case "precharge":
+				assert.Equal(t, []string{"submit"}, events)
+			case "refund":
+				assert.Equal(t, []string{"submit", "reserve", "insert", "refund"}, events)
+			case "settle":
+				assert.Equal(t, []string{"submit", "reserve", "insert", "settle"}, events)
+				var count int64
+				require.NoError(t, db.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
+				assert.EqualValues(t, 1, count)
+			}
+		})
+	}
 }
 
 func TestExecuteTaskSubmissionPersistsPinnedPluginProvenance(t *testing.T) {

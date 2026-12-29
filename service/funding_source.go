@@ -74,12 +74,18 @@ func (w *WalletFunding) Refund() error {
 	if w.consumed <= 0 {
 		return nil
 	}
-	// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
-	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
+	// 钱包加款没有幂等键。只有确定未提交的任务补款才能重试。
 	return w.Settle(-w.consumed)
 }
 
-var errTaskQuotaCommitUnknown = errors.New("task quota commit outcome unknown")
+// ErrTaskBillingReconciliation is safe to return to the submitter. The
+// detailed error is for operators only. Never replay the entire adjustment.
+var ErrTaskBillingReconciliation = errors.New("task billing requires reconciliation")
+
+var (
+	errTaskQuotaCommitUnknown = fmt.Errorf("%w: task quota commit outcome unknown", ErrTaskBillingReconciliation)
+	errTaskCreditPending      = fmt.Errorf("%w: task credit pending in memory", ErrTaskBillingReconciliation)
+)
 
 // A failed submission has no task row to drive refund recovery. Keep each
 // unapplied credit separately so a retry never repeats its successful peer.
@@ -142,6 +148,12 @@ func (a taskQuotaAdjustment) post() error {
 		return err
 	}
 	common.SysError(fmt.Sprintf("retrying task credit (user=%d token=%d quota=%d): %v", a.userID, a.tokenID, a.delta, err))
+	retry, err = a.apply()
+	if !retry {
+		return err
+	}
+	pending := fmt.Errorf("%w (user=%d token=%d delta=%d): %w", errTaskCreditPending, a.userID, a.tokenID, a.delta, err)
+	common.SysError(pending.Error())
 	taskCreditRetries.Lock()
 	defer taskCreditRetries.Unlock()
 	taskCreditRetries.pending = append(taskCreditRetries.pending, a)
@@ -149,7 +161,9 @@ func (a taskQuotaAdjustment) post() error {
 		taskCreditRetries.running = true
 		goBackgroundWork(retryTaskCredits)
 	}
-	return nil
+	// A process restart can discard this queue. Never acknowledge a credit
+	// until the database has actually committed it.
+	return pending
 }
 
 func retryTaskCredits() {

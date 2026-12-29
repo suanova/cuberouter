@@ -63,7 +63,10 @@ func runAsyncChargeLossCases(t *testing.T) {
 	t.Run("refill-before-write", runAsyncChargeCacheRefillDuringSlowWrite)
 	t.Run("commit-response-lost", runAsyncChargeCommitResponseLost)
 	for _, scenario := range []string{"reserve", "rollback", "wallet-refund", "token-refund", "settle"} {
-		t.Run(scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario) })
+		t.Run(scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario, false) })
+	}
+	for _, scenario := range []string{"reserve-rollback", "rollback", "wallet-refund", "token-refund", "settle", "wallet-settle"} {
+		t.Run("pending-"+scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario, true) })
 	}
 	for _, batch := range []bool{false, true} {
 		for _, kind := range []string{"task", "midjourney"} {
@@ -287,7 +290,7 @@ func TestAsyncChargeOrganizationMidjourney(t *testing.T) {
 	}
 }
 
-func runAsyncChargeWriteFailure(t *testing.T, scenario string) {
+func runAsyncChargeWriteFailure(t *testing.T, scenario string, pending bool) {
 	t.Helper()
 	cache := useMemberModelAccessMiniRedis(t)
 	oldBatch := common.BatchUpdateEnabled
@@ -311,22 +314,48 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string) {
 		assert.NoError(t, model.DB.Unscoped().Delete(&user).Error)
 		common.BatchUpdateEnabled = oldBatch
 	})
+	// Fail one credit for synchronous recovery, or fail both synchronous
+	// attempts so the worker must complete only the outstanding leg.
+	lastFailure := int32(2)
+	if pending {
+		lastFailure++
+	}
 	var userWrites, tokenWrites atomic.Int32
 	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
 		switch tx.Statement.Table {
 		case "users":
 			n := userWrites.Add(1)
-			if (scenario == "rollback" && n == 1) || ((scenario == "reserve" || scenario == "wallet-refund") && n == 2) {
-				tx.AddError(errors.New("injected wallet failure"))
+			switch scenario {
+			case "rollback":
+				if n == 1 {
+					tx.AddError(errors.New("injected initial charge failure"))
+				}
+			case "reserve-rollback":
+				// Both the original charge and extra reservation succeeded.
+				if n == 3 || n == 4 {
+					tx.AddError(errors.New("injected reserve rollback failure"))
+				}
+			case "reserve", "wallet-refund", "wallet-settle":
+				if n >= 2 && n <= lastFailure {
+					tx.AddError(errors.New("injected wallet failure"))
+				}
 			}
 		case "tokens":
-			if tokenWrites.Add(1) == 2 && (scenario == "rollback" || scenario == "token-refund" || scenario == "settle") {
-				tx.AddError(errors.New("injected token failure"))
+			n := tokenWrites.Add(1)
+			switch scenario {
+			case "reserve-rollback":
+				if n == 2 {
+					tx.AddError(errors.New("injected extra token reservation failure"))
+				}
+			case "rollback", "token-refund", "settle":
+				if n >= 2 && n <= lastFailure {
+					tx.AddError(errors.New("injected token failure"))
+				}
 			}
 		}
 	}))
 	initial := 100
-	if scenario == "reserve" {
+	if scenario == "reserve" || scenario == "reserve-rollback" {
 		initial = 80
 	}
 	session, apiErr := NewBillingSession(ctx, info, initial)
@@ -334,19 +363,45 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string) {
 	if scenario == "rollback" {
 		require.NotNil(t, apiErr)
 		require.Nil(t, session)
+		if pending {
+			assert.ErrorIs(t, apiErr, ErrTaskBillingReconciliation)
+			assert.NotContains(t, apiErr.Error(), "injected")
+		} else {
+			assert.NotErrorIs(t, apiErr, ErrTaskBillingReconciliation)
+		}
 	} else {
 		require.Nil(t, apiErr)
-		if scenario == "reserve" {
+		var err error
+		switch scenario {
+		case "reserve":
 			require.Error(t, session.Reserve(100))
 			assert.Equal(t, "920", cache.HGet(fmt.Sprintf("user:%d", user.Id), "Quota"))
-		}
-		if scenario == "settle" {
+		case "reserve-rollback":
+			err = session.Reserve(100)
+			assert.True(t, session.NeedsRefund(), "the original charge is still refundable")
+		case "settle", "wallet-settle":
 			charged = 60
-			require.NoError(t, session.Settle(charged))
-			require.NoError(t, session.Settle(charged))
+			err = session.Settle(charged)
+		default:
+			err = session.Refund(ctx)
 		}
-		session.Refund(ctx)
-		session.Refund(ctx)
+		if pending {
+			require.ErrorIs(t, err, errTaskCreditPending)
+			assert.ErrorIs(t, session.Reserve(120), errTaskCreditPending)
+			assert.ErrorIs(t, session.Settle(60), errTaskCreditPending)
+			assert.ErrorIs(t, session.Refund(ctx), errTaskCreditPending)
+			assert.False(t, session.NeedsRefund())
+			WaitForBackgroundWork()
+			assert.ErrorIs(t, session.Refund(ctx), errTaskCreditPending)
+			assert.ErrorIs(t, session.Settle(60), errTaskCreditPending)
+		} else {
+			require.NoError(t, err)
+			if scenario == "settle" {
+				require.NoError(t, session.Settle(charged))
+			}
+			require.NoError(t, session.Refund(ctx))
+			require.NoError(t, session.Refund(ctx))
+		}
 	}
 	WaitForBackgroundWork()
 	model.WaitForQuotaCacheWorkers()

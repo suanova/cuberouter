@@ -29,19 +29,18 @@ type BillingSession struct {
 	tokenConsumed     int   // 令牌额度实际扣减量
 	extraReserved     int   // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted           bool  // 是否命中信任额度旁路
-	settlementUnknown error // A lost COMMIT response requires reconciliation before any replay.
+	reconciliationErr error // A queued credit or lost COMMIT response must not be replayed.
+	refundPrincipal   bool  // Only the failed Reserve increment belongs to the worker.
 	fundingSettled    bool  // funding.Settle 已成功，资金来源已提交
 	settled           bool  // Settle 全部完成（资金 + 令牌）
-	refunded          bool  // Refund 已调用
+	refunded          bool  // 任务退款已完成或普通请求已安排退款
 	mu                sync.Mutex
 }
 
-// An unacknowledged write may already be in the database. Keep the same
-// error for every subsequent adjustment and leave reconciliation to an operator.
-// The caller holds s.mu.
-func (s *BillingSession) recordUnknownCommit(err error) {
-	if errors.Is(err, errTaskQuotaCommitUnknown) {
-		s.settlementUnknown = err
+// The caller holds s.mu. Preserve both legs when each needs reconciliation.
+func (s *BillingSession) recordReconciliation(err error) {
+	if errors.Is(err, ErrTaskBillingReconciliation) {
+		s.reconciliationErr = errors.Join(s.reconciliationErr, err)
 	}
 }
 
@@ -51,8 +50,8 @@ func (s *BillingSession) recordUnknownCommit(err error) {
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.settlementUnknown != nil {
-		return s.settlementUnknown
+	if s.reconciliationErr != nil {
+		return s.reconciliationErr
 	}
 	// 组织计费把「资金」和「令牌」放在同一个事务里结算，而且 delta==0 时
 	// 仍然要落账（请求数得记一次），所以不能走下面那条 delta==0 直接返回的捷径。
@@ -80,10 +79,15 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
 	if !s.fundingSettled {
 		if err := s.funding.Settle(delta); err != nil {
-			s.recordUnknownCommit(err)
-			return err
+			s.recordReconciliation(err)
+			if !errors.Is(err, errTaskCreditPending) {
+				return err
+			}
+			// The worker owns only the wallet credit. Still return the
+			// independent token difference once before reporting failure.
+		} else {
+			s.fundingSettled = true
 		}
-		s.fundingSettled = true
 	}
 	// 2) 调整令牌额度
 	var tokenErr error
@@ -96,13 +100,16 @@ func (s *BillingSession) Settle(actualQuota int) error {
 			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
 		}
 		if tokenErr != nil {
-			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
-			common.SysLog(fmt.Sprintf("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
+			common.SysLog(fmt.Sprintf("error adjusting token quota during settlement (userId=%d, tokenId=%d, delta=%d): %s",
 				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
 		}
 	}
+	if s.reconciliationErr != nil {
+		s.reconciliationErr = errors.Join(s.reconciliationErr, tokenErr)
+		return s.reconciliationErr
+	}
 	if tokenErr != nil && s.relayInfo.ForcePreConsume {
-		s.recordUnknownCommit(tokenErr)
+		s.recordReconciliation(tokenErr)
 		return tokenErr
 	}
 	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
@@ -113,15 +120,14 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	return tokenErr
 }
 
-// Refund 退还所有预扣费，幂等安全，异步执行。
-func (s *BillingSession) Refund(c *gin.Context) {
+// Refund waits for personal task credits so the submitter can report a
+// failed refund. Ordinary requests and organization refunds stay asynchronous.
+func (s *BillingSession) Refund(c *gin.Context) error {
 	s.mu.Lock()
-	if s.settled || s.refunded || !s.needsRefundLocked() {
-		s.mu.Unlock()
-		return
+	defer s.mu.Unlock()
+	if !s.needsRefundLocked() {
+		return s.reconciliationErr
 	}
-	s.refunded = true
-	s.mu.Unlock()
 
 	logger.LogInfo(c, fmt.Sprintf("用户 %d 请求失败, 返还预扣费（token_quota=%s, funding=%s）",
 		s.relayInfo.UserId,
@@ -141,24 +147,40 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	funding := s.funding
 	_, isOrganizationFunding := funding.(*OrganizationFunding)
 
-	goBackgroundWork(func() {
-		// 1) 退还资金来源
-		if err := funding.Refund(); err != nil {
-			common.SysLog("error refunding billing source: " + err.Error())
+	refund := func() error {
+		fundingErr := funding.Refund()
+		if fundingErr != nil {
+			common.SysLog("error refunding billing source: " + fundingErr.Error())
 		}
+		var extraErr, tokenErr error
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
-			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
-				common.SysLog("error refunding subscription extra reserved quota: " + err.Error())
+			extraErr = model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved))
+			if extraErr != nil {
+				common.SysLog("error refunding subscription extra reserved quota: " + extraErr.Error())
 			}
 		}
 		// Keep the existing pre-submission refund eligibility. Organization
 		// funding restores its token in its own transaction.
 		if tokenConsumed > 0 && !isPlayground && !tokenUnlimited && !isOrganizationFunding {
-			if err := refundReservedToken(tokenId, tokenKey, tokenConsumed, immediate); err != nil {
-				common.SysLog("error refunding token quota: " + err.Error())
+			tokenErr = refundReservedToken(tokenId, tokenKey, tokenConsumed, immediate)
+			if tokenErr != nil {
+				common.SysLog("error refunding token quota: " + tokenErr.Error())
 			}
 		}
-	})
+		return errors.Join(fundingErr, extraErr, tokenErr)
+	}
+	if !immediate || isOrganizationFunding {
+		s.refunded = true
+		goBackgroundWork(func() { _ = refund() })
+		return nil
+	}
+	s.refundPrincipal = false
+	if err := refund(); err != nil {
+		s.reconciliationErr = errors.Join(s.reconciliationErr, ErrTaskBillingReconciliation, err)
+	} else if s.reconciliationErr == nil {
+		s.refunded = true
+	}
+	return s.reconciliationErr
 }
 
 func refundReservedToken(id int, key string, quota int, immediate bool) error {
@@ -176,7 +198,7 @@ func (s *BillingSession) NeedsRefund() bool {
 }
 
 func (s *BillingSession) needsRefundLocked() bool {
-	if s.settled || s.refunded || s.fundingSettled || s.settlementUnknown != nil {
+	if s.settled || s.refunded || s.fundingSettled || (s.reconciliationErr != nil && !s.refundPrincipal) {
 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
 		return false
 	}
@@ -204,8 +226,8 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.settlementUnknown != nil {
-		return s.settlementUnknown
+	if s.reconciliationErr != nil {
+		return s.reconciliationErr
 	}
 	if s.settled || s.refunded || s.trusted || targetQuota <= s.preConsumedQuota {
 		return nil
@@ -234,8 +256,8 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	}
 	if err := s.reserveToken(delta); err != nil {
 		s.rollbackFundingReserve(delta)
-		if s.settlementUnknown != nil {
-			return s.settlementUnknown
+		if s.reconciliationErr != nil {
+			return s.reconciliationErr
 		}
 		return err
 	}
@@ -296,6 +318,11 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 			if rollbackErr := refundReservedToken(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed, s.relayInfo.ForcePreConsume); rollbackErr != nil {
 				common.SysLog(fmt.Sprintf("error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
 					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
+				if s.relayInfo.ForcePreConsume {
+					// Do not fall back to another funding source with an
+					// outstanding token credit from the first attempt.
+					return types.NewError(ErrTaskBillingReconciliation, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+				}
 			}
 			s.tokenConsumed = 0
 		}
@@ -333,7 +360,7 @@ func (s *BillingSession) reserveFunding(delta int) error {
 		// 保证日志记录的预扣额度与用户余额的实际变动始终对账一致。
 		// DecreaseUserQuota 仅在数据库错误时失败。
 		if err := funding.Settle(delta); err != nil {
-			s.recordUnknownCommit(err)
+			s.recordReconciliation(err)
 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		funding.consumed += delta
@@ -358,7 +385,13 @@ func (s *BillingSession) rollbackFundingReserve(delta int) {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
 		if err := funding.Settle(-delta); err != nil {
-			s.recordUnknownCommit(err)
+			s.recordReconciliation(err)
+			if errors.Is(err, errTaskCreditPending) {
+				// The worker will return only the extra reservation. The
+				// failed submission must still refund the original principal.
+				funding.consumed -= delta
+				s.refundPrincipal = true
+			}
 			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
 		} else {
 			funding.consumed -= delta

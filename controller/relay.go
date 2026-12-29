@@ -1014,6 +1014,10 @@ func executeTaskSubmission(c *gin.Context, relayInfo *relaycommon.RelayInfo) (*t
 
 type taskSubmitAttempt func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError)
 
+func taskBillingReconciliationError() *taskdto.TaskError {
+	return service.TaskErrorWrapperLocal(service.ErrTaskBillingReconciliation, "task_billing_reconciliation_required", http.StatusInternalServerError)
+}
+
 func executeTaskSubmissionWith(
 	c *gin.Context,
 	relayInfo *relaycommon.RelayInfo,
@@ -1031,7 +1035,10 @@ func executeTaskSubmissionWith(
 		}
 		if !durable && relayInfo.Billing != nil {
 			diagnostics.refund(stage)
-			relayInfo.Billing.Refund(c)
+			if err := relayInfo.Billing.Refund(c); err != nil {
+				common.SysError("refund task billing error: " + err.Error())
+				taskErr = taskBillingReconciliationError()
+			}
 		}
 		if taskErr != nil {
 			recordTaskSubmissionUsageFailure(c, relayInfo, taskErr)
@@ -1094,6 +1101,12 @@ func executeTaskSubmissionWith(
 
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
+		if taskErr != nil && errors.Is(taskErr.Error, service.ErrTaskBillingReconciliation) {
+			// A precharge rollback failed. Retrying on another channel could
+			// debit the same token again, even if the caller disconnected.
+			taskErr = taskBillingReconciliationError()
+			break
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -1148,6 +1161,11 @@ func executeTaskSubmissionWith(
 		diagnostics.reserve("reserve_start", result.Quota)
 		if reserveErr := relayInfo.Billing.Reserve(result.Quota); reserveErr != nil {
 			common.SysError("reserve adjusted task billing error: " + reserveErr.Error())
+			if errors.Is(reserveErr, service.ErrTaskBillingReconciliation) {
+				taskErr = taskBillingReconciliationError()
+				diagnostics.failed("reserve", "billing_error", taskErr, false)
+				return nil, taskErr
+			}
 			taskErr = service.TaskErrorWrapperLocal(errors.New("insufficient quota for adjusted task cost"), string(types.ErrorCodeInsufficientUserQuota), http.StatusForbidden)
 			diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
 			return nil, taskErr
@@ -1233,7 +1251,11 @@ func executeTaskSubmissionWith(
 
 	if settleErr := service.SettleSubmittedTask(c, relayInfo, task); settleErr != nil {
 		common.SysError("settle task billing error: " + settleErr.Error())
-		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+		if errors.Is(settleErr, service.ErrTaskBillingReconciliation) {
+			taskErr = taskBillingReconciliationError()
+		} else {
+			taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+		}
 		diagnostics.failed("settle", "billing_error", taskErr, true)
 		return nil, taskErr
 	}
