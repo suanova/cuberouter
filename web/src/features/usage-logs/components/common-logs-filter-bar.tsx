@@ -16,7 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery, useQueryClient, useIsFetching } from '@tanstack/react-query'
+import {
+  hashKey,
+  useQuery,
+  useQueryClient,
+  useIsFetching,
+} from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
 import { Eye, EyeOff } from 'lucide-react'
@@ -225,18 +230,21 @@ export function CommonLogsFilterBar<TData>(
         : appliedFilters,
       'common'
     )
+    const search = { ...filterParams, type: [logType], page: 1 }
+    // A new URL fetches its own results. Only refresh the active query on a repeat search.
+    const refetchType =
+      hashKey([searchParams]) === hashKey([search]) ? 'active' : 'none'
+    queryClient.invalidateQueries({ queryKey: ['logs'], refetchType })
+    queryClient.invalidateQueries({
+      queryKey: ['usage-logs-stats'],
+      refetchType,
+    })
     navigate({
       to: '/usage-logs/$section',
       params: { section: 'common' },
-      search: {
-        ...filterParams,
-        type: [logType],
-        page: 1,
-      },
+      search,
     })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
-    queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
-  }, [filters, isAdmin, logType, navigate, queryClient])
+  }, [filters, searchParams, isAdmin, logType, navigate, queryClient])
 
   const handleReset = useCallback(() => {
     const { start, end } = getDefaultTimeRange()
@@ -260,8 +268,11 @@ export function CommonLogsFilterBar<TData>(
         ...resetSearch,
       },
     })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
-    queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+    queryClient.invalidateQueries({ queryKey: ['logs'], refetchType: 'none' })
+    queryClient.invalidateQueries({
+      queryKey: ['usage-logs-stats'],
+      refetchType: 'none',
+    })
   }, [navigate, queryClient])
 
   const handleKeyDown = useCallback(

@@ -16,7 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery, useQueryClient, useIsFetching } from '@tanstack/react-query'
+import {
+  hashKey,
+  useQuery,
+  useQueryClient,
+  useIsFetching,
+} from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
 import { useState, useEffect, useCallback, useMemo } from 'react'
@@ -197,16 +202,17 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
         ? { ...(filters as TaskLogFilters), organizationId: undefined }
         : filters
     const filterParams = buildSearchParams(filtersForParams, props.logCategory)
+    const search = { ...filterParams, page: 1 }
+    // A new URL fetches its own results. Only refresh the active query on a repeat search.
+    const refetchType =
+      hashKey([searchParams]) === hashKey([search]) ? 'active' : 'none'
+    queryClient.invalidateQueries({ queryKey: ['logs'], refetchType })
     navigate({
       to: '/usage-logs/$section',
       params: { section: props.logCategory },
-      search: {
-        ...filterParams,
-        page: 1,
-      },
+      search,
     })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
-  }, [filters, isAdmin, navigate, props.logCategory, queryClient])
+  }, [filters, searchParams, isAdmin, navigate, props.logCategory, queryClient])
 
   const handleReset = useCallback(() => {
     const { start, end } = getDefaultTimeRange()
@@ -221,7 +227,7 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
         endTime: end.getTime(),
       },
     })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
+    queryClient.invalidateQueries({ queryKey: ['logs'], refetchType: 'none' })
   }, [navigate, props.logCategory, queryClient])
 
   const handleKeyDown = useCallback(

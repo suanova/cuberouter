@@ -17,7 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
@@ -49,10 +53,11 @@ vi.mock('@/features/organization/api', () => ({
   getOrganizations: vi.fn().mockResolvedValue({ data: [] }),
 }))
 
-function renderBar() {
-  const client = new QueryClient({
+function renderBar(
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+) {
   return render(
     <QueryClientProvider client={client}>
       <UsageLogsProvider>
@@ -102,7 +107,46 @@ function renderScopeHarness() {
 describe('CommonLogsFilterBar billing filter visibility', () => {
   beforeEach(() => {
     routeState.search = {}
+    navigateMock.mockClear()
     useAuthStore.getState().auth.setUser(null)
+  })
+
+  test('changing the search does not refetch the previous filter, but repeating it does', async () => {
+    const client = new QueryClient()
+    const fetchPrevious = vi.fn().mockResolvedValue([])
+    routeState.search = {
+      startTime: 1700000000000,
+      endTime: 1700003600000,
+      page: 1,
+      type: ['0'],
+      model: 'astra',
+    }
+    const observer = new QueryObserver(client, {
+      queryKey: ['logs', 'common', routeState.search],
+      queryFn: fetchPrevious,
+      initialData: [],
+      staleTime: Infinity,
+    })
+    const unsubscribe = observer.subscribe(() => {})
+    try {
+      renderBar(client)
+      const search = screen.getByRole('button', { name: 'Search' })
+      await userEvent.click(search)
+      expect(fetchPrevious).toHaveBeenCalledTimes(1)
+      await userEvent.click(screen.getByRole('button', { name: /Expand/ }))
+      const model = screen.getByPlaceholderText('Model Name')
+      await userEvent.clear(model)
+      await userEvent.type(model, 'video')
+      await userEvent.click(search)
+      expect(navigateMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          search: expect.objectContaining({ model: 'video' }),
+        })
+      )
+      expect(fetchPrevious).toHaveBeenCalledTimes(1)
+    } finally {
+      unsubscribe()
+    }
   })
 
   test('explains partial matching before the user opens advanced filters', () => {
