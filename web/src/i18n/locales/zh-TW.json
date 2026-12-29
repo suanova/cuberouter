@@ -6686,6 +6686,7 @@
     "Error Type": "錯誤類型",
     "Error Code": "錯誤碼",
     "Upstream Status Code": "上游狀態碼",
-    "Response Headers": "回應標頭"
+    "Response Headers": "回應標頭",
+    "Available rewards are below the minimum transfer amount": "可用獎勵低於最低轉移金額"
   }
 }

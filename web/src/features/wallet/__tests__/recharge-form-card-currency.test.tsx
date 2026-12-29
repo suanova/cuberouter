@@ -88,6 +88,20 @@ describe('RechargeFormCard currency symbols', () => {
     expect(amountToPay).toHaveTextContent('¥10.80')
   })
 
+  test('keeps token presets in their existing number format', () => {
+    useSystemConfigStore.setState((state) => ({
+      config: {
+        ...state.config,
+        currency: { ...DEFAULT_CURRENCY_CONFIG, quotaDisplayType: 'TOKENS' },
+      },
+    }))
+
+    renderCard()
+
+    expect(screen.getByText('10')).toBeInTheDocument()
+    expect(screen.queryByText('10.00')).not.toBeInTheDocument()
+  })
+
   test('gives multi-character custom currency symbols enough input padding', () => {
     useSystemConfigStore.setState((state) => ({
       config: {

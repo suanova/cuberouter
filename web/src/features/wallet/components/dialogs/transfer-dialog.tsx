@@ -138,6 +138,11 @@ export function TransferDialog({
           <p className='text-muted-foreground text-xs'>
             {t('Minimum:')} {formatQuotaToCents(minimumQuota)}
           </p>
+          {availableQuota < minimumQuota && (
+            <p className='text-destructive text-xs'>
+              {t('Available rewards are below the minimum transfer amount')}
+            </p>
+          )}
         </div>
       </div>
     </Dialog>

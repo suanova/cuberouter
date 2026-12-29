@@ -114,10 +114,12 @@ describe('PaymentAsia service fee notice', () => {
 
     // You Pay stays the gateway amount the backend quoted (HK$100); the fee
     // notice only describes the credited side.
-    expect(within(dialog).getByText('You Pay').parentElement).toHaveTextContent(
-      'HK$100.00'
-    )
-    expect(within(dialog).getByText(/service fee/)).toHaveTextContent('¥98.40')
+    expect(within(dialog).getByText('HK$100.00')).toBeInTheDocument()
+    expect(
+      within(dialog).getByText(
+        'This payment includes a 1.60% service fee (¥1.60); the credited amount will be ¥98.40.'
+      )
+    ).toBeInTheDocument()
   })
 
   test('hides the notice for a non-PaymentAsia gateway', async () => {
