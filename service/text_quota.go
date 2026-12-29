@@ -23,6 +23,58 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// ConsumeOutcome classifies a consume log row for usage-page accounting.
+// Settlement failures, abnormal stream settlements, and requests without
+// billable usage are failed; everything else (including admin reject reasons
+// that still settle normally) is success.
+func ConsumeOutcome(settleFailed, abnormalSettled, hasBillableUsage bool) string {
+	if settleFailed || abnormalSettled || !hasBillableUsage {
+		return model.UsageOutcomeFailed
+	}
+	return model.UsageOutcomeSuccess
+}
+
+// consumeDiscountRatio returns the user×model discount snapshot for the log.
+// Missing or invalid values normalize to 1 so new rows always carry an
+// explicit ratio while preserving four-decimal discounts such as 0.8575.
+func consumeDiscountRatio(relayInfo *relaycommon.RelayInfo) float64 {
+	if relayInfo == nil {
+		return 1
+	}
+	return model.NormalizeDiscountRatio(relayInfo.PriceData.GroupRatioInfo.UserModelDiscount)
+}
+
+// MarkUpstreamAttempted marks that an upstream request was attempted and
+// snapshots the channel active at that point. Later retries can switch the
+// request context to another channel before failing during setup, so failure
+// logs must use the channel that actually received the attempt.
+func MarkUpstreamAttempted(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
+	if channelId := c.GetInt("channel_id"); channelId > 0 {
+		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelId, channelId)
+		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelName, c.GetString("channel_name"))
+	}
+}
+
+// attachSettleFailure records the settle-failed marker at the top level and
+// keeps the raw error under admin_info so personal log formatting strips it
+// from user-visible payloads.
+func attachSettleFailure(other map[string]interface{}, settleErr error) {
+	if other == nil || settleErr == nil {
+		return
+	}
+	other["settle_failed"] = true
+	adminInfo, ok := other["admin_info"].(map[string]interface{})
+	if !ok || adminInfo == nil {
+		adminInfo = map[string]interface{}{}
+		other["admin_info"] = adminInfo
+	}
+	adminInfo["settle_error"] = settleErr.Error()
+}
+
 // ToolSurchargeItem is one billable tool-call line for consume logs.
 type ToolSurchargeItem struct {
 	Name  string  `json:"name"`
@@ -480,10 +532,10 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			"error settling billing: request_id=%s model=%s channel=%d quota=%d error=%v",
 			relayInfo.RequestId, summary.ModelName, relayInfo.ChannelId, summary.Quota, settleErr,
 		))
-		// 结算失败意味着资金来源没有提交，这笔钱没收到（controller 的退款 defer 会把
-		// 预扣全额退回）。日志仍如实记录本次请求，但必须留下标记，否则对账会把没收到
-		// 的钱算成收入。
-		extraContent = append(extraContent, "结算失败，额度未实际扣减")
+		// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
+		// 文案保持中性，并由 other.settle_failed 保留对账标记；具体错误写入
+		// admin_info 供管理员对账，普通用户日志会剥离 admin_info。
+		extraContent = append(extraContent, "结算失败")
 	}
 	if ctx != nil && ctx.Request != nil && ctx.Request.Context().Err() != nil {
 		outcome := "settled"
@@ -521,10 +573,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	} else {
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
-	if settleErr != nil {
-		other["settle_failed"] = true
-		other["settle_error"] = settleErr.Error()
-	}
+	attachSettleFailure(other, settleErr)
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
 	if adminRejectReason != "" {
 		other["reject_reason"] = adminRejectReason
@@ -578,6 +627,12 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	attachQuotaSaturation(ctx, relayInfo, other)
 
+	// nil usage means the upstream returned no billing payload; keep that
+	// failure even when the pre-request prompt estimate made the summary
+	// non-zero. A tool-call surcharge is a real billable fact independent of the
+	// upstream usage payload, so it still counts as billable.
+	hasBillableUsage := summary.hasBillableUsage() &&
+		(originUsage != nil || !summary.ToolCallSurchargeQuota.IsZero())
 	model.RecordConsumeLog(ctx, relayInfo.UserId, RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     summary.PromptTokens,
@@ -592,6 +647,8 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
 		CacheTokens:      summary.CacheTokens,
+		Outcome:          ConsumeOutcome(settleErr != nil, relayInfo.AbnormalStreamSettled, hasBillableUsage),
+		DiscountRatio:    consumeDiscountRatio(relayInfo),
 	}))
 	goBackgroundWork(func() {
 		// 异常结束但已部分结算的流由这里记一次失败样本（客户端看到的是错误，

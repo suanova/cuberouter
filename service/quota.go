@@ -262,16 +262,24 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, "error settling billing: "+err.Error())
+	settleErr := SettleBilling(ctx, relayInfo, quota)
+	if settleErr != nil {
+		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
 	}
 
 	logModel := modelName
 	if extraContent != "" {
 		logContent += ", " + extraContent
 	}
+	// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
+	// 文案保持中性，是否实际扣减由 settle_failed 标记判断；具体错误写入
+	// admin_info 供管理员对账，普通用户日志会剥离 admin_info。
+	if settleErr != nil {
+		logContent += ", 结算失败"
+	}
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	attachSettleFailure(other, settleErr)
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
@@ -295,6 +303,8 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
+		Outcome:          ConsumeOutcome(settleErr != nil, relayInfo.AbnormalStreamSettled, totalTokens != 0),
+		DiscountRatio:    consumeDiscountRatio(relayInfo),
 	}))
 }
 
@@ -411,16 +421,24 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, "error settling billing: "+err.Error())
+	settleErr := SettleBilling(ctx, relayInfo, quota)
+	if settleErr != nil {
+		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
 	}
 
 	logModel := billingModelName
 	if extraContent != "" {
 		logContent += ", " + extraContent
 	}
+	// 结算失败可能是资金来源提交前失败，也可能是资金来源已提交但令牌调整失败；
+	// 文案保持中性，是否实际扣减由 settle_failed 标记判断；具体错误写入
+	// admin_info 供管理员对账，普通用户日志会剥离 admin_info。
+	if settleErr != nil {
+		logContent += ", 结算失败"
+	}
 	other := GenerateAudioOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	attachSettleFailure(other, settleErr)
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
@@ -444,6 +462,8 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
+		Outcome:          ConsumeOutcome(settleErr != nil, relayInfo.AbnormalStreamSettled, totalTokens != 0),
+		DiscountRatio:    consumeDiscountRatio(relayInfo),
 	}))
 	goBackgroundWork(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(usage.CompletionTokens))
@@ -570,10 +590,21 @@ func IncreaseTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota i
 }
 
 func increaseTokenQuotaWithSnapshotTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota bool) (int, error) {
-	return increaseTokenQuotaTx(tx, relayInfo, quota, &unlimitedQuota)
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, &unlimitedQuota, true, false)
+}
+
+// increaseTokenQuotaForAsyncRefundWithSnapshotTx uses additive (unclamped)
+// used_quota semantics so an async task refund commutes with a debit still
+// sitting in another node's batch queue.
+func increaseTokenQuotaForAsyncRefundWithSnapshotTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota bool) (int, error) {
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, &unlimitedQuota, false, true)
 }
 
 func increaseTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota *bool) (int, error) {
+	return increaseTokenQuotaTxMode(tx, relayInfo, quota, unlimitedQuota, true, false)
+}
+
+func increaseTokenQuotaTxMode(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, unlimitedQuota *bool, clampUsedQuota bool, restoreUnlimitedRemain bool) (int, error) {
 	if quota < 0 {
 		return 0, errors.New("quota 不能为负数！")
 	}
@@ -594,23 +625,29 @@ func increaseTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota i
 	if unlimitedQuota != nil {
 		isUnlimited = *unlimitedQuota
 	}
-	if isUnlimited {
+	usedQuotaExpr := gorm.Expr("used_quota - ?", quota)
+	if clampUsedQuota {
+		usedQuotaExpr = gorm.Expr("CASE WHEN used_quota - ? < 0 THEN 0 ELSE used_quota - ? END", quota, quota)
+	}
+	if isUnlimited && !restoreUnlimitedRemain {
 		result := tx.Model(&model.Token{}).Where("id = ?", token.Id).Updates(map[string]interface{}{
-			"used_quota":    gorm.Expr("CASE WHEN used_quota - ? < 0 THEN 0 ELSE used_quota - ? END", quota, quota),
+			"used_quota":    usedQuotaExpr,
 			"accessed_time": common.GetTimestamp(),
 		})
 		return 0, result.Error
 	}
-	// 退款同样要在 SQL 里夹住 used_quota 的下界，否则重试/补偿路径能把用量退成负数。
 	result := tx.Model(&model.Token{}).Where("id = ?", token.Id).Updates(
 		map[string]interface{}{
 			"remain_quota":  gorm.Expr("remain_quota + ?", quota),
-			"used_quota":    gorm.Expr("CASE WHEN used_quota - ? < 0 THEN 0 ELSE used_quota - ? END", quota, quota),
+			"used_quota":    usedQuotaExpr,
 			"accessed_time": common.GetTimestamp(),
 		},
 	)
 	if result.Error != nil {
 		return 0, result.Error
+	}
+	if isUnlimited {
+		return 0, nil
 	}
 	return quota, nil
 }

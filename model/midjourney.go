@@ -1,7 +1,11 @@
 package model
 
 import (
+	"fmt"
+	"strings"
+
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
+	"gorm.io/gorm"
 )
 
 // ApplyMidjourneyBillingScope 把请求上下文里的作用域与计费归属写进 Midjourney 任务行。
@@ -62,8 +66,14 @@ type Midjourney struct {
 	FailReason  string `json:"fail_reason"`
 	ChannelId   int    `json:"channel_id"`
 	Quota       int    `json:"quota"`
-	Buttons     string `json:"buttons"`
-	Properties  string `json:"properties"`
+	// DiscountRatio 是提交时固化的用户×模型折扣率快照；0 表示未设置/待回填，
+	// 读路径把 <=0 归一为 1。
+	DiscountRatio float64 `json:"discount_ratio,omitempty" gorm:"default:0"`
+	// RefundPending marks a failed task whose non-zero quota still needs a
+	// refund attempt; ClaimRefundQuotaTx clears it with quota.
+	RefundPending bool   `json:"-" gorm:"default:false"`
+	Buttons       string `json:"buttons"`
+	Properties    string `json:"properties"`
 
 	TokenId          int    `json:"-" gorm:"default:0"`
 	BillingChannelId int    `json:"-" gorm:"default:0"`
@@ -219,6 +229,50 @@ func HasUnfinishedMidjourneyTasks() bool {
 	return err == nil && id != 0
 }
 
+var midjourneyFailedStatuses = []string{
+	"FAILURE", "FAILED", "FAIL", "CANCELED", "CANCELLED", "CANCEL",
+	"TIMEOUT", "TIMED_OUT", "TIME_OUT", "UNKNOWN",
+}
+
+// failedMidjourneysPendingRefundQuery finds terminal failed Midjourney rows
+// explicitly marked for refund retry that still carry a non-zero quota so the
+// scheduled retry worker can finish the refund. Terminal means a known failure
+// status, or progress 100% (the poller persists that progress when it treats a
+// non-empty fail_reason as a failure, including non-canonical upstream statuses).
+func failedMidjourneysPendingRefundQuery() *gorm.DB {
+	return DB.Model(&Midjourney{}).
+		Where("quota <> 0 AND refund_pending = ?", true).
+		Where("(UPPER(TRIM(COALESCE(status, ''))) IN ? OR progress = ?)", midjourneyFailedStatuses, "100%")
+}
+
+func GetFailedMidjourneysPendingRefund(afterID int, limit int) ([]*Midjourney, error) {
+	var tasks []*Midjourney
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := failedMidjourneysPendingRefundQuery()
+	if afterID > 0 {
+		query = query.Where("id > ?", afterID)
+	}
+	if err := query.Order("id").Limit(limit).Find(&tasks).Error; err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
+func HasFailedMidjourneysPendingRefund() bool {
+	if DB == nil {
+		return false
+	}
+	var task Midjourney
+	err := failedMidjourneysPendingRefundQuery().Select("id").Limit(1).Take(&task).Error
+	return err == nil && task.Id != 0
+}
+
+func HasPendingAsyncRefundRetries() bool {
+	return HasFailedTasksPendingSettlement() || HasFailedTasksPendingRefund() || HasFailedMidjourneysPendingRefund()
+}
+
 func GetByOnlyMJId(mjId string) *Midjourney {
 	var mj *Midjourney
 	var err error
@@ -282,6 +336,93 @@ func (midjourney *Midjourney) UpdateBillingState() error {
 		Updates(midjourney).Error
 }
 
+func (midjourney *Midjourney) fillRefundRetryDiscountRatio() {
+	if midjourney != nil && midjourney.DiscountRatio <= 0 {
+		midjourney.DiscountRatio = 1.0
+	}
+}
+
+func isMidjourneyFailureStatus(status string) bool {
+	status = strings.ToUpper(strings.TrimSpace(status))
+	for _, failed := range midjourneyFailedStatuses {
+		if status == failed {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureRefundRetryMarker marks an old failed row for refund retry before its
+// first refund attempt and fills its discount-ratio snapshot when missing.
+func (midjourney *Midjourney) EnsureRefundRetryMarker() error {
+	if midjourney == nil || midjourney.Id == 0 {
+		return nil
+	}
+	ratioMissing := midjourney.DiscountRatio <= 0
+	updates := map[string]any{}
+	if !midjourney.RefundPending {
+		updates["refund_pending"] = true
+	}
+	if ratioMissing {
+		updates["discount_ratio"] = 1.0
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	query := DB.Model(&Midjourney{}).
+		Where("id = ? AND quota = ? AND refund_pending = ?", midjourney.Id, midjourney.Quota, midjourney.RefundPending)
+	if ratioMissing {
+		query = query.Where("discount_ratio <= 0")
+	}
+	result := query.Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return nil
+	}
+	if ratioMissing {
+		midjourney.DiscountRatio = 1.0
+	}
+	midjourney.RefundPending = true
+	return nil
+}
+
+// ClaimRefundQuotaTx atomically clears the persisted quota inside the caller's
+// refund transaction. Coupling the claim with the funding refund makes an
+// interrupted refund roll back as a whole, while a reloaded or concurrent retry
+// skips the funding refund. Returns (false, nil) when quota is already cleared
+// or the pending-refund marker was consumed by another owner.
+func (midjourney *Midjourney) ClaimRefundQuotaTx(tx *gorm.DB, quota int) (bool, error) {
+	if midjourney == nil || midjourney.Id == 0 {
+		return true, nil
+	}
+	if tx == nil {
+		tx = DB
+	}
+	result := tx.Model(&Midjourney{}).
+		Where("id = ? AND quota = ? AND refund_pending = ?", midjourney.Id, quota, true).
+		Updates(map[string]any{"quota": 0, "refund_pending": false})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected > 0 {
+		midjourney.RefundPending = false
+		return true, nil
+	}
+	var persisted struct {
+		Quota         int
+		RefundPending bool
+	}
+	if err := tx.Model(&Midjourney{}).Select("quota", "refund_pending").Where("id = ?", midjourney.Id).Take(&persisted).Error; err != nil {
+		return false, err
+	}
+	if persisted.Quota == 0 || !persisted.RefundPending {
+		return false, nil
+	}
+	return false, fmt.Errorf("midjourney %d quota changed before refund: expected %d, current %d", midjourney.Id, quota, persisted.Quota)
+}
+
 func (midjourney *Midjourney) GetBillingChannelId() int {
 	if midjourney.BillingChannelId > 0 {
 		return midjourney.BillingChannelId
@@ -295,23 +436,63 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
 // Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
-	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").Updates(midjourney)
+	loadedQuota := midjourney.Quota
+	loadedRefundPending := midjourney.RefundPending
+	if midjourney.Status != fromStatus || !isMidjourneyFailureStatus(fromStatus) {
+		terminalFailure := isMidjourneyFailureStatus(midjourney.Status) ||
+			(midjourney.FailReason != "" && midjourney.Progress == "100%")
+		if terminalFailure {
+			midjourney.fillRefundRetryDiscountRatio()
+			midjourney.RefundPending = midjourney.Quota != 0
+		} else {
+			midjourney.RefundPending = false
+		}
+	}
+	// Fence every poll write on the loaded billing state so a stale response
+	// cannot move FAILURE to another failure status or restore quota/refund
+	// markers already cleared by the retry worker.
+	query := DB.Model(midjourney).
+		Where("status = ? AND quota = ? AND refund_pending = ?", fromStatus, loadedQuota, loadedRefundPending)
+	result := query.Select("*").Updates(midjourney)
 	if result.Error != nil {
 		return false, result.Error
 	}
 	return result.RowsAffected > 0, nil
 }
 
+func midjourneyFailureBulkUpdates(params map[string]any) map[string]any {
+	if len(params) == 0 {
+		return params
+	}
+	status, hasStatus := params["status"]
+	terminalFailure := hasStatus && isMidjourneyFailureStatus(fmt.Sprint(status))
+	if !hasStatus {
+		if failReason, ok := params["fail_reason"]; ok && failReason != nil && fmt.Sprint(failReason) != "" &&
+			fmt.Sprint(params["progress"]) == "100%" {
+			terminalFailure = true
+		}
+	}
+	if !terminalFailure {
+		return params
+	}
+	updates := make(map[string]any, len(params)+1)
+	for key, value := range params {
+		updates[key] = value
+	}
+	updates["refund_pending"] = true
+	return updates
+}
+
 func MjBulkUpdate(mjIds []string, params map[string]any) error {
 	return DB.Model(&Midjourney{}).
 		Where("mj_id in (?)", mjIds).
-		Updates(params).Error
+		Updates(midjourneyFailureBulkUpdates(params)).Error
 }
 
 func MjBulkUpdateByTaskIds(taskIDs []int, params map[string]any) error {
 	return DB.Model(&Midjourney{}).
 		Where("id in (?)", taskIDs).
-		Updates(params).Error
+		Updates(midjourneyFailureBulkUpdates(params)).Error
 }
 
 // CountAllTasks returns total midjourney tasks for admin query

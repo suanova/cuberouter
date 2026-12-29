@@ -274,6 +274,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		retryLogStr := fmt.Sprintf("重试：%s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
 		logger.LogInfo(c, retryLogStr)
 	}
+	recordRelayFinalUsageFailure(c, relayInfo, newAPIError)
 	// 异常结束但已部分结算的流不在这里采样：样本已由结算路径记过一次（失败），
 	// 再记会让同一次中断被计成两次请求。
 	if newAPIError != nil && !relayInfo.AbnormalStreamSettled {
@@ -702,6 +703,158 @@ func processChannelErrorWithAttribution(c *gin.Context, channelError types.Chann
 
 }
 
+// recordRelayUsageFailure writes the internal type=8 usage-failure row for a
+// request that reached upstream. It is a no-op when no upstream request was
+// attempted.
+func recordRelayUsageFailure(c *gin.Context, relayInfo *relaycommon.RelayInfo, content string, other map[string]interface{}) {
+	if c == nil || !common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted) {
+		return
+	}
+	userId := c.GetInt("id")
+	modelName := c.GetString("original_model")
+	tokenName := c.GetString("token_name")
+	tokenId := c.GetInt("token_id")
+	userGroup := c.GetString("group")
+	channelId := common.GetContextKeyInt(c, constant.ContextKeyUpstreamAttemptedChannelId)
+	if channelId == 0 {
+		channelId = c.GetInt("channel_id")
+	}
+	channelName := common.GetContextKeyString(c, constant.ContextKeyUpstreamAttemptedChannelName)
+	if channelName == "" {
+		channelName = c.GetString("channel_name")
+	}
+	if relayInfo != nil {
+		if userId == 0 {
+			userId = relayInfo.UserId
+		}
+		if modelName == "" {
+			modelName = relayInfo.OriginModelName
+		}
+		if tokenId == 0 {
+			tokenId = relayInfo.TokenId
+		}
+		if userGroup == "" {
+			userGroup = relayInfo.UsingGroup
+		}
+		if channelId == 0 && relayInfo.ChannelMeta != nil {
+			channelId = relayInfo.ChannelMeta.ChannelId
+		}
+	}
+	if userId == 0 {
+		return
+	}
+	if other == nil {
+		other = make(map[string]interface{})
+	}
+	if channelId > 0 {
+		other["channel_id"] = channelId
+	}
+	if channelName != "" {
+		other["channel_name"] = channelName
+	}
+	useTimeSeconds := 0
+	if startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime); !startTime.IsZero() {
+		useTimeSeconds = int(time.Since(startTime).Seconds())
+	}
+	params := model.RecordConsumeLogParams{
+		ChannelId:      channelId,
+		ModelName:      modelName,
+		TokenName:      tokenName,
+		TokenId:        tokenId,
+		Group:          userGroup,
+		Content:        content,
+		UseTimeSeconds: useTimeSeconds,
+		IsStream:       common.GetContextKeyBool(c, constant.ContextKeyIsStream),
+		Other:          other,
+	}
+	if relayInfo != nil {
+		params.DiscountRatio = relayInfo.PriceData.GroupRatioInfo.UserModelDiscount
+	}
+	model.RecordUsageFailureLog(c, userId, service.RelayConsumeLogParams(relayInfo, params))
+}
+
+// recordRelayFinalUsageFailure records a failed relay request that reached
+// upstream. Abnormal streaming requests already wrote a failed consume log and
+// are excluded so one request is not counted twice.
+func recordRelayFinalUsageFailure(c *gin.Context, relayInfo *relaycommon.RelayInfo, newAPIError *types.NewAPIError) {
+	if newAPIError == nil || (relayInfo != nil && relayInfo.AbnormalStreamSettled) {
+		return
+	}
+	other := map[string]interface{}{}
+	if c != nil && c.Request != nil && c.Request.URL != nil {
+		other["request_path"] = c.Request.URL.Path
+	}
+	other["error_type"] = string(newAPIError.GetErrorType())
+	other["error_code"] = string(newAPIError.GetErrorCode())
+	other["status_code"] = newAPIError.StatusCode
+	if cause := newAPIError.GetTransportCause(); cause != "" {
+		other["failure_cause"] = cause
+	}
+	recordRelayUsageFailure(c, relayInfo, newAPIError.MaskSensitiveErrorWithStatusCode(), other)
+}
+
+// recordTaskSubmissionUsageFailure records a task submission that failed before
+// its task row was persisted. Persisted submissions stay represented by the
+// tasks table even when settlement fails afterward.
+func recordTaskSubmissionUsageFailure(c *gin.Context, relayInfo *relaycommon.RelayInfo, taskErr *taskdto.TaskError) {
+	if c == nil || taskErr == nil || common.GetContextKeyBool(c, constant.ContextKeyTaskPersisted) {
+		return
+	}
+	content := taskErr.Message
+	if content == "" && taskErr.Error != nil {
+		content = taskErr.Error.Error()
+	}
+	other := map[string]interface{}{
+		"error_code":  taskErr.Code,
+		"status_code": taskErr.StatusCode,
+	}
+	if c.Request != nil && c.Request.URL != nil {
+		other["request_path"] = c.Request.URL.Path
+	}
+	recordRelayUsageFailure(c, relayInfo, content, other)
+}
+
+// midjourneyUsageFailureMode reports whether a Midjourney relay mode submits a
+// new task and can therefore produce a type=8 failure row. Query, notify and
+// image-seed modes are read-only lookups (local state or upstream metadata).
+func midjourneyUsageFailureMode(relayMode int) bool {
+	switch relayMode {
+	case relayconstant.RelayModeMidjourneyNotify,
+		relayconstant.RelayModeMidjourneyTaskFetch,
+		relayconstant.RelayModeMidjourneyTaskFetchByCondition,
+		relayconstant.RelayModeMidjourneyTaskImageSeed:
+		return false
+	default:
+		return true
+	}
+}
+
+// recordMidjourneyUsageFailure records a failed Midjourney submit/swap-face
+// request when no midjourneys row was created.
+func recordMidjourneyUsageFailure(c *gin.Context, relayInfo *relaycommon.RelayInfo, mjErr *taskdto.MidjourneyResponse) {
+	if c == nil || mjErr == nil || relayInfo == nil || !midjourneyUsageFailureMode(relayInfo.RelayMode) {
+		return
+	}
+	if common.GetContextKeyBool(c, constant.ContextKeyMidjourneyTaskPersisted) {
+		return
+	}
+	content := strings.TrimSpace(fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result))
+	if content == "" {
+		content = "midjourney_error"
+	}
+	other := map[string]interface{}{
+		"error_code":  mjErr.Code,
+		"description": mjErr.Description,
+	}
+	if mjErr.UpstreamStatusCode > 0 {
+		other["upstream_status"] = mjErr.UpstreamStatusCode
+	}
+	if c.Request != nil && c.Request.URL != nil {
+		other["request_path"] = c.Request.URL.Path
+	}
+	recordRelayUsageFailure(c, relayInfo, content, other)
+}
+
 func RelayMidjourney(c *gin.Context) {
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatMjProxy, nil, nil)
 
@@ -730,6 +883,7 @@ func RelayMidjourney(c *gin.Context) {
 	//err = relayMidjourneySubmit(c, relayMode)
 	log.Println(mjErr)
 	if mjErr != nil {
+		recordMidjourneyUsageFailure(c, relayInfo, mjErr)
 		statusCode := http.StatusBadRequest
 		if mjErr.Code == 30 {
 			mjErr.Result = "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
@@ -864,17 +1018,19 @@ func executeTaskSubmissionWith(
 	c *gin.Context,
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
-) (*taskSubmissionOutcome, *taskdto.TaskError) {
+) (outcome *taskSubmissionOutcome, taskErr *taskdto.TaskError) {
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
 	var result *relay.TaskSubmitResult
-	var taskErr *taskdto.TaskError
 	durable := false
 	stage := "start"
 	defer func() {
 		if !durable && relayInfo.Billing != nil {
 			diagnostics.refund(stage)
 			relayInfo.Billing.Refund(c)
+		}
+		if taskErr != nil {
+			recordTaskSubmissionUsageFailure(c, relayInfo, taskErr)
 		}
 	}()
 	stage = "before_attempt"
@@ -1001,6 +1157,7 @@ func executeTaskSubmissionWith(
 
 	stage = "insert"
 	task := model.InitTask(result.Platform, relayInfo)
+	task.DiscountRatio = model.NormalizeDiscountRatio(relayInfo.PriceData.GroupRatioInfo.UserModelDiscount)
 	task.PrivateData.Execution = service.TaskExecutionSnapshotFromContext(c)
 	task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
 	task.PrivateData.BillingSource = relayInfo.BillingSource
@@ -1062,6 +1219,7 @@ func executeTaskSubmissionWith(
 		diagnostics.failed("insert", "database_error", taskErr, false)
 		return nil, taskErr
 	}
+	common.SetContextKey(c, constant.ContextKeyTaskPersisted, true)
 	durable = true
 	stage = "settle"
 	diagnostics.durable(task)

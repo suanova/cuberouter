@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	"github.com/gin-gonic/gin"
@@ -45,6 +47,7 @@ func TestHandleTTSWebSocketResponsePreservesUpstreamStatus(t *testing.T) {
 	wsURL := strings.Replace(server.URL, "http://", "ws://", 1)
 	_, apiErr := handleTTSWebSocketResponse(c, wsURL, VolcengineTTSRequest{}, info, "mp3")
 	require.NotNil(t, apiErr)
+	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted))
 	require.NotNil(t, apiErr.Diagnostics)
 	assert.Equal(t, http.StatusTooManyRequests, apiErr.Diagnostics.StatusCode)
 	assert.Equal(t, errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "429"},
@@ -53,4 +56,14 @@ func TestHandleTTSWebSocketResponsePreservesUpstreamStatus(t *testing.T) {
 			StatusCode:     apiErr.StatusCode,
 			UpstreamStatus: apiErr.Diagnostics.StatusCode,
 		}))
+}
+
+func TestHandleTTSWebSocketResponseDoesNotMarkAttemptBeforeAuthValidates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ApiKey: "invalid"}}
+
+	_, apiErr := handleTTSWebSocketResponse(c, "ws://127.0.0.1:1", VolcengineTTSRequest{}, info, "mp3")
+	require.NotNil(t, apiErr)
+	assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted))
 }

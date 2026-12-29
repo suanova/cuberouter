@@ -107,26 +107,45 @@ func consumeOrganizationAndTokenQuotaWithRequestCount(relayInfo *relaycommon.Rel
 		return nil
 	}
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
-		if _, _, err := updateOrganizationUsedQuotaTx(tx, relayInfo.BillingAccountId, quota, incrementRequestCount, quota > 0, common.GetTimestamp(), relayInfo.ResponsibleUserId, false); err != nil {
-			return err
-		}
-		if !relayInfo.IsPlayground {
-			var err error
-			if quota > 0 {
-				_, err = DecreaseTokenQuotaTx(tx, relayInfo, quota)
-			} else {
-				_, err = IncreaseTokenQuotaTx(tx, relayInfo, -quota)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return syncOrganizationQuotaFromTx(tx, relayInfo)
+		return consumeOrganizationAndTokenQuotaTx(tx, relayInfo, quota, incrementRequestCount, nil)
 	})
 	if err == nil {
 		invalidateOrganizationTokenCaches(relayInfo.TokenKey)
 	}
 	return err
+}
+
+// consumeOrganizationAndTokenQuotaTx applies the organization usage and token
+// quota delta inside an existing transaction so async refunds can couple it
+// with clearing the task's persisted quota. tokenUnlimited carries the task's
+// token-mode snapshot for refunds; nil keeps the token's current mode.
+func consumeOrganizationAndTokenQuotaTx(tx *gorm.DB, relayInfo *relaycommon.RelayInfo, quota int, incrementRequestCount bool, tokenUnlimited *bool) error {
+	if !IsOrganizationBilling(relayInfo) || quota == 0 {
+		return nil
+	}
+	if _, _, err := updateOrganizationUsedQuotaTx(tx, relayInfo.BillingAccountId, quota, incrementRequestCount, quota > 0, common.GetTimestamp(), relayInfo.ResponsibleUserId, false); err != nil {
+		return err
+	}
+	if !relayInfo.IsPlayground {
+		var err error
+		if quota > 0 {
+			if tokenUnlimited != nil {
+				_, err = decreaseTokenQuotaWithSnapshotTx(tx, relayInfo, quota, *tokenUnlimited)
+			} else {
+				_, err = DecreaseTokenQuotaTx(tx, relayInfo, quota)
+			}
+		} else {
+			if tokenUnlimited != nil {
+				_, err = increaseTokenQuotaWithSnapshotTx(tx, relayInfo, -quota, *tokenUnlimited)
+			} else {
+				_, err = IncreaseTokenQuotaTx(tx, relayInfo, -quota)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return syncOrganizationQuotaFromTx(tx, relayInfo)
 }
 
 // organizationQuotaUpdateFailure 在被条件更新挡下来之后，回头看一眼到底是
@@ -658,6 +677,14 @@ func validateOrganizationSettledQuota(session model.OrganizationBillingSession, 
 }
 
 func (f *OrganizationFunding) SettleWithTokenActual(actualQuota int) error {
+	return f.SettleWithTokenActualAndThen(actualQuota, nil)
+}
+
+// SettleWithTokenActualAndThen runs afterSettlement inside the same
+// organization-billing transaction after the session is settled (or confirmed
+// as an idempotent replay). It lets async task settlement persist its own task
+// row atomically with the organization ledger update.
+func (f *OrganizationFunding) SettleWithTokenActualAndThen(actualQuota int, afterSettlement func(tx *gorm.DB, replayed bool) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -672,10 +699,10 @@ func (f *OrganizationFunding) SettleWithTokenActual(actualQuota int) error {
 	if err := validateOrganizationSettledQuota(*f.session, actualQuota); err != nil {
 		return err
 	}
-	return f.settleWithTokenActual(actualQuota)
+	return f.settleWithTokenActual(actualQuota, afterSettlement)
 }
 
-func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
+func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettlement func(tx *gorm.DB, replayed bool) error) error {
 	now := common.GetTimestamp()
 	priceAnchor, priceAnchorResolved := resolveOrganizationBillingPriceAnchorForSession(*f.session)
 	settledReplay := false
@@ -692,6 +719,9 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 			f.session = &session
 			f.tokenConsumed = session.TokenRemainDeductedQuota
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)
+			if afterSettlement != nil {
+				return afterSettlement(tx, true)
+			}
 			return nil
 		}
 		settledReplay = false
@@ -751,6 +781,9 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 		}
 		f.relayInfo.OrganizationId = tokenRelayInfo.OrganizationId
 		f.relayInfo.OrganizationQuota = tokenRelayInfo.OrganizationQuota
+		if afterSettlement != nil {
+			return afterSettlement(tx, false)
+		}
 		return nil
 	})
 	if err != nil {
@@ -778,6 +811,18 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int) error {
 // 已结算的会话要按 settled 而不是预扣金额退——中间那次结算可能已经改过账。
 // RefundedQuota 让重复调用只退差额，令牌额度则靠 TokenRefunded 标志保证只退一次。
 func (f *OrganizationFunding) RefundWithToken() error {
+	return f.refundWithToken(nil)
+}
+
+// RefundWithTokenAndThen runs afterRefund inside the same transaction after the
+// session is marked refunded (or already was refunded). The callback receives
+// whether the session was already refunded so it can reject a stale caller
+// whose task quota was cleared without owning the refund.
+func (f *OrganizationFunding) RefundWithTokenAndThen(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
+	return f.refundWithToken(afterRefund)
+}
+
+func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -796,6 +841,9 @@ func (f *OrganizationFunding) RefundWithToken() error {
 			f.session = &session
 			f.tokenConsumed = 0
 			syncOrganizationBillingSessionToRelayInfo(f.relayInfo, &session)
+			if afterRefund != nil {
+				return afterRefund(tx, true)
+			}
 			return nil
 		}
 		// 时间戳必须在拿到会话锁之后取：等待期间可能刚有 settle 提交并推进了
@@ -882,6 +930,9 @@ func (f *OrganizationFunding) RefundWithToken() error {
 		}
 		f.relayInfo.OrganizationId = tokenRelayInfo.OrganizationId
 		f.relayInfo.OrganizationQuota = tokenRelayInfo.OrganizationQuota
+		if afterRefund != nil {
+			return afterRefund(tx, false)
+		}
 		return nil
 	})
 	if err != nil {

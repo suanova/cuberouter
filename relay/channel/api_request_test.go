@@ -2,11 +2,14 @@ package channel
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	rootconstant "github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -243,6 +246,69 @@ func TestDoRequestCapturesUpstreamRequestId(t *testing.T) {
 			require.Equal(t, tt.value, ctx.GetString(common.UpstreamRequestIdKey))
 		})
 	}
+}
+
+func TestDoRequestMarksUpstreamAttempted(t *testing.T) {
+	service.InitHttpClient()
+	previousWriter, previousErrorWriter := gin.DefaultWriter, gin.DefaultErrorWriter
+	gin.DefaultWriter, gin.DefaultErrorWriter = io.Discard, io.Discard
+	t.Cleanup(func() {
+		gin.DefaultWriter, gin.DefaultErrorWriter = previousWriter, previousErrorWriter
+	})
+
+	t.Run("successful request marks attempted", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/relay", nil)
+		req, err := http.NewRequest(http.MethodPost, upstream.URL, nil)
+		require.NoError(t, err)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+
+		resp, err := doRequest(ctx, req, info)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		require.True(t, common.GetContextKeyBool(ctx, rootconstant.ContextKeyUpstreamAttempted))
+	})
+
+	t.Run("transport failure still marks attempted", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		upstreamURL := upstream.URL
+		upstream.Close()
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/relay", nil)
+		req, err := http.NewRequest(http.MethodPost, upstreamURL, nil)
+		require.NoError(t, err)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+
+		_, err = doRequest(ctx, req, info)
+		require.Error(t, err)
+		require.True(t, common.GetContextKeyBool(ctx, rootconstant.ContextKeyUpstreamAttempted))
+	})
+
+	t.Run("failure before outbound request does not mark attempted", func(t *testing.T) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/relay", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+
+		_, err := DoApiRequest(markerTestAdaptor{urlErr: errors.New("invalid url")}, ctx, info, nil)
+		require.Error(t, err)
+		require.False(t, common.GetContextKeyBool(ctx, rootconstant.ContextKeyUpstreamAttempted))
+	})
+}
+
+type markerTestAdaptor struct {
+	Adaptor
+	urlErr error
+}
+
+func (a markerTestAdaptor) GetRequestURL(*relaycommon.RelayInfo) (string, error) {
+	return "", a.urlErr
 }
 
 func TestDoRequestAttachesTransportCause(t *testing.T) {

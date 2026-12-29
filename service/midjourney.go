@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func CovertMjpActionToModelName(mjAction string) string {
@@ -122,39 +123,163 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 }
 
 // RefundMidjourneyQuota reverses every accounting element recorded for a billed legacy task.
+// 清理持久化 quota 与退款副作用在同一个数据库事务里提交：崩溃时整体回滚，
+// 重试/并发拿到旧 quota 的 task 会因持久化 quota=0 跳过，不会重复退款。
 func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason string) bool {
 	quota := task.Quota
 	if quota == 0 {
 		return true
 	}
+	if err := task.EnsureRefundRetryMarker(); err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("设置 Midjourney 退款重试标记失败 task %s: %s", task.MjId, err.Error()))
+		return false
+	}
+	relayInfo := MidjourneyBillingRelayInfo(task)
 
-	// 组织计费的预扣是一笔账本会话，退款必须在组织账本里完成：直接
-	// IncreaseUserQuota 会把钱退到发起者个人钱包上，而组织那边仍然记着这笔支出。
-	if handled, err := RefundMidjourneyOrganizationQuota(task); handled {
+	if IsOrganizationBilling(relayInfo) {
+		billingChannelId := task.GetBillingChannelId()
+		if task.OrganizationBillingSessionId > 0 {
+			channelDeltas, err := model.TakeRefundBatchDeltas(ctx, 0, 0, billingChannelId)
+			if err != nil {
+				logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.MjId, err.Error()))
+				return false
+			}
+			channelDeltasApplied := false
+			err = (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
+				channelDeltasApplied = false
+				claimed, err := task.ClaimRefundQuotaTx(tx, quota)
+				if err != nil {
+					return err
+				}
+				if !claimed && !alreadyRefunded {
+					return fmt.Errorf("midjourney %s quota already cleared without organization refund", task.MjId)
+				}
+				if claimed {
+					if err := channelDeltas.ApplyTx(tx); err != nil {
+						return err
+					}
+					channelDeltasApplied = true
+					if billingChannelId > 0 {
+						if err := tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				model.RestoreRefundBatchDeltas(channelDeltas)
+				logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
+				return false
+			}
+			if !channelDeltasApplied {
+				model.RestoreRefundBatchDeltas(channelDeltas)
+			}
+			task.Quota = 0
+			return true
+		}
+
+		channelDeltas, err := model.TakeRefundBatchDeltas(ctx, 0, 0, billingChannelId)
 		if err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.MjId, err.Error()))
+			return false
+		}
+		var claimed bool
+		err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+			var err error
+			claimed, err = task.ClaimRefundQuotaTx(tx, quota)
+			if err != nil || !claimed {
+				return err
+			}
+			if err := channelDeltas.ApplyTx(tx); err != nil {
+				return err
+			}
+			if err := consumeOrganizationAndTokenQuotaTx(tx, relayInfo, -quota, false, &task.TokenUnlimited); err != nil {
+				return err
+			}
+			if billingChannelId > 0 {
+				return tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error
+			}
+			return nil
+		})
+		if err != nil {
+			model.RestoreRefundBatchDeltas(channelDeltas)
 			logger.LogWarn(ctx, fmt.Sprintf("退还组织账本失败 task %s: %s", task.MjId, err.Error()))
 			return false
 		}
+		if !claimed {
+			model.RestoreRefundBatchDeltas(channelDeltas)
+		}
+		if claimed {
+			invalidateOrganizationTokenCaches(relayInfo.TokenKey)
+		}
+		task.Quota = 0
 		return true
 	}
 
-	if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 用户额度失败 task %s: %s", task.MjId, err.Error()))
+	tokenRelayInfo := *relayInfo
+	tokenRelayInfo.TokenId = task.TokenId
+	tokenRelayInfo.TokenKey = task.TokenKey
+	tokenRelayInfo.TokenUnlimited = task.TokenUnlimited
+
+	billingChannelId := task.GetBillingChannelId()
+	batchDeltas, err := model.TakeRefundBatchDeltas(ctx, task.UserId, task.TokenId, billingChannelId)
+	if err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("等待批量增量落库失败 task %s: %s", task.MjId, err.Error()))
 		return false
 	}
 
-	if task.TokenId > 0 {
-		tokenKey := resolveTokenKey(ctx, task.TokenId, task.MjId)
-		if tokenKey != "" {
-			if err := model.IncreaseTokenQuota(task.TokenId, tokenKey, quota); err != nil {
-				logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 令牌额度失败 task %s: %s", task.MjId, err.Error()))
+	var claimed bool
+	tokenUpdated := false
+	err = runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+		var err error
+		claimed, err = task.ClaimRefundQuotaTx(tx, quota)
+		if err != nil || !claimed {
+			return err
+		}
+		if err := batchDeltas.ApplyTx(tx); err != nil {
+			return err
+		}
+		if err := model.IncreaseUserQuotaForRefundTx(tx, task.UserId, quota); err != nil {
+			return err
+		}
+		if task.TokenId > 0 {
+			if _, err := increaseTokenQuotaForAsyncRefundWithSnapshotTx(tx, &tokenRelayInfo, quota, task.TokenUnlimited); err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					logger.LogWarn(ctx, fmt.Sprintf("Midjourney 任务 %s 的令牌已不存在，跳过令牌额度退还", task.MjId))
+				} else {
+					return err
+				}
+			} else {
+				tokenUpdated = true
 			}
 		}
+		if err := tx.Model(&model.User{}).Where("id = ?", task.UserId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+			return err
+		}
+		if billingChannelId > 0 {
+			if err := tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		model.RestoreRefundBatchDeltas(batchDeltas)
+		logger.LogWarn(ctx, fmt.Sprintf("退还 Midjourney 用户额度失败 task %s: %s", task.MjId, err.Error()))
+		return false
+	}
+	if !claimed {
+		model.RestoreRefundBatchDeltas(batchDeltas)
+		logger.LogInfo(ctx, fmt.Sprintf("Midjourney 任务 %s quota 已清理，跳过重复退款", task.MjId))
+		task.Quota = 0
+		return true
 	}
 
-	billingChannelId := task.GetBillingChannelId()
-	model.UpdateUserUsedQuota(task.UserId, -quota)
-	model.UpdateChannelUsedQuota(billingChannelId, -quota)
+	if tokenUpdated {
+		invalidateOrganizationTokenCaches(tokenRelayInfo.TokenKey)
+	}
+	model.SyncUserQuotaCacheForRefund(task.UserId, quota)
 	refundLogParams := model.RecordTaskBillingLogParams{
 		UserId:    task.UserId,
 		LogType:   model.LogTypeRefund,
@@ -173,9 +298,6 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	model.RecordTaskBillingLog(refundLogParams)
 
 	task.Quota = 0
-	if err := task.UpdateBillingState(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("Midjourney 退款成功但清除 quota 失败 task %s: %s", task.MjId, err.Error()))
-	}
 	return true
 }
 
@@ -366,6 +488,7 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		req.Header.Set("mj-api-secret", auth)
 	}
 	defer cancel()
+	MarkUpstreamAttempted(c)
 	resp, err := GetHttpClient().Do(req)
 	if err != nil {
 		common.SysLog("do request failed: " + err.Error())
