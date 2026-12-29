@@ -54,8 +54,7 @@ accept it, point them to the right place when there is one, and **do not file**.
 
 Search these yourself before filing. Do not send the user to "read the docs first". If this is usage, configuration, or integration: answer the user and do not file.
 
-- https://docs.newapi.ai/ — what was searched, conclusion:
-- https://deepwiki.com/QuantumNous/new-api — what was searched, conclusion:
+- https://deepwiki.com/suanova/cuberouter — what was searched, conclusion:
 - README / repo docs:
 - Relevant code paths and conclusion:
 - Can the current version already do this? (required for feature requests):
@@ -63,7 +62,7 @@ Search these yourself before filing. Do not send the user to "read the docs firs
 
 ## Environment
 
-- new-api version / commit / image tag (not `latest` / `unknown`):
+- CubeRouter version / commit / image tag (not `latest` / `unknown`):
 - Deploy source (repo release / official image / main source / other):
 - Database (sqlite / mysql / postgres):
 
@@ -137,8 +136,7 @@ Open the docs and code. Do not write "already checked" without sources.
 
 ### Docs
 
-- https://docs.newapi.ai/ :
-- https://deepwiki.com/QuantumNous/new-api :
+- https://deepwiki.com/suanova/cuberouter :
 - README / other repo docs:
 - Conclusions:
 
