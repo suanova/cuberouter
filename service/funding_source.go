@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -89,6 +90,8 @@ type taskQuotaAdjustment struct {
 }
 
 func (a taskQuotaAdjustment) apply() (retry bool, err error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var cache model.QuotaCacheChange
 	// Only retry failures before COMMIT. The outcome of a lost commit
 	// response is ambiguous and an additive credit is not idempotent.
@@ -107,9 +110,9 @@ func (a taskQuotaAdjustment) apply() (retry bool, err error) {
 		// previous balance. Observe it after the write, just before commit.
 		if writeErr == nil {
 			if a.userID > 0 {
-				cache = model.TrackUserQuotaCache(a.userID)
+				cache = model.TrackUserQuotaCache(ctx, a.userID)
 			} else {
-				cache = model.TrackTokenQuotaCache(a.tokenID, a.tokenKey)
+				cache = model.TrackTokenQuotaCache(ctx, a.tokenID, a.tokenKey)
 			}
 		}
 		committing = writeErr == nil

@@ -36,6 +36,15 @@ type BillingSession struct {
 	mu                sync.Mutex
 }
 
+// An unacknowledged write may already be in the database. Keep the same
+// error for every subsequent adjustment and leave reconciliation to an operator.
+// The caller holds s.mu.
+func (s *BillingSession) recordUnknownCommit(err error) {
+	if errors.Is(err, errTaskQuotaCommitUnknown) {
+		s.settlementUnknown = err
+	}
+}
+
 // Settle 根据实际消耗额度进行结算。
 // 资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
 // 会标记 fundingSettled 防止 Refund 对已提交的资金来源执行退款。
@@ -71,9 +80,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
 	if !s.fundingSettled {
 		if err := s.funding.Settle(delta); err != nil {
-			if errors.Is(err, errTaskQuotaCommitUnknown) {
-				s.settlementUnknown = err
-			}
+			s.recordUnknownCommit(err)
 			return err
 		}
 		s.fundingSettled = true
@@ -95,9 +102,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		}
 	}
 	if tokenErr != nil && s.relayInfo.ForcePreConsume {
-		if errors.Is(tokenErr, errTaskQuotaCommitUnknown) {
-			s.settlementUnknown = tokenErr
-		}
+		s.recordUnknownCommit(tokenErr)
 		return tokenErr
 	}
 	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
@@ -229,6 +234,9 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	}
 	if err := s.reserveToken(delta); err != nil {
 		s.rollbackFundingReserve(delta)
+		if s.settlementUnknown != nil {
+			return s.settlementUnknown
+		}
 		return err
 	}
 
@@ -325,6 +333,7 @@ func (s *BillingSession) reserveFunding(delta int) error {
 		// 保证日志记录的预扣额度与用户余额的实际变动始终对账一致。
 		// DecreaseUserQuota 仅在数据库错误时失败。
 		if err := funding.Settle(delta); err != nil {
+			s.recordUnknownCommit(err)
 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		funding.consumed += delta
@@ -349,6 +358,7 @@ func (s *BillingSession) rollbackFundingReserve(delta int) {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
 		if err := funding.Settle(-delta); err != nil {
+			s.recordUnknownCommit(err)
 			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
 		} else {
 			funding.consumed -= delta

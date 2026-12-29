@@ -373,6 +373,15 @@ func TestAsyncChargeOrganizationSettlementRollbackExternalDatabases(t *testing.T
 
 func runOrganizationMidjourneySettlementRollback(t *testing.T) {
 	t.Helper()
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			runMidjourneyRefundAfterRepair(t, legacy)
+		})
+	}
+}
+
+func runMidjourneyRefundAfterRepair(t *testing.T, legacy bool) {
+	t.Helper()
 	name := "org-mj-" + common.GetRandomString(8)
 	org := createPlaygroundOrganizationFixture(t, name, "default", 2000, 0)
 	member := createMemberQuotaTestMember(t, org.Id, name, model.OrganizationMemberStatusActive, 1000, 0)
@@ -398,19 +407,29 @@ func runOrganizationMidjourneySettlementRollback(t *testing.T) {
 	model.ApplyMidjourneyBillingScope(mj, info)
 	prepared, err := PrepareMidjourneyTaskBilling(info, mj, 100, true)
 	require.NoError(t, err)
-	const callback = "test:fail-mj-channel"
-	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
-		if tx.Statement.Table == "channels" {
-			tx.AddError(errors.New("injected settlement failure"))
-		}
-	}))
-	billed, billingErr, insertErr := InsertMidjourneyTask(info, mj, prepared)
-	require.NoError(t, model.DB.Callback().Update().Remove(callback))
-	require.NoError(t, insertErr)
-	require.Error(t, billingErr)
-	require.False(t, billed)
-	require.Positive(t, mj.Id)
-	assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
+	beforeRefund := 37
+	if legacy {
+		// Old tasks recorded channel usage independently of the session.
+		mj.BillingChannelId = 0
+		mj.TokenId = token.Id
+		require.NoError(t, mj.Insert())
+		beforeRefund += 100
+		require.NoError(t, model.DB.Model(&ch).Update("used_quota", beforeRefund).Error)
+	} else {
+		const callback = "test:fail-mj-channel"
+		require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+			if tx.Statement.Table == "channels" {
+				tx.AddError(errors.New("injected settlement failure"))
+			}
+		}))
+		billed, billingErr, insertErr := InsertMidjourneyTask(info, mj, prepared)
+		require.NoError(t, model.DB.Callback().Update().Remove(callback))
+		require.NoError(t, insertErr)
+		require.Error(t, billingErr)
+		require.False(t, billed)
+		require.Positive(t, mj.Id)
+		assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
+	}
 	now := common.GetTimestamp() + OrganizationAsyncTaskBillingTTLSeconds() + 100
 	claimed, err := claimExpiredOrganizationBillingSession(info.OrganizationBillingSessionId, now)
 	require.NoError(t, err)
@@ -423,9 +442,11 @@ func runOrganizationMidjourneySettlementRollback(t *testing.T) {
 	var updated model.Organization
 	require.NoError(t, model.DB.First(&updated, org.Id).Error)
 	assert.Equal(t, org.UsedQuota, updated.UsedQuota)
-	assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
+	assert.EqualValues(t, beforeRefund, getChannelUsedQuota(t, ch.Id))
 	stored := getMidjourneyTask(t, mj.Id)
+	stale := stored
 	require.True(t, RefundMidjourneyQuota(context.Background(), &stored, "late failure"))
+	require.True(t, RefundMidjourneyQuota(context.Background(), &stale, "retry"))
 	assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
 	assert.Zero(t, getMidjourneyTask(t, mj.Id).Quota)
 }
@@ -488,22 +509,34 @@ func (tx lostTaskCommit) Commit() error {
 func runAsyncChargeCommitResponseLost(t *testing.T) {
 	t.Helper()
 	for _, tc := range []struct {
-		name             string
-		lost, tokenQuota int
+		name                                              string
+		lost, precharge, initialToken, wallet, tokenQuota int
 	}{
-		{"wallet", 1, 500}, {"token", 2, 540},
+		{"wallet", 1, 100, 600, 940, 500},
+		{"token", 2, 100, 600, 940, 540},
+		{"reserve", 1, 80, 600, 900, 520},
+		{"reserve-rollback", 2, 80, 80, 920, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			oldBatch := common.BatchUpdateEnabled
+			common.BatchUpdateEnabled = true
+			t.Cleanup(func() { common.BatchUpdateEnabled = oldBatch })
 			name := common.GetRandomString(8)
 			u := createServiceTestUser(t, name, common.RoleCommonUser)
 			require.NoError(t, model.DB.Model(&u).Update("quota", 1000).Error)
-			token := model.Token{UserId: u.Id, Key: "ack-" + name, RemainQuota: 600, Status: common.TokenStatusEnabled}
+			token := model.Token{UserId: u.Id, Key: "ack-" + name, RemainQuota: tc.initialToken, Status: common.TokenStatusEnabled}
 			require.NoError(t, token.Insert())
+			if tc.name == "reserve-rollback" {
+				// Exhaust the token in Redis so its next reservation fails
+				// before SQL. The second commit is the wallet rollback.
+				cache := useMemberModelAccessMiniRedis(t)
+				cache.HSet("token:"+common.GenerateHMAC(token.Key), "Id", strconv.Itoa(token.Id), "RemainQuota", strconv.Itoa(tc.initialToken), "UsedQuota", "0")
+			}
 			info := &relaycommon.RelayInfo{UserId: u.Id, TokenId: token.Id, TokenKey: token.Key, ForcePreConsume: true}
 			info.UserSetting.BillingPreference = "wallet_only"
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
-			session, apiErr := NewBillingSession(ctx, info, 100)
+			session, apiErr := NewBillingSession(ctx, info, tc.precharge)
 			require.Nil(t, apiErr)
 			model.WaitForQuotaCacheWorkers()
 			db := model.DB
@@ -518,17 +551,22 @@ func runAsyncChargeCommitResponseLost(t *testing.T) {
 				assert.NoError(t, db.Unscoped().Delete(&token).Error)
 				assert.NoError(t, db.Unscoped().Delete(&u).Error)
 			})
-			require.ErrorContains(t, session.Settle(60), "lost COMMIT acknowledgement")
-			assert.Equal(t, 940, getUserQuota(t, u.Id))
+			if tc.precharge < 100 {
+				require.Error(t, session.Reserve(100))
+			} else {
+				require.ErrorContains(t, session.Settle(60), "lost COMMIT acknowledgement")
+			}
+			assert.Equal(t, tc.wallet, getUserQuota(t, u.Id))
 			assert.Equal(t, tc.tokenQuota, getTokenRemainQuota(t, token.Id))
 			assert.False(t, session.NeedsRefund())
-			assert.ErrorIs(t, session.Settle(60), errTaskQuotaCommitUnknown)
-			assert.ErrorIs(t, session.Reserve(120), errTaskQuotaCommitUnknown)
 			session.Refund(ctx)
 			WaitForBackgroundWork()
-			assert.Equal(t, 940, getUserQuota(t, u.Id))
+			assert.Equal(t, tc.wallet, getUserQuota(t, u.Id), "automatic refund after unknown commit")
+			assert.ErrorIs(t, session.Settle(60), errTaskQuotaCommitUnknown)
+			assert.ErrorIs(t, session.Reserve(120), errTaskQuotaCommitUnknown)
+			assert.Equal(t, tc.wallet, getUserQuota(t, u.Id))
 			assert.Equal(t, tc.tokenQuota, getTokenRemainQuota(t, token.Id))
-			assert.Equal(t, 600-tc.tokenQuota, getTokenUsedQuota(t, token.Id))
+			assert.Equal(t, tc.initialToken-tc.tokenQuota, getTokenUsedQuota(t, token.Id))
 		})
 	}
 }

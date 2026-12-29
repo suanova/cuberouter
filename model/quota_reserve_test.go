@@ -1,9 +1,11 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -271,6 +273,55 @@ func TestAsyncChargeCachePublicationAfterHydration(t *testing.T) {
 
 func runQuotaCachePublicationAfterHydration(t *testing.T) {
 	t.Helper()
+	t.Run("commit-wait", func(t *testing.T) {
+		server := useUserCacheMiniRedis(t)
+		user := createReserveTestUser(t, 150)
+		token := createReserveTestToken(t, 150)
+		t.Cleanup(func() {
+			assert.NoError(t, DB.Unscoped().Delete(&token).Error)
+			assert.NoError(t, DB.Unscoped().Delete(&user).Error)
+		})
+		require.NoError(t, populateUserCache(user))
+		_, err := cacheInitToken(token)
+		require.NoError(t, err)
+		require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+			if err := UpdateUserQuotaForSettlementTx(tx, user.Id, -100); err != nil {
+				return err
+			}
+			if err := ApplyTokenQuotaDeltaTx(tx, token.Id, -100); err != nil {
+				return err
+			}
+			// Advance both clocks deterministically while the real transaction
+			// is still uncommitted. A concurrent reader holds the old snapshot.
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				TrackUserQuotaCache(ctx, user.Id)
+				TrackTokenQuotaCache(ctx, token.Id, token.Key)
+				server.Del(getUserCacheKey(user.Id))
+				server.Del(getTokenCacheKey(token.Key))
+				for range 3 {
+					server.FastForward(4 * time.Second)
+					<-time.After(4 * time.Second)
+					synctest.Wait()
+				}
+				require.NoError(t, populateUserCache(user))
+				_, err := cacheInitToken(token)
+				require.NoError(t, err)
+				assert.False(t, server.Exists(getUserCacheKey(user.Id)))
+				assert.False(t, server.Exists(getTokenCacheKey(token.Key)))
+			})
+			return nil
+		}))
+		server.FastForward((tokenCacheFenceSeconds + 1) * time.Second)
+		u, err := GetUserCache(user.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 50, u.Quota)
+		tok, err := GetTokenByKey(token.Key, false)
+		require.NoError(t, err)
+		assert.Equal(t, 50, tok.RemainQuota)
+		assert.Equal(t, 100, tok.UsedQuota)
+	})
 	for _, rehydrate := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rehydrate=%t", rehydrate), func(t *testing.T) {
 			resetBatchUpdateTestState(t)
@@ -285,6 +336,8 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 			_, err := GetTokenByKey(token.Key, true)
 			require.NoError(t, err)
 
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			var walletChange, tokenChange QuotaCacheChange
 			require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
 				if err := UpdateUserQuotaForSettlementTx(tx, user.Id, -100); err != nil {
@@ -293,10 +346,13 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 				if err := ApplyTokenQuotaDeltaTx(tx, token.Id, -100); err != nil {
 					return err
 				}
-				walletChange = TrackUserQuotaCache(user.Id)
-				tokenChange = TrackTokenQuotaCache(token.Id, token.Key)
+				walletChange = TrackUserQuotaCache(ctx, user.Id)
+				tokenChange = TrackTokenQuotaCache(ctx, token.Id, token.Key)
 				return nil
 			}))
+			// Even after renewal stops, a delayed publication must skip a
+			// replacement hash populated from an already committed balance.
+			cancel()
 			if rehydrate {
 				server.Del(getUserCacheKey(user.Id))
 				server.Del(getTokenCacheKey(token.Key))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -156,18 +157,18 @@ type QuotaCacheChange struct {
 	token           bool
 }
 
-func TrackUserQuotaCache(id int) QuotaCacheChange {
-	return trackQuotaCache(getUserCacheKey(id), id, false)
+func TrackUserQuotaCache(ctx context.Context, id int) QuotaCacheChange {
+	return trackQuotaCache(ctx, getUserCacheKey(id), id, false)
 }
 
-func TrackTokenQuotaCache(id int, key string) QuotaCacheChange {
+func TrackTokenQuotaCache(ctx context.Context, id int, key string) QuotaCacheChange {
 	if key == "" || !common.RedisEnabled {
 		return QuotaCacheChange{}
 	}
-	return trackQuotaCache(getTokenCacheKey(key), id, true)
+	return trackQuotaCache(ctx, getTokenCacheKey(key), id, true)
 }
 
-func trackQuotaCache(key string, id int, token bool) QuotaCacheChange {
+func trackQuotaCache(ctx context.Context, key string, id int, token bool) QuotaCacheChange {
 	if !common.RedisEnabled || id <= 0 {
 		return QuotaCacheChange{}
 	}
@@ -188,6 +189,26 @@ return redis.call('HGET', KEYS[1], 'QuotaGeneration')`
 		common.SysLog("failed to track quota cache: " + err.Error())
 		return QuotaCacheChange{}
 	}
+	// A blocked COMMIT can outlive a single lease. Keep cold fills fenced
+	// until the caller finishes publication. On process loss the TTL still
+	// releases readers, and concurrent writers never delete each other's fence.
+	client := common.RDB
+	const ttl = tokenCacheFenceSeconds * time.Second
+	timer := time.AfterFunc(ttl/3, func() {
+		ticker := time.NewTicker(ttl / 3)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			if err := client.Set(ctx, key+":quota-fence", 1, ttl).Err(); err != nil && ctx.Err() == nil {
+				common.SysError("failed to renew quota cache fence: " + err.Error())
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
+	context.AfterFunc(ctx, func() { timer.Stop() })
 	return QuotaCacheChange{key: key, generation: generation, id: id, token: token}
 }
 
@@ -284,7 +305,9 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 	}
 	if unlimited {
 		if immediate {
-			cache := TrackTokenQuotaCache(id, key)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cache := TrackTokenQuotaCache(ctx, id, key)
 			if err := ApplyTokenQuotaDeltaTx(DB, id, -quota); err != nil {
 				return false, err
 			}

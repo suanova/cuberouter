@@ -110,6 +110,8 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 		})
 		return err == nil, err, nil
 	}
+	cacheCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var walletCache, tokenCache model.QuotaCacheChange
 	insertErr = model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&row).Error; err != nil {
@@ -135,9 +137,9 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 			// Take the cache generation after the last SQL write, including
 			// any token lock wait. Rollbacks never publish these handles.
 			defer func() {
-				walletCache = model.TrackUserQuotaCache(row.UserId)
+				walletCache = model.TrackUserQuotaCache(cacheCtx, row.UserId)
 				if row.TokenId > 0 {
-					tokenCache = model.TrackTokenQuotaCache(row.TokenId, info.TokenKey)
+					tokenCache = model.TrackTokenQuotaCache(cacheCtx, row.TokenId, info.TokenKey)
 				}
 			}()
 		}
@@ -213,10 +215,13 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 				// A refund or expiry repair can win before that happens.
 				channelQuota := funding.session.SettledQuota
 				if task.BillingChannelId == 0 {
-					// Legacy rows posted channel usage independently of settlement.
+					// Legacy channel charges belong to the task. Session repair
+					// cannot reverse them, so only the task claim guards replay.
 					channelQuota = quota
+				} else if alreadyRefunded {
+					channelQuota = 0
 				}
-				if claimed && !alreadyRefunded && channelQuota > 0 {
+				if claimed && channelQuota > 0 {
 					if err := channelDeltas.ApplyTx(tx); err != nil {
 						return err
 					}
