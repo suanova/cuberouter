@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -1020,8 +1021,9 @@ func RecordTaskBillingLogTx(tx *gorm.DB, params RecordTaskBillingLogParams) (*Lo
 		return nil, nil
 	}
 	// Use the transaction for both lookups. The global pool may have only one
-	// connection, and missing users or tokens should leave their names blank.
-	var username, tokenName string
+	// connection. Missing or soft-deleted rows and legacy NULL names all
+	// leave the display fields blank. Query failures must still roll back.
+	var username, tokenName sql.NullString
 	if err := tx.Model(&User{}).Select("username").Where("id = ?", params.UserId).Find(&username).Error; err != nil {
 		return nil, err
 	}
@@ -1034,7 +1036,7 @@ func RecordTaskBillingLogTx(tx *gorm.DB, params RecordTaskBillingLogParams) (*Lo
 	if err != nil {
 		return nil, err
 	}
-	log := newTaskBillingLog(params, username, tokenName, string(other))
+	log := newTaskBillingLog(params, username.String, tokenName.String, string(other))
 	if err := createLogTx(tx, log); err != nil {
 		return nil, err
 	}

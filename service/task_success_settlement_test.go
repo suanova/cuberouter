@@ -70,6 +70,44 @@ func runSuccessfulTaskSettlementRetry(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
 	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{}`))
 
+	t.Run("billing log distinguishes missing identities from lookup errors", func(t *testing.T) {
+		tx := db.Begin()
+		require.NoError(t, tx.Error)
+		t.Cleanup(func() { assert.NoError(t, tx.Rollback().Error) })
+
+		name := "removed-" + common.GetRandomString(8)
+		user := model.User{Username: name, AffCode: name}
+		require.NoError(t, tx.Create(&user).Error)
+		token := model.Token{UserId: user.Id, Key: "sk-" + name, Name: name}
+		require.NoError(t, tx.Create(&token).Error)
+		require.NoError(t, tx.Delete(&token).Error)
+		require.NoError(t, tx.Unscoped().Delete(&user).Error)
+
+		params := model.RecordTaskBillingLogParams{UserId: user.Id, TokenId: token.Id, LogType: model.LogTypeRefund, Quota: 25}
+		log, err := model.RecordTaskBillingLogTx(tx, params)
+		require.NoError(t, err)
+		require.NotNil(t, log)
+		var stored model.Log
+		require.NoError(t, tx.First(&stored, log.Id).Error)
+		assert.Empty(t, stored.Username)
+		assert.Empty(t, stored.TokenName)
+		assert.Equal(t, user.Id, stored.UserId)
+		assert.Equal(t, token.Id, stored.TokenId)
+
+		// A failed lookup must propagate so the caller can roll back settlement.
+		lookupErr := errors.New("injected token lookup failure")
+		callback := "test:fail-billing-log-lookup-" + name
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callback, func(query *gorm.DB) {
+			if query.Statement.Table == "tokens" {
+				_ = query.AddError(lookupErr)
+			}
+		}))
+		t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove(callback)) })
+		log, err = model.RecordTaskBillingLogTx(tx, params)
+		require.ErrorIs(t, err, lookupErr)
+		assert.Nil(t, log)
+	})
+
 	for _, tc := range []struct {
 		name          string
 		source        string
@@ -83,10 +121,15 @@ func runSuccessfulTaskSettlementRetry(t *testing.T) {
 		autoDuration  bool
 		batch         bool
 		expiredWorker bool
+		nullNames     bool
 	}{
 		{
 			name: "wallet debit", source: BillingSourceWallet, precharge: 4000, actual: 5000,
 			logType: model.LogTypeConsume, logQuota: 1000, exactDelta: "999.75", expiredWorker: true,
+		},
+		{
+			name: "wallet debit with NULL log names", source: BillingSourceWallet, precharge: 4000, actual: 5000,
+			logType: model.LogTypeConsume, logQuota: 1000, exactDelta: "999.75", nullNames: true,
 		},
 		{
 			name: "wallet refund", source: BillingSourceWallet, precharge: 4000, actual: 3000,
@@ -122,7 +165,7 @@ func runSuccessfulTaskSettlementRetry(t *testing.T) {
 				"quota": 10000, "used_quota": tc.precharge, "request_count": 1,
 			}).Error)
 			token := model.Token{
-				UserId: user.Id, Key: "sk-" + name, Name: name, Status: common.TokenStatusEnabled,
+				UserId: user.Id, Key: "sk-" + name, Name: "token-" + name, Status: common.TokenStatusEnabled,
 				RemainQuota: 10000 - tc.precharge, UsedQuota: tc.precharge,
 			}
 			require.NoError(t, db.Create(&token).Error)
@@ -214,6 +257,13 @@ func runSuccessfulTaskSettlementRetry(t *testing.T) {
 			assert.Empty(t, logs)
 			require.True(t, asyncRefundRetryHandler{}.Enabled())
 
+			wantUsername, wantTokenName := user.Username, token.Name
+			if tc.nullNames {
+				require.NoError(t, db.Model(&user).UpdateColumn("username", nil).Error)
+				require.NoError(t, db.Model(&token).UpdateColumn("name", nil).Error)
+				wantUsername, wantTokenName = "", ""
+			}
+
 			// A restart can see different live prices. Recovery must use the
 			// original charge and, if another owner is still active, wait for it.
 			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":2}`))
@@ -293,8 +343,8 @@ func runSuccessfulTaskSettlementRetry(t *testing.T) {
 			require.Len(t, logs, 1)
 			assert.Equal(t, tc.logType, logs[0].Type)
 			assert.Equal(t, tc.logQuota, logs[0].Quota)
-			assert.Equal(t, token.Name, logs[0].TokenName)
-			assert.Equal(t, user.Username, logs[0].Username)
+			assert.Equal(t, wantTokenName, logs[0].TokenName)
+			assert.Equal(t, wantUsername, logs[0].Username)
 			var other map[string]any
 			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
 			assert.Equal(t, name, other["task_id"])
