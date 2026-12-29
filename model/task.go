@@ -1347,6 +1347,11 @@ func SetTaskResponsesBackground(id int64) error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
+	return t.UpdateWithStatusTx(DB, fromStatus)
+}
+
+// UpdateWithStatusTx runs the same CAS while the caller holds the billing session lock.
+func (t *Task) UpdateWithStatusTx(tx *gorm.DB, fromStatus TaskStatus) (bool, error) {
 	sameStatus := t.Status == fromStatus
 	loadedQuota := t.Quota
 	loadedRefundPending := t.RefundPending
@@ -1371,7 +1376,7 @@ func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
 			t.SettlementPending = false
 		}
 	}
-	query := DB.Model(t).Where("status = ?", fromStatus)
+	query := tx.Model(t).Where("status = ?", fromStatus)
 	if sameStatus {
 		// Fence same-status progress/result mirror writes on the billing state
 		// that was loaded, so a stale poller/realtime fetch cannot restore quota

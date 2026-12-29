@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 
 	"github.com/stretchr/testify/assert"
@@ -55,9 +56,16 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 		name           string
 		session        bool
 		alreadySettled bool
+		invalidTier    bool
+		repairFirst    bool
+		raceRepair     bool
 		actual         int
 		wantCharge     int
 	}{
+		{name: "repair before success", session: true, repairFirst: true, actual: 140, wantCharge: 140},
+		{name: "repair races success", session: true, raceRepair: true, actual: 60, wantCharge: 60},
+		{name: "repair before fixed price success", session: true, repairFirst: true, wantCharge: 100},
+		{name: "repair before expression fallback", session: true, repairFirst: true, invalidTier: true, wantCharge: 100},
 		{name: "open session rolls back with task", session: true, actual: 140, wantCharge: 140},
 		{name: "settled session keeps original charge", session: true, alreadySettled: true, actual: 140, wantCharge: 100},
 		{name: "without session rolls back with log", actual: 60, wantCharge: 60},
@@ -100,11 +108,65 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 			task.Status, task.Quota = model.TaskStatusInProgress, 100
 			task.PrivateData.TokenId = token.Id
 			task.PrivateData.BillingContext = &model.TaskBillingContext{ExactQuota: "100", BillingRuleVersion: common.BillingRuleVersionA1}
+			if tc.invalidTier {
+				const expr = "invalid("
+				task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
+					ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), TaskUsageBilling: true,
+					EstimatedTier: "estimate", UsageFacts: map[string]any{"seconds": float64(5)},
+				}
+			} else if tc.actual == 0 {
+				task.PrivateData.BillingContext.PerCallBilling = true
+			}
 			require.NoError(t, task.Insert())
+
+			if tc.repairFirst || tc.raceRepair {
+				var session model.OrganizationBillingSession
+				require.NoError(t, db.First(&session, task.OrganizationBillingSessionId).Error)
+				now := session.ExpiresAt + 1
+				claimed, err := claimExpiredOrganizationBillingSession(session.Id, now)
+				require.NoError(t, err)
+				require.NotNil(t, claimed)
+
+				// The poller already has SUCCESS, but repair can still see the
+				// persisted IN_PROGRESS row. Exercise both a repair that finishes
+				// first and one that competes with the terminal commit.
+				task.Status = model.TaskStatusSuccess
+				start := make(chan struct{})
+				done := make(chan error, 1)
+				go func() {
+					<-start
+					done <- finalizePolledTask(ctx, task, model.TaskStatusInProgress,
+						&mockAdaptor{adjustReturn: tc.actual}, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+				}()
+				if tc.raceRepair {
+					close(start)
+				}
+				repaired, repairErr := RepairOrganizationBillingSessions([]model.OrganizationBillingSession{*claimed}, now)
+				if tc.repairFirst {
+					close(start)
+				}
+				require.NoError(t, <-done)
+				require.NoError(t, repairErr)
+				assert.Zero(t, repaired)
+				// A stale repair worker must not undo the final charge.
+				repaired, err = RepairOrganizationBillingSessions([]model.OrganizationBillingSession{*claimed}, now)
+				require.NoError(t, err)
+				assert.Zero(t, repaired)
+				assertOrganizationTaskSettlement(t, task, tc.wantCharge, false)
+				if tc.invalidTier {
+					stored := reloadTask(t, task.ID)
+					require.NotNil(t, stored.PrivateData.BillingContext)
+					tier := stored.PrivateData.BillingContext.TieredSnapshot
+					require.NotNil(t, tier)
+					assert.Equal(t, "estimate", tier.EstimatedTier)
+					assert.Equal(t, map[string]any{"seconds": float64(5)}, tier.UsageFacts)
+				}
+				return
+			}
 
 			task.Status = model.TaskStatusSuccess
 			require.NoError(t, prepareTaskSettlementSnapshot(ctx, task, &mockAdaptor{adjustReturn: tc.actual}, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}))
-			won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+			won, err := commitPolledTaskStatus(task, model.TaskStatusInProgress)
 			require.NoError(t, err)
 			require.True(t, won)
 

@@ -24,6 +24,7 @@ import (
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/samber/lo"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 // TaskPollingAdaptor 定义轮询所需的最小适配器接口，避免 service -> relay 的循环依赖
@@ -666,7 +667,7 @@ func finalizePolledTask(ctx context.Context, task *model.Task, fromStatus model.
 	if err := prepareTaskSettlementSnapshot(ctx, task, adaptor, result); err != nil {
 		return err
 	}
-	won, err := task.UpdateWithStatus(fromStatus)
+	won, err := commitPolledTaskStatus(task, fromStatus)
 	if err != nil || !won {
 		return err
 	}
@@ -674,6 +675,41 @@ func finalizePolledTask(ctx context.Context, task *model.Task, fromStatus model.
 		RefundTaskQuota(ctx, task, task.FailReason)
 	}
 	return nil
+}
+
+// commitPolledTaskStatus serializes organization success with expiry repair.
+// Pricing and the actual charge stay outside this short transaction.
+func commitPolledTaskStatus(task *model.Task, fromStatus model.TaskStatus) (bool, error) {
+	if task.Status != model.TaskStatusSuccess || task.OrganizationBillingSessionId <= 0 {
+		return task.UpdateWithStatus(fromStatus)
+	}
+	var won bool
+	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+		var session model.OrganizationBillingSession
+		err := model.LockForUpdate(tx).Select("status").
+			Where("id = ? AND idempotency_key = ?", task.OrganizationBillingSessionId, task.OrganizationBillingSessionKey).
+			First(&session).Error
+		if err != nil {
+			return err
+		}
+		// A crash between insertion and submit-time settlement can leave
+		// even a fixed-price task with an open precharge. Persist its original
+		// amount for recovery without repricing already settled sessions.
+		// Already refunded sessions follow the normal manual reconciliation path.
+		if task.PrivateData.PendingSettlement == nil && session.Status != model.OrganizationBillingSessionStatusSettled {
+			exact, ok := taskBillingStoredExact(task)
+			charge := TaskQuotaCharge{Quota: task.Quota, Exact: exact, ExactUnavailable: !ok}
+			snapshot := &model.TaskPendingSettlement{Plan: newTaskSettlementPlan(charge, "组织任务按提交额度结算", nil)}
+			if bc := task.PrivateData.BillingContext; bc != nil && bc.TieredSnapshot != nil {
+				snapshot.UsageFacts = bc.TieredSnapshot.UsageFacts
+				snapshot.Plan.MatchedTier = bc.TieredSnapshot.EstimatedTier
+			}
+			task.PrivateData.PendingSettlement = snapshot
+		}
+		won, err = task.UpdateWithStatusTx(tx, fromStatus)
+		return err
+	})
+	return won, err
 }
 
 func redactVideoResponseBody(body []byte) []byte {

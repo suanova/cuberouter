@@ -329,7 +329,8 @@
 崩溃/超时由 `organization_billing_repair_task` 每分钟回收：
 - `pre_consumed` / `failed` 且 `expires_at` 已到期的会话；
 - `repairing` 但 `last_heartbeat_at` 超过 60 秒租约的会话；
-- 认领后再次校验状态，调用 `RefundWithToken` 退款；失败标记 `failed` 并保留重试。
+- 认领后按会话、任务的顺序加锁复核。关联任务仍在执行或等待结算时跳过退款，由任务轮询、超时处理或结算重试接管。没有关联任务的过期会话仍可退款，退款失败标记 `failed` 并保留重试。
+- 成功轮询按相同顺序加锁并保存终态。若提交时的组织结算被中断，即使是固定价格任务也会保存原额度等待结算。已结算会话沿用原账本金额。
 
 会话 TTL 为 `2 × StreamingTimeout`：默认 `STREAMING_TIMEOUT=300s` → 600s；仅当 `2 × StreamingTimeout <= 0`（如设为 0 或负数）时回退 60 秒，**没有 60 秒下限**（例如 `STREAMING_TIMEOUT=1` 时 TTL 为 2 秒）。长流、非流式和异步任务有各自心跳续租（长任务轮询时也 touch 会话），正常请求不会因单次心跳抖动被当孤儿退款。
 

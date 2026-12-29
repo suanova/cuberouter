@@ -844,15 +844,16 @@ func (f *OrganizationFunding) refundWithToken(repair bool, afterRefund func(tx *
 			return err
 		}
 		if repair {
-			// Re-check under the session lock. The task may have completed or
-			// gained a durable settlement plan since the repair worker claimed it.
+			// Lock session then task, in the same order as a successful poll.
+			// Before the terminal CAS the task still owns its precharge. After
+			// the CAS the durable settlement plan owns it, even on failure.
 			if session.Status != model.OrganizationBillingSessionStatusRepairing {
 				return errOrganizationRepairSuperseded
 			}
 			var pending model.Task
 			result := model.LockForUpdate(tx).Select("id").
 				Where("organization_billing_session_id = ? AND organization_billing_session_key = ?", session.Id, session.IdempotencyKey).
-				Where("status = ? AND settlement_pending = ?", model.TaskStatusSuccess, true).
+				Where("(status NOT IN ? OR settlement_pending = ?)", []model.TaskStatus{model.TaskStatusSuccess, model.TaskStatusFailure}, true).
 				Limit(1).Find(&pending)
 			if result.Error != nil {
 				return result.Error
