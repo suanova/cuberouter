@@ -54,13 +54,15 @@ func TestDoDownloadRequestWorkerLogMasksAttachmentURL(t *testing.T) {
 	httpClient = server.Client()
 	gin.DefaultWriter = &logs
 
-	resp, err := DoDownloadRequest("https://bucket.example.com/file.png?X-Amz-Signature=supersecret&X-Amz-Credential=credential", "test")
+	resp, err := DoDownloadRequest("https://bucket.example.com/file.png?X-Amz-Signature=supersecret&X-Amz-Credential=private-id", "test")
 
 	require.NoError(t, err)
 	resp.Body.Close()
 	logged := logs.String()
 	assert.Contains(t, logged, "downloading file from worker:")
 	assert.NotContains(t, logged, "supersecret")
+	assert.NotContains(t, logged, "private-id")
 	assert.NotContains(t, logged, "bucket.example.com")
 	assert.Contains(t, logged, "X-Amz-Signature=***")
+	assert.Contains(t, logged, "X-Amz-Credential=***")
 }

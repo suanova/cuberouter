@@ -9,19 +9,27 @@ import (
 
 const credentialValuePattern = `(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s'"]+)`
 
+// Consume a fully masked URL as one match so a credential field cannot
+// swallow subsequent query names. Outside URLs, '&' may be part of a secret.
+const maskedURLQueryPattern = `https?://\*{3}[\w.*:/-]*\?(?:[\w.~-]+=\*{3}&)+[\w.~-]+=\*{3}(?:\s|$)`
+
+func credentialPattern(prefix string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)` + maskedURLQueryPattern + `|\b(` + prefix + `)(` + credentialValuePattern + `)`)
+}
+
 var (
 	maskURLPattern    = regexp.MustCompile(`(http|https)://[^\s/$.?#].[^\s]*`)
 	maskDomainPattern = regexp.MustCompile(`\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}\b`)
 	maskIPPattern     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	// maskAPIKeyPattern matches api_key / api-key / x-api-key assignments,
 	// including JSON-style quoted header names and values.
-	maskAPIKeyPattern = regexp.MustCompile(`(?i)\b((?:x-)?api[_-]?key['"]?\s*[:=]\s*)(` + credentialValuePattern + `)`)
+	maskAPIKeyPattern = credentialPattern(`(?:x-)?api[_-]?key['"]?\s*[:=]\s*`)
 	// maskSecretFieldPattern masks values of common secret-bearing keys such as
 	// password, secret and token in plain or JSON-style key/value pairs.
-	maskSecretFieldPattern = regexp.MustCompile(`(?i)\b((?:(?:client|access|refresh|auth|id)[_-])?(?:password|passwd|pwd|secret(?:[_-]?key)?|token|credential)['"]?\s*[:=]\s*)(` + credentialValuePattern + `)`)
+	maskSecretFieldPattern = credentialPattern(`(?:(?:client|access|refresh|auth|id)[_-])?(?:password|passwd|pwd|secret(?:[_-]?key)?|token|credential)['"]?\s*[:=]\s*`)
 	// maskAuthorizationPattern masks credentials after an Authorization header or
 	// assignment while preserving the scheme (e.g. "Authorization: Bearer ***").
-	maskAuthorizationPattern = regexp.MustCompile(`(?i)\b(authorization['"]?\s*[:=]\s*(?:[a-z]+\s+)?)(` + credentialValuePattern + `)`)
+	maskAuthorizationPattern = credentialPattern(`authorization['"]?\s*[:=]\s*(?:[a-z]+\s+)?`)
 	// maskBearerPattern matches a Bearer scheme case-insensitively; the token is
 	// validated in looksLikeBearerToken so ordinary prose stays intact.
 	maskBearerPattern = regexp.MustCompile(`(?i)\b(bearer\s+)([a-z0-9._~+/=-]+)`)
@@ -254,7 +262,7 @@ func maskAPIKeys(str string) string {
 func replaceCredentialValues(str string, pattern *regexp.Regexp) string {
 	return pattern.ReplaceAllStringFunc(str, func(match string) string {
 		parts := pattern.FindStringSubmatch(match)
-		if len(parts) != 3 {
+		if len(parts) != 3 || parts[1] == "" {
 			return match
 		}
 		value := parts[2]
