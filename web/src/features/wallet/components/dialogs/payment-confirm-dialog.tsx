@@ -106,6 +106,7 @@ export function PaymentConfirmDialog({
               {formatLocalCurrencyAmount(topupAmount, {
                 digitsLarge: 2,
                 digitsSmall: 2,
+                minimumFractionDigits: 2,
                 abbreviate: false,
               })}
             </span>

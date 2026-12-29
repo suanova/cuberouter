@@ -146,13 +146,13 @@ describe('wallet confirm dialog amounts', () => {
     const dialog = await openConfirmDialog()
 
     await waitFor(() => {
-      expect(within(dialog).getByText('¥1')).toBeInTheDocument()
+      expect(within(dialog).getByText('¥1.00')).toBeInTheDocument()
     })
     expect(within(dialog).getByText('Topup Amount')).toBeInTheDocument()
-    expect(within(dialog).queryByText('¥7.3')).not.toBeInTheDocument()
+    expect(within(dialog).queryByText('¥7.30')).not.toBeInTheDocument()
 
     const youPay = within(dialog).getByText('You Pay').parentElement
-    expect(youPay).toHaveTextContent('1')
+    expect(youPay).toHaveTextContent('1.00')
   })
 
   test('USD 站点:充值金额按展示货币($)显示,您支付为按汇率换算的本地货币', async () => {
@@ -166,11 +166,11 @@ describe('wallet confirm dialog amounts', () => {
     const dialog = await openConfirmDialog()
 
     await waitFor(() => {
-      expect(within(dialog).getByText('$1')).toBeInTheDocument()
+      expect(within(dialog).getByText('$1.00')).toBeInTheDocument()
     })
 
     const youPay = within(dialog).getByText('You Pay').parentElement
-    expect(youPay).toHaveTextContent('7.3')
+    expect(youPay).toHaveTextContent('7.30')
   })
 })
 

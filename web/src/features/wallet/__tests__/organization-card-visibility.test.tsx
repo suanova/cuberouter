@@ -200,9 +200,9 @@ describe('wallet organization card', () => {
 
     expect(await screen.findByText('Organization')).toBeInTheDocument()
     expect(screen.getByText('Organization Quota')).toBeInTheDocument()
-    expect(screen.getByText('$6')).toBeInTheDocument()
+    expect(screen.getByText('$6.00')).toBeInTheDocument()
     expect(screen.getByText('Used')).toBeInTheDocument()
-    expect(screen.getByText('$2')).toBeInTheDocument()
+    expect(screen.getByText('$2.00')).toBeInTheDocument()
   })
 
   test('hides the organization card when the user belongs to none', async () => {

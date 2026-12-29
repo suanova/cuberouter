@@ -100,8 +100,8 @@ describe('billing history record amounts', () => {
       expect(screen.getByText('ALIUSR1NO1758000000')).toBeInTheDocument()
     })
 
-    expect(fieldValue('Amount')).toBe('¥1')
-    expect(fieldValue('Payment')).toBe('1')
+    expect(fieldValue('Amount')).toBe('¥1.00')
+    expect(fieldValue('Payment')).toBe('1.00')
   })
 
   test('USD 站点:金额按美元存储并显示为 $,支付为实付金额', async () => {
@@ -122,8 +122,8 @@ describe('billing history record amounts', () => {
       expect(screen.getByText('ALIUSR1NO1758000000')).toBeInTheDocument()
     })
 
-    expect(fieldValue('Amount')).toBe('$1')
-    expect(fieldValue('Payment')).toBe('1')
+    expect(fieldValue('Amount')).toBe('$1.00')
+    expect(fieldValue('Payment')).toBe('1.00')
   })
 
   test('PaymentAsia 订单:Payment 带上订单币种,支付方式显示网关通道名', async () => {
@@ -138,7 +138,7 @@ describe('billing history record amounts', () => {
       expect(screen.getByText('PAHKUSR1NO1758000100')).toBeInTheDocument()
     })
 
-    expect(fieldValue('Payment')).toBe('HKD 10.8')
+    expect(fieldValue('Payment')).toBe('HKD 10.80')
     expect(fieldValue('Payment Method')).toBe('AlipayHK')
   })
 })
