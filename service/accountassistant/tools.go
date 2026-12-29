@@ -202,7 +202,8 @@ func newExplainMyChargeTool() agentkit.Tool {
 				return "", errors.New("日志库不可用")
 			}
 
-			query := model.LOG_DB.Where("user_id = ?", principal.UserID)
+			query := model.LOG_DB.Where("user_id = ?", principal.UserID).
+				Where("type <> ?", model.LogTypeUsageFailure)
 			if args.LogID > 0 {
 				query = query.Where("id = ?", args.LogID)
 			} else {

@@ -64,24 +64,15 @@ func GetSiteUsageLogRowsByBucket(filter SiteUsageFilter, startTs, endTs, bucketS
 		bucketSeconds = SelfUsageDaySeconds
 	}
 	offset := localUTCOffsetSeconds()
+	aggregateSelect, aggregateArgs := usageLogRowAggregateSelect()
+	selectSQL := "FLOOR((created_at + ?) / ?) AS bucket_key, " +
+		"actor_user_id AS responsible_user_id, " +
+		"billing_account_type, billing_account_id, organization_id, organization_name, " +
+		"token_id, token_name, model_name, " + aggregateSelect
+	selectArgs := append([]any{offset, bucketSeconds}, aggregateArgs...)
 
 	var rows []SelfUsageLogRow
-	query := LOG_DB.Table("logs").
-		Select("FLOOR((created_at + ?) / ?) AS bucket_key, "+
-			"actor_user_id AS responsible_user_id, "+
-			"billing_account_type, billing_account_id, organization_id, organization_name, "+
-			"token_id, token_name, model_name, "+
-			"SUM(CASE WHEN type = ? AND usage_source <> ? THEN 1 ELSE 0 END) AS request_count, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN prompt_tokens ELSE 0 END), 0) AS prompt_tokens, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN completion_tokens ELSE 0 END), 0) AS completion_tokens, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN cache_tokens ELSE 0 END), 0) AS cache_tokens, "+
-			"COALESCE(SUM(CASE WHEN type = ? THEN quota WHEN type = ? THEN -quota ELSE 0 END), 0) AS quota",
-			offset, bucketSeconds,
-			LogTypeConsume, LogUsageSourceFee,
-			LogTypeConsume,
-			LogTypeConsume,
-			LogTypeConsume,
-			LogTypeConsume, LogTypeRefund)
+	query := LOG_DB.Table("logs").Select(selectSQL, selectArgs...)
 	query = filter.apply(query)
 	query = applySelfUsageLogRowConditions(query, startTs, endTs)
 	err := query.

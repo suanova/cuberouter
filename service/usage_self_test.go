@@ -47,35 +47,152 @@ func TestMergeSelfUsageRowsKeepsCacheSeparateAndTotalsAllRows(t *testing.T) {
 	rows := mergeSelfUsageRows(
 		[]model.SelfUsageLogRow{{
 			BucketKey: 0, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "gpt-4o",
-			RequestCount: 2, PromptTokens: 100, CompletionTokens: 40, CacheTokens: 30, Quota: 10,
+			SuccessCount: 2, FailureCount: 0, RequestCount: 2,
+			OriginalQuota: 10, DiscountableQuota: 10,
+			PromptTokens: 100, CompletionTokens: 40, CacheTokens: 30, Quota: 10,
 		}},
 		[]model.SelfUsageAsyncRow{{
 			BucketKey: 0, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "wan3.0-video",
-			RequestCount: 1, SuccessCount: 1, Quota: 20,
+			RequestCount: 1, SuccessCount: 1, FailureCount: 0, Quota: 20, OriginalQuota: 20,
 		}},
 		nil,
 		&ModelTypeResolver{byName: map[string]ModelUsageType{"gpt-4o": ModelUsageTypeText, "wan3.0-video": ModelUsageTypeVideo}},
 	)
 	assert.Len(t, rows, 2)
-	totalInput, totalCache, totalQuota, totalRequests := 0, 0, 0, 0
+	totalInput, totalCache, totalQuota, totalRequests, totalSuccess, totalFailure := 0, 0, 0, 0, 0, 0
+	totalOriginal := 0.0
 	for _, row := range rows {
 		totalInput += row.PromptTokens
 		totalCache += row.CacheTokens
 		totalQuota += row.Quota
 		totalRequests += row.RequestCount
+		totalSuccess += row.SuccessCount
+		totalFailure += row.FailureCount
+		totalOriginal += row.OriginalQuota
 	}
 	assert.Equal(t, 100, totalInput)
 	assert.Equal(t, 30, totalCache)
 	assert.Equal(t, 30, totalQuota)
 	assert.Equal(t, 3, totalRequests)
+	assert.Equal(t, totalRequests, totalSuccess+totalFailure)
+	assert.InDelta(t, 30.0, totalOriginal, 1e-9)
+}
+
+func TestMergeSelfUsageRowsCountsOutcomesAndWeightedDiscount(t *testing.T) {
+	rows := mergeSelfUsageRows(
+		[]model.SelfUsageLogRow{
+			// 100 quota at 1x plus 60 quota at 0.6x (original 100) and a 25 fee:
+			// actual 185, discountable 160, original 200 -> weighted rate 0.8.
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "gpt-4o",
+				SuccessCount: 2, FailureCount: 1, RequestCount: 3,
+				PromptTokens: 30, CompletionTokens: 6, CacheTokens: 3,
+				Quota: 185, DiscountableQuota: 160, OriginalQuota: 200},
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "claude",
+				SuccessCount: 1, RequestCount: 1, PromptTokens: 5,
+				Quota: 12, DiscountableQuota: 12, OriginalQuota: 12},
+			// A fee-only row carries spend but no request and no discountable cost.
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "gpt-4o-fee",
+				Quota: 7},
+		},
+		[]model.SelfUsageAsyncRow{
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "wan3.0-video",
+				RequestCount: 1, SuccessCount: 1, Quota: 30, OriginalQuota: 50},
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "wan3.0-video",
+				RequestCount: 1, SuccessCount: 1, Quota: 60, OriginalQuota: 100},
+			// The aggregate already zeroes a failed task's quota; keep its request.
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "wan3.0-video",
+				RequestCount: 1, FailureCount: 1},
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "wan3.0-video-fail",
+				RequestCount: 1, FailureCount: 1},
+		},
+		[]model.SelfUsageAsyncRow{
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "mj_imagine",
+				RequestCount: 1, SuccessCount: 1, Quota: 30, OriginalQuota: 50},
+			{BucketKey: 10, BillingAccountType: "personal", TokenID: 1, TokenName: "k", ModelName: "mj_imagine",
+				RequestCount: 1, FailureCount: 1},
+		},
+		&ModelTypeResolver{byName: map[string]ModelUsageType{
+			"gpt-4o": ModelUsageTypeText, "claude": ModelUsageTypeText, "gpt-4o-fee": ModelUsageTypeText,
+			"wan3.0-video": ModelUsageTypeVideo, "wan3.0-video-fail": ModelUsageTypeVideo,
+		}},
+	)
+	require.Len(t, rows, 6)
+
+	byModel := make(map[string]usageRow, len(rows))
+	for _, row := range rows {
+		byModel[row.ModelName] = row
+		assert.Equal(t, row.RequestCount, row.SuccessCount+row.FailureCount, row.ModelName)
+	}
+
+	gpt := byModel["gpt-4o"]
+	assert.Equal(t, 3, gpt.RequestCount)
+	assert.Equal(t, 2, gpt.SuccessCount)
+	assert.Equal(t, 1, gpt.FailureCount)
+	assert.Equal(t, 185, gpt.Quota)
+	assert.Equal(t, 160, gpt.DiscountableQuota)
+	assert.InDelta(t, 200.0, gpt.OriginalQuota, 1e-9)
+	gptDTO := toSelfUsageDTO(gpt)
+	assert.InDelta(t, 200.0, gptDTO.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.8, gptDTO.DiscountRate, 1e-9)
+
+	claudeDTO := toSelfUsageDTO(byModel["claude"])
+	assert.InDelta(t, 12.0, claudeDTO.OriginalQuota, 1e-9)
+	assert.InDelta(t, 1.0, claudeDTO.DiscountRate, 1e-9)
+
+	feeDTO := toSelfUsageDTO(byModel["gpt-4o-fee"])
+	assert.Zero(t, feeDTO.OriginalQuota)
+	assert.Zero(t, feeDTO.DiscountRate)
+
+	video := byModel["wan3.0-video"]
+	assert.Equal(t, 3, video.RequestCount)
+	assert.Equal(t, 2, video.SuccessCount)
+	assert.Equal(t, 1, video.FailureCount)
+	assert.Equal(t, 90, video.Quota)
+	assert.Equal(t, 90, video.DiscountableQuota)
+	assert.InDelta(t, 150.0, video.OriginalQuota, 1e-9)
+	videoDTO := toSelfUsageDTO(video)
+	assert.InDelta(t, 0.6, videoDTO.DiscountRate, 1e-9)
+
+	failDTO := toSelfUsageDTO(byModel["wan3.0-video-fail"])
+	assert.Zero(t, failDTO.OriginalQuota)
+	assert.Zero(t, failDTO.DiscountRate)
+
+	mj := byModel["mj_imagine"]
+	assert.Equal(t, 2, mj.RequestCount)
+	assert.Equal(t, 1, mj.SuccessCount)
+	assert.Equal(t, 1, mj.FailureCount)
+	assert.Equal(t, 30, mj.Quota)
+	assert.Equal(t, 30, mj.DiscountableQuota)
+	mjDTO := toSelfUsageDTO(mj)
+	assert.InDelta(t, 50.0, mjDTO.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.6, mjDTO.DiscountRate, 1e-9)
+
+	totals := sumSelfUsageTotals(rows)
+	assert.Equal(t, 10, totals.RequestCount)
+	assert.Equal(t, 6, totals.SuccessCount)
+	assert.Equal(t, 4, totals.FailureCount)
+	assert.Equal(t, totals.RequestCount, totals.SuccessCount+totals.FailureCount)
+	assert.Equal(t, 324, totals.Quota)
+	assert.Equal(t, 35, totals.PromptTokens)
+	assert.Equal(t, 6, totals.CompletionTokens)
+	assert.Equal(t, 3, totals.CacheTokens)
+
+	charts := buildSelfUsageChartPoints(rows, SelfUsageGranularityDay)
+	chartQuota, chartRequests := 0, 0
+	for _, point := range charts {
+		chartQuota += point.Quota
+		chartRequests += point.RequestCount
+	}
+	assert.Equal(t, totals.Quota, chartQuota)
+	assert.Equal(t, totals.RequestCount, chartRequests)
 }
 
 func TestMergeSelfUsageRowsGroupsByResponsibleUserIDNotName(t *testing.T) {
 	rows := mergeSelfUsageRows(
 		nil,
 		[]model.SelfUsageAsyncRow{
-			{BucketKey: 0, BillingAccountType: "organization", OrganizationID: 9, ResponsibleUserID: 101, ResponsibleName: "Alice", TokenID: 1, TokenName: "k", ModelName: "m", RequestCount: 1, SuccessCount: 1, Quota: 10},
-			{BucketKey: 0, BillingAccountType: "organization", OrganizationID: 9, ResponsibleUserID: 101, ResponsibleName: "Alice Chen", TokenID: 1, TokenName: "k", ModelName: "m", RequestCount: 1, SuccessCount: 1, Quota: 20},
+			{BucketKey: 0, BillingAccountType: "organization", OrganizationID: 9, ResponsibleUserID: 101, ResponsibleName: "Alice", TokenID: 1, TokenName: "k", ModelName: "m", RequestCount: 1, SuccessCount: 1, Quota: 10, OriginalQuota: 10},
+			{BucketKey: 0, BillingAccountType: "organization", OrganizationID: 9, ResponsibleUserID: 101, ResponsibleName: "Alice Chen", TokenID: 1, TokenName: "k", ModelName: "m", RequestCount: 1, SuccessCount: 1, Quota: 20, OriginalQuota: 20},
 		},
 		nil,
 		&ModelTypeResolver{byName: map[string]ModelUsageType{"m": ModelUsageTypeText}},
@@ -377,6 +494,7 @@ func TestGetSelfUsageChartsUseHourlyBucketsForSingleDay(t *testing.T) {
 	day := time.Date(2026, 11, 3, 0, 0, 0, 0, time.Local)
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
 	require.NoError(t, db.Create(&model.Model{ModelName: "gpt-4o", Tags: "工具"}).Error)
+	require.NoError(t, db.Create(&model.Model{ModelName: "wan3.0-video", Tags: "视频生成"}).Error)
 	at := func(hour, minute int) int64 {
 		return day.Add(time.Duration(hour)*time.Hour + time.Duration(minute)*time.Minute).Unix()
 	}
@@ -384,6 +502,16 @@ func TestGetSelfUsageChartsUseHourlyBucketsForSingleDay(t *testing.T) {
 		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: at(10, 5), ModelName: "gpt-4o", BillingAccountType: "personal", RequestId: "h1", Quota: 10},
 		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: at(10, 55), ModelName: "gpt-4o", BillingAccountType: "personal", RequestId: "h2", Quota: 20},
 		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: at(11, 10), ModelName: "gpt-4o", BillingAccountType: "personal", RequestId: "h3", Quota: 30},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Task{
+		{TaskID: "t-success", UserId: 7, ActorUserId: 7, BillingAccountType: "personal", Status: model.TaskStatusSuccess, Quota: 40, DiscountRatio: 0.6, SubmitTime: at(10, 30), Properties: model.Properties{OriginModelName: "wan3.0-video"}},
+		{TaskID: "t-failure", UserId: 7, ActorUserId: 7, BillingAccountType: "personal", Status: model.TaskStatusFailure, Quota: 50, DiscountRatio: 0.6, SubmitTime: at(10, 40), Properties: model.Properties{OriginModelName: "wan3.0-video"}},
+		{TaskID: "t-running", UserId: 7, ActorUserId: 7, BillingAccountType: "personal", Status: model.TaskStatusInProgress, Quota: 99, DiscountRatio: 0.6, SubmitTime: at(10, 45), Properties: model.Properties{OriginModelName: "wan3.0-video"}},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Midjourney{
+		{UserId: 7, ActorUserId: 7, BillingAccountType: "personal", Action: "IMAGINE", Status: "SUCCESS", Quota: 30, DiscountRatio: 0.5, SubmitTime: at(11, 20) * 1000},
+		{UserId: 7, ActorUserId: 7, BillingAccountType: "personal", Action: "IMAGINE", Status: "FAILURE", Quota: 20, DiscountRatio: 0.5, SubmitTime: at(11, 30) * 1000},
+		{UserId: 7, ActorUserId: 7, BillingAccountType: "personal", Action: "IMAGINE", Status: "IN_PROGRESS", Quota: 10, SubmitTime: at(11, 40) * 1000},
 	}).Error)
 
 	start := day.Unix()
@@ -396,13 +524,49 @@ func TestGetSelfUsageChartsUseHourlyBucketsForSingleDay(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []dto.SelfUsageChartPoint{
 		{Date: "2026-11-03 10:00", ModelName: "gpt-4o", RequestCount: 2, Quota: 30},
+		{Date: "2026-11-03 10:00", ModelName: "wan3.0-video", RequestCount: 2, Quota: 40},
 		{Date: "2026-11-03 11:00", ModelName: "gpt-4o", RequestCount: 1, Quota: 30},
+		{Date: "2026-11-03 11:00", ModelName: "mj_imagine", RequestCount: 2, Quota: 30},
 	}, got.Charts)
 
 	// The table keeps its day bucket even when the chart is hourly.
-	require.Len(t, got.Rows.Items, 1)
-	assert.Equal(t, "2026-11-03", got.Rows.Items[0].Date)
-	assert.Equal(t, 60, got.Totals.Quota)
+	require.Len(t, got.Rows.Items, 3)
+	assert.Equal(t, 7, got.Totals.RequestCount)
+	assert.Equal(t, 5, got.Totals.SuccessCount)
+	assert.Equal(t, 2, got.Totals.FailureCount)
+	assert.Equal(t, got.Totals.RequestCount, got.Totals.SuccessCount+got.Totals.FailureCount)
+	assert.Equal(t, 130, got.Totals.Quota)
+	chartQuota, chartRequests := 0, 0
+	for _, point := range got.Charts {
+		chartQuota += point.Quota
+		chartRequests += point.RequestCount
+	}
+	assert.Equal(t, got.Totals.Quota, chartQuota)
+	assert.Equal(t, got.Totals.RequestCount, chartRequests)
+	rowsByModel := make(map[string]dto.SelfUsageRow, len(got.Rows.Items))
+	for _, row := range got.Rows.Items {
+		assert.Equal(t, "2026-11-03", row.Date)
+		assert.Equal(t, row.RequestCount, row.SuccessCount+row.FailureCount, row.ModelName)
+		rowsByModel[row.ModelName] = row
+	}
+	video := rowsByModel["wan3.0-video"]
+	assert.Equal(t, 2, video.RequestCount)
+	assert.Equal(t, 1, video.SuccessCount)
+	assert.Equal(t, 1, video.FailureCount)
+	assert.Equal(t, 40, video.Quota)
+	assert.InDelta(t, 40.0/0.6, video.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.6, video.DiscountRate, 1e-9)
+	imagine := rowsByModel["mj_imagine"]
+	assert.Equal(t, 2, imagine.RequestCount)
+	assert.Equal(t, 1, imagine.SuccessCount)
+	assert.Equal(t, 1, imagine.FailureCount)
+	assert.Equal(t, 30, imagine.Quota)
+	assert.InDelta(t, 60.0, imagine.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.5, imagine.DiscountRate, 1e-9)
+	text := rowsByModel["gpt-4o"]
+	assert.Equal(t, 60, text.Quota)
+	assert.InDelta(t, 60.0, text.OriginalQuota, 1e-9)
+	assert.InDelta(t, 1.0, text.DiscountRate, 1e-9)
 
 	// A multi-day range ignores the hourly request and stays daily.
 	multi, err := GetSelfUsage(SelfUsageQuery{
@@ -413,7 +577,137 @@ func TestGetSelfUsageChartsUseHourlyBucketsForSingleDay(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []dto.SelfUsageChartPoint{
 		{Date: "2026-11-03", ModelName: "gpt-4o", RequestCount: 3, Quota: 60},
+		{Date: "2026-11-03", ModelName: "mj_imagine", RequestCount: 2, Quota: 30},
+		{Date: "2026-11-03", ModelName: "wan3.0-video", RequestCount: 2, Quota: 40},
 	}, multi.Charts)
+}
+
+func TestGetSelfUsageHourlyChartUsesSingleTaskSnapshot(t *testing.T) {
+	db := newSelfUsageTestDB(t)
+	day := time.Date(2026, 11, 3, 0, 0, 0, 0, time.Local)
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
+	require.NoError(t, db.Create(&model.Model{ModelName: "wan3.0-video", Tags: "视频生成"}).Error)
+	require.NoError(t, db.Create(&model.Task{
+		TaskID: "task-transition", UserId: 7, ActorUserId: 7, BillingAccountType: "personal",
+		Status: model.TaskStatusInProgress, Quota: 40, DiscountRatio: 0.6,
+		SubmitTime: day.Add(10*time.Hour + 30*time.Minute).Unix(),
+		Properties: model.Properties{OriginModelName: "wan3.0-video"},
+	}).Error)
+
+	// Simulate a task transitioning after the task query completes. The table
+	// and hourly chart must both come from the same snapshot.
+	callbackName := "test:usage-task-transition-after-query"
+	fired := false
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if fired || tx.Statement.Table != "tasks" {
+			return
+		}
+		fired = true
+		require.NoError(t, db.Exec("UPDATE tasks SET status = ? WHERE task_id = ?", model.TaskStatusSuccess, "task-transition").Error)
+	}))
+	t.Cleanup(func() { _ = db.Callback().Query().Remove(callbackName) })
+
+	got, err := GetSelfUsage(SelfUsageQuery{
+		ActorUserId:      7,
+		StartTs:          day.Unix(),
+		EndTs:            day.Add(24*time.Hour - time.Second).Unix(),
+		ChartGranularity: SelfUsageGranularityHour,
+		Page:             1,
+		PageSize:         20,
+	})
+	require.NoError(t, err)
+	chartQuota, chartRequests := 0, 0
+	for _, point := range got.Charts {
+		chartQuota += point.Quota
+		chartRequests += point.RequestCount
+	}
+	assert.Equal(t, got.Totals.Quota, chartQuota)
+	assert.Equal(t, got.Totals.RequestCount, chartRequests)
+	assert.Zero(t, got.Totals.Quota)
+	assert.Zero(t, got.Totals.RequestCount)
+}
+
+func TestGetSelfUsageActualCostMatchesTokenUsageSummary(t *testing.T) {
+	db := newSelfUsageTestDB(t)
+	now := common.GetTimestamp()
+	todayStart := model.LocalDayStartSeconds(now)
+	older := now - 10*86400
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7", AffCode: "u7"}).Error)
+	require.NoError(t, db.Create(&model.Token{Id: 11, UserId: 7, Name: "k11", Key: "k11", ScopeType: model.TokenScopePersonal}).Error)
+	require.NoError(t, db.Create(&[]model.Log{
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, Outcome: model.UsageOutcomeSuccess, DiscountRatio: 0.8, CreatedAt: now, ModelName: "gpt-4o", TokenId: 11, TokenName: "k11", BillingAccountType: "personal", RequestId: "ok", Quota: 80},
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, Outcome: model.UsageOutcomeFailed, DiscountRatio: 0.8, Other: `{"stream_status":{"partial_settled":true}}`, CreatedAt: now, ModelName: "gpt-4o", TokenId: 11, TokenName: "k11", BillingAccountType: "personal", RequestId: "partial", Quota: 20},
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, Outcome: model.UsageOutcomeFailed, Other: `{"settle_failed":true}`, CreatedAt: now, ModelName: "gpt-4o", TokenId: 11, TokenName: "k11", BillingAccountType: "personal", RequestId: "settle", Quota: 999},
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceFee, CreatedAt: now, ModelName: "gpt-4o", TokenId: 11, TokenName: "k11", BillingAccountType: "personal", RequestId: "fee", Quota: 7},
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeRefund, UsageSource: model.LogUsageSourceText, CreatedAt: now, ModelName: "gpt-4o", TokenId: 11, TokenName: "k11", BillingAccountType: "personal", RequestId: "refund", Quota: 5},
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceTest, Outcome: model.UsageOutcomeSuccess, CreatedAt: now, ModelName: "gpt-4o", TokenId: 11, TokenName: "模型测试", Content: "模型测试", BillingAccountType: "personal", RequestId: "test", Quota: 500},
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeError, UsageSource: model.LogUsageSourceText, Outcome: model.UsageOutcomeFailed, CreatedAt: now, ModelName: "gpt-4o", TokenId: 11, TokenName: "k11", BillingAccountType: "personal", RequestId: "err"},
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeUsageFailure, UsageSource: model.LogUsageSourceText, Outcome: model.UsageOutcomeFailed, CreatedAt: now, ModelName: "gpt-4o", TokenId: 11, TokenName: "k11", BillingAccountType: "personal", RequestId: "fail"},
+		{UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, CreatedAt: older, ModelName: "gpt-4o", TokenId: 11, TokenName: "k11", BillingAccountType: "personal", RequestId: "old", Quota: 200},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Task{
+		{TaskID: "ok", UserId: 7, ActorUserId: 7, TokenId: 11, TokenName: "k11", BillingAccountType: "personal", Status: model.TaskStatusSuccess, Quota: 40, DiscountRatio: 0.5, SubmitTime: now, Properties: model.Properties{OriginModelName: "wan3.0-video"}},
+		{TaskID: "failed", UserId: 7, ActorUserId: 7, TokenId: 11, TokenName: "k11", BillingAccountType: "personal", Status: model.TaskStatusFailure, Quota: 30, DiscountRatio: 0.5, SubmitTime: now, Properties: model.Properties{OriginModelName: "wan3.0-video"}},
+		{TaskID: "running", UserId: 7, ActorUserId: 7, TokenId: 11, TokenName: "k11", BillingAccountType: "personal", Status: model.TaskStatusInProgress, Quota: 50, DiscountRatio: 0.5, SubmitTime: now, Properties: model.Properties{OriginModelName: "wan3.0-video"}},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Midjourney{
+		{UserId: 7, ActorUserId: 7, TokenId: 11, TokenName: "k11", BillingAccountType: "personal", Action: "IMAGINE", Status: "SUCCESS", Quota: 30, DiscountRatio: 0.6, SubmitTime: now * 1000},
+		{UserId: 7, ActorUserId: 7, TokenId: 11, TokenName: "k11", BillingAccountType: "personal", Action: "IMAGINE", Status: "FAILURE", Quota: 25, DiscountRatio: 0.6, SubmitTime: now * 1000},
+		{UserId: 7, ActorUserId: 7, TokenId: 11, TokenName: "k11", BillingAccountType: "personal", Action: "IMAGINE", Status: "IN_PROGRESS", Quota: 15, DiscountRatio: 0.6, SubmitTime: now * 1000},
+	}).Error)
+
+	got, err := GetSelfUsage(SelfUsageQuery{
+		ActorUserId: 7,
+		StartTs:     todayStart - 29*86400,
+		EndTs:       now + 60,
+		TokenId:     11,
+		Page:        1,
+		PageSize:    20,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 10, got.Totals.RequestCount)
+	assert.Equal(t, 4, got.Totals.SuccessCount)
+	assert.Equal(t, 6, got.Totals.FailureCount)
+	assert.Equal(t, got.Totals.RequestCount, got.Totals.SuccessCount+got.Totals.FailureCount)
+	assert.Equal(t, 372, got.Totals.Quota)
+
+	summary, err := GetSelfTokenUsageSummary(7, []int{11})
+	require.NoError(t, err)
+	require.Len(t, summary, 1)
+	assert.Equal(t, 11, summary[0].TokenID)
+	assert.Equal(t, 172, summary[0].TodayQuota)
+	assert.Equal(t, got.Totals.Quota, summary[0].Last30dQuota)
+
+	today := time.Unix(now, 0).In(time.Local).Format("2006-01-02")
+	byRow := make(map[string]dto.SelfUsageRow, len(got.Rows.Items))
+	for _, row := range got.Rows.Items {
+		byRow[row.ModelName+"|"+row.Date] = row
+	}
+	todayText := byRow["gpt-4o|"+today]
+	assert.Equal(t, 5, todayText.RequestCount)
+	assert.Equal(t, 1, todayText.SuccessCount)
+	assert.Equal(t, 4, todayText.FailureCount)
+	assert.Equal(t, 102, todayText.Quota)
+	assert.InDelta(t, 125.0, todayText.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.8, todayText.DiscountRate, 1e-9)
+	olderText := byRow["gpt-4o|"+time.Unix(older, 0).In(time.Local).Format("2006-01-02")]
+	assert.Equal(t, 200, olderText.Quota)
+	assert.InDelta(t, 200.0, olderText.OriginalQuota, 1e-9)
+	assert.InDelta(t, 1.0, olderText.DiscountRate, 1e-9)
+	video := byRow["wan3.0-video|"+today]
+	assert.Equal(t, 2, video.RequestCount)
+	assert.Equal(t, 1, video.SuccessCount)
+	assert.Equal(t, 1, video.FailureCount)
+	assert.Equal(t, 40, video.Quota)
+	assert.InDelta(t, 80.0, video.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.5, video.DiscountRate, 1e-9)
+	image := byRow["mj_imagine|"+today]
+	assert.Equal(t, 2, image.RequestCount)
+	assert.Equal(t, 1, image.SuccessCount)
+	assert.Equal(t, 1, image.FailureCount)
+	assert.Equal(t, 30, image.Quota)
+	assert.InDelta(t, 50.0, image.OriginalQuota, 1e-9)
+	assert.InDelta(t, 0.6, image.DiscountRate, 1e-9)
 }
 
 func TestExportSelfUsageGroupsByDayAndHour(t *testing.T) {
@@ -449,9 +743,9 @@ func TestExportSelfUsageGroupsByDayAndHour(t *testing.T) {
 	assert.Equal(t, 3, day.Total)
 	assert.False(t, day.Truncated)
 	assert.Equal(t, []dto.SelfUsageRow{
-		{Date: "2026-11-03", Type: "text", BillingAccountType: "organization", OrganizationId: 9, OrganizationName: "Acme", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 40},
-		{Date: "2026-11-03", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 3, SuccessCount: 3, PromptTokens: 300, CompletionTokens: 30, CacheTokens: 15, Quota: 60},
-		{Date: "2026-11-03", Type: "video", BillingAccountType: "personal", ModelName: "wan3.0-video", RequestCount: 1, SuccessCount: 1, Quota: 50},
+		{Date: "2026-11-03", Type: "text", BillingAccountType: "organization", OrganizationId: 9, OrganizationName: "Acme", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 40, OriginalQuota: 40, DiscountRate: 1},
+		{Date: "2026-11-03", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 3, SuccessCount: 3, PromptTokens: 300, CompletionTokens: 30, CacheTokens: 15, Quota: 60, OriginalQuota: 60, DiscountRate: 1},
+		{Date: "2026-11-03", Type: "video", BillingAccountType: "personal", ModelName: "wan3.0-video", RequestCount: 1, SuccessCount: 1, Quota: 50, OriginalQuota: 50, DiscountRate: 1},
 	}, day.Rows)
 
 	hour, err := ExportSelfUsage(query, SelfUsageGranularityHour)
@@ -459,10 +753,10 @@ func TestExportSelfUsageGroupsByDayAndHour(t *testing.T) {
 	assert.Equal(t, SelfUsageGranularityHour, hour.Granularity)
 	assert.Equal(t, 4, hour.Total)
 	assert.Equal(t, []dto.SelfUsageRow{
-		{Date: "2026-11-03 11:00", Type: "text", BillingAccountType: "organization", OrganizationId: 9, OrganizationName: "Acme", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 40},
-		{Date: "2026-11-03 11:00", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 30},
-		{Date: "2026-11-03 11:00", Type: "video", BillingAccountType: "personal", ModelName: "wan3.0-video", RequestCount: 1, SuccessCount: 1, Quota: 50},
-		{Date: "2026-11-03 10:00", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 2, SuccessCount: 2, PromptTokens: 200, CompletionTokens: 20, CacheTokens: 10, Quota: 30},
+		{Date: "2026-11-03 11:00", Type: "text", BillingAccountType: "organization", OrganizationId: 9, OrganizationName: "Acme", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 40, OriginalQuota: 40, DiscountRate: 1},
+		{Date: "2026-11-03 11:00", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 30, OriginalQuota: 30, DiscountRate: 1},
+		{Date: "2026-11-03 11:00", Type: "video", BillingAccountType: "personal", ModelName: "wan3.0-video", RequestCount: 1, SuccessCount: 1, Quota: 50, OriginalQuota: 50, DiscountRate: 1},
+		{Date: "2026-11-03 10:00", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 2, SuccessCount: 2, PromptTokens: 200, CompletionTokens: 20, CacheTokens: 10, Quota: 30, OriginalQuota: 30, DiscountRate: 1},
 	}, hour.Rows)
 
 	filtered, err := ExportSelfUsage(SelfUsageQuery{

@@ -86,6 +86,7 @@ func assertAccountAssistantReadPaths(t *testing.T, db *gorm.DB) {
 	require.NoError(t, db.Create(&[]model.Log{
 		{Id: 10, UserId: 2, ActorUserId: 2, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, ModelName: "model-b", Quota: 999, CreatedAt: now},
 		{Id: 11, UserId: 1, ActorUserId: 1, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText, ModelName: "model-a", Quota: 70, PromptTokens: 10, CreatedAt: now},
+		{Id: 12, UserId: 1, ActorUserId: 1, Type: model.LogTypeUsageFailure, UsageSource: model.LogUsageSourceText, Outcome: model.UsageOutcomeFailed, ModelName: "model-a", RequestId: "hidden-failure-request", Quota: 0, CreatedAt: now},
 	}).Error)
 	require.NoError(t, db.Create(&model.Task{
 		TaskID: "task-bob", UserId: 2, Platform: "openai", Status: model.TaskStatusSuccess,
@@ -122,6 +123,19 @@ func assertAccountAssistantReadPaths(t *testing.T, db *gorm.DB) {
 	charge, err := newExplainMyChargeTool().Run(context.Background(), alice, `{"log_id":10}`)
 	require.NoError(t, err)
 	assert.Contains(t, charge, `"found":false`)
+
+	visibleCharge, err := newExplainMyChargeTool().Run(context.Background(), alice, `{"log_id":11}`)
+	require.NoError(t, err)
+	assert.Contains(t, visibleCharge, `"found":true`)
+	assert.Contains(t, visibleCharge, "model-a")
+
+	hiddenFailure, err := newExplainMyChargeTool().Run(context.Background(), alice, `{"log_id":12}`)
+	require.NoError(t, err)
+	assert.Contains(t, hiddenFailure, `"found":false`)
+
+	hiddenFailureByRequestID, err := newExplainMyChargeTool().Run(context.Background(), alice, `{"request_id":"hidden-failure-request"}`)
+	require.NoError(t, err)
+	assert.Contains(t, hiddenFailureByRequestID, `"found":false`)
 
 	tasks, err := newGetMyTasksTool().Run(context.Background(), alice, `{"task_id":"task-bob"}`)
 	require.NoError(t, err)
