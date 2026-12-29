@@ -274,6 +274,7 @@ func TestAsyncChargeCachePublicationAfterHydration(t *testing.T) {
 
 func runQuotaCachePublicationAfterHydration(t *testing.T) {
 	t.Helper()
+	t.Run("reserve-refill", runImmediateReserveCacheRefill)
 	t.Run("commit-wait", func(t *testing.T) {
 		server := useUserCacheMiniRedis(t)
 		user := createReserveTestUser(t, 150)
@@ -447,4 +448,55 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 			assert.Equal(t, 150-remaining, cachedToken.UsedQuota)
 		})
 	}
+}
+
+func runImmediateReserveCacheRefill(t *testing.T) {
+	t.Helper()
+	resetBatchUpdateTestState(t)
+	server := useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = true
+	user := createReserveTestUser(t, 1000)
+	token := createReserveTestToken(t, 600)
+	require.NoError(t, populateUserCache(user))
+	_, err := cacheInitToken(token)
+	require.NoError(t, err)
+	name := "test:refill-during-reservation"
+	// A reader obtained the old snapshot just before the request.
+	// Evict the charged hash and try to refill it while SQL is pending.
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+		switch tx.Statement.Table {
+		case "users":
+			server.Del(getUserCacheKey(user.Id))
+			if err := populateUserCache(user); err != nil {
+				tx.AddError(err)
+			}
+		case "tokens":
+			server.Del(getTokenCacheKey(token.Key))
+			if _, err := cacheInitToken(token); err != nil {
+				tx.AddError(err)
+			}
+		}
+	}))
+	t.Cleanup(func() {
+		WaitForQuotaCacheWorkers()
+		assert.NoError(t, DB.Callback().Update().Remove(name))
+		assert.NoError(t, DB.Unscoped().Delete(&token).Error)
+		assert.NoError(t, DB.Unscoped().Delete(&user).Error)
+	})
+	ok, err := ReserveUserQuota(user.Id, 100, true)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = ReserveTokenQuota(token.Id, token.Key, 100, false, true)
+	require.NoError(t, err)
+	require.True(t, ok)
+	WaitForQuotaCacheWorkers()
+	cachedUser, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	cachedToken, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 900, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 500, getTokenFromDB(t, token.Id).RemainQuota)
+	assert.Equal(t, 900, cachedUser.Quota)
+	assert.Equal(t, 500, cachedToken.RemainQuota)
+	assert.Equal(t, 100, cachedToken.UsedQuota)
 }

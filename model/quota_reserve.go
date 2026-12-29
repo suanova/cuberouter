@@ -29,6 +29,7 @@ local quota = tonumber(redis.call('HGET', KEYS[1], 'Quota'))
 if quota == nil or quota < tonumber(ARGV[1]) then
   return 0
 end
+if KEYS[2] then redis.call('SET', KEYS[2], 1, 'EX', ARGV[4]) end
 redis.call('HINCRBY', KEYS[1], 'Quota', -tonumber(ARGV[1]))
 return 1`
 
@@ -54,6 +55,7 @@ local remain = tonumber(redis.call('HGET', KEYS[1], 'RemainQuota'))
 if remain == nil or remain < tonumber(ARGV[1]) then
   return 0
 end
+if KEYS[2] then redis.call('SET', KEYS[2], 1, 'EX', ARGV[4]) end
 redis.call('HINCRBY', KEYS[1], 'RemainQuota', -tonumber(ARGV[1]))
 redis.call('HINCRBY', KEYS[1], 'UsedQuota', tonumber(ARGV[1]))
 redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
@@ -87,9 +89,19 @@ func quotaResultFromLua(result int, err error) (cacheQuotaResult, error) {
 	}
 }
 
-func cacheTryReserveUserQuota(userID int, amount int64) (cacheQuotaResult, error) {
+// Set the cold-fill fence atomically with the immediate Redis debit. The
+// live hash is already charged, so it needs no second delta on SQL commit.
+func quotaReservationKeys(key string, immediate bool) []string {
+	if immediate {
+		return []string{key, key + ":quota-fence"}
+	}
+	return []string{key}
+}
+
+func cacheTryReserveUserQuota(userID int, amount int64, immediate bool) (cacheQuotaResult, error) {
+	keys := quotaReservationKeys(getUserCacheKey(userID), immediate)
 	result, err := common.RDB.Eval(context.Background(), userQuotaReserveScript,
-		[]string{getUserCacheKey(userID)}, amount, userID, userCacheSchemaVersion).Int()
+		keys, amount, userID, userCacheSchemaVersion, tokenCacheFenceSeconds).Int()
 	return quotaResultFromLua(result, err)
 }
 
@@ -99,9 +111,10 @@ func cacheApplyUserQuotaDelta(userID int, delta int64) (cacheQuotaResult, error)
 	return quotaResultFromLua(result, err)
 }
 
-func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResult, error) {
+func cacheTryReserveTokenQuota(id int, key string, amount int64, immediate bool) (cacheQuotaResult, error) {
+	keys := quotaReservationKeys(getTokenCacheKey(key), immediate)
 	result, err := common.RDB.Eval(context.Background(), tokenQuotaReserveScript,
-		[]string{getTokenCacheKey(key)}, amount, id, common.GetTimestamp()).Int()
+		keys, amount, id, common.GetTimestamp(), tokenCacheFenceSeconds).Int()
 	return quotaResultFromLua(result, err)
 }
 
@@ -202,6 +215,11 @@ return ARGV[3]`
 		common.SysError("failed to track quota cache: " + err.Error())
 		return QuotaCacheChange{key: key, id: id, token: token, trackingFailed: true}
 	}
+	renewQuotaCacheFence(ctx, key)
+	return QuotaCacheChange{key: key, marker: marker, id: id, token: token}
+}
+
+func renewQuotaCacheFence(ctx context.Context, key string) {
 	// A blocked COMMIT can outlive a single lease. Keep cold fills fenced
 	// until the caller finishes publication. On process loss the TTL still
 	// releases readers, and concurrent writers never delete each other's fence.
@@ -222,7 +240,6 @@ return ARGV[3]`
 		}
 	})
 	context.AfterFunc(ctx, func() { timer.Stop() })
-	return QuotaCacheChange{key: key, marker: marker, id: id, token: token}
 }
 
 // Apply publishes a committed change, preserving unrelated Redis reservations.
@@ -306,10 +323,10 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 		return reserveUserQuotaDB(id, quota)
 	}
 
-	result, err := cacheTryReserveUserQuota(id, int64(quota))
+	result, err := cacheTryReserveUserQuota(id, int64(quota), immediate)
 	if err == nil && result == cacheQuotaMiss {
 		if _, hydrateErr := GetUserCache(id); hydrateErr == nil {
-			result, err = cacheTryReserveUserQuota(id, int64(quota))
+			result, err = cacheTryReserveUserQuota(id, int64(quota), immediate)
 		}
 	}
 	if err != nil || result == cacheQuotaMiss {
@@ -320,6 +337,11 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 	}
 	if result == cacheQuotaInsufficient {
 		return false, nil
+	}
+	if immediate {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		renewQuotaCacheFence(ctx, getUserCacheKey(id))
 	}
 	if err = persistUserQuotaDelta(id, -quota, immediate); err != nil {
 		compensated, compensateErr := cacheApplyUserQuotaDelta(id, int64(quota))
@@ -362,10 +384,10 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 		return reserveTokenQuotaDB(id, quota)
 	}
 
-	result, err := cacheTryReserveTokenQuota(id, key, int64(quota))
+	result, err := cacheTryReserveTokenQuota(id, key, int64(quota), immediate)
 	if err == nil && result == cacheQuotaMiss {
 		if _, hydrateErr := GetTokenByKey(key, true); hydrateErr == nil {
-			result, err = cacheTryReserveTokenQuota(id, key, int64(quota))
+			result, err = cacheTryReserveTokenQuota(id, key, int64(quota), immediate)
 		}
 	}
 	if err != nil || result == cacheQuotaMiss {
@@ -380,6 +402,11 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 	if !immediate && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
 		return true, nil
+	}
+	if immediate {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		renewQuotaCacheFence(ctx, getTokenCacheKey(key))
 	}
 	if err = ApplyTokenQuotaDeltaTx(DB, id, -quota); err != nil {
 		compensated, compensateErr := cacheApplyTokenQuotaDelta(id, key, int64(quota))
