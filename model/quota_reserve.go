@@ -31,6 +31,9 @@ redis.call('HINCRBY', KEYS[1], 'Quota', -tonumber(ARGV[1]))
 return 1`
 
 const userQuotaDeltaScript = `
+if ARGV[4] and redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[4] then
+  return -1
+end
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
   or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
@@ -55,6 +58,9 @@ redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
 return 1`
 
 const tokenQuotaDeltaScript = `
+if ARGV[4] and redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[4] then
+  return -1
+end
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
   or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
@@ -142,22 +148,61 @@ func ApplyTokenQuotaDeltaTx(tx *gorm.DB, id int, delta int) error {
 	return nil
 }
 
-func SyncTokenQuotaCacheForDelta(id int, key string, delta int) {
-	if !common.RedisEnabled || delta == 0 {
-		return
-	}
-	if _, err := cacheApplyTokenQuotaDelta(id, key, int64(delta)); err != nil {
-		common.SysLog("failed to sync token quota: " + err.Error())
-	}
+// QuotaCacheChange targets only the live hash that preceded a database
+// adjustment. A replacement hash may already include the committed delta.
+type QuotaCacheChange struct {
+	key, generation string
+	id              int
+	token           bool
 }
 
-// ApplyTokenQuotaDeltaNow bypasses the process-local batch for async tasks.
-func ApplyTokenQuotaDeltaNow(id int, key string, delta int) error {
-	if err := ApplyTokenQuotaDeltaTx(DB, id, delta); err != nil {
-		return err
+func TrackUserQuotaCache(id int) QuotaCacheChange {
+	return trackQuotaCache(getUserCacheKey(id), id, false)
+}
+
+func TrackTokenQuotaCache(id int, key string) QuotaCacheChange {
+	if key == "" || !common.RedisEnabled {
+		return QuotaCacheChange{}
 	}
-	SyncTokenQuotaCacheForDelta(id, key, delta)
-	return nil
+	return trackQuotaCache(getTokenCacheKey(key), id, true)
+}
+
+func trackQuotaCache(key string, id int, token bool) QuotaCacheChange {
+	if !common.RedisEnabled || id <= 0 {
+		return QuotaCacheChange{}
+	}
+	// Fence cold fills during the write. Keep live hashes and their pending
+	// batched deltas. HSETNX lets concurrent writers share one generation.
+	const script = `
+redis.call('SET', KEYS[2], 1, 'EX', ARGV[1])
+if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 0 then return '' end
+redis.call('HSETNX', KEYS[1], 'QuotaGeneration', ARGV[3])
+return redis.call('HGET', KEYS[1], 'QuotaGeneration')`
+	field := "Quota"
+	if token {
+		field = "RemainQuota"
+	}
+	generation, err := common.RDB.Eval(context.Background(), script, []string{key, key + ":quota-fence"},
+		tokenCacheFenceSeconds, field, common.GetUUID()).Text()
+	if err != nil {
+		common.SysLog("failed to track quota cache: " + err.Error())
+		return QuotaCacheChange{}
+	}
+	return QuotaCacheChange{key: key, generation: generation, id: id, token: token}
+}
+
+// Apply publishes a committed change, preserving unrelated Redis reservations.
+func (c QuotaCacheChange) Apply(delta int) {
+	if c.generation == "" || delta == 0 {
+		return
+	}
+	script, arg := userQuotaDeltaScript, int64(userCacheSchemaVersion)
+	if c.token {
+		script, arg = tokenQuotaDeltaScript, common.GetTimestamp()
+	}
+	if err := common.RDB.Eval(context.Background(), script, []string{c.key}, delta, c.id, arg, c.generation).Err(); err != nil {
+		common.SysLog("failed to sync task quota cache: " + err.Error())
+	}
 }
 
 func reserveUserQuotaDB(id int, quota int) (bool, error) {
@@ -239,7 +284,12 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 	}
 	if unlimited {
 		if immediate {
-			return true, ApplyTokenQuotaDeltaNow(id, key, -quota)
+			cache := TrackTokenQuotaCache(id, key)
+			if err := ApplyTokenQuotaDeltaTx(DB, id, -quota); err != nil {
+				return false, err
+			}
+			cache.Apply(-quota)
+			return true, nil
 		}
 		return true, DecreaseTokenQuota(id, key, quota)
 	}

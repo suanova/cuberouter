@@ -21,9 +21,11 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -56,6 +58,9 @@ func runAsyncChargeLossCases(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Raw(query).Scan(&version).Error)
 	t.Log(model.DB.Dialector.Name(), version)
+	for _, scenario := range []string{"reserve", "rollback", "wallet-refund", "token-refund", "settle"} {
+		t.Run(scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario) })
+	}
 	for _, batch := range []bool{false, true} {
 		for _, kind := range []string{"task", "midjourney"} {
 			t.Run(fmt.Sprintf("%s/batch=%t", kind, batch), func(t *testing.T) {
@@ -276,4 +281,117 @@ func TestAsyncChargeOrganizationMidjourney(t *testing.T) {
 			assert.Equal(t, member.Quota, getUserQuota(t, member.Id))
 		})
 	}
+}
+
+func runAsyncChargeWriteFailure(t *testing.T, scenario string) {
+	t.Helper()
+	cache := useMemberModelAccessMiniRedis(t)
+	oldBatch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = scenario != "wallet-refund"
+	suffix := common.GetRandomString(8)
+	user := model.User{Username: "retry" + suffix, AffCode: suffix, Quota: 1000, AuthVersion: 1, Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "retry" + suffix, RemainQuota: 600, Status: common.TokenStatusEnabled}
+	require.NoError(t, token.Insert())
+	cache.HSet("token:"+common.GenerateHMAC(token.Key), "Id", strconv.Itoa(token.Id), "RemainQuota", "600", "UsedQuota", "0")
+	info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ForcePreConsume: true}
+	info.UserSetting.BillingPreference = "wallet_only"
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+	callback := "test:retry-" + suffix
+	t.Cleanup(func() {
+		WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		assert.NoError(t, model.DB.Callback().Update().Remove(callback))
+		assert.NoError(t, model.DB.Unscoped().Delete(&token).Error)
+		assert.NoError(t, model.DB.Unscoped().Delete(&user).Error)
+		common.BatchUpdateEnabled = oldBatch
+	})
+	var userWrites, tokenWrites atomic.Int32
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		switch tx.Statement.Table {
+		case "users":
+			n := userWrites.Add(1)
+			if (scenario == "rollback" && n == 1) || ((scenario == "reserve" || scenario == "wallet-refund") && n == 2) {
+				tx.AddError(errors.New("injected wallet failure"))
+			}
+		case "tokens":
+			if tokenWrites.Add(1) == 2 && (scenario == "rollback" || scenario == "token-refund" || scenario == "settle") {
+				tx.AddError(errors.New("injected token failure"))
+			}
+		}
+	}))
+	initial := 100
+	if scenario == "reserve" {
+		initial = 80
+	}
+	session, apiErr := NewBillingSession(ctx, info, initial)
+	charged := 0
+	if scenario == "rollback" {
+		require.NotNil(t, apiErr)
+		require.Nil(t, session)
+	} else {
+		require.Nil(t, apiErr)
+		if scenario == "reserve" {
+			require.Error(t, session.Reserve(100))
+			assert.Equal(t, "920", cache.HGet(fmt.Sprintf("user:%d", user.Id), "Quota"))
+		}
+		if scenario == "settle" {
+			charged = 60
+			require.NoError(t, session.Settle(charged))
+			require.NoError(t, session.Settle(charged))
+		}
+		session.Refund(ctx)
+		session.Refund(ctx)
+	}
+	WaitForBackgroundWork()
+	model.WaitForQuotaCacheWorkers()
+	assert.Equal(t, 1000-charged, getUserQuota(t, user.Id))
+	assert.Equal(t, 600-charged, getTokenRemainQuota(t, token.Id))
+	assert.Equal(t, charged, getTokenUsedQuota(t, token.Id))
+	assert.Equal(t, strconv.Itoa(1000-charged), cache.HGet(fmt.Sprintf("user:%d", user.Id), "Quota"))
+	assert.Equal(t, strconv.Itoa(600-charged), cache.HGet("token:"+common.GenerateHMAC(token.Key), "RemainQuota"))
+}
+
+func TestAsyncChargeOrganizationSettlementRollback(t *testing.T) {
+	_, member, org := createOrganizationTokenTestOrg(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	token, err := insertOrganizationTokenForTest(t, org, member, OrganizationTokenRequest{Name: "org-mj-repair", ExpiredTime: -1, RemainQuota: 600})
+	require.NoError(t, err)
+	ch := model.Channel{Name: "org-mj-repair", Key: "test", UsedQuota: 37}
+	require.NoError(t, model.DB.Create(&ch).Error)
+	info := organizationBillingRelayInfo(token, org.Id)
+	info.RequestId = "org-mj-repair"
+	info.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: ch.Id}
+	require.Nil(t, PreConsumeBilling(&gin.Context{}, 100, info))
+	mj := &model.Midjourney{UserId: member.Id, MjId: info.RequestId, ChannelId: ch.Id}
+	model.ApplyMidjourneyBillingScope(mj, info)
+	prepared, err := PrepareMidjourneyTaskBilling(info, mj, 100, true)
+	require.NoError(t, err)
+	const callback = "test:fail-mj-channel"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "channels" {
+			tx.AddError(errors.New("injected settlement failure"))
+		}
+	}))
+	billed, billingErr, insertErr := InsertMidjourneyTask(info, mj, prepared)
+	require.NoError(t, model.DB.Callback().Update().Remove(callback))
+	require.NoError(t, insertErr)
+	require.Error(t, billingErr)
+	require.False(t, billed)
+	require.Positive(t, mj.Id)
+	assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
+	repaired, err := RepairExpiredOrganizationBillingSessions(10, common.GetTimestamp()+OrganizationAsyncTaskBillingTTLSeconds()+100)
+	require.NoError(t, err)
+	require.Equal(t, 1, repaired)
+	assert.Equal(t, 600, getTokenRemainQuota(t, token.Id))
+	assert.Zero(t, getTokenUsedQuota(t, token.Id))
+	var updated model.Organization
+	require.NoError(t, model.DB.First(&updated, org.Id).Error)
+	assert.Equal(t, org.UsedQuota, updated.UsedQuota)
+	assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
+	stored := getMidjourneyTask(t, mj.Id)
+	require.True(t, RefundMidjourneyQuota(context.Background(), &stored, "late failure"))
+	assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
+	assert.Zero(t, getMidjourneyTask(t, mj.Id).Quota)
 }

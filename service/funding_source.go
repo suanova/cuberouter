@@ -2,9 +2,13 @@ package service
 
 import (
 	"errors"
+	"fmt"
+	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"gorm.io/gorm"
 )
 
 // ---------------------------------------------------------------------------
@@ -59,10 +63,10 @@ func (w *WalletFunding) Settle(delta int) error {
 	if delta == 0 {
 		return nil
 	}
-	if delta > 0 {
-		return model.DecreaseUserQuota(w.userId, delta, w.immediate)
+	if w.immediate {
+		return taskQuotaAdjustment{userID: w.userId, delta: -delta}.post()
 	}
-	return model.IncreaseUserQuota(w.userId, -delta, w.immediate)
+	return model.DeltaUpdateUserQuota(w.userId, -delta)
 }
 
 func (w *WalletFunding) Refund() error {
@@ -71,7 +75,93 @@ func (w *WalletFunding) Refund() error {
 	}
 	// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
 	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
-	return model.IncreaseUserQuota(w.userId, w.consumed, w.immediate)
+	return w.Settle(-w.consumed)
+}
+
+// A failed submission has no task row to drive refund recovery. Keep each
+// unapplied credit separately so a retry never repeats its successful peer.
+type taskQuotaAdjustment struct {
+	userID, tokenID int
+	tokenKey        string
+	delta           int
+}
+
+func (a taskQuotaAdjustment) apply() (retry bool, err error) {
+	var cache model.QuotaCacheChange
+	if a.userID > 0 {
+		cache = model.TrackUserQuotaCache(a.userID)
+	} else {
+		cache = model.TrackTokenQuotaCache(a.tokenID, a.tokenKey)
+	}
+	// Only retry failures before COMMIT. The outcome of a lost commit
+	// response is ambiguous and an additive credit is not idempotent.
+	committing := false
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		var writeErr error
+		switch {
+		case a.userID == 0:
+			writeErr = model.ApplyTokenQuotaDeltaTx(tx, a.tokenID, a.delta)
+		case a.delta > 0:
+			writeErr = model.IncreaseUserQuotaForRefundTx(tx, a.userID, a.delta)
+		default:
+			writeErr = model.UpdateUserQuotaForSettlementTx(tx, a.userID, a.delta)
+		}
+		committing = writeErr == nil
+		return writeErr
+	})
+	if err != nil {
+		return !committing && !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, model.ErrWalletQuotaLimitExceeded), err
+	}
+	cache.Apply(a.delta)
+	return false, nil
+}
+
+var taskCreditRetries struct {
+	sync.Mutex
+	pending []taskQuotaAdjustment
+	running bool
+}
+
+func (a taskQuotaAdjustment) post() error {
+	retry, err := a.apply()
+	// Never publish a task against a queued debit. Only rolled-back
+	// compensations may transfer ownership to this process's retry worker.
+	if !retry || a.delta <= 0 {
+		return err
+	}
+	common.SysError(fmt.Sprintf("retrying task credit (user=%d token=%d quota=%d): %v", a.userID, a.tokenID, a.delta, err))
+	taskCreditRetries.Lock()
+	defer taskCreditRetries.Unlock()
+	taskCreditRetries.pending = append(taskCreditRetries.pending, a)
+	if !taskCreditRetries.running {
+		taskCreditRetries.running = true
+		goBackgroundWork(retryTaskCredits)
+	}
+	return nil
+}
+
+func retryTaskCredits() {
+	taskCreditRetries.Lock()
+	pending := taskCreditRetries.pending
+	taskCreditRetries.pending = nil
+	taskCreditRetries.Unlock()
+	var failed []taskQuotaAdjustment
+	for _, credit := range pending {
+		retry, err := credit.apply()
+		if err != nil {
+			common.SysError(fmt.Sprintf("task credit failed (user=%d token=%d quota=%d retry=%t): %v", credit.userID, credit.tokenID, credit.delta, retry, err))
+		}
+		if retry {
+			failed = append(failed, credit)
+		}
+	}
+	taskCreditRetries.Lock()
+	defer taskCreditRetries.Unlock()
+	taskCreditRetries.pending = append(taskCreditRetries.pending, failed...)
+	taskCreditRetries.running = len(taskCreditRetries.pending) != 0
+	if taskCreditRetries.running {
+		time.AfterFunc(15*time.Second, retryTaskCredits)
+	}
 }
 
 // ---------------------------------------------------------------------------

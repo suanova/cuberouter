@@ -75,7 +75,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	var tokenErr error
 	if !s.relayInfo.IsPlayground {
 		if s.relayInfo.ForcePreConsume {
-			tokenErr = model.ApplyTokenQuotaDeltaNow(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
+			tokenErr = taskQuotaAdjustment{tokenID: s.relayInfo.TokenId, tokenKey: s.relayInfo.TokenKey, delta: -delta}.post()
 		} else if delta > 0 {
 			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
 		} else {
@@ -86,6 +86,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 			common.SysLog(fmt.Sprintf("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
 				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
 		}
+	}
+	if tokenErr != nil && s.relayInfo.ForcePreConsume {
+		return tokenErr
 	}
 	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
 	if s.funding.Source() == BillingSourceSubscription {
@@ -145,7 +148,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
 
 func refundReservedToken(id int, key string, quota int, immediate bool) error {
 	if immediate {
-		return model.ApplyTokenQuotaDeltaNow(id, key, quota)
+		return taskQuotaAdjustment{tokenID: id, tokenKey: key, delta: quota}.post()
 	}
 	return model.IncreaseTokenQuota(id, key, quota)
 }
@@ -308,7 +311,7 @@ func (s *BillingSession) reserveFunding(delta int) error {
 		// 全额无条件扣减，余额不足的部分记为欠费（余额可为负），不中断请求，
 		// 保证日志记录的预扣额度与用户余额的实际变动始终对账一致。
 		// DecreaseUserQuota 仅在数据库错误时失败。
-		if err := model.DecreaseUserQuota(funding.userId, delta, funding.immediate); err != nil {
+		if err := funding.Settle(delta); err != nil {
 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		funding.consumed += delta
@@ -332,7 +335,7 @@ func (s *BillingSession) reserveFunding(delta int) error {
 func (s *BillingSession) rollbackFundingReserve(delta int) {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
-		if err := model.IncreaseUserQuota(funding.userId, delta, funding.immediate); err != nil {
+		if err := funding.Settle(-delta); err != nil {
 			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
 		} else {
 			funding.consumed -= delta

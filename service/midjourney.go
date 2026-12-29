@@ -97,30 +97,47 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 		// The session already owns the token debit. Publish the token with
 		// the row so settlement cannot overwrite a concurrent refund.
 		row.TokenId = info.TokenId
+		if err := row.Insert(); err != nil {
+			return false, nil, err
+		}
+		*task = row
+		funding := &OrganizationFunding{relayInfo: info}
+		err := funding.SettleWithTokenActualAndThen(row.Quota, func(tx *gorm.DB, replayed bool) error {
+			if replayed {
+				return nil
+			}
+			return recordSubmittedChannelUsageTx(tx, row.GetBillingChannelId(), row.Quota)
+		})
+		return err == nil, err, nil
+	}
+	var walletCache, tokenCache model.QuotaCacheChange
+	if !organization && row.Quota > 0 {
+		walletCache = model.TrackUserQuotaCache(row.UserId)
+		if !info.IsPlayground {
+			tokenCache = model.TrackTokenQuotaCache(info.TokenId, info.TokenKey)
+		}
 	}
 	insertErr = model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&row).Error; err != nil {
 			return err
 		}
-		if !precharged {
-			// Savepoints preserve the funding/partial-token failure contract
-			// even on PostgreSQL, where a failed statement aborts the transaction.
-			billingErr = tx.Transaction(func(tx *gorm.DB) error {
-				if organization {
-					return consumeOrganizationAndTokenQuotaTx(tx, info, row.Quota, row.Quota > 0, nil)
-				}
-				return recordSubmittedUserUsageTx(tx, row.UserId, row.Quota, true)
-			})
-			if billingErr != nil {
-				row.Quota, row.BillingChannelId = 0, 0
-				return tx.Model(&row).Select("quota", "billing_channel_id").Updates(&row).Error
+		// Savepoints preserve the funding/partial-token failure contract
+		// even on PostgreSQL, where a failed statement aborts the transaction.
+		billingErr = tx.Transaction(func(tx *gorm.DB) error {
+			if organization {
+				return consumeOrganizationAndTokenQuotaTx(tx, info, row.Quota, row.Quota > 0, nil)
 			}
+			return recordSubmittedUserUsageTx(tx, row.UserId, row.Quota, true)
+		})
+		if billingErr != nil {
+			row.Quota, row.BillingChannelId = 0, 0
+			return tx.Model(&row).Select("quota", "billing_channel_id").Updates(&row).Error
 		}
 		if err := recordSubmittedChannelUsageTx(tx, row.GetBillingChannelId(), row.Quota); err != nil {
 			return err
 		}
 		billed = true
-		if precharged || info.IsPlayground || info.TokenId <= 0 || (organization && info.TokenUnlimited) {
+		if info.IsPlayground || info.TokenId <= 0 || (organization && info.TokenUnlimited) {
 			return nil
 		}
 		if !organization {
@@ -141,17 +158,13 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 	if !billed {
 		return false, billingErr, nil
 	}
-	if precharged {
-		err := (&OrganizationFunding{relayInfo: info}).SettleWithTokenActual(row.Quota)
-		return err == nil, err, nil
-	}
 	if organization {
 		invalidateOrganizationTokenCaches(info.TokenKey)
 		return true, nil, nil
 	}
-	model.SyncUserQuotaCacheForDelta(row.UserId, -row.Quota)
+	walletCache.Apply(-row.Quota)
 	if row.TokenId > 0 {
-		model.SyncTokenQuotaCacheForDelta(row.TokenId, info.TokenKey, -row.Quota)
+		tokenCache.Apply(-row.Quota)
 	}
 	if billingErr == nil && row.Quota > 0 {
 		checkAndSendQuotaNotify(info, row.Quota, 0)
@@ -182,7 +195,8 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 				return false
 			}
 			channelDeltasApplied := false
-			err = (&OrganizationFunding{relayInfo: relayInfo}).RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
+			funding := &OrganizationFunding{relayInfo: relayInfo}
+			err = funding.RefundWithTokenAndThen(func(tx *gorm.DB, alreadyRefunded bool) error {
 				channelDeltasApplied = false
 				claimed, err := task.ClaimRefundQuotaTx(tx, quota)
 				if err != nil {
@@ -191,13 +205,20 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 				if !claimed && !alreadyRefunded {
 					return fmt.Errorf("midjourney %s quota already cleared without organization refund", task.MjId)
 				}
-				if claimed {
+				// Session settlement posts the channel baseline atomically.
+				// A refund or expiry repair can win before that happens.
+				channelQuota := funding.session.SettledQuota
+				if task.BillingChannelId == 0 {
+					// Legacy rows posted channel usage independently of settlement.
+					channelQuota = quota
+				}
+				if claimed && !alreadyRefunded && channelQuota > 0 {
 					if err := channelDeltas.ApplyTx(tx); err != nil {
 						return err
 					}
 					channelDeltasApplied = true
 					if billingChannelId > 0 {
-						if err := tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -quota)).Error; err != nil {
+						if err := tx.Model(&model.Channel{}).Where("id = ?", billingChannelId).Update("used_quota", gorm.Expr("used_quota + ?", -channelQuota)).Error; err != nil {
 							return err
 						}
 					}
