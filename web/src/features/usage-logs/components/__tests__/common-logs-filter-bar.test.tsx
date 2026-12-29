@@ -18,66 +18,33 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  defaultStringifySearch,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useState, type ReactNode } from 'react'
+import { useState } from 'react'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
+import { PageFooterProvider } from '@/components/layout/components/page-footer'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getAllLogs, getLogStats } from '../../api'
-import { CommonLogsFilterBar } from '../common-logs-filter-bar'
-import { TaskLogsFilterBar } from '../task-logs-filter-bar'
+import { usageLogSchema } from '../../data/schema'
 import { UsageLogsProvider, useUsageLogsContext } from '../usage-logs-provider'
 import { UsageLogsTable } from '../usage-logs-table'
 
-const routeState = vi.hoisted(() => ({
-  search: {} as Record<string, unknown>,
-}))
-const navigateMock = vi.hoisted(() => vi.fn())
-
-vi.mock('@tanstack/react-router', () => ({
-  getRouteApi: () => ({
-    useSearch: () => routeState.search,
-    useNavigate: () => navigateMock,
-  }),
-  useNavigate: () => navigateMock,
-}))
-vi.mock('@/components/data-table', async () => ({
-  useDataTable: (await import('@/components/data-table/hooks/use-data-table'))
-    .useDataTable,
-  DataTableViewOptions: () => null,
-  DataTablePage: ({ toolbar }: { toolbar: ReactNode }) => toolbar,
-}))
-vi.mock('../../lib/columns', () => ({ useColumnsByCategory: () => [] }))
-vi.mock('../usage-logs-mobile-card', () => ({
-  UsageLogsMobileList: () => null,
-}))
-vi.mock('@/features/organization/api', () => ({
-  getOrganizations: vi.fn().mockResolvedValue({ data: [] }),
-}))
-
-function renderBar(
-  client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  }),
-  section: 'common' | 'task' | 'drawing' = 'common'
-) {
-  return render(
-    <QueryClientProvider client={client}>
-      <UsageLogsProvider>
-        {section === 'common' ? (
-          <CommonLogsFilterBar table={{} as never} />
-        ) : (
-          <TaskLogsFilterBar table={{} as never} logCategory={section} />
-        )}
-      </UsageLogsProvider>
-    </QueryClientProvider>
-  )
-}
+// Node cannot resolve the external icon catalog's fluent-emoji directory imports.
+vi.mock('@lobehub/icons', () => ({}))
 
 // Mounts the bar only after switching to "Only Mine", then switches back to
 // "All" — the draft lives across the scope change, like the real page.
@@ -98,22 +65,65 @@ function ScopeHarness() {
       <button type='button' onClick={() => setViewScope('all')}>
         to-all
       </button>
-      {mounted ? <CommonLogsFilterBar table={{} as never} /> : null}
+      {mounted ? <UsageLogsTable logCategory='common' /> : null}
     </>
   )
 }
 
-function renderScopeHarness() {
+async function renderLogs(
+  search: Record<string, unknown> = {},
+  section: 'common' | 'task' | 'drawing' = 'common',
+  switchScope = false
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  return render(
+  const root = createRootRoute({ component: Outlet })
+  const authenticated = createRoute({
+    getParentRoute: () => root,
+    id: '_authenticated',
+    component: Outlet,
+  })
+  const logs = createRoute({
+    getParentRoute: () => authenticated,
+    path: 'usage-logs/$section',
+    component: function LogPage() {
+      const [footer, setFooter] = useState<HTMLDivElement | null>(null)
+      return (
+        <PageFooterProvider container={footer}>
+          <UsageLogsProvider>
+            {switchScope ? (
+              <ScopeHarness />
+            ) : (
+              <UsageLogsTable logCategory={section} />
+            )}
+          </UsageLogsProvider>
+          <div ref={setFooter} />
+        </PageFooterProvider>
+      )
+    },
+  })
+  const history = createMemoryHistory({
+    initialEntries: [`/usage-logs/${section}${defaultStringifySearch(search)}`],
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([authenticated.addChildren([logs])]),
+    history,
+  })
+  const replacements: string[] = []
+  history.subscribe(({ action, location }) => {
+    if (action.type === 'REPLACE') replacements.push(location.href)
+  })
+  render(
     <QueryClientProvider client={client}>
-      <UsageLogsProvider>
-        <ScopeHarness />
-      </UsageLogsProvider>
+      <RouterProvider router={router} />
     </QueryClientProvider>
   )
+  await screen.findByRole('button', {
+    name: switchScope ? 'start-self' : /^(Reset|Filter)$/,
+  })
+  await waitFor(() => expect(client.isFetching()).toBe(0))
+  return { router, replacements }
 }
 
 test('a common log search shows one notification per distinct list or stats error', async () => {
@@ -154,23 +164,56 @@ test('a common log search shows one notification per distinct list or stats erro
 describe('log filter bars', () => {
   const adapter = api.defaults.adapter
   const requests: URL[] = []
+  let total = 1
   afterEach(() => {
     api.defaults.adapter = adapter
+    useAuthStore.getState().auth.reset()
+    vi.restoreAllMocks()
   })
 
   beforeEach(() => {
-    routeState.search = {}
-    navigateMock.mockClear()
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
     requests.length = 0
+    total = 1
     api.defaults.adapter = async (config) => {
-      requests.push(new URL(config.url ?? '', 'http://localhost'))
-      return {
-        config,
-        status: 200,
-        statusText: 'OK',
-        headers: {},
-        data: { success: true, data: { items: [], total: 1 } },
+      const url = new URL(config.url ?? '', 'http://localhost')
+      const response = { config, status: 200, statusText: 'OK', headers: {} }
+      if (url.pathname === '/api/organizations') {
+        return { ...response, data: { success: true, data: [] } }
       }
+      if (url.pathname === '/api/status') {
+        return { ...response, data: { success: true, data: {} } }
+      }
+      requests.push(url)
+      if (url.pathname.endsWith('/stat')) {
+        return {
+          ...response,
+          data: {
+            success: true,
+            data: { personal_quota: 30, rpm: 1, tpm: 24 },
+          },
+        }
+      }
+      const page = Number(url.searchParams.get('p'))
+      const size = Number(url.searchParams.get('page_size'))
+      const items = []
+      if (url.pathname.startsWith('/api/log') && (page - 1) * size < total) {
+        items.push(
+          usageLogSchema.parse({
+            id: 1,
+            user_id: 2,
+            created_at: 1700000000,
+            type: 2,
+            content: '',
+            token_name: 'Demo key',
+            model_name:
+              url.searchParams.get('model_name') === 'video'
+                ? 'Video-Pro'
+                : 'Astra-XL',
+          })
+        )
+      }
+      return { ...response, data: { success: true, data: { items, total } } }
     }
     useAuthStore.getState().auth.setUser(null)
   })
@@ -178,31 +221,27 @@ describe('log filter bars', () => {
   test.each(['common', 'task', 'drawing'] as const)(
     '%s refreshes unchanged filters in place with empty fields and a shared page size',
     async (section) => {
-      routeState.search = {
-        startTime: 1700000000000,
-        endTime: 1700003600000,
-        page: 1,
-        pageSize: 50,
-        type: [],
-        channel: '',
-        ...(section === 'common' ? { model: 'astra' } : { filter: '354' }),
-      }
-      const client = new QueryClient()
-      render(
-        <QueryClientProvider client={client}>
-          <UsageLogsProvider>
-            <UsageLogsTable logCategory={section} />
-          </UsageLogsProvider>
-        </QueryClientProvider>
+      const { router } = await renderLogs(
+        {
+          startTime: 1700000000000,
+          endTime: 1700003600000,
+          page: 1,
+          pageSize: 50,
+          type: [],
+          channel: '',
+          ...(section === 'common' ? { model: 'astra' } : { filter: '354' }),
+        },
+        section
       )
+      const href = router.history.location.href
       const count = section === 'common' ? 2 : 1
-      await waitFor(() => expect(requests).toHaveLength(count))
+      expect(requests).toHaveLength(count)
       const initial = requests.splice(0)
       const list = initial.find((url) => !url.pathname.endsWith('/stat'))
       expect(list?.searchParams.get('page_size')).toBe('50')
       await userEvent.click(screen.getByRole('button', { name: 'Search' }))
-      expect(navigateMock).not.toHaveBeenCalled()
       await waitFor(() => expect(requests).toHaveLength(count))
+      expect(router.history.location.href).toBe(href)
       expect(requests.map(String).sort()).toEqual(initial.map(String).sort())
     }
   )
@@ -210,81 +249,67 @@ describe('log filter bars', () => {
   test.each(['common', 'task', 'drawing'] as const)(
     '%s returns to the first page when submitting unchanged filters from page 2',
     async (section) => {
+      total = 51
       const filters =
         section === 'common' ? { model: 'astra' } : { filter: '354' }
-      routeState.search = {
-        startTime: 1700000000000,
-        endTime: 1700003600000,
-        page: 2,
-        pageSize: 50,
-        ...filters,
-      }
-      renderBar(new QueryClient(), section)
-      await userEvent.click(screen.getByRole('button', { name: 'Search' }))
-      expect(navigateMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          search: expect.objectContaining({
-            ...filters,
-            page: 1,
-            pageSize: 50,
-          }),
-        })
+      const { router } = await renderLogs(
+        {
+          startTime: 1700000000000,
+          endTime: 1700003600000,
+          page: 2,
+          pageSize: 50,
+          ...filters,
+        },
+        section
       )
+      const previous = screen.getByRole('button', {
+        name: 'Go to previous page',
+      })
+      expect(previous).toBeEnabled()
+      await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+      await waitFor(() => expect(previous).toBeDisabled())
+      expect(router.state.location.search).toMatchObject({
+        ...filters,
+        page: 1,
+        pageSize: 50,
+      })
     }
   )
 
-  test('an out-of-range log link replaces the URL only once while navigation is pending', async () => {
-    routeState.search = { page: 2, pageSize: 50, model: 'astra' }
-    const client = new QueryClient()
-    const table = () => (
-      <QueryClientProvider client={client}>
-        <UsageLogsProvider>
-          <UsageLogsTable logCategory='common' />
-        </UsageLogsProvider>
-      </QueryClientProvider>
-    )
-    const view = render(table())
-    await waitFor(() => expect(navigateMock).toHaveBeenCalled())
-    view.rerender(table())
-    expect(navigateMock).toHaveBeenCalledTimes(1)
-    const redirect = navigateMock.mock.calls[0][0]
-    expect(redirect.replace).toBe(true)
-    expect(redirect.search(routeState.search)).toEqual({
+  test('an out-of-range log link is replaced once and shows the first matching row', async () => {
+    const { router, replacements } = await renderLogs({
+      page: 2,
+      pageSize: 50,
+      model: 'astra',
+    })
+    expect(await screen.findByText('Astra-XL')).toBeVisible()
+    expect(replacements).toHaveLength(1)
+    expect(router.state.location.search).toEqual({
       model: 'astra',
       pageSize: 50,
-      page: undefined,
     })
+    expect(
+      screen.getByRole('button', { name: 'Go to previous page' })
+    ).toBeDisabled()
   })
 
   test('changing the model sends only the new list and stats requests', async () => {
-    const client = new QueryClient()
-    routeState.search = {
+    const { router } = await renderLogs({
       startTime: 1700000000000,
       endTime: 1700003600000,
       page: 1,
       pageSize: 50,
       type: ['0'],
       model: 'astra',
-    }
-    const table = () => (
-      <QueryClientProvider client={client}>
-        <UsageLogsProvider>
-          <UsageLogsTable logCategory='common' />
-        </UsageLogsProvider>
-      </QueryClientProvider>
-    )
-    const view = render(table())
-    await waitFor(() => expect(requests).toHaveLength(2))
+    })
+    expect(await screen.findByText('Astra-XL')).toBeVisible()
     requests.length = 0
     await userEvent.click(screen.getByRole('button', { name: /Expand/ }))
     const model = screen.getByPlaceholderText('Model Name')
     await userEvent.clear(model)
     await userEvent.type(model, 'video')
     await userEvent.click(screen.getByRole('button', { name: 'Search' }))
-    expect(navigateMock).toHaveBeenCalledTimes(1)
-    routeState.search = navigateMock.mock.calls[0][0].search
-    view.rerender(table())
-    await waitFor(() => expect(client.isFetching()).toBe(0))
+    expect(await screen.findByText('Video-Pro')).toBeVisible()
     expect(requests.map((url) => url.pathname).sort()).toEqual([
       '/api/log/self',
       '/api/log/self/stat',
@@ -292,11 +317,11 @@ describe('log filter bars', () => {
     for (const url of requests) {
       expect(url.searchParams.get('model_name')).toBe('video')
     }
-    expect(routeState.search.pageSize).toBe(50)
+    expect(router.state.location.search).toMatchObject({ pageSize: 50 })
   })
 
-  test('explains partial matching before the user opens advanced filters', () => {
-    renderBar()
+  test('explains partial matching before the user opens advanced filters', async () => {
+    await renderLogs()
 
     expect(
       screen.getByText(
@@ -314,7 +339,8 @@ describe('log filter bars', () => {
         matches: query === '(max-width: 640px)',
       }))
     try {
-      renderBar()
+      await renderLogs()
+      expect(await screen.findByText('Astra-XL')).toBeVisible()
       await userEvent.click(screen.getByRole('button', { name: 'Filter' }))
       expect(await screen.findByRole('dialog')).toHaveAccessibleDescription(
         'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Channel and organization IDs match exactly. Adjust filters, then search to refresh the logs.'
@@ -330,54 +356,57 @@ describe('log filter bars', () => {
       username: 'admin',
       role: ROLE.ADMIN,
     })
-    renderBar()
+    await renderLogs()
 
     expect(screen.queryByText('All Billing Types')).not.toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: /Expand/ }))
     expect(screen.getByPlaceholderText('Organization ID')).toBeInTheDocument()
   })
 
-  test('a stale admin billing type is neither shown nor counted', () => {
-    routeState.search = { billingAccountType: 'organization' }
+  test('a stale admin billing type is neither shown nor counted', async () => {
     useAuthStore.getState().auth.setUser({
       id: 1,
       username: 'admin',
       role: ROLE.ADMIN,
     })
-    renderBar()
+    await renderLogs({ billingAccountType: 'organization' })
 
     expect(screen.queryByText('All Billing Types')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Reset' })).toBeDisabled()
   })
 
-  test('personal view keeps the billing selector', () => {
+  test('personal view keeps the billing selector', async () => {
     useAuthStore.getState().auth.setUser({
       id: 2,
       username: 'member',
       role: ROLE.USER,
     })
-    renderBar()
+    await renderLogs()
 
     expect(screen.getByText('All Billing Types')).toBeInTheDocument()
   })
 
   test('an admin scope switch does not re-emit a hidden billing type', async () => {
-    routeState.search = { billingAccountType: 'organization' }
     useAuthStore.getState().auth.setUser({
       id: 1,
       username: 'admin',
       role: ROLE.ADMIN,
     })
-    renderScopeHarness()
+    const { router } = await renderLogs(
+      { billingAccountType: 'organization' },
+      'common',
+      true
+    )
 
     await userEvent.click(screen.getByRole('button', { name: 'start-self' }))
     await userEvent.click(screen.getByRole('button', { name: 'to-all' }))
     expect(screen.queryByText('All Billing Types')).not.toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: 'Search' }))
-    const lastCall = navigateMock.mock.calls.at(-1)?.[0] as
-      | { search?: Record<string, unknown> }
-      | undefined
-    expect(lastCall?.search).not.toHaveProperty('billingAccountType')
+    await waitFor(() =>
+      expect(router.state.location.search).not.toHaveProperty(
+        'billingAccountType'
+      )
+    )
   })
 })
