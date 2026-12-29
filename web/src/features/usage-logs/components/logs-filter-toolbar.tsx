@@ -93,11 +93,12 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
   const [mobilePanelCollapsed, setMobilePanelCollapsed] = useState(false)
   const isMobile = useMediaQuery('(max-width: 640px)')
 
-  const textSearchHint = props.showTextSearchHint
-    ? t(
-        'Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.'
-      )
-    : null
+  const textSearchHint =
+    props.showTextSearchHint !== false
+      ? t(
+          'Text filters ignore case and match any part. Use % as a wildcard. Numeric IDs match exactly.'
+        )
+      : null
   const hasAdvancedFilters = props.advancedFilters != null
   const activeAdvancedCount =
     props.advancedFilterCount ?? (props.hasAdvancedActiveFilters ? 1 : 0)

@@ -556,7 +556,6 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
   if (props.logCategory === 'drawing') {
     return (
       <LogsFilterToolbar
-        showTextSearchHint
         table={props.table}
         primaryFilters={
           <>
@@ -585,7 +584,6 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
 
   return (
     <LogsFilterToolbar
-      showTextSearchHint
       table={props.table}
       primaryFilters={
         <>

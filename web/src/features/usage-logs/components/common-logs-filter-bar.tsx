@@ -585,7 +585,6 @@ export function CommonLogsFilterBar<TData>(
 
   return (
     <LogsFilterToolbar
-      showTextSearchHint
       table={props.table}
       stats={statsBar}
       actionStart={actionStart}
