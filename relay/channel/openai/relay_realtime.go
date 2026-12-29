@@ -154,6 +154,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 						localUsage.InputTokens += textToken + audioToken
 						localUsage.InputTokenDetails.TextTokens += textToken
 						localUsage.InputTokenDetails.AudioTokens += audioToken
+						c.Set("relay.rate.estimated", true)
 						err = preConsumeUsage(c, info, localUsage, sumUsage)
 						if err != nil {
 							errChan <- fmt.Errorf("error consume usage: %v", err)
@@ -215,6 +216,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	}
 
 	if localUsage.TotalTokens != 0 {
+		c.Set("relay.rate.estimated", true)
 		_ = preConsumeUsage(c, info, localUsage, sumUsage)
 	}
 
@@ -236,6 +238,7 @@ func preConsumeUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.R
 	totalUsage.InputTokenDetails.AudioTokens += usage.InputTokenDetails.AudioTokens
 	totalUsage.OutputTokenDetails.TextTokens += usage.OutputTokenDetails.TextTokens
 	totalUsage.OutputTokenDetails.AudioTokens += usage.OutputTokenDetails.AudioTokens
+	service.ObserveRateUsage(ctx, &dto.Usage{InputTokens: totalUsage.InputTokens, OutputTokens: totalUsage.OutputTokens}, false)
 	// clear usage
 	err := service.PreWssConsumeQuota(ctx, info, usage)
 	return err

@@ -49,6 +49,13 @@ func consumeDiscountRatio(relayInfo *relaycommon.RelayInfo) float64 {
 // request context to another channel before failing during setup, so failure
 // logs must use the channel that actually received the attempt.
 func MarkUpstreamAttempted(c *gin.Context) {
+	if lease := RateLease(c); lease != nil {
+		lease.Sent()
+	}
+	RecordUpstreamAttempt(c)
+}
+
+func RecordUpstreamAttempt(c *gin.Context) {
 	if c == nil {
 		return
 	}
@@ -463,6 +470,7 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 }
 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
+	ObserveRateUsage(ctx, usage, true)
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
 	if usage == nil {

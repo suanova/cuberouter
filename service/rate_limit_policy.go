@@ -1,0 +1,162 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/ratelimit"
+)
+
+const RateLimitOption = "ModelRateLimitPolicy"
+const policyKey = "rateLimit:{rules}:policy:v1"
+
+type RateLimitPolicy struct {
+	raw          string
+	Rules        *ratelimit.RuleSet
+	OutputBudget int64
+}
+
+var cachedPolicy atomic.Pointer[RateLimitPolicy]
+
+// The entire policy is one ordinary system option. Reject unknown selectors
+// rather than silently widening a rule (e.g. group + model to model only).
+func ParseRateLimitPolicy(raw string) (*RateLimitPolicy, error) {
+	var cfg struct {
+		Mode         string            `json:"mode"`
+		OutputBudget int64             `json:"output_budget"`
+		Rules        []json.RawMessage `json:"rules"`
+	}
+	if len(raw) > 60000 || common.UnmarshalJsonStr(raw, &cfg) != nil || cfg.Rules == nil ||
+		(cfg.Mode != "rules" && cfg.Mode != "legacy") || cfg.OutputBudget < 0 || cfg.OutputBudget > 1<<30 {
+		return nil, errors.New("invalid model rate limit policy")
+	}
+	rules := make([]ratelimit.Rule, 0, len(cfg.Rules))
+	for i, data := range cfg.Rules {
+		var row map[string]json.RawMessage
+		if err := common.Unmarshal(data, &row); err != nil {
+			return nil, err
+		}
+		for key, value := range row {
+			if string(value) == "null" {
+				return nil, fmt.Errorf("null rate limit field %q", key)
+			}
+			switch key {
+			case "id", "user_id", "model", "metric", "window_seconds", "limit", "enabled":
+			default:
+				return nil, fmt.Errorf("unsupported rate limit field %q", key)
+			}
+		}
+		var input struct {
+			ID      int              `json:"id"`
+			UserID  int              `json:"user_id"`
+			Model   string           `json:"model"`
+			Metric  ratelimit.Metric `json:"metric"`
+			Window  int64            `json:"window_seconds"`
+			Limit   int64            `json:"limit"`
+			Enabled *bool            `json:"enabled"`
+		}
+		if common.Unmarshal(data, &input) != nil || input.Enabled == nil || input.Window < 1 || input.Window > 86400 ||
+			input.ID > 9007199254740991 || input.UserID > 9007199254740991 || input.Limit > ratelimit.MaxCount ||
+			len(input.Model) > 255 || strings.TrimSpace(input.Model) != input.Model {
+			return nil, fmt.Errorf("invalid rate limit at row %d", i+1)
+		}
+		if input.Metric == ratelimit.Tokens && cfg.OutputBudget == 0 {
+			return nil, errors.New("TPM requires a default output budget")
+		}
+		rule := ratelimit.Rule{ID: input.ID, Metric: input.Metric, Window: time.Duration(input.Window) * time.Second, Limit: input.Limit, Enabled: *input.Enabled}
+		if input.UserID != 0 {
+			rule.Subject = ratelimit.Subject{Type: ratelimit.User, ID: input.UserID}
+		}
+		if input.Model != "" {
+			rule.Resource = ratelimit.Resource{Type: ratelimit.Model, ID: input.Model}
+		}
+		rules = append(rules, rule)
+	}
+	set, err := ratelimit.NewRuleSet(rules)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Mode == "legacy" {
+		set = nil
+	}
+	return &RateLimitPolicy{raw: raw, Rules: set, OutputBudget: cfg.OutputBudget}, nil
+}
+
+func SaveRateLimitPolicy(ctx context.Context, raw string) error {
+	policy, err := ParseRateLimitPolicy(raw)
+	if err != nil {
+		return err
+	}
+	if common.RedisEnabled && common.RDB == nil {
+		return errors.New("rate limit Redis client unavailable")
+	}
+	if err = model.UpdateOptionsBulk(map[string]string{RateLimitOption: raw}); err != nil {
+		return err
+	}
+	cachedPolicy.Store(policy)
+	if common.RedisEnabled {
+		// Bridge the interval before other nodes reload their persisted options.
+		ttl := time.Duration(max(60, common.SyncFrequency)) * 3 * time.Second
+		if err = common.RDB.Set(ctx, policyKey, raw, ttl).Err(); err != nil {
+			return errors.New("policy saved, Redis publication failed; check node synchronization")
+		}
+	}
+	return nil
+}
+
+// RateLimitPolicyValue is also used by the settings endpoint so that an
+// administrator previews the same published version used for admission.
+func RateLimitPolicyValue(ctx context.Context) string {
+	common.OptionMapRWMutex.RLock()
+	raw := common.OptionMap[RateLimitOption]
+	common.OptionMapRWMutex.RUnlock()
+	if common.RedisEnabled && common.RDB != nil {
+		published, err := common.RDB.Get(ctx, policyKey).Result()
+		if err == nil {
+			raw = published
+		}
+	}
+	return raw
+}
+
+func CurrentRateLimits(ctx context.Context) (*RateLimitPolicy, error) {
+	raw := RateLimitPolicyValue(ctx)
+	if raw == "" {
+		return nil, nil
+	}
+	if p := cachedPolicy.Load(); p != nil && p.raw == raw {
+		return p, nil
+	}
+	policy, err := ParseRateLimitPolicy(raw)
+	if err != nil {
+		return nil, err
+	}
+	cachedPolicy.Store(policy)
+	return policy, nil
+}

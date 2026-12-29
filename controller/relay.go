@@ -92,6 +92,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
+		if !middleware.RequestLimits(c, c.GetString("original_model")).Admit(c, nil, 0, 0) {
+			return
+		}
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
@@ -101,8 +104,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		defer ws.Close()
 	}
 
+	rateLimitResponded := false
 	defer func() {
-		if newAPIError != nil {
+		if newAPIError != nil && !rateLimitResponded {
 			middleware.SetRequestErrorAttribution(c, attributionForRelayError(newAPIError))
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			// 流错误出口(returnOpenAIStreamError)已幂等补过 request id 时跳过,
@@ -169,6 +173,28 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	relayInfo.SetEstimatePromptTokens(tokens)
+
+	if relayFormat != types.RelayFormatOpenAIRealtime {
+		limits := middleware.RequestLimits(c, relayInfo.OriginModelName)
+		input, output := tokens, 0
+		if limits.NeedsTokens() {
+			countMeta := meta
+			if !needCountToken {
+				countMeta = request.GetTokenCountMeta()
+				input, err = service.CountRequestToken(c, countMeta, relayInfo)
+				if err != nil {
+					newAPIError = types.NewError(err, types.ErrorCodeCountTokenFailed)
+					return
+				}
+			}
+			if countMeta != nil {
+				output = countMeta.MaxTokens
+			}
+		}
+		if !limits.Admit(c, request, input, output) {
+			return
+		}
+	}
 
 	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 	if err != nil {
@@ -243,6 +269,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
 
+		if lease := service.RateLease(c); lease != nil && relayInfo.RetryIndex > 0 {
+			deny, retryErr := lease.Retry(c.Request.Context())
+			if !middleware.RateLimitResult(c, deny, retryErr) {
+				rateLimitResponded = true
+				return
+			}
+		}
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -288,6 +321,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 // It deliberately skips upstream generation and billing; callers use this
 // endpoint to size prompts before creating a Message.
 func CountClaudeTokens(c *gin.Context) {
+	if !middleware.RequestLimits(c, c.GetString("original_model")).Admit(c, nil, 0, 0) {
+		return
+	}
 	request, err := helper.GetAndValidateClaudeRequest(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -952,6 +988,9 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 }
 
 func RelayTaskFetch(c *gin.Context) {
+	if !middleware.RequestLimits(c, c.GetString("original_model")).Admit(c, nil, 0, 0) {
+		return
+	}
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, &taskdto.TaskError{
@@ -995,6 +1034,9 @@ func RelayTask(c *gin.Context) {
 		return
 	}
 
+	if !middleware.RequestLimits(c, relayInfo.OriginModelName).Admit(c, nil, 0, 0) {
+		return
+	}
 	outcome, taskErr := executeTaskSubmission(c, relayInfo)
 	if taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)
@@ -1093,6 +1135,17 @@ func executeTaskSubmissionWith(
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		stage = "submit"
+		if lease := service.RateLease(c); lease != nil && retryParam.GetRetry() > 0 {
+			deny, retryErr := lease.Retry(c.Request.Context())
+			if retryErr != nil {
+				logger.LogWarn(c, "rate limit check failed: "+retryErr.Error())
+				return nil, service.TaskErrorWrapperLocal(errors.New("rate limit unavailable"), "rate_limit_check_failed", http.StatusServiceUnavailable)
+			}
+			if deny != nil {
+				message, _ := middleware.RecordLimitDenial(c, deny)
+				return nil, service.TaskErrorWrapperLocal(errors.New(message), "rate_limit_exceeded", http.StatusTooManyRequests)
+			}
+		}
 		result, taskErr = submit(c, relayInfo)
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)

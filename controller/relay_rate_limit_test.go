@@ -1,0 +1,341 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package controller
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+type rateTestRouter struct {
+	*gin.Engine
+	clock *miniredis.Miniredis
+}
+
+func rateLimitRouter(t *testing.T, policy string, handler gin.HandlerFunc) *rateTestRouter {
+	t.Helper()
+	model.WaitForQuotaCacheWorkers()
+	options, redisEnabled, count, legacy := common.OptionMap, common.RedisEnabled, constant.CountToken, setting.ModelRequestRateLimitEnabled
+	previousClient, timeout := common.RDB, constant.StreamingTimeout
+	srv := miniredis.RunT(t)
+	srv.SetTime(time.Unix(359, 0))
+	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	t.Cleanup(func() {
+		model.WaitForQuotaCacheWorkers()
+		client.Close()
+		common.RDB, constant.StreamingTimeout = previousClient, timeout
+		common.OptionMap, common.RedisEnabled, constant.CountToken, setting.ModelRequestRateLimitEnabled = options, redisEnabled, count, legacy
+	})
+	common.RDB, common.RedisEnabled = client, true
+	constant.StreamingTimeout = 60
+	constant.CountToken = false
+	setting.ModelRequestRateLimitEnabled = true
+	common.OptionMap = map[string]string{service.RateLimitOption: policy}
+	r := gin.New()
+	r.POST("/v1/chat/completions", func(c *gin.Context) {
+		c.Set("id", 7)
+		if c.GetHeader("X-Organization") != "" {
+			c.Set("id", 82)
+		}
+		common.SetContextKey(c, constant.ContextKeyActorUserId, 7)
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, c.GetHeader("X-Group"))
+	}, middleware.RelayCapacity(), middleware.ModelRequestRateLimit(), func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "public")
+	}, handler)
+	return &rateTestRouter{r, srv}
+}
+
+func limitRequest(r http.Handler, scenario string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"public","messages":[{"role":"user","content":"sample input"}],"max_tokens":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Scenario", scenario)
+	if scenario == "organization" {
+		req.Header.Set("X-Organization", "1")
+		req.Header.Set("X-Group", "vip")
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRelayRejectsBeforeBillingEvenWhenInputEstimationDisabled(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":100,"rules":[{"id":901,"model":"public","user_id":7,"metric":"tokens","window_seconds":60,"limit":2,"enabled":true}]}`, func(c *gin.Context) {
+		Relay(c, types.RelayFormatOpenAI)
+	})
+	res := limitRequest(r, "organization")
+	require.Equal(t, 429, res.Code, res.Body.String())
+	assert.Contains(t, res.Body.String(), "user_model/TPM #901")
+	assert.NotEmpty(t, res.Header().Get("Retry-After"))
+}
+
+func TestRateLimitHTTPFailureAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		charged    int
+	}{
+		{"reported", `{"error":{"message":"failure"},"usage":{"prompt_tokens":20,"completion_tokens":3}}`, 23},
+		{"explicit zero", `{"error":{"message":"failure"},"usage":{"input_tokens":0,"output_tokens":0}}`, 0},
+		{"partial", `{"error":{"message":"failure"},"usage":{"input_tokens":20}}`, 60},
+		{"estimated", `{"error":{"message":"failure"}}`, 60},
+		{"invalid", `{"usage":{"input_tokens":23,"output_tokens":-1}}`, 60},
+		{"overage", `{"usage":{"total_tokens":75}}`, 75},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+			r := rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[{"id":1,"user_id":7,"metric":"requests","window_seconds":86400,"limit":2,"enabled":true},{"id":2,"model":"public","metric":"tokens","window_seconds":86400,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
+				limits := middleware.RequestLimits(c, "public")
+				scenario := c.GetHeader("X-Scenario")
+				if scenario == "fill" || scenario == "excess" {
+					size := 100 - tc.charged
+					if scenario == "excess" {
+						size = 1
+					}
+					if limits.Admit(c, nil, 0, size) {
+						service.MarkUpstreamAttempted(c)
+					}
+					return
+				}
+				if !limits.Admit(c, nil, 20, 0) {
+					return
+				}
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				defer cancel()
+				if scenario == "cancel" {
+					cancel()
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL, nil)
+				require.NoError(t, err)
+				service.RecordUpstreamAttempt(c)
+				resp, err := upstream.Client().Do(service.TraceRateLimitSend(c, req))
+				if scenario == "cancel" {
+					require.ErrorIs(t, err, context.Canceled)
+					c.Status(http.StatusRequestTimeout)
+					return
+				}
+				require.NoError(t, err)
+				service.RelayErrorHandler(ctx, resp, false)
+				if tc.name == "estimated" {
+					common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+					service.ObserveRateUsage(c, &dto.Usage{PromptTokens: 2, CompletionTokens: 1}, true)
+				}
+				c.Status(resp.StatusCode)
+			})
+			require.Equal(t, 408, limitRequest(r, "cancel").Code)
+			require.Equal(t, 502, limitRequest(r, "send").Code)
+			require.Equal(t, 200, limitRequest(r, "fill").Code)
+			blocked := limitRequest(r, "excess")
+			require.Equal(t, 429, blocked.Code)
+			assert.Contains(t, blocked.Body.String(), "user/RPM #1")
+			assert.Contains(t, blocked.Body.String(), "model/TPM #2")
+		})
+	}
+}
+
+func TestRateLimitHTTPPolicyLookupAndRedisUnavailable(t *testing.T) {
+	const raw = `{"mode":"rules","rules":[{"id":1,"model":"public","metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`
+	r := rateLimitRouter(t, raw, func(c *gin.Context) {
+		middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0)
+	})
+	db, err := gorm.Open(sqlite.Open(":memory:"))
+	require.NoError(t, err)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	conn.SetMaxOpenConns(1)
+	previous, logs := model.DB, model.LOG_DB
+	t.Cleanup(func() {
+		model.WaitForQuotaCacheWorkers()
+		model.DB, model.LOG_DB = previous, logs
+		conn.Close()
+	})
+	model.DB, model.LOG_DB = db, db
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Log{}, &model.User{}))
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "policy-admin", AuthVersion: 1}).Error)
+	common.OptionMap = map[string]string{}
+	body, err := common.Marshal(OptionUpdateRequest{Key: service.RateLimitOption, Value: raw})
+	require.NoError(t, err)
+	saved := httptest.NewRecorder()
+	admin, _ := gin.CreateTestContext(saved)
+	admin.Set("id", 1)
+	admin.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
+	UpdateOption(admin)
+	model.WaitForQuotaCacheWorkers()
+	require.Equal(t, http.StatusOK, saved.Code)
+	require.Contains(t, saved.Body.String(), `"success":true`)
+	delete(common.OptionMap, service.RateLimitOption)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	GetOptions(c)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var result struct{ Data []model.Option }
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+	assert.Contains(t, result.Data, model.Option{Key: service.RateLimitOption, Value: raw})
+	common.RDB = nil
+	common.OptionMap[service.RateLimitOption] = raw
+	assert.Equal(t, 503, limitRequest(r, "matched").Code)
+	common.OptionMap[service.RateLimitOption] = `{"mode":"rules","rules":[]}`
+	assert.Equal(t, 200, limitRequest(r, "unlimited").Code)
+}
+
+func TestRateLimitSharesActorAcrossGroupsAndReleasesUnsentFailures(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","rules":[{"id":902,"user_id":7,"metric":"requests","window_seconds":86400,"limit":1,"enabled":true}]}`, func(c *gin.Context) {
+		if !middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0) {
+			return
+		}
+		if c.GetHeader("X-Scenario") == "sent" {
+			service.MarkUpstreamAttempted(c)
+		}
+		c.Status(http.StatusBadGateway)
+	})
+	assert.Equal(t, 502, limitRequest(r, "unsent").Code)
+	assert.Equal(t, 502, limitRequest(r, "sent").Code)
+	blocked := limitRequest(r, "organization")
+	require.Equal(t, 429, blocked.Code)
+	assert.Contains(t, blocked.Body.String(), "user/RPM #902")
+	common.OptionMap[service.RateLimitOption] = `{"mode":"legacy","rules":[]}`
+	setting.ModelRequestRateLimitEnabled = false
+	assert.Equal(t, 502, limitRequest(r, "organization").Code)
+}
+
+func TestRateLimitHTTPLegacyFallbackKeepsSeparateGroupCounters(t *testing.T) {
+	groups, duration := setting.ModelRequestRateLimitGroup, setting.ModelRequestRateLimitDurationMinutes
+	t.Cleanup(func() {
+		setting.ModelRequestRateLimitGroup, setting.ModelRequestRateLimitDurationMinutes = groups, duration
+	})
+	setting.ModelRequestRateLimitDurationMinutes = 1
+	setting.ModelRequestRateLimitGroup = map[string][2]int{"vip": {0, 1}}
+	const rules = `{"mode":"rules","rules":[{"id":8,"user_id":7,"metric":"requests","window_seconds":60,"limit":2,"enabled":true}]}`
+	const legacy = `{"mode":"legacy","rules":[]}`
+	r := rateLimitRouter(t, rules, func(c *gin.Context) {
+		if middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0) {
+			service.MarkUpstreamAttempted(c)
+			c.Status(http.StatusOK)
+		}
+	})
+	require.Equal(t, 200, limitRequest(r, "organization").Code)
+	common.OptionMap[service.RateLimitOption] = legacy
+	require.Equal(t, 200, limitRequest(r, "organization").Code, "rule mode did not consume the group slot")
+	require.Equal(t, 429, limitRequest(r, "organization").Code)
+	common.OptionMap[service.RateLimitOption] = rules
+	require.Equal(t, 200, limitRequest(r, "organization").Code, "legacy mode did not consume the user slot")
+	require.Equal(t, 429, limitRequest(r, "personal").Code)
+	common.OptionMap[service.RateLimitOption] = legacy
+	assert.Equal(t, 429, limitRequest(r, "organization").Code, "the prior group window is still active")
+}
+
+func TestStreamCumulativeUsageAndFinalCorrection(t *testing.T) {
+	var r *rateTestRouter
+	r = rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[
+		{"id":903,"model":"public","metric":"tokens","window_seconds":300,"limit":100,"enabled":true},
+		{"id":904,"user_id":7,"metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
+		limits := middleware.RequestLimits(c, "public")
+		switch c.GetHeader("X-Scenario") {
+		case "stream":
+			if !limits.Admit(c, nil, 20, 0) {
+				return
+			}
+			service.MarkUpstreamAttempted(c)
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":45}}\n\ndata: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":45}}\n\ndata: [DONE]\n"))}
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}, DisablePing: true}
+			helper.StreamScannerHandler(c, resp, info, func(_ string, _ *helper.StreamResult) {})
+			probe, _ := gin.CreateTestContext(httptest.NewRecorder())
+			probe.Request = httptest.NewRequest("POST", "/", nil)
+			assert.False(t, limits.Admit(probe, nil, 0, 36), "in-flight usage must already occupy 65")
+			r.clock.SetTime(time.Unix(361, 0))
+			service.ObserveStreamRateUsage(c, `{"usage":{"prompt_tokens":20,"completion_tokens":55}}`)
+			service.ObserveRateUsage(c, &dto.Usage{PromptTokens: 20, CompletionTokens: 12, TotalTokens: 32}, true)
+		case "other":
+			if middleware.RequestLimits(c, "other").Admit(c, nil, 0, 32) {
+				service.MarkUpstreamAttempted(c)
+			}
+		case "exact":
+			if limits.Admit(c, nil, 0, 68) {
+				service.MarkUpstreamAttempted(c)
+			}
+		default:
+			limits.Admit(c, nil, 0, 1)
+		}
+	})
+	require.Equal(t, 200, limitRequest(r, "stream").Code)
+	assert.Equal(t, 200, limitRequest(r, "exact").Code)
+	overflow := limitRequest(r, "overflow")
+	require.Equal(t, 429, overflow.Code)
+	assert.Contains(t, overflow.Body.String(), "model/TPM #903")
+	assert.NotContains(t, overflow.Body.String(), "user/TPM #904")
+	assert.Equal(t, 200, limitRequest(r, "other").Code)
+	both := limitRequest(r, "overflow")
+	assert.Contains(t, both.Body.String(), "user/TPM #904")
+	assert.Equal(t, "239", both.Header().Get("Retry-After"))
+}
+
+func TestRateLimitHTTPRealtimeRejectsBeforeWebSocketUpgrade(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":51,"rules":[{"id":905,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true}]}`, func(c *gin.Context) {
+		Relay(c, types.RelayFormatOpenAIRealtime)
+	})
+	res := limitRequest(r, "")
+	require.Equal(t, 429, res.Code, res.Body.String())
+	assert.Equal(t, "1", res.Header().Get("Retry-After"))
+}
+
+func TestRateLimitHTTPReservesAllCandidatesAndGuardsOverflow(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":10,"rules":[{"id":5,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
+		n, input := 2, 20
+		switch c.GetHeader("X-Scenario") {
+		case "overflow":
+			n = int(^uint(0) >> 1)
+		case "over":
+			input++
+		}
+		request := &dto.GeneralOpenAIRequest{N: &n, MaxCompletionTokens: common.GetPointer(uint(40))}
+		if middleware.RequestLimits(c, "public").Admit(c, request, input, request.GetTokenCountMeta().MaxTokens) {
+			service.MarkUpstreamAttempted(c)
+		}
+	})
+	assert.Equal(t, 400, limitRequest(r, "overflow").Code)
+	assert.Equal(t, 429, limitRequest(r, "over").Code)
+	assert.Equal(t, 200, limitRequest(r, "exact").Code)
+}

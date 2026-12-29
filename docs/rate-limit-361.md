@@ -1,0 +1,69 @@
+# 用户与模型限流
+
+[Issue #361](https://github.com/suanova/cuberouter/issues/361) 的实现和本地验证记录。基线为 `suanova/cuberouter@c006bf5a11c5137d1f35b30f6adb740609839f4f`。本次复用现有系统选项，无新表、列、索引或数据迁移。
+
+## 配置与回退
+
+管理员在系统设置的限流页面启用「用户和模型限流」，填写用户 ID、对外模型名或两者，选择请求数或 token 数、窗口秒数和上限。输入用户和模型可预览保存后全部生效的限制，预览不消耗额度，也不显示实时余额。只授予原有 `/api/option/` 的 RootAuth 权限。GET 返回选项列表，PUT 写入 `key=ModelRateLimitPolicy`，其 `value` 为整份 JSON 的字符串。以下示例为解码后的值。
+
+```json
+{
+  "mode": "rules",
+  "output_budget": 256,
+  "rules": [
+    {"id": 1, "user_id": 7, "metric": "requests", "window_seconds": 60, "limit": 10, "enabled": true},
+    {"id": 2, "model": "chat", "metric": "tokens", "window_seconds": 60, "limit": 5000, "enabled": true},
+    {"id": 3, "user_id": 7, "model": "chat", "metric": "requests", "window_seconds": 300, "limit": 20, "enabled": true}
+  ]
+}
+```
+
+用户 7 请求 chat 须同时满足以上三条。其他用户仅共享第 2 条，用户 7 访问其他模型仅受第 1 条限制。未匹配的请求不限。用户来自鉴权后的 ActorUserId，组织 Key 计入责任人。组织和项目只预留类型。模型使用上游映射前的名称。group 不参与匹配和桶标识。模型可见性、路由、计费和独立接口防护沿用原规则。
+
+- 规则 ID 唯一且为正。用户和模型至少指定一个。窗口为 1 至 86400 秒，限额为 1 至 2^40。含 TPM 的策略须配置正的缺省输出预留量。策略最多 60000 字节。
+- 未设置策略或 `mode=legacy` 时只运行原限流器，原开关默认关闭。升级时保留旧开关及 group 配置。所有节点均支持新策略后再切换。即使新规则为空，`mode=rules` 也不会执行旧限流。
+- 关闭新模式并保存可回退，旧计数按原窗口自然过期。两种模式使用独立计数，切换不清零、不回填、不按 group 成员生成规则。修改限额时同 ID、维度、指标和窗口的桶保留已用量。新建独立规则应使用新 ID。
+- 单节点使用进程内存，重启后计数清空。启用 Redis 时用 Lua 跨桶原子更新，规则经 Redis 发布以覆盖数据库同步间隔。管理员读取与请求准入共用策略读取逻辑。发布失败会报告选项已保存，需核对节点同步。Redis 读取失败时使用本机同步的选项，若匹配且共享计数不可用返回 503。
+
+## 准入和结算
+
+1. 原中间件早于 Distribute。新模式在该处固定策略快照，在解析公开模型后匹配。普通 Relay 校验请求后、计费预扣前一次申请所有 RPM 和 TPM。计费关闭 token 估算时仍为 TPM 单独估算输入。预留量为输入估算加各候选输出上限之和。缺失输出上限时使用配置的预算，向量和重排不预留生成输出。
+2. 每个桶按 Unix 秒对齐固定窗口。拒绝不写入任何桶，返回 429、超限的维度、指标、规则 ID 和最长剩余窗口秒数 Retry-After。复用容量 rejected_429 和错误归因，日志记录用户、公开模型和规则。固定窗口边界允许相邻窗口的突发流量。
+3. 单次尝试内按累计 usage 补记，只对超过预留或先前累计值的增量增加占用。结束时按可信实际值校正。重复帧、倒退帧和本地估算不能提前释放预留。实际量超限影响后续请求。跨窗口只更新尚有效的原始桶，不复活过期桶。
+4. 未发出请求释放本次预留。共享 HTTP 链路用写入请求头或收到响应作为发送证据，发送后保留一次 RPM。错误响应的完整 usage 可以校正 TPM，显式双零释放 TPM。只有部分或无可信数据时保留预留和已观察的更高用量。重试沿用原 RPM 和窗口，为已发送的每次尝试分别留出 TPM。限流结算独立于计费退款。
+5. Realtime 在 WebSocket 升级前按连接预留缺省预算，收到用量后按连接累计。任务提交也按请求预留缺省预算，未接入异步任务完成后的回调校正。非共享 HTTP 的 SDK 适配器使用已有上游尝试标记，不能逐一证明字节是否离开网关。
+
+## 验证记录
+
+Windows 11、Git Bash、Go 1.27.3 windows/amd64、Bun 1.5.0。测试使用临时本地缓存、隔离数据库、回环 HTTP 服务和独立 Redis 进程。以下命令中的外部 Redis 变量只可指向专用空实例。
+
+```bash
+pattern='^Test(MatchReturns|DisabledRules|RulePreview|InvalidRule|RejectInvalidLimits|RelayCapacity|Redis(IPRateLimiter|UserRateLimiter|EmailVerificationRateLimiter|FixedWindow|FailurePolicies)|SearchRateLimit|RelayRejectsBeforeBilling|RateLimitSharesActor|StreamCumulative|RuleAdmission|ContendedLastSlot|PolicyRejects|SaveAndReloadRate|RetryKeepsOne|ModelRedisRate|RateLimitHTTP)'
+# 设置 CUBEROUTER_TEST_RATE_REDIS 为专用回环实例的地址和端口
+CGO_ENABLED=0 go test -count=1 -run "$pattern" -v ./controller ./middleware ./service ./pkg/ratelimit
+CGO_ENABLED=1 go test -race -count=1 -run "$pattern" -v ./controller ./middleware ./service ./pkg/ratelimit
+go build ./...
+go vet ./...
+(cd relaykit && GOWORK=off go build ./...)
+```
+
+两轮定向测试各通过 30 个顶层测试，均无跳过。构建、vet 和 relaykit 独立构建通过。
+
+| 场景 | 观察结果 |
+| --- | --- |
+| 内存、miniredis、Redis 5.0.14.1 | 两个并发申请各 60、上限 100 时恰好放行一个。Redis 使用两个客户端。拒绝无部分写入，跨窗口原桶校正不污染新桶。真实 Redis 跨窗口用例使用注入时钟。 |
+| Gin、SSE、miniredis | 预留 60，重复累计 65 时再申请 36 被拒。359 秒开始、361 秒校正到 32。新短窗口仍可用 100，原长窗口可用 68。两桶均满返回 Retry-After 239。Realtime 在升级前即可拒绝。 |
+| HTTP、重试 | 发送前取消全退，502 中的实际 23、显式零、超额 75、部分、异常和估算值分别验证。重试两次实际 12 和 25 共占 37 与一次 RPM。两个候选输出的边界及整数溢出拒绝均通过。 |
+| 旧版与回退 | 基线 overlay 上 vip=[0,1]，模拟失败后再次请求，旧内存返回 502、429，旧 miniredis 返回 502、200。新旧模式反复切换验证旧组名额和新用户桶独立保留。 |
+| 管理员配置 | SQLite 3.50.4 上调用 PUT、GET 处理器验证保存与跨节点读取。另在 SQLite 3.50.4、MySQL 8.0.36、PostgreSQL 16.4 复用同一持久化用例，保存、重载、非法更新拒绝和回退后旧配置保留均通过。 |
+| 前端 | 在 web 执行 bun run typecheck、bun run test src/features/system-settings/request-limits、变更 TSX 的 oxfmt 和 oxlint、bun run build 均通过。2 个测试文件共 6 项，覆盖新增、校验、匹配预览、停用、删除和损坏配置。 |
+
+三库命令为 `go test -count=1 -v -overlay=.tmp-361/overlay.json -run '^Test(Issue361LocalEngines|SaveAndReloadRateLimitPolicy|PolicyRejectsAmbiguousOrUnboundedConfiguration)$' ./service`。临时 overlay 仅增加测试入口，分别在新建的 MySQL 库和隔离 PostgreSQL 实例用 GORM 打开连接、读取 version() 并调用 `testRatePolicyPersistence`。SQLite 使用内存库并读取 sqlite_version()。测试初始化现有 Option 表，预置旧 vip 配置。仓库保留 SQLite 用例和共享断言，临时实例和 overlay 在验证后清理。
+
+### 回归基线和未覆盖项
+
+`go test -count=1 -json ./pkg/ratelimit ./controller ./middleware ./service ./relay ./relay/helper ./relay/channel ./relay/channel/openai ./router` 在未设置外部服务测试变量时，含子测试 3506 通过、34 失败、35 跳过。原版用 git show 和 Go overlay 还原同一基线、去掉新增包，3459 通过、34 失败、34 跳过。最终失败名称完全相同，31 项为 Windows 临时数据库文件占用，另有传输错误分类及两项渠道亲和性缓存断言。新增的外部 Redis 跳过项已在两轮专用实例测试中执行。
+
+中间回归曾出现两个额外的 HTTP/2 回环连接中断。用 `go test -count=25 -run '^TestUpstreamGetBody_HTTP2(CannotRetryWithoutGetBody|RetryAfterGracefulGoAway_PassThrough)$' ./relay/channel` 分别复测，原版两项各失败 1、2 次，当前代码各失败 2、3 次。两项都直接使用测试客户端，不经过限流器。保留原有断言。
+
+未运行真实供应商、完整 WebSocket 会话、全部适配器、异步任务终态、Redis 故障切换、混合版本集群或浏览器端到端测试。未跑全仓测试或远程 CI。没有数据库结构变更，未执行发行版数据库升级或独立日志库迁移。

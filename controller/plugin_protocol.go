@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -260,10 +261,16 @@ func serveTaskPluginProtocol(
 		}
 
 		submissionStage = "submission"
+		if !middleware.RequestLimits(c, relayInfo.OriginModelName).Admit(c, nil, 0, 0) {
+			return
+		}
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=submission_start generation=%d plugin=%q protocol=%q stream=%t", generation, pluginKey, protocolRequest.Protocol, protocolRequest.Stream)
 		outcome, taskErr = deps.submit(c, relayInfo)
 	}()
 
+	if c.IsAborted() {
+		return
+	}
 	if clientRequest.Context().Err() != nil {
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=client_disconnected generation=%d plugin=%q stage=%s", generation, pluginKey, submissionStage)
 		return

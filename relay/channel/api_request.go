@@ -393,8 +393,11 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		targetHeader.Set(key, value)
 	}
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
-	service.MarkUpstreamAttempted(c)
-	targetConn, _, err := websocket.DefaultDialer.Dial(fullRequestURL, targetHeader)
+	service.RecordUpstreamAttempt(c)
+	targetConn, response, err := websocket.DefaultDialer.Dial(fullRequestURL, targetHeader)
+	if lease := service.RateLease(c); lease != nil && (response != nil || err == nil) {
+		lease.Sent()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err)
 	}
@@ -531,8 +534,12 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
-	service.MarkUpstreamAttempted(c)
+	service.RecordUpstreamAttempt(c)
+	req = service.TraceRateLimitSend(c, req)
 	resp, err := relayClient.Do(req)
+	if lease := service.RateLease(c); lease != nil && resp != nil {
+		lease.Sent()
+	}
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
 		ctxErr := req.Context().Err()

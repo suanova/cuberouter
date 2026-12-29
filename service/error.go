@@ -158,6 +158,7 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return
 	}
 	setUpstreamErrorBodyPreview(diagnostics, responseBody)
+	observeFailedResponse(ctx, resp, responseBody)
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)

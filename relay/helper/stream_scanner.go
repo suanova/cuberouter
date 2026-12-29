@@ -215,6 +215,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
 				ExtendWriteDeadline(c)
+				service.ObserveStreamRateUsage(c, data)
 				dataHandler(data, sr)
 			}()
 			if sr.IsStopped() {
