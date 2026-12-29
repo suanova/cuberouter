@@ -196,16 +196,26 @@ func ForEachResponsibleLogBatch(tx *gorm.DB, name string, visit func(*gorm.DB) e
 		if len(ids) > 0 {
 			matches = names.Or("logs.responsible_user_id IN ?", ids)
 		}
-		// An insert after the first lookup must not enter the page without
-		// its live name having been checked.
-		if first {
-			batch = batch.Where("("+sortKey+" < ? OR ("+sortKey+" = ? AND "+owner+" <= ?))", keys[0].SortKey, keys[0].SortKey, keys[0].Owner)
-		}
 		last := keys[len(keys)-1]
 		beforeKey, beforeOwner = last.SortKey, last.Owner
-		// LIMIT applies only to key discovery. Include the entire last tie in
-		// this unrestricted range before using a strict cursor for the next one.
-		batch = batch.Where("("+sortKey+" > ? OR ("+sortKey+" = ? AND "+owner+" >= ?))", beforeKey, beforeKey, beforeOwner)
+		// Only visit keys whose owners we checked. A range alone can pick up
+		// a newly inserted owner between two ClickHouse rows in the same second.
+		if dialect == common.DatabaseTypeClickHouse {
+			pairs := make([][]any, 0, len(keys))
+			for i, key := range keys {
+				if i == 0 || key != keys[i-1] {
+					pairs = append(pairs, []any{key.SortKey, key.Owner})
+				}
+			}
+			// Include the entire last tie even when it exceeds the discovery limit.
+			batch = base.Where("("+sortKey+", "+owner+") IN ?", pairs)
+		} else {
+			logIDs := make([]int64, len(keys))
+			for i, key := range keys {
+				logIDs[i] = key.SortKey
+			}
+			batch = base.Where("logs.id IN ?", logIDs)
+		}
 		if err := visit(batch.Where(matches)); err != nil {
 			return err
 		}

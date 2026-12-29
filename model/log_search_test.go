@@ -127,6 +127,30 @@ func TestLogTextSearchClickHouse(t *testing.T) {
 		assert.Equal(t, 503, count)
 		assert.Equal(t, 561, quota)
 	})
+	t.Run("same-second inserts wait for the next responsible name search", func(t *testing.T) {
+		late := User{Username: "late-owner", DisplayName: "Orbit", AffCode: "ch-late"}
+		require.NoError(t, DB.Create(&late).Error)
+		require.NoError(t, LOG_DB.Create(&[]Log{
+			{CreatedAt: 300, ResponsibleUserId: late.Id + 2, ResponsibleName: "Orbit", RequestId: "first"},
+			{CreatedAt: 300, ResponsibleName: "Orbit", RequestId: "last"},
+		}).Error)
+		tx := LOG_DB.Model(&Log{}).Where("created_at = ?", 300).Session(&gorm.Session{})
+		var requests []string
+		err := ForEachResponsibleLogBatch(tx, "orbit", func(query *gorm.DB) error {
+			// Both owners sort inside the discovered range. Only one has a matching snapshot.
+			require.NoError(t, LOG_DB.Create(&[]Log{
+				{CreatedAt: 300, ResponsibleUserId: late.Id, RequestId: "live"},
+				{CreatedAt: 300, ResponsibleUserId: late.Id + 1, ResponsibleName: "Orbit", RequestId: "snapshot"},
+			}).Error)
+			return query.Pluck("request_id", &requests).Error
+		})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{"first", "last"}, requests)
+		require.NoError(t, ForEachResponsibleLogBatch(tx, "orbit", func(query *gorm.DB) error {
+			return query.Pluck("request_id", &requests).Error
+		}))
+		assert.ElementsMatch(t, []string{"first", "last", "live", "snapshot"}, requests)
+	})
 }
 
 func assertLogTextSearch(t *testing.T) {
