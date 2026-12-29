@@ -146,7 +146,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       })
 
       if (!result?.success) {
-        // The HTTP client already reports business errors.
+        // The log API already reports business errors.
         return DEFAULT_LOGS_DATA
       }
 

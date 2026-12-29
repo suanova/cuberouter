@@ -17,8 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { hashKey } from '@tanstack/react-query'
+import { t } from 'i18next'
+import { toast } from 'sonner'
 
 import { api, type ApiRequestConfig } from '@/lib/api'
+import { getServerErrorMessageKey } from '@/lib/server-error-message'
 
 import { LOG_TYPE_ALL_VALUE } from './constants'
 import { buildQueryParams } from './lib/query-params'
@@ -56,6 +59,20 @@ function buildApiPath(endpoint: string, isAdmin: boolean): string {
   return isAdmin ? endpoint : `${endpoint}/self`
 }
 
+// The list and statistics validate the same filters in parallel. Share a
+// notification only when both report the same error.
+async function fetchCommonLogResult<
+  T extends GetLogsResponse | GetLogStatsResponse,
+>(url: string): Promise<T> {
+  const { data } = await api.get<T>(url, { skipBusinessError: true })
+  if (data?.success === false) {
+    const key = getServerErrorMessageKey(data)
+    const message = key ? t(key) : data.message || t('Request failed')
+    toast.error(message, { id: `usage-logs:${message}` })
+  }
+  return data
+}
+
 async function fetchLogs<T>(
   endpoint: string,
   params: T,
@@ -68,6 +85,9 @@ async function fetchLogs<T>(
     ...params,
   })
   const path = buildApiPath(endpoint, isAdmin)
+  if (endpoint === '/api/log') {
+    return fetchCommonLogResult<GetLogsResponse>(`${path}?${queryParams}`)
+  }
   const res = await api.get(`${path}?${queryParams}`)
   return res.data
 }
@@ -81,8 +101,9 @@ async function fetchLogStats<T>(
     params as unknown as Record<string, unknown>
   )
   const path = buildApiPath(endpoint, isAdmin)
-  const res = await api.get(`${path}/stat?${queryParams}`)
-  return res.data
+  return fetchCommonLogResult<GetLogStatsResponse>(
+    `${path}/stat?${queryParams}`
+  )
 }
 
 // ============================================================================
