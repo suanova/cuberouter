@@ -741,30 +741,61 @@ func TestExportSelfUsageGroupsByDayAndHour(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, SelfUsageGranularityDay, day.Granularity)
 	assert.Equal(t, 3, day.Total)
+	assert.Equal(t, 3, day.Exported)
 	assert.False(t, day.Truncated)
-	assert.Equal(t, []dto.SelfUsageRow{
-		{Date: "2026-11-03", Type: "text", BillingAccountType: "organization", OrganizationId: 9, OrganizationName: "Acme", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 40, OriginalQuota: 40, DiscountRate: 1},
-		{Date: "2026-11-03", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 3, SuccessCount: 3, PromptTokens: 300, CompletionTokens: 30, CacheTokens: 15, Quota: 60, OriginalQuota: 60, DiscountRate: 1},
-		{Date: "2026-11-03", Type: "video", BillingAccountType: "personal", ModelName: "wan3.0-video", RequestCount: 1, SuccessCount: 1, Quota: 50, OriginalQuota: 50, DiscountRate: 1},
-	}, day.Rows)
+	dayGroupQuota := map[string]float64{}
+	dayGroupOriginal := map[string]float64{}
+	dayGroupRequests := map[string]int{}
+	dayGroupQuantity := map[string]float64{}
+	for _, item := range day.Items {
+		assert.Equal(t, "2026-11-03", item.Date)
+		key := item.BillingAccountType + "|" + item.OrganizationName + "|" + item.ModelName
+		dayGroupQuota[key] += item.Quota
+		dayGroupOriginal[key] += item.OriginalQuota
+		dayGroupQuantity[key] += item.Quantity
+		if item.Type == usageItemRequest {
+			dayGroupRequests[key] = item.RequestCount
+		}
+	}
+	assert.InDelta(t, 40.0, dayGroupOriginal["organization|Acme|gpt-4o"], 1e-6)
+	assert.InDelta(t, 40.0, dayGroupQuota["organization|Acme|gpt-4o"], 1e-6)
+	assert.InDelta(t, 110.0, dayGroupQuantity["organization|Acme|gpt-4o"], 1e-6)
+	assert.InDelta(t, 60.0, dayGroupOriginal["personal||gpt-4o"], 1e-6)
+	assert.InDelta(t, 60.0, dayGroupQuota["personal||gpt-4o"], 1e-6)
+	assert.InDelta(t, 330.0, dayGroupQuantity["personal||gpt-4o"], 1e-6)
+	assert.InDelta(t, 50.0, dayGroupOriginal["personal||wan3.0-video"], 1e-6)
+	assert.InDelta(t, 50.0, dayGroupQuota["personal||wan3.0-video"], 1e-6)
+	assert.Equal(t, 1, dayGroupRequests["personal||wan3.0-video"])
 
 	hour, err := ExportSelfUsage(query, SelfUsageGranularityHour)
 	require.NoError(t, err)
 	assert.Equal(t, SelfUsageGranularityHour, hour.Granularity)
 	assert.Equal(t, 4, hour.Total)
-	assert.Equal(t, []dto.SelfUsageRow{
-		{Date: "2026-11-03 11:00", Type: "text", BillingAccountType: "organization", OrganizationId: 9, OrganizationName: "Acme", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 40, OriginalQuota: 40, DiscountRate: 1},
-		{Date: "2026-11-03 11:00", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 1, SuccessCount: 1, PromptTokens: 100, CompletionTokens: 10, CacheTokens: 5, Quota: 30, OriginalQuota: 30, DiscountRate: 1},
-		{Date: "2026-11-03 11:00", Type: "video", BillingAccountType: "personal", ModelName: "wan3.0-video", RequestCount: 1, SuccessCount: 1, Quota: 50, OriginalQuota: 50, DiscountRate: 1},
-		{Date: "2026-11-03 10:00", Type: "text", BillingAccountType: "personal", TokenId: 1, TokenName: "key", ModelName: "gpt-4o", RequestCount: 2, SuccessCount: 2, PromptTokens: 200, CompletionTokens: 20, CacheTokens: 10, Quota: 30, OriginalQuota: 30, DiscountRate: 1},
-	}, hour.Rows)
+	assert.Equal(t, 4, hour.Exported)
+	hourGroupQuota := map[string]float64{}
+	hourDates := map[string]bool{}
+	for _, item := range hour.Items {
+		hourDates[item.Date] = true
+		key := item.Date + "|" + item.BillingAccountType + "|" + item.ModelName
+		hourGroupQuota[key] += item.Quota
+	}
+	assert.True(t, hourDates["2026-11-03 10:00"])
+	assert.True(t, hourDates["2026-11-03 11:00"])
+	assert.InDelta(t, 30.0, hourGroupQuota["2026-11-03 10:00|personal|gpt-4o"], 1e-6)
+	assert.InDelta(t, 30.0, hourGroupQuota["2026-11-03 11:00|personal|gpt-4o"], 1e-6)
+	assert.InDelta(t, 40.0, hourGroupQuota["2026-11-03 11:00|organization|gpt-4o"], 1e-6)
+	assert.InDelta(t, 50.0, hourGroupQuota["2026-11-03 11:00|personal|wan3.0-video"], 1e-6)
 
 	filtered, err := ExportSelfUsage(SelfUsageQuery{
 		ActorUserId: 7, StartTs: query.StartTs, EndTs: query.EndTs, ModelName: "gpt-4o",
 	}, SelfUsageGranularityHour)
 	require.NoError(t, err)
 	assert.Equal(t, 3, filtered.Total)
-	assert.Len(t, filtered.Rows, 3)
+	assert.Equal(t, 3, filtered.Exported)
+	require.Len(t, filtered.Items, 6)
+	for _, item := range filtered.Items {
+		assert.NotEqual(t, "wan3.0-video", item.ModelName)
+	}
 }
 
 func TestGetSelfUsageFilterOptionsIncludeRetiredModelsFromRows(t *testing.T) {

@@ -360,33 +360,45 @@ func TestExportSiteUsageGroupsByDayAndHourWithUserNames(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, SelfUsageGranularityDay, day.Granularity)
 	assert.Equal(t, 4, day.Total)
+	assert.Equal(t, 4, day.Exported)
 	assert.False(t, day.Truncated)
-	dayByKey := make(map[string]dto.SelfUsageRow, len(day.Rows))
-	for _, row := range day.Rows {
-		dayByKey[row.UserName+"|"+row.ModelName+"|"+row.BillingAccountType] = row
-		assert.Equal(t, "2026-11-03", row.Date)
+	dayQuota := map[string]float64{}
+	dayOriginal := map[string]float64{}
+	dayRequests := map[string]dto.SelfUsageExportItem{}
+	for _, item := range day.Items {
+		assert.Equal(t, "2026-11-03", item.Date)
+		key := item.UserName + "|" + item.ModelName + "|" + item.BillingAccountType
+		dayQuota[key] += item.Quota
+		dayOriginal[key] += item.OriginalQuota
+		if item.Type == usageItemRequest {
+			dayRequests[key] = item
+		}
 	}
-	assert.Equal(t, 10, dayByKey["Alice Chen|gpt-4o|personal"].Quota)
-	assert.Equal(t, 20, dayByKey["bob|gpt-4o|personal"].Quota)
-	organizationRow := dayByKey["Alice Chen|gpt-4o|organization"]
-	assert.Equal(t, 30, organizationRow.Quota)
-	assert.Equal(t, "Acme", organizationRow.OrganizationName)
-	videoRow := dayByKey["bob|wan3.0-video|personal"]
-	assert.Equal(t, 40, videoRow.Quota)
-	assert.InDelta(t, 50.0, videoRow.OriginalQuota, 1e-9)
-	assert.InDelta(t, 0.8, videoRow.DiscountRate, 1e-9)
-	textRow := dayByKey["Alice Chen|gpt-4o|personal"]
-	assert.Equal(t, 10, textRow.Quota)
-	assert.InDelta(t, 10.0, textRow.OriginalQuota, 1e-9)
-	assert.InDelta(t, 1.0, textRow.DiscountRate, 1e-9)
+	assert.InDelta(t, 10.0, dayQuota["Alice Chen|gpt-4o|personal"], 1e-6)
+	assert.InDelta(t, 10.0, dayOriginal["Alice Chen|gpt-4o|personal"], 1e-6)
+	assert.InDelta(t, 20.0, dayQuota["bob|gpt-4o|personal"], 1e-6)
+	assert.InDelta(t, 30.0, dayQuota["Alice Chen|gpt-4o|organization"], 1e-6)
+	videoItem := dayRequests["bob|wan3.0-video|personal"]
+	assert.Equal(t, 1, videoItem.RequestCount)
+	assert.Equal(t, 1, videoItem.SuccessCount)
+	assert.InDelta(t, 40.0, videoItem.Quota, 1e-6)
+	assert.InDelta(t, 50.0, videoItem.OriginalQuota, 1e-6)
+	_, textHasRequestRow := dayRequests["Alice Chen|gpt-4o|personal"]
+	assert.False(t, textHasRequestRow)
+	for _, item := range day.Items {
+		if item.ModelName == "gpt-4o" && item.BillingAccountType == "organization" {
+			assert.Equal(t, "Acme", item.OrganizationName)
+		}
+	}
 
 	hour, err := ExportSiteUsage(query, SelfUsageGranularityHour)
 	require.NoError(t, err)
 	assert.Equal(t, SelfUsageGranularityHour, hour.Granularity)
 	assert.Equal(t, 4, hour.Total)
-	hourDates := make(map[string]string, len(hour.Rows))
-	for _, row := range hour.Rows {
-		hourDates[row.UserName+"|"+row.ModelName+"|"+row.BillingAccountType] = row.Date
+	assert.Equal(t, 4, hour.Exported)
+	hourDates := make(map[string]string, len(hour.Items))
+	for _, item := range hour.Items {
+		hourDates[item.UserName+"|"+item.ModelName+"|"+item.BillingAccountType] = item.Date
 	}
 	assert.Equal(t, "2026-11-03 10:00", hourDates["Alice Chen|gpt-4o|personal"])
 	assert.Equal(t, "2026-11-03 11:00", hourDates["bob|gpt-4o|personal"])
