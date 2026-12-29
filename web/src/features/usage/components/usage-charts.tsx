@@ -20,8 +20,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMemo } from 'react'
 
 import { ConsumptionDistributionChart } from '@/features/dashboard/components/models/consumption-distribution-chart'
-import { formatLogQuota } from '@/lib/format'
 
+import { formatUsageCost } from '../lib/format'
 import { usageChartItems } from '../lib/usage-chart-data'
 import type { SelfUsageChartPoint } from '../types'
 
@@ -50,7 +50,7 @@ export function UsageCharts(props: UsageChartsProps) {
       timeGranularity={props.singleDay ? 'hour-of-day' : 'day'}
       timePoints={props.singleDay ? HOURS_OF_DAY : undefined}
       minTrendPoints={0}
-      formatQuota={formatLogQuota}
+      formatQuota={formatUsageCost}
       showChartTypeToggle={false}
     />
   )

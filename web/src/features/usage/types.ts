@@ -63,6 +63,8 @@ export interface SelfUsageRow {
   completion_tokens: number
   cache_tokens: number
   quota: number
+  original_quota: number
+  discount_rate: number
 }
 
 export interface SelfUsageRows {

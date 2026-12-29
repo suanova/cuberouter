@@ -22,9 +22,29 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
+import {
+  DEFAULT_CURRENCY_CONFIG,
+  useSystemConfigStore,
+  type CurrencyDisplayType,
+} from '@/stores/system-config-store'
+
 import { exportOrganizationUsage, getOrganizationUsage } from '../../api'
 import type { OrganizationUsageData } from '../../types'
 import { OrganizationUsageSection } from '../organization-usage-section'
+
+function setDisplay(type: CurrencyDisplayType, rate = 1): void {
+  useSystemConfigStore.setState((state) => ({
+    config: {
+      ...state.config,
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: type,
+        usdExchangeRate: rate,
+        customCurrencyExchangeRate: rate,
+      },
+    },
+  }))
+}
 
 // The URL is the page's state, not this section's; the harness supplies the
 // search params instead of standing up a route.
@@ -95,6 +115,8 @@ function usageData(
           completion_tokens: 50,
           cache_tokens: 10,
           quota: 800_000,
+          original_quota: 800_000,
+          discount_rate: 1,
         },
       ],
     },
@@ -143,6 +165,9 @@ function renderSection(): void {
 }
 
 beforeEach(() => {
+  useSystemConfigStore.setState((state) => ({
+    config: { ...state.config, currency: { ...DEFAULT_CURRENCY_CONFIG } },
+  }))
   pageRoute.search = {
     usageStart: '2026-11-03',
     usageEnd: '2026-11-03',
@@ -188,7 +213,9 @@ describe('organization usage section', () => {
       'Input Tokens',
       'Output Tokens',
       'Cache Tokens',
-      'Cost',
+      'Original Cost',
+      'Discount Rate',
+      'Actual Cost',
     ]) {
       expect(
         screen.getByRole('columnheader', { name: header })
@@ -207,6 +234,30 @@ describe('organization usage section', () => {
     }
     expect(screen.getByText('team-key')).toBeInTheDocument()
     expect(screen.getByText('gpt-4o')).toBeInTheDocument()
+  })
+
+  test('formats the organization total cost with exactly two decimals', async () => {
+    setDisplay('CNY', 7.3)
+    const data = usageData()
+    data.rows.items[0] = {
+      ...data.rows.items[0],
+      quota: 500_000,
+      original_quota: 500_000,
+    }
+    data.totals.quota = 500_000
+    getUsageMock.mockResolvedValue({ success: true, data })
+    renderSection()
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('Alice')).toBeInTheDocument()
+      },
+      { timeout: 5_000 }
+    )
+
+    const strip = screen.getByText('Total').parentElement
+    expect(strip).toHaveTextContent('¥7.30')
+    expect(screen.queryByText('¥7.3')).not.toBeInTheDocument()
   })
 
   test('reads the day range and the selected filters from the URL', async () => {

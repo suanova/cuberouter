@@ -53,6 +53,8 @@ function row(overrides: Partial<SelfUsageRow> = {}): SelfUsageRow {
     completion_tokens: 500,
     cache_tokens: 300,
     quota: 800_000,
+    original_quota: 800_000,
+    discount_rate: 1,
     ...overrides,
   }
 }
@@ -102,6 +104,11 @@ describe('buildSelfUsageExportSheet', () => {
       quotaUnitsToDollars(800_000),
     ])
     expect(sheet.filename).toMatch(/^usage-day-\d{4}-\d{2}-\d{2}-\d{6}\.xlsx$/)
+    expect(sheet.rows[1].at(-1)).toEqual({
+      value: quotaUnitsToDollars(800_000),
+      type: Number,
+      format: '#,##0.0000',
+    })
   })
 
   test('exports hourly rows with the organization name and time header', () => {
@@ -243,7 +250,7 @@ describe('buildSelfUsageExportSheet', () => {
     )
   })
 
-  test('exports the same success and failure numbers the table shows', () => {
+  test('exports success and failure counts verbatim without a success fallback', () => {
     const sheet = buildSelfUsageExportSheet(
       exportData('day', [
         row({ request_count: 2, success_count: 1, failure_count: 1 }),
@@ -252,11 +259,11 @@ describe('buildSelfUsageExportSheet', () => {
       translate
     )
 
-    // With failures the table reports success_count; without failures it
-    // reports request_count, including a request still in progress.
+    // The exported cells carry success_count and failure_count directly;
+    // request_count is no longer used as a success fallback.
     expect(sheet.rows[1].map(cellValue)[6]).toBe(1)
     expect(sheet.rows[1].map(cellValue)[7]).toBe(1)
-    expect(sheet.rows[2].map(cellValue)[6]).toBe(1)
+    expect(sheet.rows[2].map(cellValue)[6]).toBe(0)
     expect(sheet.rows[2].map(cellValue)[7]).toBe(0)
   })
 })

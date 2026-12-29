@@ -19,8 +19,9 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
 
-import { formatLogQuota, formatNumber } from '@/lib/format'
+import { formatNumber } from '@/lib/format'
 
+import { formatDiscountRate, formatUsageCost } from '../lib/format'
 import { usageFailureValue, usageSuccessValue } from '../lib/usage-row'
 import { usageTypeLabelKey } from '../lib/usage-type'
 import type { SelfUsageRow, UsageTableVariant } from '../types'
@@ -196,13 +197,47 @@ export function buildUsageColumns(
       ),
     },
     {
+      accessorKey: 'original_quota',
+      header: () => (
+        <span className='whitespace-nowrap'>{t('Original Cost')}</span>
+      ),
+      enableSorting: false,
+      size: 120,
+      cell: ({ row }) => {
+        const originalQuota = row.original.original_quota
+        // Fee-only and refund-only rows have actual cost but no original-price data.
+        const missingOriginalCost =
+          originalQuota <= 0 && row.original.quota !== 0
+        return (
+          <span className='tabular-nums'>
+            {missingOriginalCost ? '—' : formatUsageCost(originalQuota)}
+          </span>
+        )
+      },
+    },
+    {
+      accessorKey: 'discount_rate',
+      header: () => (
+        <span className='whitespace-nowrap'>{t('Discount Rate')}</span>
+      ),
+      enableSorting: false,
+      size: 110,
+      cell: ({ row }) => (
+        <span className='tabular-nums'>
+          {formatDiscountRate(row.original.discount_rate)}
+        </span>
+      ),
+    },
+    {
       accessorKey: 'quota',
-      header: () => <span className='whitespace-nowrap'>{t('Cost')}</span>,
+      header: () => (
+        <span className='whitespace-nowrap'>{t('Actual Cost')}</span>
+      ),
       enableSorting: false,
       size: 120,
       cell: ({ row }) => (
         <span className='tabular-nums'>
-          {formatLogQuota(row.original.quota)}
+          {formatUsageCost(row.original.quota)}
         </span>
       ),
     }

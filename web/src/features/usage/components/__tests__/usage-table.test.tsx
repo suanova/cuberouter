@@ -18,12 +18,37 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { render, screen } from '@testing-library/react'
-import { describe, expect, test, vi } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { formatNumber } from '@/lib/format'
+import {
+  DEFAULT_CURRENCY_CONFIG,
+  useSystemConfigStore,
+  type CurrencyDisplayType,
+} from '@/stores/system-config-store'
 
 import type { SelfUsageData } from '../../types'
 import { UsageTable } from '../usage-table'
+
+function setDisplay(type: CurrencyDisplayType, rate = 1): void {
+  useSystemConfigStore.setState((state) => ({
+    config: {
+      ...state.config,
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: type,
+        usdExchangeRate: rate,
+        customCurrencyExchangeRate: rate,
+      },
+    },
+  }))
+}
+
+beforeEach(() => {
+  useSystemConfigStore.setState((state) => ({
+    config: { ...state.config, currency: { ...DEFAULT_CURRENCY_CONFIG } },
+  }))
+})
 
 vi.mock('@/components/data-table', () => ({
   useDataTable: () => ({ table: {} }),
@@ -90,5 +115,30 @@ describe('UsageTable totals', () => {
     expect(screen.queryByText('Input Tokens')).not.toBeInTheDocument()
     expect(screen.queryByText('Output Tokens')).not.toBeInTheDocument()
     expect(screen.queryByText('Cache Tokens')).not.toBeInTheDocument()
+  })
+
+  test('formats the total cost with exactly two fraction digits', () => {
+    setDisplay('CNY', 7.3)
+    const data = usageData()
+    data.totals.quota = 500000
+
+    render(
+      <UsageTable
+        data={data}
+        loading={false}
+        filtering={false}
+        organizations={[]}
+        initialFilters={{}}
+        page={1}
+        pageSize={20}
+        exporting={null}
+        onExport={() => undefined}
+        onFiltersChange={() => undefined}
+        onPageChange={() => undefined}
+      />
+    )
+
+    expect(screen.getByText('Actual Cost')).toBeInTheDocument()
+    expect(screen.getByText('¥7.30')).toBeInTheDocument()
   })
 })

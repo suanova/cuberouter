@@ -35,6 +35,9 @@ describe('buildUsageColumns', () => {
         'user_name',
         'billing_account_type',
         'model_name',
+        'original_quota',
+        'discount_rate',
+        'quota',
       ])
     )
   })
