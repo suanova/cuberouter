@@ -300,6 +300,9 @@ type TaskBillingContext struct {
 	ExactQuota            string `json:"exact_quota,omitempty"`
 	BillingRuleVersion    string `json:"billing_rule_version,omitempty"`
 	ExactQuotaUnavailable bool   `json:"exact_quota_unavailable,omitempty"`
+	// A late success cannot reopen a refunded organization ledger. Keep the
+	// discrepancy on the task for reconciliation even after retries stop.
+	OrganizationSessionRefunded bool `json:"organization_session_refunded,omitempty"`
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）

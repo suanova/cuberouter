@@ -383,6 +383,15 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		}
 	}
 
+	// Precharge precedes the upstream call, potentially across slow retries.
+	// Only pass the immutable session identity to the heartbeat goroutine.
+	if info.OrganizationBillingSessionId > 0 && info.StopBillingHeartbeat == nil {
+		info.StopBillingHeartbeat = service.StartOrganizationBillingSessionHeartbeat(&relaycommon.RelayInfo{
+			OrganizationBillingSessionId:  info.OrganizationBillingSessionId,
+			OrganizationBillingSessionKey: info.OrganizationBillingSessionKey,
+		})
+	}
+
 	// 8. 构建请求体
 	requestBody, err := adaptor.BuildRequestBody(c, info)
 	if err != nil {

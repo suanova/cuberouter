@@ -22,6 +22,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -53,18 +55,29 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 	t.Helper()
 	db := model.DB
 	for _, tc := range []struct {
-		name           string
-		session        bool
-		alreadySettled bool
-		invalidTier    bool
-		repairFirst    bool
-		raceRepair     bool
-		actual         int
-		wantCharge     int
+		name              string
+		session           bool
+		alreadySettled    bool
+		refunded          bool
+		legacyPending     bool
+		immediate         bool
+		interrupt         bool
+		invalidTier       bool
+		repairFirst       bool
+		reserveAfterClaim bool
+		raceRepair        bool
+		actual            int
+		wantCharge        int
 	}{
 		{name: "repair before success", session: true, repairFirst: true, actual: 140, wantCharge: 140},
+		{name: "reserve after expiry claim", session: true, reserveAfterClaim: true, wantCharge: 140},
 		{name: "repair races success", session: true, raceRepair: true, actual: 60, wantCharge: 60},
 		{name: "repair before fixed price success", session: true, repairFirst: true, wantCharge: 100},
+		{name: "late fixed price success after refund", session: true, refunded: true},
+		{name: "late usage success after refund", session: true, refunded: true, actual: 140},
+		{name: "legacy pending success after refund", session: true, refunded: true, legacyPending: true, actual: 140},
+		{name: "immediate success settles once", session: true, immediate: true, wantCharge: 100},
+		{name: "immediate success interrupted after insert", session: true, immediate: true, interrupt: true, wantCharge: 100},
 		{name: "repair before expression fallback", session: true, repairFirst: true, invalidTier: true, wantCharge: 100},
 		{name: "open session rolls back with task", session: true, actual: 140, wantCharge: 140},
 		{name: "settled session keeps original charge", session: true, alreadySettled: true, actual: 140, wantCharge: 100},
@@ -79,7 +92,10 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 				Name: name, ExpiredTime: -1, RemainQuota: 1000,
 			})
 			require.NoError(t, err)
-			channel := model.Channel{Name: name, Key: "sk-test", Status: common.ChannelStatusEnabled, UsedQuota: 100}
+			channel := model.Channel{Name: name, Key: "sk-test", Status: common.ChannelStatusEnabled}
+			if tc.alreadySettled || !tc.session {
+				channel.UsedQuota = 100
+			}
 			require.NoError(t, db.Create(&channel).Error)
 			t.Cleanup(func() {
 				for _, row := range []any{&model.Log{}, &model.Task{}, &model.OrganizationBillingRecord{},
@@ -94,12 +110,15 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 
 			info := organizationBillingRelayInfo(token, org.Id)
 			info.RequestId = name
+			info.TaskRelayInfo = &relaycommon.TaskRelayInfo{Action: "GENERATE"}
 			info.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: channel.Id}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/v1/videos", nil)
 			if tc.session {
-				funding := &OrganizationFunding{relayInfo: info}
-				require.NoError(t, funding.PreConsumeWithToken(100))
+				info.ForcePreConsume = true
+				require.Nil(t, PreConsumeBilling(c, 100, info))
 				if tc.alreadySettled {
-					require.NoError(t, funding.SettleWithTokenActual(100))
+					require.NoError(t, info.Billing.Settle(100))
 				}
 			} else {
 				require.NoError(t, PostConsumeQuota(info, 100, 0, false))
@@ -108,6 +127,29 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 			task.Status, task.Quota = model.TaskStatusInProgress, 100
 			task.PrivateData.TokenId = token.Id
 			task.PrivateData.BillingContext = &model.TaskBillingContext{ExactQuota: "100", BillingRuleVersion: common.BillingRuleVersionA1}
+			if tc.reserveAfterClaim {
+				var session model.OrganizationBillingSession
+				require.NoError(t, db.First(&session, task.OrganizationBillingSessionId).Error)
+				now := session.ExpiresAt + 1
+				claimed, err := claimExpiredOrganizationBillingSession(session.Id, now)
+				require.NoError(t, err)
+				require.NotNil(t, claimed)
+				require.NoError(t, info.Billing.Reserve(tc.wantCharge))
+				task.Quota = tc.wantCharge
+				task.PrivateData.BillingContext.ExactQuota = "140"
+				repaired, err := RepairOrganizationBillingSessions([]model.OrganizationBillingSession{*claimed}, now)
+				require.NoError(t, err)
+				assert.Zero(t, repaired)
+				require.NoError(t, InsertSubmittedTask(ctx, task))
+				require.NoError(t, SettleSubmittedTask(c, info, task))
+				require.NoError(t, db.First(&session, session.Id).Error)
+				assert.Equal(t, tc.wantCharge, session.SettledQuota)
+				assert.Equal(t, tc.wantCharge, getTokenUsedQuota(t, token.Id))
+				assert.Equal(t, int64(tc.wantCharge), getChannelUsedQuota(t, channel.Id))
+				require.NoError(t, db.First(org, org.Id).Error)
+				assert.Equal(t, tc.wantCharge, org.UsedQuota)
+				return
+			}
 			if tc.invalidTier {
 				const expr = "invalid("
 				task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
@@ -117,7 +159,87 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 			} else if tc.actual == 0 {
 				task.PrivateData.BillingContext.PerCallBilling = true
 			}
-			require.NoError(t, task.Insert())
+			if tc.refunded {
+				// Repair wins before a slow upstream submit returns. Reject
+				// the new insert, then simulate a row from an older gateway.
+				require.Equal(t, 1, repairExpiredTaskSession(t, task))
+				require.ErrorIs(t, InsertSubmittedTask(ctx, task), errOrganizationSessionRefunded)
+				require.Zero(t, task.ID)
+				if tc.legacyPending {
+					task.Status = model.TaskStatusSuccess
+					task.SettlementPending = true
+					require.NoError(t, prepareTaskSettlementSnapshot(ctx, task, &mockAdaptor{adjustReturn: tc.actual},
+						&relaycommon.TaskInfo{Status: model.TaskStatusSuccess}))
+					require.NoError(t, task.Insert())
+				} else {
+					require.NoError(t, task.Insert())
+					task.Status = model.TaskStatusSuccess
+					require.NoError(t, finalizePolledTask(ctx, task, model.TaskStatusInProgress,
+						&mockAdaptor{adjustReturn: tc.actual}, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}))
+				}
+				summary, err := retryPendingAsyncRefunds(ctx)
+				require.NoError(t, err)
+				assert.Zero(t, summary.Failed)
+				if tc.legacyPending {
+					assert.Equal(t, 1, summary.SettlementsResolved)
+				} else {
+					assert.Zero(t, summary.SettlementsAttempted)
+				}
+				stored := reloadTask(t, task.ID)
+				assert.EqualValues(t, model.TaskStatusSuccess, stored.Status)
+				assert.Zero(t, stored.Quota)
+				assert.False(t, stored.SettlementPending)
+				assert.False(t, stored.RefundPending)
+				assert.Zero(t, stored.SettlementClaimedAt)
+				require.NotNil(t, stored.PrivateData.BillingContext)
+				assert.True(t, stored.PrivateData.BillingContext.OrganizationSessionRefunded)
+				assert.Empty(t, stored.PrivateData.BillingContext.ExactQuota)
+				require.NoError(t, db.First(org, org.Id).Error)
+				assert.Zero(t, org.UsedQuota)
+				assert.Zero(t, org.RequestCount)
+				assert.Equal(t, 1000, getTokenRemainQuota(t, token.Id))
+				assert.Zero(t, getChannelUsedQuota(t, channel.Id))
+				var records []model.OrganizationBillingRecord
+				require.NoError(t, db.Where("session_id = ?", task.OrganizationBillingSessionId).Order("id").Find(&records).Error)
+				require.Len(t, records, 2)
+				assert.Equal(t, model.OrganizationBillingRecordTypeRefund, records[1].RecordType)
+				summary, err = retryPendingAsyncRefunds(ctx)
+				require.NoError(t, err)
+				assert.Zero(t, summary.SettlementsAttempted)
+				return
+			}
+			if tc.immediate {
+				task.Status = model.TaskStatusSuccess
+			}
+			if tc.alreadySettled {
+				require.NoError(t, task.Insert())
+			} else {
+				require.NoError(t, InsertSubmittedTask(ctx, task))
+			}
+
+			if tc.immediate {
+				require.True(t, reloadTask(t, task.ID).SettlementPending)
+				require.ErrorIs(t, InsertSubmittedTask(ctx, task), ErrTaskSessionInUse)
+				if !tc.interrupt {
+					require.NoError(t, SettleSubmittedTask(c, info, task))
+					previous := common.LogConsumeEnabled
+					common.LogConsumeEnabled = false
+					t.Cleanup(func() { common.LogConsumeEnabled = previous })
+					info.PriceData.Quota = 100
+					LogTaskConsumption(c, info, task)
+				} else {
+					assert.Zero(t, repairExpiredTaskSession(t, task))
+				}
+				summary, err := retryPendingAsyncRefunds(ctx)
+				require.NoError(t, err)
+				if tc.interrupt {
+					assert.Equal(t, 1, summary.SettlementsResolved)
+				} else {
+					assert.Zero(t, summary.SettlementsAttempted)
+				}
+				assertOrganizationTaskSettlement(t, task, tc.wantCharge, false)
+				return
+			}
 
 			if tc.repairFirst || tc.raceRepair {
 				var session model.OrganizationBillingSession
@@ -199,16 +321,7 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 				if tc.session {
 					// Expiry repair must leave the durable successful task to
 					// the settlement worker even when both leases have expired.
-					var session model.OrganizationBillingSession
-					require.NoError(t, db.First(&session, task.OrganizationBillingSessionId).Error)
-					require.Positive(t, session.ExpiresAt)
-					now := session.ExpiresAt + 1
-					claimed, err := claimExpiredOrganizationBillingSession(task.OrganizationBillingSessionId, now)
-					require.NoError(t, err)
-					require.NotNil(t, claimed)
-					repaired, err := RepairOrganizationBillingSessions([]model.OrganizationBillingSession{*claimed}, now)
-					require.NoError(t, err)
-					assert.Zero(t, repaired)
+					assert.Zero(t, repairExpiredTaskSession(t, task))
 				}
 			}
 
@@ -227,6 +340,20 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 			assertOrganizationTaskSettlement(t, task, tc.wantCharge, false)
 		})
 	}
+}
+
+func repairExpiredTaskSession(t *testing.T, task *model.Task) int {
+	t.Helper()
+	var session model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&session, task.OrganizationBillingSessionId).Error)
+	require.Positive(t, session.ExpiresAt)
+	now := session.ExpiresAt + 1
+	claimed, err := claimExpiredOrganizationBillingSession(session.Id, now)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	repaired, err := RepairOrganizationBillingSessions([]model.OrganizationBillingSession{*claimed}, now)
+	require.NoError(t, err)
+	return repaired
 }
 
 func assertOrganizationTaskSettlement(t *testing.T, task *model.Task, charge int, pending bool) {

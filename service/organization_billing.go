@@ -581,8 +581,8 @@ func (f *OrganizationFunding) PreConsumeWithToken(amount int) error {
 // 报价，分层计费的自动分组重试也可能切到更贵的组。这时会话已经建好，
 // 重新走 PreConsumeWithToken 会撞上「同键不同额」的幂等冲突，只能就地加码。
 //
-// delta <= 0 由调用方保证；会话已经结算/退款/正在修复时静默跳过——
-// 那些状态下账已经动过，再加码只会让两边对不上。
+// 已结算或已退款的会话不能再加码。修复仅认领、尚未退款时，持锁
+// 追加预扣并恢复会话租约，使旧修复者在复核状态时退出。
 func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) || delta <= 0 {
 		return nil
@@ -600,8 +600,8 @@ func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 			return err
 		}
 		switch session.Status {
-		case model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed:
-			// 仍可加码：失败态会被修复协程按 refunded_quota 重算，不会漏退。
+		case model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed, model.OrganizationBillingSessionStatusRepairing:
+			session.Status = model.OrganizationBillingSessionStatusPreConsumed
 		default:
 			f.session = &session
 			f.tokenConsumed = session.TokenRemainDeductedQuota
@@ -624,6 +624,7 @@ func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 		session.ExpiresAt = now + organizationBillingSessionTTLSeconds()
 		session.UpdatedAt = now
 		if err := tx.Model(&session).Updates(map[string]any{
+			"status":                      session.Status,
 			"pre_consumed_quota":          session.PreConsumedQuota,
 			"token_pre_consumed_quota":    session.TokenPreConsumedQuota,
 			"token_remain_deducted_quota": session.TokenRemainDeductedQuota,

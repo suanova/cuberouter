@@ -21,6 +21,91 @@ import (
 	"gorm.io/gorm"
 )
 
+// An interrupted submit must be recoverable at the accepted submit price,
+// including fixed-price jobs and plugins that immediately return SUCCESS.
+func taskSubmissionSettlement(task *model.Task) *model.TaskPendingSettlement {
+	exact, ok := taskBillingStoredExact(task)
+	charge := TaskQuotaCharge{Quota: task.Quota, Exact: exact, ExactUnavailable: !ok}
+	snapshot := &model.TaskPendingSettlement{Plan: newTaskSettlementPlan(charge, "组织任务按提交额度结算", nil)}
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.TieredSnapshot != nil {
+		snapshot.UsageFacts = bc.TieredSnapshot.UsageFacts
+		snapshot.Plan.MatchedTier = bc.TieredSnapshot.EstimatedTier
+	}
+	return snapshot
+}
+
+// ErrTaskSessionInUse prevents a duplicate submission from refunding the
+// session owned by an earlier durable task.
+var ErrTaskSessionInUse = errors.New("organization billing session already used")
+
+// InsertSubmittedTask transfers ownership of the precharge to the task while
+// holding the same session lock as expiry repair. The channel baseline must
+// be durable before a poller can apply a difference to it.
+func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
+	if task.OrganizationBillingSessionId == 0 {
+		return task.InsertWithContext(ctx)
+	}
+	model.NormalizeTaskBillingScope(task)
+	var inserted model.Task
+	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+		var session model.OrganizationBillingSession
+		if err := model.LockForUpdate(tx).Where("id = ? AND idempotency_key = ?",
+			task.OrganizationBillingSessionId, task.OrganizationBillingSessionKey).First(&session).Error; err != nil {
+			return err
+		}
+		switch session.Status {
+		case model.OrganizationBillingSessionStatusRefunded:
+			return errOrganizationSessionRefunded
+		case model.OrganizationBillingSessionStatusSettled:
+			return ErrTaskSessionInUse
+		}
+		var existing model.Task
+		found := model.LockForUpdate(tx).Select("id").
+			Where("organization_billing_session_id = ? AND organization_billing_session_key = ?", session.Id, session.IdempotencyKey).
+			Limit(1).Find(&existing)
+		if found.Error != nil {
+			return found.Error
+		}
+		if found.RowsAffected != 0 {
+			return ErrTaskSessionInUse
+		}
+		if task.Quota > session.PreConsumedQuota {
+			return errors.New("task cost exceeds reserved organization quota")
+		}
+		inserted = *task
+		if inserted.Status == model.TaskStatusSuccess {
+			inserted.PrivateData.PendingSettlement = taskSubmissionSettlement(task)
+			inserted.SettlementPending = true
+		}
+		if err := tx.WithContext(ctx).Create(&inserted).Error; err != nil {
+			return err
+		}
+		// Immediate failures never enter success recovery. Keep their
+		// original channel accounting after submit-time settlement.
+		if inserted.Status != model.TaskStatusFailure && inserted.ChannelId > 0 && inserted.Quota > 0 {
+			return tx.Model(&model.Channel{}).Where("id = ?", inserted.ChannelId).
+				Update("used_quota", gorm.Expr("used_quota + ?", inserted.Quota)).Error
+		}
+		return nil
+	})
+	if err == nil {
+		*task = inserted
+	}
+	return err
+}
+
+// SettleSubmittedTask preserves the submit barrier. An immediate SUCCESS
+// keeps its plan on failure and uses normal lease fencing on success.
+func SettleSubmittedTask(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) error {
+	if err := SettleBilling(c, info, task.Quota); err != nil {
+		return err
+	}
+	if task.SettlementPending {
+		settleTaskFromSnapshot(c, task)
+	}
+	return nil
+}
+
 // LogTaskConsumption 记录任务消费日志和统计信息（仅记录，不涉及实际扣费）。
 // 实际扣费已由 BillingSession（PreConsumeBilling + SettleBilling）完成。
 func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) {
@@ -94,7 +179,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	if !IsOrganizationBilling(info) {
 		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
 	}
-	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
+	if task.OrganizationBillingSessionId == 0 || task.Status == model.TaskStatusFailure {
+		model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +725,20 @@ func applyMidjourneyBillingScope(params *model.RecordTaskBillingLogParams, task 
 	params.ResponsibleUserId = task.ResponsibleUserId
 }
 
+// A refunded session is final. Report the net charge of zero without
+// issuing another refund or silently charging a completed request again.
+func reconcileRefundedOrganizationTask(task *model.Task) {
+	bc := model.TaskBillingContext{}
+	if task.PrivateData.BillingContext != nil {
+		bc = *task.PrivateData.BillingContext
+	}
+	bc.OrganizationSessionRefunded = true
+	bc.ExactQuota = ""
+	bc.ExactQuotaUnavailable = true
+	task.PrivateData.BillingContext = &bc
+	task.Quota = 0
+}
+
 func applyTaskSettlementExactQuota(task *model.Task, charge TaskQuotaCharge, exactUsable bool) {
 	bc := task.PrivateData.BillingContext
 	if bc == nil {
@@ -729,14 +830,15 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 			model.RestoreRefundBatchDeltas(channelDeltas)
 			if task.Status == model.TaskStatusSuccess && task.SettlementPending &&
 				(errors.Is(err, errOrganizationSettlementConflict) || errors.Is(err, errOrganizationSessionRefunded)) {
-				// A finalized organization session cannot be repriced. Retain
-				// its original charge, fenced against lease takeover.
+				// A legacy pending task may have been refunded before this
+				// worker claimed it. Fence reconciliation on the same lease.
+				final = *task
 				if errors.Is(err, errOrganizationSessionRefunded) {
+					reconcileRefundedOrganizationTask(&final)
 					logger.LogError(ctx, fmt.Sprintf("成功任务 %s 的组织会话已退款，终止自动结算，请核对账目", task.TaskID))
 				} else {
 					logger.LogWarn(ctx, fmt.Sprintf("组织任务 %s 保留原账本结算: %s", task.TaskID, err))
 				}
-				final = *task
 				final.SettlementPending = false
 				final.SettlementClaimedAt = 0
 				if persistErr := persistTaskTx(model.DB); persistErr != nil {

@@ -684,6 +684,7 @@ func commitPolledTaskStatus(task *model.Task, fromStatus model.TaskStatus) (bool
 		return task.UpdateWithStatus(fromStatus)
 	}
 	var won bool
+	var terminal model.Task
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
 		err := model.LockForUpdate(tx).Select("status").
@@ -692,23 +693,26 @@ func commitPolledTaskStatus(task *model.Task, fromStatus model.TaskStatus) (bool
 		if err != nil {
 			return err
 		}
-		// A crash between insertion and submit-time settlement can leave
-		// even a fixed-price task with an open precharge. Persist its original
-		// amount for recovery without repricing already settled sessions.
-		// Already refunded sessions follow the normal manual reconciliation path.
-		if task.PrivateData.PendingSettlement == nil && session.Status != model.OrganizationBillingSessionStatusSettled {
-			exact, ok := taskBillingStoredExact(task)
-			charge := TaskQuotaCharge{Quota: task.Quota, Exact: exact, ExactUnavailable: !ok}
-			snapshot := &model.TaskPendingSettlement{Plan: newTaskSettlementPlan(charge, "组织任务按提交额度结算", nil)}
-			if bc := task.PrivateData.BillingContext; bc != nil && bc.TieredSnapshot != nil {
-				snapshot.UsageFacts = bc.TieredSnapshot.UsageFacts
-				snapshot.Plan.MatchedTier = bc.TieredSnapshot.EstimatedTier
+		terminal = *task
+		switch session.Status {
+		case model.OrganizationBillingSessionStatusRefunded:
+			// This applies to both usage-based plans and fixed-price tasks.
+			terminal.PrivateData.PendingSettlement = nil
+			reconcileRefundedOrganizationTask(&terminal)
+		case model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusRepairing, model.OrganizationBillingSessionStatusFailed:
+			if terminal.PrivateData.PendingSettlement == nil {
+				terminal.PrivateData.PendingSettlement = taskSubmissionSettlement(task)
 			}
-			task.PrivateData.PendingSettlement = snapshot
 		}
-		won, err = task.UpdateWithStatusTx(tx, fromStatus)
+		won, err = terminal.UpdateWithStatusTx(tx, fromStatus)
 		return err
 	})
+	if err == nil && won {
+		*task = terminal
+		if bc := task.PrivateData.BillingContext; bc != nil && bc.OrganizationSessionRefunded {
+			common.SysError(fmt.Sprintf("成功任务 %s 的组织会话已退款，已按零扣费记录，请核对账目", task.TaskID))
+		}
+	}
 	return won, err
 }
 
