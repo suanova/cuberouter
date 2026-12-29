@@ -2440,12 +2440,145 @@ func runPendingSettlementClaimRaceReportsUnresolvedUntilCompleted(t *testing.T, 
 				require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).
 					Updates(map[string]any{"settlement_pending": false, "settlement_claimed_at": 0}).Error)
 			}
-			handled, resolved := executePendingTaskSettlement(
-				context.Background(), task,
-				TaskQuotaCharge{Quota: 100, Exact: decimal.NewFromInt(100)}, "claim race",
-			)
+			handled, resolved := settleTaskFromSnapshotResult(context.Background(), task)
 			require.True(t, handled)
 			require.Equal(t, tc.wantResolve, resolved)
+		})
+	}
+}
+
+func TestLegacyFailureSettlementPlan(t *testing.T) {
+	setupServiceTestDB(t)
+	runLegacyFailureSettlementPlan(t)
+}
+
+func TestLegacyFailureSettlementPlanExternalDatabases(t *testing.T) {
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Task{}, &model.Log{}))
+	runLegacyFailureSettlementPlan(t)
+}
+
+func runLegacyFailureSettlementPlan(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	db := model.DB
+	oldModel := ratio_setting.ModelRatio2JSONString()
+	oldGroup := ratio_setting.GroupRatio2JSONString()
+	oldGroupGroup := ratio_setting.GroupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		assert.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModel))
+		assert.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroup))
+		assert.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(oldGroupGroup))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{}`))
+
+	t.Run("expired owner cannot overwrite a recovered plan or authorize a refund", func(t *testing.T) {
+		task := model.Task{
+			TaskID: "expired-" + common.GetRandomString(8), Status: model.TaskStatusFailure, Quota: 100,
+			SettlementPending: true, SettlementClaimedAt: common.GetTimestamp() - model.TaskSettlementClaimLeaseSeconds - 1,
+			PrivateData: model.TaskPrivateData{PendingSettlement: &model.TaskPendingSettlement{AdjustedQuota: 80}},
+		}
+		require.NoError(t, db.Create(&task).Error)
+		t.Cleanup(func() { assert.NoError(t, db.Delete(&task).Error) })
+		err := task.FreezeClaimedFailurePlan(func(*model.TaskPendingSettlement) (*model.TaskPendingSettlementPlan, error) {
+			// The other worker takes over between the old owner's read and write.
+			owner := reloadTask(t, task.ID)
+			claimed, err := owner.ClaimSettlementOwnership()
+			require.NoError(t, err)
+			require.True(t, claimed)
+			require.NoError(t, owner.FreezeClaimedFailurePlan(func(snapshot *model.TaskPendingSettlement) (*model.TaskPendingSettlementPlan, error) {
+				return planTaskSettlement(ctx, &owner, snapshot)
+			}))
+			return &model.TaskPendingSettlementPlan{}, nil
+		})
+		require.ErrorIs(t, err, model.ErrSettlementOwnershipLost)
+		handled, resolved := authorizePendingFailureRefundResult(ctx, &task)
+		assert.True(t, handled)
+		assert.False(t, resolved)
+		stored := reloadTask(t, task.ID)
+		assert.True(t, stored.SettlementPending)
+		assert.False(t, stored.RefundPending)
+		require.NotNil(t, stored.PrivateData.PendingSettlement)
+		require.NotNil(t, stored.PrivateData.PendingSettlement.Plan)
+		assert.Equal(t, 80, stored.PrivateData.PendingSettlement.Plan.Quota)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		snapshot   *model.TaskPendingSettlement
+		wantCharge int
+	}{
+		{name: "pricing changes after adjustment rolls back", snapshot: &model.TaskPendingSettlement{TotalTokens: 3000}, wantCharge: 3000},
+		{name: "missing snapshot and failed plan write still refund once"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"legacy-task":1}`))
+			name := "legacy-" + common.GetRandomString(8)
+			user := createServiceTestUser(t, name, common.RoleCommonUser)
+			require.NoError(t, db.Model(&user).Updates(map[string]any{"quota": 6000, "used_quota": 4000}).Error)
+			task := &model.Task{
+				TaskID: name, UserId: user.Id, Group: "default", Status: model.TaskStatusFailure,
+				Quota: 4000, SettlementPending: true, DiscountRatio: 1,
+				Properties:  model.Properties{OriginModelName: "legacy-task"},
+				PrivateData: model.TaskPrivateData{BillingSource: BillingSourceWallet, PendingSettlement: tc.snapshot},
+			}
+			require.NoError(t, db.Create(task).Error)
+			t.Cleanup(func() {
+				assert.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.Log{}).Error)
+				assert.NoError(t, db.Delete(task).Error)
+				assert.NoError(t, db.Unscoped().Delete(&user).Error)
+			})
+			stale := reloadTask(t, task.ID)
+			require.NoError(t, model.SetTaskResponsesBackground(task.ID))
+
+			// Fail the charge only after the plan commits, or fail the plan
+			// itself before the full refund can be authorized.
+			injected := false
+			callback := "test:legacy-plan-" + name
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+				updates, _ := tx.Statement.Dest.(map[string]any)
+				if !injected && tx.Statement.Table == "tasks" && (updates["quota"] != nil ||
+					(tc.snapshot == nil && updates["private_data"] != nil)) {
+					injected = true
+					_ = tx.AddError(errors.New("injected legacy settlement failure"))
+				}
+			}))
+			t.Cleanup(func() { assert.NoError(t, db.Callback().Update().Remove(callback)) })
+			require.False(t, recoverPendingTaskSettlement(ctx, task))
+			require.True(t, injected)
+			pending := reloadTask(t, task.ID)
+			assert.True(t, pending.SettlementPending)
+			assert.False(t, pending.RefundPending)
+			assert.Zero(t, pending.SettlementClaimedAt)
+			assert.Equal(t, 4000, pending.Quota)
+			assert.Equal(t, 6000, getUserQuota(t, user.Id))
+			if tc.snapshot != nil {
+				require.NotNil(t, pending.PrivateData.PendingSettlement)
+				require.NotNil(t, pending.PrivateData.PendingSettlement.Plan)
+				assert.Equal(t, tc.wantCharge, pending.PrivateData.PendingSettlement.Plan.Quota)
+				assert.Equal(t, "3000", pending.PrivateData.PendingSettlement.Plan.ExactQuota)
+			} else {
+				assert.Nil(t, pending.PrivateData.PendingSettlement)
+			}
+
+			// A worker that loaded the old row before the first attempt must
+			// reuse the saved decision even if today's price implies a refund.
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"legacy-task":0}`))
+			require.True(t, recoverPendingTaskSettlement(ctx, &stale))
+			require.True(t, recoverPendingTaskSettlement(ctx, &pending))
+			stored := reloadTask(t, task.ID)
+			assert.False(t, stored.SettlementPending)
+			assert.False(t, stored.RefundPending)
+			assert.Zero(t, stored.SettlementClaimedAt)
+			assert.True(t, stored.PrivateData.ResponsesBackground)
+			require.NotNil(t, stored.PrivateData.PendingSettlement)
+			require.NotNil(t, stored.PrivateData.PendingSettlement.Plan)
+			assert.Equal(t, tc.wantCharge != 0, stored.PrivateData.PendingSettlement.Plan.Settle)
+			assert.Equal(t, tc.wantCharge, stored.Quota)
+			assert.Equal(t, 10000-tc.wantCharge, getUserQuota(t, user.Id))
+			used, _ := getUserUsageAccounting(t, user.Id)
+			assert.Equal(t, tc.wantCharge, used)
 		})
 	}
 }

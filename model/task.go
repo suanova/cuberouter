@@ -1076,6 +1076,55 @@ func (t *Task) ClaimSettlementOwnership() (bool, error) {
 	return true, nil
 }
 
+// FreezeClaimedFailurePlan upgrades a legacy failure before any money moves.
+// A worker may have loaded the task before another owner saved the plan and
+// released its lease. Always reuse that decision, even if pricing has changed.
+func (t *Task) FreezeClaimedFailurePlan(build func(*TaskPendingSettlement) (*TaskPendingSettlementPlan, error)) error {
+	if t.Status != TaskStatusFailure || !t.SettlementPending || t.SettlementClaimedAt == 0 {
+		return ErrSettlementOwnershipLost
+	}
+	snapshot := t.PrivateData.PendingSettlement
+	var claim *gorm.DB
+	if t.ID != 0 {
+		claim = DB.Model(&Task{}).Where(
+			"id = ? AND status = ? AND quota = ? AND settlement_pending = ? AND settlement_claimed_at = ?",
+			t.ID, t.Status, t.Quota, true, t.SettlementClaimedAt,
+		).Session(&gorm.Session{})
+		var stored Task
+		if err := claim.Select("private_data").Take(&stored).Error; err != nil {
+			return err
+		}
+		snapshot = stored.PrivateData.PendingSettlement
+	}
+	if snapshot != nil && snapshot.Plan != nil {
+		t.PrivateData.PendingSettlement = snapshot
+		return nil
+	}
+	if snapshot == nil {
+		snapshot = &TaskPendingSettlement{}
+	}
+	plan, err := build(snapshot)
+	if err != nil {
+		return err
+	}
+	snapshot.Plan = plan
+	if claim != nil {
+		raw, err := common.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
+		result := claim.Update("private_data", taskPrivateDataFieldSetExpr("pending_settlement", string(raw)))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrSettlementOwnershipLost
+		}
+	}
+	t.PrivateData.PendingSettlement = snapshot
+	return nil
+}
+
 // SettlementStillPending reloads the task and reports whether a terminal task
 // still awaits settlement after losing a claim race. It lets callers distinguish
 // an active owner/lease from an already-completed settlement.
@@ -1158,7 +1207,8 @@ func (t *Task) AuthorizeRefundFromSettlement() (bool, error) {
 		return true, nil
 	}
 	result := DB.Model(&Task{}).
-		Where("id = ? AND status = ? AND quota = ? AND settlement_pending = ?", t.ID, TaskStatusFailure, t.Quota, true).
+		Where("id = ? AND status = ? AND quota = ? AND settlement_pending = ? AND settlement_claimed_at = ?",
+			t.ID, TaskStatusFailure, t.Quota, true, t.SettlementClaimedAt).
 		Updates(map[string]any{
 			"settlement_pending":    false,
 			"settlement_claimed_at": 0,

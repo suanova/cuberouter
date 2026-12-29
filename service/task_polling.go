@@ -963,33 +963,10 @@ func settleTaskFromSnapshotResult(ctx context.Context, task *model.Task) (bool, 
 			logger.LogError(ctx, fmt.Sprintf("成功任务 %s 缺少结算计划", task.TaskID))
 			return true, false
 		}
-	} else if task.Status == model.TaskStatusFailure {
-		if snapshot == nil {
-			snapshot = &model.TaskPendingSettlement{}
-		}
-		if snapshot.Plan == nil {
-			plan, err := planTaskSettlement(ctx, task, snapshot)
-			if err != nil {
-				logger.LogError(ctx, err.Error())
-				return true, false
-			}
-			snapshot.Plan = plan
-		}
-		if !snapshot.Plan.Settle {
-			return authorizePendingFailureRefundResult(ctx, task)
-		}
-	} else {
+	} else if task.Status != model.TaskStatusFailure {
 		return true, false
 	}
-	plan := snapshot.Plan
-	charge, clamp := taskSettlementPlanCharge(plan)
-	if clamp != nil {
-		logger.LogWarn(ctx, fmt.Sprintf("任务 %s 结算额度发生饱和: %+v", task.TaskID, clamp))
-	}
-	return executePendingTaskSettlement(ctx, task, charge, plan.Reason, clamp)
-}
 
-func executePendingTaskSettlement(ctx context.Context, task *model.Task, charge TaskQuotaCharge, reason string, clamps ...*common.QuotaClamp) (bool, bool) {
 	claimed, err := task.ClaimSettlementOwnership()
 	if err != nil {
 		logger.LogError(ctx, fmt.Sprintf("任务 %s 占用结算所有权失败: %s", task.TaskID, err.Error()))
@@ -1008,12 +985,38 @@ func executePendingTaskSettlement(ctx context.Context, task *model.Task, charge 
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 结算已由其他流程完成，跳过结算", task.TaskID))
 		return true, true
 	}
-	settled, retryable := RecalculateTaskQuota(ctx, task, charge, reason, clamps...)
-	if !settled && retryable {
+	handled, resolved := executePendingTaskSettlement(ctx, task)
+	if !resolved {
 		if releaseErr := task.ReleaseSettlementClaim(); releaseErr != nil {
 			logger.LogWarn(ctx, fmt.Sprintf("释放任务结算占用失败 task %s: %s", task.TaskID, releaseErr.Error()))
 		}
 	}
+	return handled, resolved
+}
+
+// Only the lease owner may reconstruct a legacy decision. Persist it separately
+// so rolling back a failed adjustment cannot discard the price used for retry.
+func executePendingTaskSettlement(ctx context.Context, task *model.Task) (bool, bool) {
+	snapshot := task.PrivateData.PendingSettlement
+	if task.Status == model.TaskStatusFailure && (snapshot == nil || snapshot.Plan == nil) {
+		err := task.FreezeClaimedFailurePlan(func(pending *model.TaskPendingSettlement) (*model.TaskPendingSettlementPlan, error) {
+			return planTaskSettlement(ctx, task, pending)
+		})
+		if err != nil {
+			logger.LogError(ctx, fmt.Sprintf("任务 %s 无法保存旧版结算计划: %s", task.TaskID, err.Error()))
+			return true, false
+		}
+		snapshot = task.PrivateData.PendingSettlement
+	}
+	plan := snapshot.Plan
+	if !plan.Settle {
+		return authorizePendingFailureRefundResult(ctx, task)
+	}
+	charge, clamp := taskSettlementPlanCharge(plan)
+	if clamp != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("任务 %s 结算额度发生饱和: %+v", task.TaskID, clamp))
+	}
+	settled, _ := RecalculateTaskQuota(ctx, task, charge, plan.Reason, clamp)
 	return true, settled
 }
 
@@ -1024,8 +1027,12 @@ func authorizePendingFailureRefundResult(ctx context.Context, task *model.Task) 
 		return true, false
 	}
 	if !authorized {
-		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 已由其他结算/退款流程接管，跳过退款", task.TaskID))
-		return true, true
+		pending, lookupErr := task.SettlementStillPending()
+		if lookupErr != nil {
+			logger.LogError(ctx, fmt.Sprintf("任务 %s 查询退款授权状态失败: %s", task.TaskID, lookupErr.Error()))
+			return true, false
+		}
+		return true, !pending
 	}
 	return false, true
 }
