@@ -70,7 +70,7 @@ type Task struct {
 	// SettlementPending marks a terminal task whose settlement decision has
 	// not completed yet. The retry worker replays the persisted settlement
 	// snapshot before any refund can be authorized.
-	SettlementPending bool `json:"-" gorm:"default:false"`
+	SettlementPending bool `json:"-" gorm:"default:false;index:idx_tasks_settlement_pending_status,priority:1"`
 	// SettlementClaimedAt is the Unix timestamp when a settlement owner claimed
 	// the pending row. A zero value means unclaimed; stale claims are reclaimable
 	// after TaskSettlementClaimLeaseSeconds.
@@ -100,8 +100,8 @@ type Task struct {
 	OrganizationBillingSessionId  int    `json:"organization_billing_session_id" gorm:"index;default:0"`
 	OrganizationBillingSessionKey string `json:"organization_billing_session_key" gorm:"type:varchar(191);index;default:''"`
 
-	Action     string     `json:"action" gorm:"type:varchar(40);index"` // 任务类型, song, lyrics, description-mode
-	Status     TaskStatus `json:"status" gorm:"type:varchar(20);index"` // 任务状态
+	Action     string     `json:"action" gorm:"type:varchar(40);index"`                                                      // 任务类型, song, lyrics, description-mode
+	Status     TaskStatus `json:"status" gorm:"type:varchar(20);index;index:idx_tasks_settlement_pending_status,priority:2"` // 任务状态
 	FailReason string     `json:"fail_reason"`
 	SubmitTime int64      `json:"submit_time" gorm:"index"`
 	StartTime  int64      `json:"start_time" gorm:"index"`
