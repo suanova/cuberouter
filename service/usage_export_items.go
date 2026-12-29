@@ -68,6 +68,13 @@ func isSettleFailedLog(other string) bool {
 	return gjson.Get(other, "settle_failed").Bool()
 }
 
+func isModelPriceLog(other string) bool {
+	if other == "" {
+		return false
+	}
+	return otherFloat(gjson.Parse(other), "model_price", 0) > 0
+}
+
 func otherFloat(other gjson.Result, key string, fallback float64) float64 {
 	value := other.Get(key)
 	if !value.Exists() {
@@ -129,14 +136,21 @@ func appendExportLine(lines *[]usageExportLine, itemType string, quantity, weigh
 // providers have a single generic bucket unless the split fields are present.
 func cacheCreationParts(total, split5m, split1h float64, claude bool) []usageExportLine {
 	if claude {
-		parts := make([]usageExportLine, 0, 2)
+		parts := make([]usageExportLine, 0, 3)
+		represented := 0.0
 		if split5m > 0 {
 			parts = append(parts, usageExportLine{Type: usageItemCacheCreation5m, Quantity: split5m})
+			represented += split5m
 		} else if total > 0 && split1h == 0 {
 			parts = append(parts, usageExportLine{Type: usageItemCacheCreation5m, Quantity: total})
+			represented += total
 		}
 		if split1h > 0 {
 			parts = append(parts, usageExportLine{Type: usageItemCacheCreation1h, Quantity: split1h})
+			represented += split1h
+		}
+		if remaining := total - represented; remaining > 0 {
+			parts = append(parts, usageExportLine{Type: usageItemCacheCreation, Quantity: remaining})
 		}
 		return parts
 	}
@@ -224,8 +238,11 @@ func buildRatioTokenExportLines(
 		p -= img
 	}
 	audioInputPrice := otherFloat(other, "audio_input_price", 0)
-	if audioInputPrice > 0 && ai > 0 {
+	if ai > 0 {
 		p -= ai
+	}
+	if ao > 0 {
+		c -= ao
 	}
 	if p < 0 {
 		p = 0
@@ -238,6 +255,9 @@ func buildRatioTokenExportLines(
 	cacheRatio := otherFloat(other, "cache_ratio", 1)
 	imageRatio := otherFloat(other, "image_ratio", 1)
 	audioCompletionRatio := otherFloat(other, "audio_completion_ratio", 1)
+	audioRatioField := other.Get("audio_ratio")
+	hasAudioRatio := audioRatioField.Exists()
+	audioRatio := audioRatioField.Float()
 
 	lines := make([]usageExportLine, 0, 8)
 	appendExportLine(&lines, usageItemInputToken, p, p*modelRatio)
@@ -263,10 +283,18 @@ func buildRatioTokenExportLines(
 		audioInputWeight := modelRatio
 		if audioInputPrice > 0 {
 			audioInputWeight = audioInputPrice * common.QuotaPerUnit / 1_000_000
+		} else if hasAudioRatio {
+			audioInputWeight = modelRatio * audioRatio
 		}
 		appendExportLine(&lines, usageItemAudioInput, ai, ai*audioInputWeight)
 	}
-	appendExportLine(&lines, usageItemAudioOutput, ao, ao*modelRatio*completionRatio*audioCompletionRatio)
+	if ao > 0 {
+		audioOutputWeight := modelRatio * completionRatio * audioCompletionRatio
+		if hasAudioRatio {
+			audioOutputWeight = modelRatio * audioRatio * audioCompletionRatio
+		}
+		appendExportLine(&lines, usageItemAudioOutput, ao, ao*audioOutputWeight)
+	}
 	return normalizeExportWeights(lines), false
 }
 
@@ -290,12 +318,21 @@ func buildTieredTokenExportLines(
 	claude bool,
 ) ([]usageExportLine, bool) {
 	usedVars := billingexpr.UsedVars(expr)
-	imgO := otherFloat(other, "image_output_tokens", 0)
-	if imgO == 0 && usedVars["img_o"] && rawC > 0 {
-		textOut := otherFloat(other, "text_output", 0)
-		imgO = rawC - textOut
+	imgO := 0.0
+	if field := other.Get("image_output_tokens"); field.Exists() {
+		imgO = field.Float()
 		if imgO < 0 {
 			imgO = 0
+		}
+	} else if usedVars["img_o"] && rawC > 0 {
+		if textOutField := other.Get("text_output"); textOutField.Exists() {
+			imgO = rawC - textOutField.Float()
+			if imgO < 0 {
+				imgO = 0
+			}
+			if imgO > rawC {
+				imgO = rawC
+			}
 		}
 	}
 
@@ -365,6 +402,22 @@ func buildTieredTokenExportLines(
 	}
 	if usedVars["cc1h"] {
 		varItems.add("cc1h", usageItemCacheCreation1h, cc1h)
+	}
+	if claude && (usedVars["cc"] || usedVars["cc1h"]) {
+		represented := cc1h
+		cc5mQty := cc5m
+		if cc5mQty == 0 && cc1h == 0 && ccTotal > 0 {
+			cc5mQty = ccTotal
+		}
+		if usedVars["cc"] {
+			represented += cc5mQty
+		}
+		if remaining := ccTotal - represented; remaining > 0 && (cc5m > 0 || cc1h > 0) {
+			// Preserve the unclassified Claude cache-creation remainder without
+			// inventing a price: the synthetic var is not referenced by the
+			// expression, so its marginal weight stays zero.
+			varItems.add("__cc_remainder", usageItemCacheCreation, remaining)
+		}
 	}
 	if usedVars["img"] {
 		varItems.add("img", usageItemImageInput, img)

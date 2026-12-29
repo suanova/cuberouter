@@ -22,9 +22,11 @@ package service
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/shopspring/decimal"
 )
 
@@ -43,8 +45,13 @@ type usageExportAccumulator struct {
 }
 
 type usageExportTokenGroup struct {
-	Lines            map[string]*usageExportAccumulator
-	ModelPriceBilled bool
+	Lines                map[string]*usageExportAccumulator
+	ModelPriceBilled     bool
+	RequestSuccessCount  int
+	RequestFailureCount  int
+	FailureOnlyCount     int
+	RequestOriginalQuota decimal.Decimal
+	RequestQuota         decimal.Decimal
 }
 
 func newUsageExportTokenGroup() *usageExportTokenGroup {
@@ -85,39 +92,66 @@ func collectUsageExportTokenGroups(
 	bucketSeconds int64,
 ) (map[usageRowKey]*usageExportTokenGroup, error) {
 	groups := make(map[usageRowKey]*usageExportTokenGroup)
-	err := stream(func(log model.UsageExportLogRow) error {
-		if log.Type != model.LogTypeConsume || log.UsageSource != model.LogUsageSourceText {
-			return nil
-		}
-		key := usageExportKeyForLog(log, resolver, bucketSeconds)
+	ensureGroup := func(key usageRowKey) *usageExportTokenGroup {
 		group := groups[key]
 		if group == nil {
 			group = newUsageExportTokenGroup()
 			groups[key] = group
 		}
-		if isSettleFailedLog(log.Other) {
+		return group
+	}
+	err := stream(func(log model.UsageExportLogRow) error {
+		if log.UsageSource != model.LogUsageSourceText {
 			return nil
 		}
-		lines, requestBilled := buildTokenExportLines(log)
-		if requestBilled {
-			group.ModelPriceBilled = true
-			return nil
-		}
-		if len(lines) == 0 {
-			return nil
-		}
-		discount := model.NormalizeDiscountRatio(log.DiscountRatio)
-		quota := decimal.NewFromInt(int64(log.Quota))
-		original := quota.Div(decimal.NewFromFloat(discount))
-		for _, line := range allocateUsageLineQuotas(original, quota, lines) {
-			acc := group.Lines[line.Type]
-			if acc == nil {
-				acc = &usageExportAccumulator{}
-				group.Lines[line.Type] = acc
+		if log.Type == model.LogTypeConsume {
+			key := usageExportKeyForLog(log, resolver, bucketSeconds)
+			group := ensureGroup(key)
+			settleFailed := isSettleFailedLog(log.Other)
+			if isModelPriceLog(log.Other) {
+				group.ModelPriceBilled = true
+				if log.Outcome == model.UsageOutcomeFailed {
+					group.RequestFailureCount++
+				} else {
+					group.RequestSuccessCount++
+				}
+				if !settleFailed {
+					discount := model.NormalizeDiscountRatio(log.DiscountRatio)
+					quota := decimal.NewFromInt(int64(log.Quota))
+					group.RequestQuota = group.RequestQuota.Add(quota)
+					group.RequestOriginalQuota = group.RequestOriginalQuota.Add(quota.Div(decimal.NewFromFloat(discount)))
+				}
+				return nil
 			}
-			acc.Quantity += line.Quantity
-			acc.OriginalQuota = acc.OriginalQuota.Add(line.OriginalQuota)
-			acc.Quota = acc.Quota.Add(line.Quota)
+			if settleFailed {
+				return nil
+			}
+			lines, requestBilled := buildTokenExportLines(log)
+			if requestBilled {
+				group.ModelPriceBilled = true
+				return nil
+			}
+			if len(lines) == 0 {
+				return nil
+			}
+			discount := model.NormalizeDiscountRatio(log.DiscountRatio)
+			quota := decimal.NewFromInt(int64(log.Quota))
+			original := quota.Div(decimal.NewFromFloat(discount))
+			for _, line := range allocateUsageLineQuotas(original, quota, lines) {
+				acc := group.Lines[line.Type]
+				if acc == nil {
+					acc = &usageExportAccumulator{}
+					group.Lines[line.Type] = acc
+				}
+				acc.Quantity += line.Quantity
+				acc.OriginalQuota = acc.OriginalQuota.Add(line.OriginalQuota)
+				acc.Quota = acc.Quota.Add(line.Quota)
+			}
+			return nil
+		}
+		if log.Outcome == model.UsageOutcomeFailed && (log.Type == model.LogTypeError || log.Type == model.LogTypeUsageFailure) {
+			key := usageExportKeyForLog(log, resolver, bucketSeconds)
+			ensureGroup(key).FailureOnlyCount++
 		}
 		return nil
 	})
@@ -212,6 +246,9 @@ func buildTokenItemsForRow(
 	granularity string,
 	variant usageExportVariant,
 	group *usageExportTokenGroup,
+	targetOriginal decimal.Decimal,
+	targetQuota decimal.Decimal,
+	allowCostFallback bool,
 ) []dto.SelfUsageExportItem {
 	type tokenEntry struct {
 		itemType string
@@ -259,8 +296,6 @@ func buildTokenItemsForRow(
 			quotaPortions[i] = entry.quota
 			totalQuantity += entry.quantity
 		}
-		targetOriginal := decimal.NewFromFloat(row.OriginalQuota)
-		targetQuota := decimal.NewFromFloat(float64(row.Quota))
 		originalValues := allocateReconciled(targetOriginal, originalPortions, quantities, totalQuantity)
 		quotaValues := allocateReconciled(targetQuota, quotaPortions, quantities, totalQuantity)
 
@@ -276,7 +311,7 @@ func buildTokenItemsForRow(
 		return items
 	}
 
-	if row.OriginalQuota == 0 && row.Quota == 0 {
+	if !allowCostFallback || (targetOriginal.IsZero() && targetQuota.IsZero()) {
 		return nil
 	}
 	item := baseUsageExportItem(row, granularity, variant)
@@ -286,8 +321,8 @@ func buildTokenItemsForRow(
 		item.Type = usageItemOther
 	}
 	item.Quantity = 1
-	item.OriginalQuota = row.OriginalQuota
-	item.Quota = float64(row.Quota)
+	item.OriginalQuota = targetOriginal.InexactFloat64()
+	item.Quota = targetQuota.InexactFloat64()
 	return []dto.SelfUsageExportItem{item}
 }
 
@@ -331,6 +366,102 @@ func sortUsageExportItems(items []dto.SelfUsageExportItem) {
 	})
 }
 
+func usageModelIsRequestBilled(modelName string) bool {
+	for _, pricing := range model.GetPricing() {
+		if pricing.ModelName != modelName {
+			continue
+		}
+		if len(pricing.BillingUsageSchema) > 0 {
+			return true
+		}
+		if strings.TrimSpace(pricing.BillingExpr) != "" && len(billingexpr.UsedUsageKeys(pricing.BillingExpr)) > 0 {
+			return true
+		}
+		if pricing.VideoPrices != nil || pricing.ImagePrices != nil {
+			return true
+		}
+		return pricing.QuotaType == 1 && pricing.ModelPrice > 0
+	}
+	return false
+}
+
+func isRequestBilledFailureOnlyGroup(row usageRow) bool {
+	if row.RequestCount <= 0 || row.SuccessCount > 0 || row.OriginalQuota != 0 ||
+		row.Quota != 0 || row.PromptTokens+row.CompletionTokens > 0 {
+		return false
+	}
+	if row.Type == ModelUsageTypeVideo {
+		return true
+	}
+	if strings.HasPrefix(row.ModelName, "mj_") || row.ModelName == "swap_face" {
+		return true
+	}
+	if row.Type != ModelUsageTypeImage && row.Type != ModelUsageTypeAudio {
+		return false
+	}
+	return usageModelIsRequestBilled(row.ModelName)
+}
+
+func buildMixedUsageExportItems(
+	row usageRow,
+	granularity string,
+	variant usageExportVariant,
+	group *usageExportTokenGroup,
+) []dto.SelfUsageExportItem {
+	requestSuccess := group.RequestSuccessCount
+	requestFailure := group.RequestFailureCount + group.FailureOnlyCount
+	if requestSuccess > row.SuccessCount {
+		requestSuccess = row.SuccessCount
+	}
+	if requestFailure > row.FailureCount {
+		requestFailure = row.FailureCount
+	}
+
+	tokenOriginalSum := decimal.Zero
+	tokenQuotaSum := decimal.Zero
+	tokenQuantity := 0.0
+	for _, acc := range group.Lines {
+		if acc.Quantity <= 0 {
+			continue
+		}
+		tokenOriginalSum = tokenOriginalSum.Add(acc.OriginalQuota)
+		tokenQuotaSum = tokenQuotaSum.Add(acc.Quota)
+		tokenQuantity += acc.Quantity
+	}
+
+	quantities := []float64{float64(requestSuccess), tokenQuantity}
+	totalQuantity := float64(requestSuccess) + tokenQuantity
+	targetOriginal := decimal.NewFromFloat(row.OriginalQuota)
+	targetQuota := decimal.NewFromFloat(float64(row.Quota))
+	originalParts := allocateReconciled(
+		targetOriginal,
+		[]decimal.Decimal{group.RequestOriginalQuota, tokenOriginalSum},
+		quantities,
+		totalQuantity,
+	)
+	quotaParts := allocateReconciled(
+		targetQuota,
+		[]decimal.Decimal{group.RequestQuota, tokenQuotaSum},
+		quantities,
+		totalQuantity,
+	)
+
+	requestItem := baseUsageExportItem(row, granularity, variant)
+	requestItem.Type = usageItemRequest
+	requestItem.Quantity = float64(requestSuccess)
+	requestItem.RequestCount = requestSuccess + requestFailure
+	requestItem.SuccessCount = requestSuccess
+	requestItem.FailureCount = requestFailure
+	requestItem.OriginalQuota = originalParts[0].InexactFloat64()
+	requestItem.Quota = quotaParts[0].InexactFloat64()
+
+	items := []dto.SelfUsageExportItem{requestItem}
+	items = append(items, buildTokenItemsForRow(
+		row, granularity, variant, group, originalParts[1], quotaParts[1], false,
+	)...)
+	return items
+}
+
 func buildUsageExportItems(
 	rows []usageRow,
 	granularity string,
@@ -340,8 +471,12 @@ func buildUsageExportItems(
 	items := make([]dto.SelfUsageExportItem, 0, len(rows))
 	for _, row := range rows {
 		group := groups[usageExportRowKey(row)]
-		requestBilled := row.Async || (group != nil && group.ModelPriceBilled)
+		requestBilled := row.Async || (group != nil && group.ModelPriceBilled) || isRequestBilledFailureOnlyGroup(row)
 		if requestBilled {
+			if group != nil && len(group.Lines) > 0 && !row.Async {
+				items = append(items, buildMixedUsageExportItems(row, granularity, variant, group)...)
+				continue
+			}
 			item := baseUsageExportItem(row, granularity, variant)
 			item.Type = usageItemRequest
 			item.Quantity = float64(row.SuccessCount)
@@ -353,7 +488,11 @@ func buildUsageExportItems(
 			items = append(items, item)
 			continue
 		}
-		items = append(items, buildTokenItemsForRow(row, granularity, variant, group)...)
+		targetOriginal := decimal.NewFromFloat(row.OriginalQuota)
+		targetQuota := decimal.NewFromFloat(float64(row.Quota))
+		items = append(items, buildTokenItemsForRow(
+			row, granularity, variant, group, targetOriginal, targetQuota, true,
+		)...)
 	}
 	sortUsageExportItems(items)
 	return items

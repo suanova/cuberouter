@@ -357,3 +357,83 @@ func TestUsageExportItemOrder(t *testing.T) {
 		assert.LessOrEqual(t, typeOrder[prev.Type], typeOrder[cur.Type])
 	}
 }
+
+func TestExportSelfUsageFailureOnlyVideoSubmissionEmitsRequestRow(t *testing.T) {
+	db := newSelfUsageTestDB(t)
+	ts := time.Date(2026, 11, 3, 10, 0, 0, 0, time.Local).Unix()
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
+	require.NoError(t, db.Create(&model.Model{ModelName: "wan3.0-video", Tags: "视频生成"}).Error)
+	require.NoError(t, db.Create(&model.Log{
+		UserId: 7, ActorUserId: 7, Type: model.LogTypeUsageFailure, UsageSource: model.LogUsageSourceText,
+		Outcome: model.UsageOutcomeFailed, CreatedAt: ts, ModelName: "wan3.0-video",
+		TokenId: 1, TokenName: "key", BillingAccountType: "personal", RequestId: "submit-fail",
+	}).Error)
+
+	data, err := ExportSelfUsage(SelfUsageQuery{
+		ActorUserId: 7,
+		StartTs:     ts - 60,
+		EndTs:       ts + 60,
+	}, SelfUsageGranularityDay)
+	require.NoError(t, err)
+	assert.Equal(t, 1, data.Total)
+	assert.Equal(t, 1, data.Exported)
+	require.Len(t, data.Items, 1)
+	item := data.Items[0]
+	assert.Equal(t, usageItemRequest, item.Type)
+	assert.Equal(t, "wan3.0-video", item.ModelName)
+	assert.Equal(t, 1, item.RequestCount)
+	assert.Equal(t, 0, item.SuccessCount)
+	assert.Equal(t, 1, item.FailureCount)
+	assert.Zero(t, item.Quantity)
+	assert.Zero(t, item.OriginalQuota)
+	assert.Zero(t, item.Quota)
+}
+
+func TestExportSelfUsageSeparatesTokenPricedAndPerCallGroups(t *testing.T) {
+	db := newSelfUsageTestDB(t)
+	ts := time.Date(2026, 11, 3, 10, 0, 0, 0, time.Local).Unix()
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
+	require.NoError(t, db.Create(&model.Model{ModelName: "hybrid", Tags: "工具"}).Error)
+	require.NoError(t, db.Create(&[]model.Log{
+		{
+			UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText,
+			CreatedAt: ts, ModelName: "hybrid", TokenId: 1, TokenName: "key", BillingAccountType: "personal",
+			RequestId: "token", PromptTokens: 100, CompletionTokens: 50, Quota: 200, DiscountRatio: 1,
+			Other: `{"model_ratio":1,"completion_ratio":2}`,
+		},
+		{
+			UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText,
+			CreatedAt: ts, ModelName: "hybrid", TokenId: 1, TokenName: "key", BillingAccountType: "personal",
+			RequestId: "call", PromptTokens: 120, Quota: 300, DiscountRatio: 1,
+			Other: `{"model_price":0.04}`,
+		},
+	}).Error)
+
+	data, err := ExportSelfUsage(SelfUsageQuery{
+		ActorUserId: 7,
+		StartTs:     ts - 60,
+		EndTs:       ts + 60,
+	}, SelfUsageGranularityDay)
+	require.NoError(t, err)
+	assert.Equal(t, 1, data.Total)
+	assert.Equal(t, 1, data.Exported)
+	byType := exportItemsByType(t, data.Items)
+	require.Len(t, byType, 3)
+	requestItem, hasRequest := byType[usageItemRequest]
+	require.True(t, hasRequest)
+	assert.Equal(t, 1, requestItem.RequestCount)
+	assert.Equal(t, 1, requestItem.SuccessCount)
+	assert.Zero(t, requestItem.FailureCount)
+	assert.Equal(t, 1.0, requestItem.Quantity)
+	assert.InDelta(t, 300.0, requestItem.OriginalQuota, 1e-6)
+	assert.InDelta(t, 300.0, requestItem.Quota, 1e-6)
+	assert.Equal(t, 100.0, byType[usageItemInputToken].Quantity)
+	assert.Equal(t, 50.0, byType[usageItemOutputToken].Quantity)
+	assert.InDelta(t, 100.0, byType[usageItemInputToken].OriginalQuota, 1e-6)
+	assert.InDelta(t, 100.0, byType[usageItemOutputToken].OriginalQuota, 1e-6)
+	assert.InDelta(t, 100.0, byType[usageItemInputToken].Quota, 1e-6)
+	assert.InDelta(t, 100.0, byType[usageItemOutputToken].Quota, 1e-6)
+	original, quota := sumExportItemQuotas(data.Items)
+	assert.InDelta(t, 500.0, original, 1e-6)
+	assert.InDelta(t, 500.0, quota, 1e-6)
+}

@@ -170,6 +170,111 @@ func TestBuildTokenExportLinesImageTokensAndFallback(t *testing.T) {
 	assert.Empty(t, requestLines)
 }
 
+func TestBuildTokenExportLinesClaudePreservesUnclassifiedCacheRemainder(t *testing.T) {
+	log := model.UsageExportLogRow{
+		PromptTokens: 100,
+		Other: `{"claude":true,"usage_semantic":"anthropic","model_ratio":1,"completion_ratio":5,` +
+			`"cache_creation_tokens":70,"cache_creation_tokens_5m":30,` +
+			`"cache_creation_ratio":3,"cache_creation_ratio_5m":2}`,
+	}
+	lines, requestBilled := buildTokenExportLines(log)
+	require.False(t, requestBilled)
+	byType := exportLinesByType(t, lines)
+	assert.Equal(t, 100.0, byType[usageItemInputToken].Quantity)
+	assert.Equal(t, 30.0, byType[usageItemCacheCreation5m].Quantity)
+	assert.InDelta(t, 60.0, byType[usageItemCacheCreation5m].Weight, 1e-9)
+	assert.Equal(t, 40.0, byType[usageItemCacheCreation].Quantity)
+	assert.InDelta(t, 120.0, byType[usageItemCacheCreation].Weight, 1e-9)
+}
+
+func TestBuildTokenExportLinesTieredClaudePreservesUnclassifiedCacheRemainder(t *testing.T) {
+	expr := `tier("base", p * 3 + c * 15 + cc * 3.75 + cc1h * 6)`
+	other := `{"claude":true,"usage_semantic":"anthropic","billing_mode":"tiered_expr","expr_b64":"` + encodeTestExpr(expr) + `",` +
+		`"cache_creation_tokens":70,"cache_creation_tokens_5m":30}`
+	lines, requestBilled := buildTokenExportLines(model.UsageExportLogRow{
+		PromptTokens:     100,
+		CompletionTokens: 10,
+		Other:            other,
+	})
+	require.False(t, requestBilled)
+	byType := exportLinesByType(t, lines)
+	assert.Equal(t, 30.0, byType[usageItemCacheCreation5m].Quantity)
+	assert.InDelta(t, 112.5, byType[usageItemCacheCreation5m].Weight, 1e-6)
+	assert.Equal(t, 40.0, byType[usageItemCacheCreation].Quantity)
+	assert.InDelta(t, 0.0, byType[usageItemCacheCreation].Weight, 1e-6)
+}
+
+func TestBuildTokenExportLinesRatioModelAudioQuantitiesAndWeights(t *testing.T) {
+	audioLog := model.UsageExportLogRow{
+		PromptTokens:     100,
+		CompletionTokens: 50,
+		Other: `{"model_ratio":1,"completion_ratio":2,"audio_ratio":10,"audio_completion_ratio":4,` +
+			`"audio_input":40,"audio_output":20,"text_input":60,"text_output":30}`,
+	}
+	lines, requestBilled := buildTokenExportLines(audioLog)
+	require.False(t, requestBilled)
+	byType := exportLinesByType(t, lines)
+	require.Len(t, byType, 4)
+	assert.Equal(t, 60.0, byType[usageItemInputToken].Quantity)
+	assert.InDelta(t, 60.0, byType[usageItemInputToken].Weight, 1e-9)
+	assert.Equal(t, 30.0, byType[usageItemOutputToken].Quantity)
+	assert.InDelta(t, 60.0, byType[usageItemOutputToken].Weight, 1e-9)
+	assert.Equal(t, 40.0, byType[usageItemAudioInput].Quantity)
+	assert.InDelta(t, 400.0, byType[usageItemAudioInput].Weight, 1e-9)
+	assert.Equal(t, 20.0, byType[usageItemAudioOutput].Quantity)
+	assert.InDelta(t, 800.0, byType[usageItemAudioOutput].Weight, 1e-9)
+
+	geminiLog := model.UsageExportLogRow{
+		PromptTokens:     100,
+		CompletionTokens: 50,
+		Other: `{"model_ratio":1,"completion_ratio":2,"audio_input_price":2,` +
+			`"audio_input_token_count":40}`,
+	}
+	geminiLines, requestBilled := buildTokenExportLines(geminiLog)
+	require.False(t, requestBilled)
+	gemini := exportLinesByType(t, geminiLines)
+	assert.Equal(t, 60.0, gemini[usageItemInputToken].Quantity)
+	assert.InDelta(t, 60.0, gemini[usageItemInputToken].Weight, 1e-9)
+	assert.Equal(t, 50.0, gemini[usageItemOutputToken].Quantity)
+	assert.InDelta(t, 100.0, gemini[usageItemOutputToken].Weight, 1e-9)
+	assert.Equal(t, 40.0, gemini[usageItemAudioInput].Quantity)
+	assert.InDelta(t, 40.0, gemini[usageItemAudioInput].Weight, 1e-9)
+}
+
+func TestBuildTokenExportLinesTieredImageOutputRequiresReliableBreakdown(t *testing.T) {
+	expr := `tier("base", p * 1 + c * 2 + img_o * 10)`
+	otherWithoutBreakdown := `{"billing_mode":"tiered_expr","expr_b64":"` + encodeTestExpr(expr) + `","usage_semantic":"openai"}`
+	lines, requestBilled := buildTokenExportLines(model.UsageExportLogRow{
+		PromptTokens:     100,
+		CompletionTokens: 50,
+		Other:            otherWithoutBreakdown,
+	})
+	require.False(t, requestBilled)
+	byType := exportLinesByType(t, lines)
+	_, hasImageOutput := byType[usageItemImageOutput]
+	assert.False(t, hasImageOutput)
+	assert.Equal(t, 100.0, byType[usageItemInputToken].Quantity)
+	assert.InDelta(t, 100.0, byType[usageItemInputToken].Weight, 1e-6)
+	assert.Equal(t, 50.0, byType[usageItemOutputToken].Quantity)
+	assert.InDelta(t, 100.0, byType[usageItemOutputToken].Weight, 1e-6)
+
+	otherWithBreakdown := `{"billing_mode":"tiered_expr","expr_b64":"` + encodeTestExpr(expr) + `","usage_semantic":"openai","text_output":20}`
+	lines, requestBilled = buildTokenExportLines(model.UsageExportLogRow{
+		PromptTokens:     100,
+		CompletionTokens: 50,
+		Other:            otherWithBreakdown,
+	})
+	require.False(t, requestBilled)
+	byType = exportLinesByType(t, lines)
+	require.Len(t, byType, 3)
+	assert.Equal(t, 100.0, byType[usageItemInputToken].Quantity)
+	assert.InDelta(t, 100.0, byType[usageItemInputToken].Weight, 1e-6)
+	assert.Equal(t, 20.0, byType[usageItemOutputToken].Quantity)
+	assert.InDelta(t, 40.0, byType[usageItemOutputToken].Weight, 1e-6)
+	assert.Equal(t, 30.0, byType[usageItemImageOutput].Quantity)
+	assert.InDelta(t, 300.0, byType[usageItemImageOutput].Weight, 1e-6)
+}
+
 func TestIsSettleFailedLog(t *testing.T) {
 	assert.True(t, isSettleFailedLog(`{"settle_failed":true}`))
 	assert.False(t, isSettleFailedLog(`{"settle_failed":false}`))
