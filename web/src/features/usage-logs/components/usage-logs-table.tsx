@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
+import { useEffect, useEffectEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -124,7 +125,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
-  const { data, isLoading, isFetching } = useQuery({
+  const { data, isLoading, isFetching, isPlaceholderData } = useQuery({
     queryKey: [
       'logs',
       logCategory,
@@ -183,8 +184,15 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     manualPagination: true,
     manualFiltering: true,
     totalCount: data?.total || 0,
-    ensurePageInRange,
   })
+
+  // A URL replacement can re-render this page before the router commits it.
+  // Only correct an out-of-range page when its own result has settled.
+  const checkPage = useEffectEvent(ensurePageInRange)
+  const pageCount = table.getPageCount()
+  useEffect(() => {
+    if (!isFetching && !isPlaceholderData) checkPage(pageCount)
+  }, [pagination.pageIndex, pageCount, isFetching, isPlaceholderData])
 
   const isCommon = logCategory === 'common'
 

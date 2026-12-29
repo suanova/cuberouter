@@ -46,10 +46,11 @@ vi.mock('@tanstack/react-router', () => ({
   }),
   useNavigate: () => navigateMock,
 }))
-vi.mock('@/components/data-table', () => ({
+vi.mock('@/components/data-table', async () => ({
+  useDataTable: (await import('@/components/data-table/hooks/use-data-table'))
+    .useDataTable,
   DataTableViewOptions: () => null,
   DataTablePage: ({ toolbar }: { toolbar: ReactNode }) => toolbar,
-  useDataTable: () => ({ table: {} }),
 }))
 vi.mock('../../lib/columns', () => ({ useColumnsByCategory: () => [] }))
 vi.mock('../usage-logs-mobile-card', () => ({
@@ -168,7 +169,7 @@ describe('log filter bars', () => {
         status: 200,
         statusText: 'OK',
         headers: {},
-        data: { success: true, data: { items: [], total: 0 } },
+        data: { success: true, data: { items: [], total: 1 } },
       }
     }
     useAuthStore.getState().auth.setUser(null)
@@ -231,6 +232,29 @@ describe('log filter bars', () => {
       )
     }
   )
+
+  test('an out-of-range log link replaces the URL only once while navigation is pending', async () => {
+    routeState.search = { page: 2, pageSize: 50, model: 'astra' }
+    const client = new QueryClient()
+    const table = () => (
+      <QueryClientProvider client={client}>
+        <UsageLogsProvider>
+          <UsageLogsTable logCategory='common' />
+        </UsageLogsProvider>
+      </QueryClientProvider>
+    )
+    const view = render(table())
+    await waitFor(() => expect(navigateMock).toHaveBeenCalled())
+    view.rerender(table())
+    expect(navigateMock).toHaveBeenCalledTimes(1)
+    const redirect = navigateMock.mock.calls[0][0]
+    expect(redirect.replace).toBe(true)
+    expect(redirect.search(routeState.search)).toEqual({
+      model: 'astra',
+      pageSize: 50,
+      page: undefined,
+    })
+  })
 
   test('changing the model sends only the new list and stats requests', async () => {
     const client = new QueryClient()
