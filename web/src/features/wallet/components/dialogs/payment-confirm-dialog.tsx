@@ -30,7 +30,10 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { Skeleton } from '@/components/ui/skeleton'
-import { formatLocalCurrencyAmount } from '@/lib/currency'
+import {
+  formatLocalCurrencyAmount,
+  isCurrencyDisplayEnabled,
+} from '@/lib/currency'
 
 import { DEFAULT_DISCOUNT_RATE } from '../../constants'
 import {
@@ -103,11 +106,17 @@ export function PaymentConfirmDialog({
             {/* 充值数量已是展示货币单位(CNY 为元、USD 为美元、TOKENS 为 token 数),
                 与服务端 getPayMoney/getTopUpQuota 的语义一致;此处只加符号,不再乘汇率。 */}
             <span className='text-lg font-semibold'>
-              {formatLocalCurrencyAmount(topupAmount, {
-                digitsLarge: 2,
-                digitsSmall: 2,
-                abbreviate: false,
-              })}
+              {formatLocalCurrencyAmount(
+                topupAmount,
+                isCurrencyDisplayEnabled()
+                  ? {
+                      digitsLarge: 2,
+                      digitsSmall: 2,
+                      minimumFractionDigits: 2,
+                      abbreviate: false,
+                    }
+                  : { digitsLarge: 2, digitsSmall: 2, abbreviate: false }
+              )}
             </span>
           </div>
 

@@ -50,9 +50,9 @@ import {
   getCurrencyDisplay,
   localToUsdNumber,
 } from '@/lib/currency'
-import { formatNumber } from '@/lib/format'
 
 import { useBillingHistory } from '../../hooks/use-billing-history'
+import { formatCurrency } from '../../lib'
 import {
   getStatusConfig,
   getPaymentMethodName,
@@ -265,6 +265,7 @@ export function BillingHistoryDialog({
                             {formatCurrencyFromUSD(amountUSD, {
                               digitsLarge: 2,
                               digitsSmall: 2,
+                              minimumFractionDigits: 2,
                               abbreviate: false,
                             })}
                           </div>
@@ -275,8 +276,8 @@ export function BillingHistoryDialog({
                           </Label>
                           <div className='text-sm font-semibold text-red-600'>
                             {record.currency
-                              ? `${record.currency} ${formatNumber(record.money)}`
-                              : formatNumber(record.money)}
+                              ? `${record.currency} ${formatCurrency(record.money)}`
+                              : formatCurrency(record.money)}
                           </div>
                         </div>
                       </div>

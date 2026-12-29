@@ -6686,6 +6686,7 @@
     "Error Type": "Error Type",
     "Error Code": "Error Code",
     "Upstream Status Code": "Upstream Status Code",
-    "Response Headers": "Response Headers"
+    "Response Headers": "Response Headers",
+    "Available rewards are below the minimum transfer amount": "Available rewards are below the minimum transfer amount"
   }
 }

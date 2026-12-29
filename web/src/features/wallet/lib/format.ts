@@ -104,6 +104,7 @@ export function getLocalCurrencySymbol(): string {
 /**
  * Format currency amount that is already in local currency.
  * This is used for payment amounts that have been calculated via priceRatio.
+ * Always keeps exactly two fraction digits so wallet amounts read like money.
  */
 export function formatCurrency(amount: number | string): string {
   const numeric =
@@ -111,8 +112,8 @@ export function formatCurrency(amount: number | string): string {
   if (!Number.isFinite(numeric)) return '-'
 
   return new Intl.NumberFormat(undefined, {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: Math.abs(numeric) >= 1 ? 2 : 4,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   }).format(numeric)
 }
 

@@ -29,8 +29,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { formatCnyAmount } from '@/lib/currency'
-import { formatQuota } from '@/lib/format'
+import { formatCnyAmount, formatQuotaToCents } from '@/lib/currency'
 import {
   ACCOUNT_CONTEXT_TYPE,
   useAccountContextStore,
@@ -41,6 +40,12 @@ import type { WalletOrganization } from '../types'
 
 interface OrganizationStatsCardProps {
   organizations: WalletOrganization[]
+}
+
+const FIXED_TWO_DECIMALS = {
+  digitsLarge: 2,
+  digitsSmall: 2,
+  minimumFractionDigits: 2,
 }
 
 export function OrganizationStatsCard(props: OrganizationStatsCardProps) {
@@ -117,7 +122,7 @@ export function OrganizationStatsCard(props: OrganizationStatsCardProps) {
             {t('Organization Quota')}
           </div>
           <div className='text-foreground mt-1.5 font-mono text-sm font-bold tracking-tight break-all tabular-nums sm:mt-2.5 sm:text-2xl'>
-            {formatQuota(quotaLimit)}
+            {formatQuotaToCents(quotaLimit)}
           </div>
         </div>
         <div className='min-w-0 px-2.5 py-2.5 sm:px-5 sm:py-4'>
@@ -125,7 +130,7 @@ export function OrganizationStatsCard(props: OrganizationStatsCardProps) {
             {t('Used')}
           </div>
           <div className='text-foreground mt-1.5 font-mono text-sm font-bold tracking-tight break-all tabular-nums sm:mt-2.5 sm:text-2xl'>
-            {formatQuota(selected.member_used_quota)}
+            {formatQuotaToCents(selected.member_used_quota)}
           </div>
         </div>
       </div>
@@ -144,7 +149,10 @@ export function OrganizationStatsCard(props: OrganizationStatsCardProps) {
                 {t('Platform amount')}
               </div>
               <div className='text-foreground mt-1.5 font-mono text-sm font-bold tracking-tight break-all tabular-nums sm:mt-2.5 sm:text-2xl'>
-                {formatCnyAmount(memberBilling.platform_amount)}
+                {formatCnyAmount(
+                  memberBilling.platform_amount,
+                  FIXED_TWO_DECIMALS
+                )}
               </div>
             </div>
             <div className='min-w-0 px-2.5 py-2.5 sm:px-5 sm:py-4'>
@@ -152,7 +160,10 @@ export function OrganizationStatsCard(props: OrganizationStatsCardProps) {
                 {t('Settlement amount')}
               </div>
               <div className='text-foreground mt-1.5 font-mono text-sm font-bold tracking-tight break-all tabular-nums sm:mt-2.5 sm:text-2xl'>
-                {formatCnyAmount(memberBilling.settlement_amount)}
+                {formatCnyAmount(
+                  memberBilling.settlement_amount,
+                  FIXED_TWO_DECIMALS
+                )}
               </div>
             </div>
           </div>
