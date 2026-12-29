@@ -16,9 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { createRef } from 'react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import i18next from 'i18next'
+import { createRef } from 'react'
 import { beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import {
@@ -32,8 +39,19 @@ import {
   type ModelPricingEditorPanelHandle,
 } from '../model-pricing-sheet'
 
+const pricingData = vi.hoisted(() => ({
+  models: [] as Array<{
+    model_name: string
+    billing_usage_schema?: Record<
+      string,
+      { type?: string; unit?: string; enum?: string[] }
+    >
+  }>,
+  offPeakWindow: { start_hour: 22, end_hour: 8, timezone: 'Asia/Shanghai' },
+}))
+
 vi.mock('@/features/pricing/hooks/use-pricing-data', () => ({
-  usePricingData: () => ({ models: [] }),
+  usePricingData: () => pricingData,
 }))
 
 function setDisplay(type: CurrencyDisplayType, rate: number): void {
@@ -53,6 +71,8 @@ function setDisplay(type: CurrencyDisplayType, rate: number): void {
 beforeAll(() => {
   i18next.addResourceBundle('en', 'translation', {
     'Price in {{symbol}} per 1M tokens.': 'Price in {{symbol}} per 1M tokens.',
+    '{{symbol}}/1M tokens': '{{symbol}}/1M tokens',
+    'Token prices': 'Token prices',
     'Cost in {{symbol}} per request, regardless of tokens used.':
       'Cost in {{symbol}} per request, regardless of tokens used.',
     'per request': 'per request',
@@ -69,6 +89,7 @@ beforeEach(() => {
   useSystemConfigStore.setState((state) => ({
     config: { ...state.config, currency: { ...DEFAULT_CURRENCY_CONFIG } },
   }))
+  pricingData.models = []
 })
 
 function openPerRequestTab(): void {
@@ -80,10 +101,8 @@ describe('model pricing sheet currency copy', () => {
     setDisplay('CNY', 7.3)
     render(<ModelPricingEditorPanel />)
 
-    // 默认 per-token tab:Input price 下方说明随货币(而非写死 USD)
-    expect(
-      screen.getByText('Price in ¥ per 1M tokens.')
-    ).toBeInTheDocument()
+    // 默认 per-token tab:价格单位随货币(而非写死 USD)
+    expect(screen.getByText('¥/1M tokens')).toBeInTheDocument()
 
     openPerRequestTab()
 
@@ -163,10 +182,9 @@ describe('model pricing sheet image tab', () => {
     )
 
     // 图片按张模型自动停在 Image per image tab(不被 usage schema 切走)
-    expect(screen.getByRole('tab', { name: 'Image per image' })).toHaveAttribute(
-      'aria-selected',
-      'true'
-    )
+    expect(
+      screen.getByRole('tab', { name: 'Image per image' })
+    ).toHaveAttribute('aria-selected', 'true')
 
     // 表内 USD/张 0.0625 原值直通草稿(USD 模式)
     expect(screen.getByDisplayValue('0.0625')).toBeInTheDocument()
@@ -176,5 +194,278 @@ describe('model pricing sheet image tab', () => {
     expect(data?.imagePrices).toEqual({
       rows: [{ tier: 'fast', price: 0.0625 }],
     })
+  })
+})
+
+describe('simple pricing mode (admin metadata editor)', () => {
+  test('loads a length-tiered expression into the tiered form and saves it back as an expression', async () => {
+    setDisplay('CNY', 7.3)
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'claude-tiered',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            'len <= 200000 ? tier("short", p * 1 + c * 2 + cr * 0.1 + cc * 0.2 + cc1h * 0.3) : tier("long", p * 2 + c * 4 + cr * 0.2)',
+        }}
+      />
+    )
+
+    expect(
+      screen.queryByRole('tab', { name: 'Expression' })
+    ).not.toBeInTheDocument()
+    expect(screen.getByDisplayValue('200000')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('2.19')).toBeInTheDocument()
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('tiered_expr')
+    expect(data?.billingExpr).toContain('len <= 200000 ? tier("short"')
+    expect(data?.billingExpr).toContain(': tier("long"')
+  })
+
+  test('loads a flat 1h expression as simple fields and saves it back as an expression', async () => {
+    setDisplay('CNY', 7.3)
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'claude-simple',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            'tier("base", p * 1 + c * 2 + cr * 0.1 + cc * 0.2 + cc1h * 0.3)',
+        }}
+      />
+    )
+
+    expect(
+      screen.queryByRole('tab', { name: 'Expression' })
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Per-token' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(screen.getByDisplayValue('7.3')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('2.19')).toBeInTheDocument()
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('tiered_expr')
+    expect(data?.billingExpr).toContain('cc1h * 0.3')
+  })
+
+  test('loads a weekday peak/off-peak expression into the peak form and saves it back', async () => {
+    setDisplay('CNY', 7.3)
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'deepseek-peak',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            '(weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18))) ? tier("高峰", p * 0.273972602739726 + c * 1.0958904109589042 + cr * 0.00547945205479452) : tier("空闲", p * 0.136986301369863 + c * 0.5479452054794521 + cr * 0.0027397260273972603)',
+        }}
+      />
+    )
+
+    expect(
+      screen.queryByRole('tab', { name: 'Expression' })
+    ).not.toBeInTheDocument()
+    expect(screen.getByDisplayValue('9')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('18')).toBeInTheDocument()
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('tiered_expr')
+    expect(data?.billingExpr).toContain('weekday("Asia/Shanghai") >= 1')
+    expect(data?.billingExpr).toContain('hour("Asia/Shanghai") >= 9')
+    expect(data?.billingExpr).toContain('tier("高峰"')
+    expect(data?.billingExpr).toContain('tier("空闲"')
+  })
+
+  test('loads an image token expression into the image token form and saves it back', async () => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'gpt-image-test',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            'tier("base", p * 4.931506849315069 + c * 0 + cr * 1.2328767123287672 + img * 7.89041095890411 + img_o * 29.589041095890412)',
+        }}
+      />
+    )
+
+    expect(
+      screen.queryByRole('tab', { name: 'Expression' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('tab', { name: 'Image per image' })
+    ).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getAllByText('Image token pricing').length).toBeGreaterThan(0)
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('tiered_expr')
+    expect(data?.billingExpr).toContain('img_o * 29.58904109589')
+  })
+
+  test('loads a pixel-tier image expression and saves it back as constants', async () => {
+    setDisplay('CNY', 7.3)
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'doubao-seedream-5-5',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            'c <= 10195 ? tier("≤2.61MP 0.13元/张", 17808.219178082192) : tier(">2.61MP 0.23元/张", 31506.849315068493)',
+        }}
+      />
+    )
+
+    expect(
+      screen.getByRole('tab', { name: 'Image per image' })
+    ).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByDisplayValue('2.60992')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('0.13')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('0.23')).toBeInTheDocument()
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('tiered_expr')
+    expect(data?.billingExpr).toContain('c <= 10195 ? tier(')
+    expect(data?.billingExpr).toContain('17808.219178082192')
+    expect(data?.billingExpr).toContain('31506.84931506849')
+  })
+
+  test('loads a fixed video price table into Video pricing and can disable off-peak pricing', async () => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'viduq3-pro',
+          billingMode: 'video-per-second',
+          videoPrices: {
+            rows: [
+              {
+                resolution: '1080p',
+                normal_price: 0.75,
+                off_peak_price: 0.375,
+              },
+            ],
+          },
+        }}
+      />
+    )
+
+    expect(screen.getByRole('tab', { name: 'Video pricing' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(
+      screen.getByRole('radio', { name: 'Fixed price per second' })
+    ).toBeChecked()
+    expect(
+      screen.getByRole('switch', { name: 'Enable off-peak price' })
+    ).toBeChecked()
+    expect(screen.getByDisplayValue('0.375')).toBeInTheDocument()
+
+    fireEvent.click(
+      screen.getByRole('switch', { name: 'Enable off-peak price' })
+    )
+    expect(screen.queryByDisplayValue('0.375')).not.toBeInTheDocument()
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('video-per-second')
+    expect(data?.videoPrices).toEqual({
+      rows: [{ resolution: '1080p', normal_price: 0.75, off_peak_price: 0.75 }],
+    })
+  })
+
+  test('loads a task-usage video expression into the readable usage table and saves it as a flat expression', async () => {
+    pricingData.models = [
+      {
+        model_name: 'kling-test',
+        billing_usage_schema: {
+          seconds: { type: 'number', unit: 'second' },
+          mode: { enum: ['std', 'pro'] },
+          sound: { enum: ['on', 'off'] },
+        },
+      },
+    ]
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'kling-test',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            'u("mode") == "pro" ? (u("sound") == "on" ? tier("pro_on", u("seconds") * 0.2) : tier("pro_off", u("seconds") * 0.1)) : tier("std", u("seconds") * 0.05)',
+        }}
+      />
+    )
+
+    expect(
+      screen.queryByRole('tab', { name: 'Expression' })
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Video pricing' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(
+      screen.getByRole('radio', { name: 'Usage-based pricing' })
+    ).toBeChecked()
+    expect(screen.getAllByDisplayValue('0.05').length).toBeGreaterThan(0)
+    expect(screen.getByDisplayValue('0.2')).toBeInTheDocument()
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('tiered_expr')
+    expect(data?.billingExpr).toContain(
+      'u("mode") == "std" && u("sound") == "on" ? tier("std·on", u("seconds") * 0.05)'
+    )
+    expect(data?.billingExpr).toContain(': tier("pro·off", u("seconds") * 0.1)')
+    expect(data?.billingExpr).not.toContain('? (')
+  })
+
+  test('locks complex expressions instead of exposing the expression editor', () => {
+    const onSave = vi.fn()
+
+    render(
+      <ModelPricingEditorPanel
+        simplePricingOnly
+        onSave={onSave}
+        editData={{
+          name: 'claude-tiered',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            'len <= 200000 && c <= 200 ? tier("short", p * 1 + c * 2) : tier("long", p * 2 + c * 4)',
+        }}
+      />
+    )
+
+    expect(
+      screen.queryByRole('tab', { name: 'Expression' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Save model prices' })
+    ).not.toBeInTheDocument()
   })
 })
