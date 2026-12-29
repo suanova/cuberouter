@@ -139,7 +139,7 @@ func assertLogTextSearch(t *testing.T) {
 		Quota: 30, PromptTokens: 11, CompletionTokens: 13}
 	nearToken, nearRequest, nearUpstream, hidden := target, target, target, target
 	nearToken.TokenName = `teamX!\A`
-	nearRequest.RequestId = "Req-354-Beta"
+	nearRequest.RequestId = "请求-354-Beta"
 	nearUpstream.UpstreamRequestId = "Up-354-Red"
 	hidden.Type = LogTypeUsageFailure
 	require.NoError(t, LOG_DB.Create(&[]Log{target, nearToken, nearRequest, nearUpstream, hidden}).Error)
@@ -152,6 +152,7 @@ func assertLogTextSearch(t *testing.T) {
 		{"contains", LogTextFilters{ModelName: "  GPT-6 ", Username: "áLi", TokenName: `M_!\a`, Group: "P-We", RequestID: "Alp", UpstreamRequestID: "BLU"}, 1},
 		{"explicit prefix", LogTextFilters{ModelName: "GpT%", TokenName: `team_!\a%`}, 3},
 		{"explicit suffix", LogTextFilters{ModelName: "%ASTRA", RequestID: "%BETA"}, 1},
+		{"two Unicode characters", LogTextFilters{RequestID: "请求"}, 1},
 		{"anchor is significant", LogTextFilters{ModelName: "astra%"}, 0},
 		{"literal underscore", LogTextFilters{ModelName: "astra", TokenName: "M_"}, 3},
 		{"blank ignored", LogTextFilters{ModelName: "astra", Group: "  ", RequestID: "\t"}, 4},
@@ -177,7 +178,7 @@ func assertLogTextSearch(t *testing.T) {
 			assert.Equal(t, stat.Tpm, self.Tpm)
 		})
 	}
-	for _, pattern := range []string{"%%", " % ", "a%", "a%b%c%d", "_%", " a ", "_", "\x00Alp", "Req%\x00Beta"} {
+	for _, pattern := range []string{"%%", " % ", "a%", "a%b%c%d", "_%", " a ", "_", "请", "%请%", "é%", "\x00Alp", "Req%\x00Beta"} {
 		_, _, err := GetAllLogs(LogTypeUnknown, 0, 0, "", "", "", 0, 10, 0, "", pattern, "", "", 0)
 		require.Error(t, err, pattern)
 		_, err = SumUsedQuota(LogTypeUnknown, 0, 0, LogTextFilters{RequestID: pattern}, 0, "", 0)

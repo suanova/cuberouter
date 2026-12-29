@@ -23,6 +23,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	sqlite "github.com/glebarez/go-sqlite"
@@ -65,10 +66,20 @@ func logSearchPattern(input string) (string, error) {
 		return "", errors.New("搜索模式中不允许包含 NUL 字符")
 	}
 	value := strings.TrimSpace(input)
-	if value != "" && !strings.Contains(value, "%") {
+	if value == "" {
+		return "", nil
+	}
+	if !strings.Contains(value, "%") {
 		value = "%" + value + "%"
 	}
-	return value, validateLikePattern(value)
+	if err := validateLikePattern(value); err != nil {
+		return "", err
+	}
+	// The shared validator checks bytes. A single multibyte character is still one search character.
+	if utf8.RuneCountInString(value)-strings.Count(value, "%") < 2 {
+		return "", errors.New("使用模糊搜索时，关键词长度至少为 2 个字符")
+	}
+	return value, nil
 }
 
 func (filter textFilter) condition(dialect common.DatabaseType) (string, string, error) {
