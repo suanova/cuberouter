@@ -194,6 +194,27 @@ describe('log filter bars', () => {
     }
   )
 
+  test.each(['common', 'task', 'drawing'] as const)(
+    '%s returns to the first page when submitting unchanged filters from page 2',
+    async (section) => {
+      const filters =
+        section === 'common' ? { model: 'astra' } : { filter: '354' }
+      routeState.search = {
+        startTime: 1700000000000,
+        endTime: 1700003600000,
+        page: 2,
+        ...filters,
+      }
+      renderBar(new QueryClient(), section)
+      await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+      expect(navigateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.objectContaining({ ...filters, page: 1 }),
+        })
+      )
+    }
+  )
+
   test('changing the search does not refetch the previous filter, but repeating it does', async () => {
     const client = new QueryClient()
     const fetchPrevious = vi.fn().mockResolvedValue([])
@@ -237,7 +258,7 @@ describe('log filter bars', () => {
 
     expect(
       screen.getByText(
-        'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly.'
+        'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Channel and organization IDs match exactly.'
       )
     ).toBeVisible()
   })
@@ -254,7 +275,7 @@ describe('log filter bars', () => {
       renderBar()
       await userEvent.click(screen.getByRole('button', { name: 'Filter' }))
       expect(await screen.findByRole('dialog')).toHaveAccessibleDescription(
-        'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly. Adjust filters, then search to refresh the logs.'
+        'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Channel and organization IDs match exactly. Adjust filters, then search to refresh the logs.'
       )
     } finally {
       media.mockRestore()

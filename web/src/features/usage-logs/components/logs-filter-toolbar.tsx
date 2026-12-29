@@ -96,7 +96,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
   const textSearchHint =
     props.showTextSearchHint !== false
       ? t(
-          'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly.'
+          'Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Channel and organization IDs match exactly.'
         )
       : null
   const hasAdvancedFilters = props.advancedFilters != null

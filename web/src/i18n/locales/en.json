@@ -6688,6 +6688,6 @@
     "Upstream Status Code": "Upstream Status Code",
     "Response Headers": "Response Headers",
     "Available rewards are below the minimum transfer amount": "Available rewards are below the minimum transfer amount",
-    "Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly.": "Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Numeric IDs match exactly."
+    "Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Channel and organization IDs match exactly.": "Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Channel and organization IDs match exactly."
   }
 }

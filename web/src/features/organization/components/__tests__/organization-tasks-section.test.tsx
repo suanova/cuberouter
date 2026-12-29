@@ -199,7 +199,9 @@ describe('organization drawing filters', () => {
       expect(await screen.findByPlaceholderText('Task ID')).toBeVisible()
       if (canViewWideData) {
         expect(screen.getByPlaceholderText('Channel ID')).toBeVisible()
-        expect(screen.getByText(/Numeric IDs match exactly/)).toBeVisible()
+        expect(
+          screen.getByText(/Channel and organization IDs match exactly/)
+        ).toBeVisible()
       } else {
         expect(
           screen.queryByPlaceholderText('Channel ID')
