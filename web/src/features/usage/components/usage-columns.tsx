@@ -205,8 +205,9 @@ export function buildUsageColumns(
       size: 120,
       cell: ({ row }) => {
         const originalQuota = row.original.original_quota
-        // Fee-only rows have actual cost but no original-price data.
-        const missingOriginalCost = originalQuota <= 0 && row.original.quota > 0
+        // Fee-only and refund-only rows have actual cost but no original-price data.
+        const missingOriginalCost =
+          originalQuota <= 0 && row.original.quota !== 0
         return (
           <span className='tabular-nums'>
             {missingOriginalCost ? '—' : formatUsageCost(originalQuota)}

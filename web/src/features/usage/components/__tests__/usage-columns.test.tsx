@@ -228,6 +228,24 @@ describe('usage row cells', () => {
     expect(cellText('quota')).toBe('¥7.30')
   })
 
+  test('renders an em dash for original cost on a refund-only row with no original data', () => {
+    setDisplay('CNY', 7.3)
+
+    render(
+      <RowCells
+        row={row({
+          original_quota: 0,
+          discount_rate: 0,
+          quota: -500000,
+        })}
+      />
+    )
+
+    expect(cellText('original_quota')).toBe('—')
+    expect(cellText('discount_rate')).toBe('—')
+    expect(cellText('quota')).toBe('-¥7.30')
+  })
+
   test('keeps zero original cost for rows whose actual cost is also zero', () => {
     setDisplay('CNY', 7.3)
 
