@@ -104,13 +104,16 @@ func (s *BillingSession) Settle(actualQuota int) error {
 				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
 		}
 	}
-	if s.reconciliationErr != nil {
-		s.reconciliationErr = errors.Join(s.reconciliationErr, tokenErr)
-		return s.reconciliationErr
-	}
 	if tokenErr != nil && s.relayInfo.ForcePreConsume {
+		// The funding leg has already committed or belongs to the credit
+		// worker. Even an unqueued token failure leaves a partial settlement.
+		if !errors.Is(tokenErr, ErrTaskBillingReconciliation) {
+			tokenErr = fmt.Errorf("%w: %w", ErrTaskBillingReconciliation, tokenErr)
+		}
 		s.recordReconciliation(tokenErr)
-		return tokenErr
+	}
+	if s.reconciliationErr != nil {
+		return s.reconciliationErr
 	}
 	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
 	if s.funding.Source() == BillingSourceSubscription {

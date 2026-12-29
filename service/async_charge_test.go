@@ -62,7 +62,7 @@ func runAsyncChargeLossCases(t *testing.T) {
 	t.Log(model.DB.Dialector.Name(), version)
 	t.Run("refill-before-write", runAsyncChargeCacheRefillDuringSlowWrite)
 	t.Run("commit-response-lost", runAsyncChargeCommitResponseLost)
-	for _, scenario := range []string{"reserve", "rollback", "wallet-refund", "token-refund", "settle"} {
+	for _, scenario := range []string{"reserve", "rollback", "wallet-refund", "token-refund", "settle", "token-credit-rejected", "token-debit-failed"} {
 		t.Run(scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario, false) })
 	}
 	for _, scenario := range []string{"reserve-rollback", "rollback", "wallet-refund", "token-refund", "settle", "wallet-settle"} {
@@ -347,6 +347,14 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string, pending bool) {
 				if n == 2 {
 					tx.AddError(errors.New("injected extra token reservation failure"))
 				}
+			case "token-credit-rejected":
+				if n == 2 {
+					tx.AddError(gorm.ErrRecordNotFound)
+				}
+			case "token-debit-failed":
+				if n == 2 {
+					tx.AddError(errors.New("injected token debit failure"))
+				}
 			case "rollback", "token-refund", "settle":
 				if n >= 2 && n <= lastFailure {
 					tx.AddError(errors.New("injected token failure"))
@@ -379,6 +387,32 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string, pending bool) {
 		case "reserve-rollback":
 			err = session.Reserve(100)
 			assert.True(t, session.NeedsRefund(), "the original charge is still refundable")
+		case "token-credit-rejected", "token-debit-failed":
+			// The wallet has committed. Neither an unqueued token failure
+			// nor a later call may turn the partial settlement into success.
+			charged = 60
+			if scenario == "token-debit-failed" {
+				charged = 140
+			}
+			err = session.Settle(charged)
+			require.ErrorIs(t, err, ErrTaskBillingReconciliation)
+			assert.NotErrorIs(t, err, errTaskCreditPending)
+			if scenario == "token-credit-rejected" {
+				assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+			} else {
+				assert.ErrorContains(t, err, "injected token debit failure")
+			}
+			assert.ErrorIs(t, session.Refund(ctx), ErrTaskBillingReconciliation)
+			assert.ErrorIs(t, session.Reserve(160), ErrTaskBillingReconciliation)
+			assert.ErrorIs(t, session.Settle(charged), ErrTaskBillingReconciliation)
+			WaitForBackgroundWork()
+			model.WaitForQuotaCacheWorkers()
+			assert.Equal(t, 1000-charged, getUserQuota(t, user.Id))
+			assert.Equal(t, 500, getTokenRemainQuota(t, token.Id))
+			assert.Equal(t, 100, getTokenUsedQuota(t, token.Id))
+			assert.Equal(t, strconv.Itoa(1000-charged), cache.HGet(fmt.Sprintf("user:%d", user.Id), "Quota"))
+			assert.Equal(t, "500", cache.HGet("token:"+common.GenerateHMAC(token.Key), "RemainQuota"))
+			return
 		case "settle", "wallet-settle":
 			charged = 60
 			err = session.Settle(charged)
