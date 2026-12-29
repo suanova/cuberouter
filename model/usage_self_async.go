@@ -229,7 +229,7 @@ func aggregateUsageTasksInto(byKey map[selfUsageAsyncKey]*SelfUsageAsyncRow, tas
 		if success {
 			row.SuccessCount++
 			row.Quota += task.Quota
-			row.OriginalQuota += float64(task.Quota) / common.NormalizeDiscountRatio(task.DiscountRatio)
+			row.OriginalQuota += float64(task.Quota) / NormalizeDiscountRatio(task.DiscountRatio)
 			continue
 		}
 		row.FailureCount++
@@ -340,7 +340,7 @@ func aggregateUsageJourneysInto(byKey map[selfUsageAsyncKey]*SelfUsageAsyncRow, 
 		if success {
 			row.SuccessCount++
 			row.Quota += journey.Quota
-			row.OriginalQuota += float64(journey.Quota) / common.NormalizeDiscountRatio(journey.DiscountRatio)
+			row.OriginalQuota += float64(journey.Quota) / NormalizeDiscountRatio(journey.DiscountRatio)
 			continue
 		}
 		row.FailureCount++
