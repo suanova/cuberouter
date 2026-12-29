@@ -16,12 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  hashKey,
-  useQuery,
-  useQueryClient,
-  useIsFetching,
-} from '@tanstack/react-query'
+import { useQuery, useQueryClient, useIsFetching } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
 import { Eye, EyeOff } from 'lucide-react'
@@ -45,6 +40,7 @@ import {
 import { getOrganizations } from '@/features/organization/api'
 import { getAccountContextCacheKey } from '@/stores/account-context-store'
 
+import { logSearchKey } from '../api'
 import { LOG_TYPE_ALL_VALUE, LOG_TYPE_FILTERS } from '../constants'
 import { buildSearchParams } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
@@ -232,13 +228,14 @@ export function CommonLogsFilterBar<TData>(
     )
     const search = { ...filterParams, type: [logType], page: 1 }
     // A new URL fetches its own results. Only refresh the active query on a repeat search.
-    const refetchType =
-      hashKey([searchParams]) === hashKey([search]) ? 'active' : 'none'
+    const repeat = logSearchKey(searchParams) === logSearchKey(search)
+    const refetchType = repeat ? 'active' : 'none'
     queryClient.invalidateQueries({ queryKey: ['logs'], refetchType })
     queryClient.invalidateQueries({
       queryKey: ['usage-logs-stats'],
       refetchType,
     })
+    if (repeat) return
     navigate({
       to: '/usage-logs/$section',
       params: { section: 'common' },

@@ -16,8 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { hashKey } from '@tanstack/react-query'
+
 import { api, type ApiRequestConfig } from '@/lib/api'
 
+import { LOG_TYPE_ALL_VALUE } from './constants'
 import { buildQueryParams } from './lib/query-params'
 import { parseTaskArtifactsResponse } from './lib/task-artifacts'
 import type {
@@ -34,6 +37,20 @@ import type {
 // ============================================================================
 // Generic API Helpers
 // ============================================================================
+
+// The URL may include empty filters that the toolbar omits on submit.
+export function logSearchKey(search: Record<string, unknown>) {
+  const filters: Record<string, unknown> = { page: 1 }
+  for (const [key, value] of Object.entries(search)) {
+    if (value == null || value === '') continue
+    if (key === 'type' && Array.isArray(value)) {
+      if (value.length === 0) continue
+      if (value.length === 1 && value[0] === LOG_TYPE_ALL_VALUE) continue
+    }
+    filters[key] = value
+  }
+  return hashKey([filters])
+}
 
 function buildApiPath(endpoint: string, isAdmin: boolean): string {
   return isAdmin ? endpoint : `${endpoint}/self`

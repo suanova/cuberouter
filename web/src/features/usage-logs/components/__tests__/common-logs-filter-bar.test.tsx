@@ -31,6 +31,7 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { CommonLogsFilterBar } from '../common-logs-filter-bar'
+import { TaskLogsFilterBar } from '../task-logs-filter-bar'
 import { UsageLogsProvider, useUsageLogsContext } from '../usage-logs-provider'
 
 const routeState = vi.hoisted(() => ({
@@ -56,12 +57,17 @@ vi.mock('@/features/organization/api', () => ({
 function renderBar(
   client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  })
+  }),
+  section: 'common' | 'task' | 'drawing' = 'common'
 ) {
   return render(
     <QueryClientProvider client={client}>
       <UsageLogsProvider>
-        <CommonLogsFilterBar table={{} as never} />
+        {section === 'common' ? (
+          <CommonLogsFilterBar table={{} as never} />
+        ) : (
+          <TaskLogsFilterBar table={{} as never} logCategory={section} />
+        )}
       </UsageLogsProvider>
     </QueryClientProvider>
   )
@@ -104,12 +110,51 @@ function renderScopeHarness() {
   )
 }
 
-describe('CommonLogsFilterBar billing filter visibility', () => {
+describe('log filter bars', () => {
   beforeEach(() => {
     routeState.search = {}
     navigateMock.mockClear()
     useAuthStore.getState().auth.setUser(null)
   })
+
+  test.each(['common', 'task', 'drawing'] as const)(
+    '%s refreshes an unchanged search with empty URL fields exactly once',
+    async (section) => {
+      routeState.search = {
+        startTime: 1700000000000,
+        endTime: 1700003600000,
+        page: 1,
+        type: [],
+        channel: '',
+        ...(section === 'common' ? { model: 'astra' } : { filter: '354' }),
+      }
+      const client = new QueryClient()
+      const keys = [['logs', section, routeState.search]]
+      if (section === 'common') {
+        keys.push(['usage-logs-stats', routeState.search])
+      }
+      const observers = keys.map((queryKey) => {
+        const queryFn = vi.fn().mockResolvedValue([])
+        const observer = new QueryObserver(client, {
+          queryKey,
+          queryFn,
+          initialData: [],
+          staleTime: Infinity,
+        })
+        return { queryFn, unsubscribe: observer.subscribe(() => {}) }
+      })
+      try {
+        renderBar(client, section)
+        await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+        for (const { queryFn } of observers) {
+          expect(queryFn).toHaveBeenCalledTimes(1)
+        }
+        expect(navigateMock).not.toHaveBeenCalled()
+      } finally {
+        for (const { unsubscribe } of observers) unsubscribe()
+      }
+    }
+  )
 
   test('changing the search does not refetch the previous filter, but repeating it does', async () => {
     const client = new QueryClient()

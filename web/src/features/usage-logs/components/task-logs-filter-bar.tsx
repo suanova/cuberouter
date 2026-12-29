@@ -16,12 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  hashKey,
-  useQuery,
-  useQueryClient,
-  useIsFetching,
-} from '@tanstack/react-query'
+import { useQuery, useQueryClient, useIsFetching } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
 import { useState, useEffect, useCallback, useMemo } from 'react'
@@ -38,6 +33,7 @@ import {
 import { getOrganizations } from '@/features/organization/api'
 import { getAccountContextCacheKey } from '@/stores/account-context-store'
 
+import { logSearchKey } from '../api'
 import { TASK_ACTION_MAPPINGS, TASK_STATUS_MAPPINGS } from '../constants'
 import { buildSearchParams } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
@@ -204,9 +200,12 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
     const filterParams = buildSearchParams(filtersForParams, props.logCategory)
     const search = { ...filterParams, page: 1 }
     // A new URL fetches its own results. Only refresh the active query on a repeat search.
-    const refetchType =
-      hashKey([searchParams]) === hashKey([search]) ? 'active' : 'none'
-    queryClient.invalidateQueries({ queryKey: ['logs'], refetchType })
+    const repeat = logSearchKey(searchParams) === logSearchKey(search)
+    queryClient.invalidateQueries({
+      queryKey: ['logs'],
+      refetchType: repeat ? 'active' : 'none',
+    })
+    if (repeat) return
     navigate({
       to: '/usage-logs/$section',
       params: { section: props.logCategory },
