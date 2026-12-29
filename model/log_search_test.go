@@ -97,26 +97,35 @@ func TestLogTextSearchClickHouse(t *testing.T) {
 	schema = strings.Replace(schema, "CREATE TABLE IF NOT EXISTS logs", "CREATE TEMPORARY TABLE logs", 1)
 	require.NoError(t, db.Exec(schema).Error)
 	assertLogTextSearch(t)
-	t.Run("separate users and shared zero log IDs", func(t *testing.T) {
+	t.Run("separate users with a zero-ID tie larger than one lookup batch", func(t *testing.T) {
 		owner := User{Username: "current-owner", DisplayName: "Atlas Member", AffCode: "ch-owner"}
 		require.NoError(t, DB.Create(&owner).Error)
+		// All 501 rows share (created_at, responsible_user_id). The count and
+		// quota must include the whole tie as well as the older snapshot.
+		tied := make([]Log, 501)
+		for i := range tied {
+			tied[i] = Log{ResponsibleUserId: owner.Id, CreatedAt: 200, Quota: 1}
+		}
+		require.NoError(t, LOG_DB.Create(&tied).Error)
 		require.NoError(t, LOG_DB.Create(&[]Log{
-			{ResponsibleUserId: owner.Id, RequestId: "live", Quota: 10},
-			{ResponsibleName: "Atlas Archive", RequestId: "snapshot", Quota: 20},
-			{ResponsibleUserId: owner.Id, ResponsibleName: "Atlas", RequestId: "both", Quota: 40},
-			{ResponsibleName: "Unrelated", RequestId: "neither", Quota: 80},
+			{ResponsibleName: "Atlas Archive", CreatedAt: 100, RequestId: "snapshot", Quota: 20},
+			{ResponsibleUserId: owner.Id, CreatedAt: 100, ResponsibleName: "Atlas", RequestId: "both", Quota: 40},
+			{ResponsibleName: "Unrelated", CreatedAt: 100, RequestId: "neither", Quota: 80},
 		}).Error)
-		var quota int
-		err := ForEachResponsibleLogBatch(LOG_DB.Model(&Log{}), "TLaS", func(query *gorm.DB) error {
-			var sum int
-			if err := query.Select("SUM(quota)").Scan(&sum).Error; err != nil {
+		var count, quota int
+		tx := LOG_DB.Model(&Log{}).Where("created_at <= ?", 200)
+		err := ForEachResponsibleLogBatch(tx, "TLaS", func(query *gorm.DB) error {
+			var row struct{ Total, Amount int }
+			if err := query.Select("COUNT(*) AS total, SUM(quota) AS amount").Scan(&row).Error; err != nil {
 				return err
 			}
-			quota += sum
+			count += row.Total
+			quota += row.Amount
 			return nil
 		})
 		require.NoError(t, err)
-		assert.Equal(t, 70, quota)
+		assert.Equal(t, 503, count)
+		assert.Equal(t, 561, quota)
 	})
 }
 

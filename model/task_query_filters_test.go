@@ -121,10 +121,10 @@ func runTaskQueryFilterAssertions(t *testing.T) {
 		require.Equal(t, "tqf-1", tasks[0].TaskID)
 		require.Equal(t, int64(1), TaskCountAllUserTask(alice.Id, params))
 	})
+	t.Run("log and drawing filters", runLogTextSearchAssertions)
 }
 
 func TestTaskQueryFilters(t *testing.T) {
 	setupTaskQueryFilterTestDB(t)
 	runTaskQueryFilterAssertions(t)
-	t.Run("log and drawing filters", runLogTextSearchAssertions)
 }

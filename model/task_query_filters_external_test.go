@@ -71,7 +71,6 @@ func TestTaskQueryFiltersConfiguredDatabases(t *testing.T) {
 			require.NoError(t, db.AutoMigrate(&User{}, &Task{}))
 
 			runTaskQueryFilterAssertions(t)
-			t.Run("log and drawing filters", runLogTextSearchAssertions)
 		})
 	}
 }

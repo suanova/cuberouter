@@ -187,6 +187,8 @@ func ForEachResponsibleLogBatch(tx *gorm.DB, name string, visit func(*gorm.DB) e
 		}
 		last := keys[len(keys)-1]
 		beforeKey, beforeOwner = last.SortKey, last.Owner
+		// LIMIT applies only to key discovery. Include the entire last tie in
+		// this unrestricted range before using a strict cursor for the next one.
 		batch = batch.Where("("+sortKey+" > ? OR ("+sortKey+" = ? AND "+owner+" >= ?))", beforeKey, beforeKey, beforeOwner)
 		if err := visit(batch.Where(matches)); err != nil {
 			return err
