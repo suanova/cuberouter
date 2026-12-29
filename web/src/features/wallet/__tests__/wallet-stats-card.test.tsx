@@ -51,9 +51,9 @@ describe('wallet personal statistics', () => {
     render(<WalletStatsCard user={user} />)
 
     expect(screen.getByText('Personal Balance')).toBeInTheDocument()
-    expect(screen.getByText('$2')).toBeInTheDocument()
+    expect(screen.getByText('$2.00')).toBeInTheDocument()
     expect(screen.getByText('Personal Total Spend')).toBeInTheDocument()
-    expect(screen.getByText('$4')).toBeInTheDocument()
+    expect(screen.getByText('$4.00')).toBeInTheDocument()
     expect(screen.queryByText('API Requests')).not.toBeInTheDocument()
   })
 

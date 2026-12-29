@@ -73,19 +73,33 @@ describe('RechargeFormCard currency symbols', () => {
   test('keeps the local symbol on preset estimates and uses the gateway symbol on the live quote', () => {
     renderCard('HKD')
 
-    const presetButton = screen.getByText('$10').closest('button')
-    expect(presetButton).toHaveTextContent('Pay ¥10')
+    const presetButton = screen.getByText('$10.00').closest('button')
+    expect(presetButton).toHaveTextContent('Pay ¥10.00')
     expect(presetButton).not.toHaveTextContent('HK$')
 
     const amountToPay = screen.getByText('Amount to pay:').parentElement
-    expect(amountToPay).toHaveTextContent('HK$10.8')
+    expect(amountToPay).toHaveTextContent('HK$10.80')
   })
 
   test('falls back to the local symbol on the live quote without a gateway currency', () => {
     renderCard()
 
     const amountToPay = screen.getByText('Amount to pay:').parentElement
-    expect(amountToPay).toHaveTextContent('¥10.8')
+    expect(amountToPay).toHaveTextContent('¥10.80')
+  })
+
+  test('keeps token presets in their existing number format', () => {
+    useSystemConfigStore.setState((state) => ({
+      config: {
+        ...state.config,
+        currency: { ...DEFAULT_CURRENCY_CONFIG, quotaDisplayType: 'TOKENS' },
+      },
+    }))
+
+    renderCard()
+
+    expect(screen.getByText('10')).toBeInTheDocument()
+    expect(screen.queryByText('10.00')).not.toBeInTheDocument()
   })
 
   test('gives multi-character custom currency symbols enough input padding', () => {

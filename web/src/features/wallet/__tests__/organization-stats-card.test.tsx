@@ -147,11 +147,11 @@ describe('wallet organization statistics', () => {
 
     expect(screen.getByText('Organization')).toBeInTheDocument()
     expect(screen.getByText('Organization Quota')).toBeInTheDocument()
-    expect(screen.getByText('$6')).toBeInTheDocument()
+    expect(screen.getByText('$6.00')).toBeInTheDocument()
     expect(screen.getByText('Used')).toBeInTheDocument()
-    expect(screen.getByText('$2')).toBeInTheDocument()
-    expect(screen.queryByText('$10')).not.toBeInTheDocument()
-    expect(screen.queryByText('$4')).not.toBeInTheDocument()
+    expect(screen.getByText('$2.00')).toBeInTheDocument()
+    expect(screen.queryByText('$10.00')).not.toBeInTheDocument()
+    expect(screen.queryByText('$4.00')).not.toBeInTheDocument()
     expect(
       screen.getByRole('combobox', { name: 'Select organization' })
     ).toBeInTheDocument()
@@ -160,8 +160,8 @@ describe('wallet organization statistics', () => {
   test("falls back to the organization's total quota when the member has no limit", () => {
     renderCard([platform])
 
-    expect(screen.getByText('$2')).toBeInTheDocument()
-    expect(screen.getByText('$1')).toBeInTheDocument()
+    expect(screen.getByText('$2.00')).toBeInTheDocument()
+    expect(screen.getByText('$1.00')).toBeInTheDocument()
     expect(screen.queryByText('$1.50')).not.toBeInTheDocument()
   })
 
@@ -175,15 +175,15 @@ describe('wallet organization statistics', () => {
 
     renderCard([research, platform])
 
-    expect(screen.getByText('$2')).toBeInTheDocument()
-    expect(screen.getByText('$1')).toBeInTheDocument()
-    expect(screen.queryByText('$6')).not.toBeInTheDocument()
+    expect(screen.getByText('$2.00')).toBeInTheDocument()
+    expect(screen.getByText('$1.00')).toBeInTheDocument()
+    expect(screen.queryByText('$6.00')).not.toBeInTheDocument()
   })
 
   test('switching the organization updates both figures', async () => {
     renderCard([research, platform])
 
-    expect(screen.getByText('$6')).toBeInTheDocument()
+    expect(screen.getByText('$6.00')).toBeInTheDocument()
 
     await userEvent.click(
       screen.getByRole('combobox', { name: 'Select organization' })
@@ -192,9 +192,9 @@ describe('wallet organization statistics', () => {
       await screen.findByRole('option', { name: 'Platform' })
     )
 
-    expect(screen.getByText('$2')).toBeInTheDocument()
-    expect(screen.getByText('$1')).toBeInTheDocument()
-    expect(screen.queryByText('$6')).not.toBeInTheDocument()
+    expect(screen.getByText('$2.00')).toBeInTheDocument()
+    expect(screen.getByText('$1.00')).toBeInTheDocument()
+    expect(screen.queryByText('$6.00')).not.toBeInTheDocument()
   })
 
   test('shows the current month settlement amounts for the selected organization', async () => {
@@ -206,11 +206,11 @@ describe('wallet organization statistics', () => {
       name: 'Current month settlement',
     })
     expect(within(settlement).getByText('Platform amount')).toBeInTheDocument()
-    expect(within(settlement).getByText('¥14.6')).toBeInTheDocument()
+    expect(within(settlement).getByText('¥14.60')).toBeInTheDocument()
     expect(
       within(settlement).getByText('Settlement amount')
     ).toBeInTheDocument()
-    expect(within(settlement).getByText('¥16')).toBeInTheDocument()
+    expect(within(settlement).getByText('¥16.00')).toBeInTheDocument()
     // The organization in the path authorizes the read and drives the query
     // key, whatever context the wallet is currently viewed in.
     expect(apiGetMock).toHaveBeenCalledWith(billingUrl(research.id), {
@@ -230,7 +230,7 @@ describe('wallet organization statistics', () => {
     const queryClient = renderCard([research], { onError })
 
     expect(screen.getByText('Organization Quota')).toBeInTheDocument()
-    expect(screen.getByText('$6')).toBeInTheDocument()
+    expect(screen.getByText('$6.00')).toBeInTheDocument()
     await waitFor(() => {
       expect(apiGetMock).toHaveBeenCalledTimes(1)
     })
@@ -257,9 +257,9 @@ describe('wallet organization statistics', () => {
     const settlement = await screen.findByRole('region', {
       name: 'Current month settlement',
     })
-    expect(within(settlement).getByText('¥14.6')).toBeInTheDocument()
-    expect(within(settlement).getByText('¥16')).toBeInTheDocument()
-    expect(within(settlement).queryByText('$14.6')).not.toBeInTheDocument()
+    expect(within(settlement).getByText('¥14.60')).toBeInTheDocument()
+    expect(within(settlement).getByText('¥16.00')).toBeInTheDocument()
+    expect(within(settlement).queryByText('$14.60')).not.toBeInTheDocument()
   })
 
   test('hides the settlement block when the member billing payload is empty', async () => {
@@ -267,7 +267,7 @@ describe('wallet organization statistics', () => {
     const queryClient = renderCard([research])
 
     expect(screen.getByText('Organization Quota')).toBeInTheDocument()
-    expect(screen.getByText('$6')).toBeInTheDocument()
+    expect(screen.getByText('$6.00')).toBeInTheDocument()
     await waitFor(() => {
       expect(queryClient.isFetching()).toBe(0)
     })
@@ -297,7 +297,7 @@ describe('wallet organization statistics', () => {
     const researchSettlement = await screen.findByRole('region', {
       name: 'Current month settlement',
     })
-    expect(within(researchSettlement).getByText('¥14.6')).toBeInTheDocument()
+    expect(within(researchSettlement).getByText('¥14.60')).toBeInTheDocument()
 
     await userEvent.click(
       screen.getByRole('combobox', { name: 'Select organization' })
@@ -316,8 +316,9 @@ describe('wallet organization statistics', () => {
     const platformSettlement = screen.getByRole('region', {
       name: 'Current month settlement',
     })
+    expect(within(platformSettlement).getByText('¥1.60')).toBeInTheDocument()
     expect(
-      within(platformSettlement).queryByText('¥14.6')
+      within(platformSettlement).queryByText('¥14.60')
     ).not.toBeInTheDocument()
     expect(apiGetMock).toHaveBeenLastCalledWith(
       billingUrl(platform.id),

@@ -21,7 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { Skeleton } from '@/components/ui/skeleton'
-import { formatQuota } from '@/lib/format'
+import { formatQuotaToCents } from '@/lib/currency'
 
 import type { UserWalletData } from '../types'
 
@@ -53,13 +53,13 @@ export function WalletStatsCard(props: WalletStatsCardProps) {
   }[] = [
     {
       label: t('Personal Balance'),
-      value: formatQuota(props.user?.quota ?? 0),
+      value: formatQuotaToCents(props.user?.quota ?? 0),
       icon: WalletCards,
       tone: 'success',
     },
     {
       label: t('Personal Total Spend'),
-      value: formatQuota(props.user?.used_quota ?? 0),
+      value: formatQuotaToCents(props.user?.used_quota ?? 0),
       icon: BarChart3,
       tone: 'info',
     },
