@@ -78,9 +78,13 @@ type usageRow struct {
 	Quota              int
 	DiscountableQuota  int
 	OriginalQuota      float64
-	// Async marks groups that include task/Midjourney usage and therefore
-	// export as request-billed request rows instead of token lines.
-	Async bool
+	// Async* fields preserve the task/Midjourney contribution when the same
+	// export key also contains text usage, so mixed groups can split both parts.
+	AsyncRequestCount  int
+	AsyncSuccessCount  int
+	AsyncFailureCount  int
+	AsyncQuota         int
+	AsyncOriginalQuota float64
 }
 
 type usageRowKey struct {
@@ -171,7 +175,11 @@ func mergeSelfUsageRows(
 			ModelName:          item.ModelName,
 		}
 		row := getOrCreate(key, item.ResponsibleName)
-		row.Async = true
+		row.AsyncRequestCount += item.RequestCount
+		row.AsyncSuccessCount += item.SuccessCount
+		row.AsyncFailureCount += item.FailureCount
+		row.AsyncQuota += item.Quota
+		row.AsyncOriginalQuota += item.OriginalQuota
 		row.RequestCount += item.RequestCount
 		row.SuccessCount += item.SuccessCount
 		row.FailureCount += item.FailureCount
@@ -193,7 +201,11 @@ func mergeSelfUsageRows(
 			ModelName:          item.ModelName,
 		}
 		row := getOrCreate(key, item.ResponsibleName)
-		row.Async = true
+		row.AsyncRequestCount += item.RequestCount
+		row.AsyncSuccessCount += item.SuccessCount
+		row.AsyncFailureCount += item.FailureCount
+		row.AsyncQuota += item.Quota
+		row.AsyncOriginalQuota += item.OriginalQuota
 		row.RequestCount += item.RequestCount
 		row.SuccessCount += item.SuccessCount
 		row.FailureCount += item.FailureCount
@@ -243,6 +255,11 @@ func collapseHourlyUsageRowsToDays(rows []usageRow) []usageRow {
 		target.RequestCount += row.RequestCount
 		target.SuccessCount += row.SuccessCount
 		target.FailureCount += row.FailureCount
+		target.AsyncRequestCount += row.AsyncRequestCount
+		target.AsyncSuccessCount += row.AsyncSuccessCount
+		target.AsyncFailureCount += row.AsyncFailureCount
+		target.AsyncQuota += row.AsyncQuota
+		target.AsyncOriginalQuota += row.AsyncOriginalQuota
 		target.PromptTokens += row.PromptTokens
 		target.CompletionTokens += row.CompletionTokens
 		target.CacheTokens += row.CacheTokens
@@ -751,7 +768,7 @@ func ExportSelfUsage(query SelfUsageQuery, granularity string) (dto.SelfUsageExp
 	}
 	groups, err := collectUsageExportTokenGroups(func(fn func(model.UsageExportLogRow) error) error {
 		return model.StreamSelfUsageExportLogs(query.ActorUserId, query.StartTs, query.EndTs, fn)
-	}, resolver, bucketSeconds)
+	}, resolver, bucketSeconds, usageExportAllowedKeys(filtered))
 	if err != nil {
 		return dto.SelfUsageExportData{}, err
 	}

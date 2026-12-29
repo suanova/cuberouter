@@ -275,6 +275,28 @@ func TestBuildTokenExportLinesTieredImageOutputRequiresReliableBreakdown(t *test
 	assert.InDelta(t, 300.0, byType[usageItemImageOutput].Weight, 1e-6)
 }
 
+func TestBuildTokenExportLinesLegacyClaudeDerivedKeepsTextPromptAndSplitCreation(t *testing.T) {
+	log := model.UsageExportLogRow{
+		PromptTokens:     62,
+		CompletionTokens: 95,
+		CacheTokens:      3544,
+		Other: `{"model_ratio":1,"completion_ratio":5,"cache_ratio":0.1,` +
+			`"cache_write_tokens":586,"cache_creation_tokens_5m":586,"cache_creation_ratio_5m":1.25}`,
+	}
+	lines, requestBilled := buildTokenExportLines(log)
+	require.False(t, requestBilled)
+	byType := exportLinesByType(t, lines)
+	require.Len(t, byType, 4)
+	assert.Equal(t, 62.0, byType[usageItemInputToken].Quantity)
+	assert.InDelta(t, 62.0, byType[usageItemInputToken].Weight, 1e-9)
+	assert.Equal(t, 3544.0, byType[usageItemCacheRead].Quantity)
+	assert.InDelta(t, 354.4, byType[usageItemCacheRead].Weight, 1e-9)
+	assert.Equal(t, 586.0, byType[usageItemCacheCreation5m].Quantity)
+	assert.InDelta(t, 732.5, byType[usageItemCacheCreation5m].Weight, 1e-9)
+	assert.Equal(t, 95.0, byType[usageItemOutputToken].Quantity)
+	assert.InDelta(t, 475.0, byType[usageItemOutputToken].Weight, 1e-9)
+}
+
 func TestIsSettleFailedLog(t *testing.T) {
 	assert.True(t, isSettleFailedLog(`{"settle_failed":true}`))
 	assert.False(t, isSettleFailedLog(`{"settle_failed":false}`))

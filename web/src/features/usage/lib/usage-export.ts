@@ -119,7 +119,11 @@ function buildColumns(
     columns.push({ key: 'user', header: t('User'), width: 16 })
   }
   if (options.showBillingAccount) {
-    columns.push({ key: 'billingAccount', header: t('Billing Account'), width: 18 })
+    columns.push({
+      key: 'billingAccount',
+      header: t('Billing Account'),
+      width: 18,
+    })
   }
   columns.push(
     { key: 'model', header: t('Model'), width: 26 },
@@ -149,7 +153,7 @@ function buildColumns(
     {
       key: 'actual',
       header: `${t('Actual Cost')} (${options.currency})`,
-      width: 17
+      width: 17,
     }
   )
   return columns
@@ -177,15 +181,18 @@ function buildItemCells(
   const isRequest = item.type === 'request'
   const tokenItem = isTokenItem(item.type)
   const displayQuantity = tokenItem ? item.quantity / 1000 : item.quantity
+  const missingOriginalAmount = item.original_quota <= 0 && item.quota !== 0
   const originalAmount = quotaUnitsToDollars(item.original_quota)
   const actualAmount = quotaUnitsToDollars(item.quota)
-  const discountAmount = quotaUnitsToDollars(
-    item.original_quota - item.quota
-  )
+  const discountAmount = quotaUnitsToDollars(item.original_quota - item.quota)
   const unitPrice =
-    displayQuantity > 0 ? originalAmount / displayQuantity : null
+    !missingOriginalAmount && displayQuantity > 0
+      ? originalAmount / displayQuantity
+      : null
   const discount =
-    item.original_quota > 0 ? item.quota / item.original_quota : null
+    !missingOriginalAmount && item.original_quota > 0
+      ? item.quota / item.original_quota
+      : null
   const billingAccount =
     item.billing_account_type === 'organization'
       ? item.organization_name || '-'
@@ -213,8 +220,12 @@ function buildItemCells(
       unitPrice === null ? emptyCell() : numberCell(unitPrice, PRICE_FORMAT),
     discount:
       discount === null ? emptyCell() : numberCell(discount, DISCOUNT_FORMAT),
-    original: numberCell(originalAmount, MONEY_FORMAT),
-    discountAmount: numberCell(discountAmount, MONEY_FORMAT),
+    original: missingOriginalAmount
+      ? emptyCell()
+      : numberCell(originalAmount, MONEY_FORMAT),
+    discountAmount: missingOriginalAmount
+      ? emptyCell()
+      : numberCell(discountAmount, MONEY_FORMAT),
     actual: numberCell(actualAmount, MONEY_FORMAT),
   }
 }

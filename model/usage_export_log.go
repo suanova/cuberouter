@@ -31,7 +31,7 @@ import (
 // breakdown. Its scope fields mirror the matching aggregate loader so the
 // service layer can key raw lines back to the aggregate usage groups.
 type UsageExportLogRow struct {
-	Id                 int
+	Id                 int `gorm:"column:id;primaryKey"`
 	CreatedAt          int64
 	Type               int
 	UsageSource        string

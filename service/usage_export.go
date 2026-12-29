@@ -86,10 +86,19 @@ func usageExportRowKey(row usageRow) usageRowKey {
 	}
 }
 
+func usageExportAllowedKeys(rows []usageRow) map[usageRowKey]struct{} {
+	keys := make(map[usageRowKey]struct{}, len(rows))
+	for _, row := range rows {
+		keys[usageExportRowKey(row)] = struct{}{}
+	}
+	return keys
+}
+
 func collectUsageExportTokenGroups(
 	stream func(func(model.UsageExportLogRow) error) error,
 	resolver *ModelTypeResolver,
 	bucketSeconds int64,
+	allowedKeys map[usageRowKey]struct{},
 ) (map[usageRowKey]*usageExportTokenGroup, error) {
 	groups := make(map[usageRowKey]*usageExportTokenGroup)
 	ensureGroup := func(key usageRowKey) *usageExportTokenGroup {
@@ -104,8 +113,13 @@ func collectUsageExportTokenGroups(
 		if log.UsageSource != model.LogUsageSourceText {
 			return nil
 		}
+		key := usageExportKeyForLog(log, resolver, bucketSeconds)
+		if allowedKeys != nil {
+			if _, ok := allowedKeys[key]; !ok {
+				return nil
+			}
+		}
 		if log.Type == model.LogTypeConsume {
-			key := usageExportKeyForLog(log, resolver, bucketSeconds)
 			group := ensureGroup(key)
 			settleFailed := isSettleFailedLog(log.Other)
 			if isModelPriceLog(log.Other) {
@@ -150,7 +164,6 @@ func collectUsageExportTokenGroups(
 			return nil
 		}
 		if log.Outcome == model.UsageOutcomeFailed && (log.Type == model.LogTypeError || log.Type == model.LogTypeUsageFailure) {
-			key := usageExportKeyForLog(log, resolver, bucketSeconds)
 			ensureGroup(key).FailureOnlyCount++
 		}
 		return nil
@@ -396,9 +409,6 @@ func isRequestBilledFailureOnlyGroup(row usageRow) bool {
 	if strings.HasPrefix(row.ModelName, "mj_") || row.ModelName == "swap_face" {
 		return true
 	}
-	if row.Type != ModelUsageTypeImage && row.Type != ModelUsageTypeAudio {
-		return false
-	}
 	return usageModelIsRequestBilled(row.ModelName)
 }
 
@@ -408,8 +418,8 @@ func buildMixedUsageExportItems(
 	variant usageExportVariant,
 	group *usageExportTokenGroup,
 ) []dto.SelfUsageExportItem {
-	requestSuccess := group.RequestSuccessCount
-	requestFailure := group.RequestFailureCount + group.FailureOnlyCount
+	requestSuccess := row.AsyncSuccessCount + group.RequestSuccessCount
+	requestFailure := row.AsyncFailureCount + group.RequestFailureCount + group.FailureOnlyCount
 	if requestSuccess > row.SuccessCount {
 		requestSuccess = row.SuccessCount
 	}
@@ -433,15 +443,17 @@ func buildMixedUsageExportItems(
 	totalQuantity := float64(requestSuccess) + tokenQuantity
 	targetOriginal := decimal.NewFromFloat(row.OriginalQuota)
 	targetQuota := decimal.NewFromFloat(float64(row.Quota))
+	requestOriginal := decimal.NewFromFloat(row.AsyncOriginalQuota).Add(group.RequestOriginalQuota)
+	requestQuota := decimal.NewFromInt(int64(row.AsyncQuota)).Add(group.RequestQuota)
 	originalParts := allocateReconciled(
 		targetOriginal,
-		[]decimal.Decimal{group.RequestOriginalQuota, tokenOriginalSum},
+		[]decimal.Decimal{requestOriginal, tokenOriginalSum},
 		quantities,
 		totalQuantity,
 	)
 	quotaParts := allocateReconciled(
 		targetQuota,
-		[]decimal.Decimal{group.RequestQuota, tokenQuotaSum},
+		[]decimal.Decimal{requestQuota, tokenQuotaSum},
 		quantities,
 		totalQuantity,
 	)
@@ -471,9 +483,9 @@ func buildUsageExportItems(
 	items := make([]dto.SelfUsageExportItem, 0, len(rows))
 	for _, row := range rows {
 		group := groups[usageExportRowKey(row)]
-		requestBilled := row.Async || (group != nil && group.ModelPriceBilled) || isRequestBilledFailureOnlyGroup(row)
+		requestBilled := row.AsyncRequestCount > 0 || (group != nil && group.ModelPriceBilled) || isRequestBilledFailureOnlyGroup(row)
 		if requestBilled {
-			if group != nil && len(group.Lines) > 0 && !row.Async {
+			if group != nil && len(group.Lines) > 0 {
 				items = append(items, buildMixedUsageExportItems(row, granularity, variant, group)...)
 				continue
 			}

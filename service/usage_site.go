@@ -257,7 +257,7 @@ func ExportSiteUsage(query SiteUsageQuery, granularity string) (dto.SelfUsageExp
 	}
 	groups, err := collectUsageExportTokenGroups(func(fn func(model.UsageExportLogRow) error) error {
 		return model.StreamSiteUsageExportLogs(filter, query.StartTs, query.EndTs, fn)
-	}, resolver, bucketSeconds)
+	}, resolver, bucketSeconds, usageExportAllowedKeys(filtered))
 	if err != nil {
 		return dto.SelfUsageExportData{}, err
 	}

@@ -24,8 +24,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -436,4 +439,142 @@ func TestExportSelfUsageSeparatesTokenPricedAndPerCallGroups(t *testing.T) {
 	original, quota := sumExportItemQuotas(data.Items)
 	assert.InDelta(t, 500.0, original, 1e-6)
 	assert.InDelta(t, 500.0, quota, 1e-6)
+}
+
+func TestExportSelfUsageFailureOnlyPerCallTextModelsEmitRequestRows(t *testing.T) {
+	db := newSelfUsageTestDB(t)
+	ts := time.Date(2026, 11, 3, 10, 0, 0, 0, time.Local).Unix()
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Vendor{}))
+	ratio_setting.InitRatioSettings()
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
+	require.NoError(t, db.Create(&model.Channel{
+		Id: 1, Type: constant.ChannelTypeOpenAI, Key: "channel-key",
+		Status: common.ChannelStatusEnabled, Name: "channel",
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Model{
+		{ModelName: "gpt-4-gizmo-text", Tags: "", Status: 1, NameRule: model.NameRuleExact},
+		{ModelName: "gpt-4-gizmo-vector", Tags: "向量", Status: 1, NameRule: model.NameRuleExact},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "gpt-4-gizmo-text", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "gpt-4-gizmo-vector", ChannelId: 1, Enabled: true},
+	}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+	require.NoError(t, db.Create(&[]model.Log{
+		{
+			UserId: 7, ActorUserId: 7, Type: model.LogTypeUsageFailure, UsageSource: model.LogUsageSourceText,
+			Outcome: model.UsageOutcomeFailed, CreatedAt: ts, ModelName: "gpt-4-gizmo-text",
+			TokenId: 1, TokenName: "key", BillingAccountType: "personal", RequestId: "fail-text",
+		},
+		{
+			UserId: 7, ActorUserId: 7, Type: model.LogTypeUsageFailure, UsageSource: model.LogUsageSourceText,
+			Outcome: model.UsageOutcomeFailed, CreatedAt: ts, ModelName: "gpt-4-gizmo-vector",
+			TokenId: 1, TokenName: "key", BillingAccountType: "personal", RequestId: "fail-vector",
+		},
+	}).Error)
+
+	data, err := ExportSelfUsage(SelfUsageQuery{
+		ActorUserId: 7,
+		StartTs:     ts - 60,
+		EndTs:       ts + 60,
+	}, SelfUsageGranularityDay)
+	require.NoError(t, err)
+	require.Len(t, data.Items, 2)
+	byModel := map[string]dto.SelfUsageExportItem{}
+	for _, item := range data.Items {
+		assert.Equal(t, usageItemRequest, item.Type)
+		assert.Equal(t, 1, item.RequestCount)
+		assert.Zero(t, item.SuccessCount)
+		assert.Equal(t, 1, item.FailureCount)
+		byModel[item.ModelName] = item
+	}
+	require.Contains(t, byModel, "gpt-4-gizmo-text")
+	require.Contains(t, byModel, "gpt-4-gizmo-vector")
+}
+
+func TestExportSelfUsageSplitsAsyncTaskAndTextTokenUsageInSameGroup(t *testing.T) {
+	db := newSelfUsageTestDB(t)
+	ts := time.Date(2026, 11, 3, 10, 0, 0, 0, time.Local).Unix()
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "u7"}).Error)
+	require.NoError(t, db.Create(&model.Model{ModelName: "hybrid-video", Tags: "视频生成"}).Error)
+	require.NoError(t, db.Create(&[]model.Task{
+		{
+			TaskID: "ok", UserId: 7, ActorUserId: 7, TokenId: 1, TokenName: "key",
+			BillingAccountType: "personal", Status: model.TaskStatusSuccess, Quota: 50, DiscountRatio: 0.8,
+			SubmitTime: ts, Properties: model.Properties{OriginModelName: "hybrid-video"},
+		},
+		{
+			TaskID: "fail", UserId: 7, ActorUserId: 7, TokenId: 1, TokenName: "key",
+			BillingAccountType: "personal", Status: model.TaskStatusFailure, Quota: 0, DiscountRatio: 0.8,
+			SubmitTime: ts, Properties: model.Properties{OriginModelName: "hybrid-video"},
+		},
+	}).Error)
+	require.NoError(t, db.Create(&model.Log{
+		UserId: 7, ActorUserId: 7, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText,
+		CreatedAt: ts, ModelName: "hybrid-video", TokenId: 1, TokenName: "key", BillingAccountType: "personal",
+		RequestId: "text", PromptTokens: 100, CompletionTokens: 50, Quota: 200, DiscountRatio: 0.5,
+		Other: `{"model_ratio":1,"completion_ratio":1}`,
+	}).Error)
+
+	data, err := ExportSelfUsage(SelfUsageQuery{
+		ActorUserId: 7,
+		StartTs:     ts - 60,
+		EndTs:       ts + 60,
+	}, SelfUsageGranularityDay)
+	require.NoError(t, err)
+	byType := exportItemsByType(t, data.Items)
+	require.Len(t, byType, 3)
+	requestItem := byType[usageItemRequest]
+	assert.Equal(t, 2, requestItem.RequestCount)
+	assert.Equal(t, 1, requestItem.SuccessCount)
+	assert.Equal(t, 1, requestItem.FailureCount)
+	assert.Equal(t, 1.0, requestItem.Quantity)
+	assert.InDelta(t, 62.5, requestItem.OriginalQuota, 1e-6)
+	assert.InDelta(t, 50.0, requestItem.Quota, 1e-6)
+	assert.Equal(t, 100.0, byType[usageItemInputToken].Quantity)
+	assert.Equal(t, 50.0, byType[usageItemOutputToken].Quantity)
+	original, quota := sumExportItemQuotas(data.Items)
+	assert.InDelta(t, 462.5, original, 1e-6)
+	assert.InDelta(t, 250.0, quota, 1e-6)
+}
+
+func TestCollectUsageExportTokenGroupsSkipsKeysOutsideExportSelection(t *testing.T) {
+	ts := time.Date(2026, 11, 3, 10, 0, 0, 0, time.Local).Unix()
+	resolver := &ModelTypeResolver{byName: map[string]ModelUsageType{"gpt-4o": ModelUsageTypeText}}
+	logs := []model.UsageExportLogRow{
+		{
+			CreatedAt: ts, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText,
+			ModelName: "gpt-4o", TokenID: 1, TokenName: "k1", BillingAccountType: "personal",
+			PromptTokens: 100, CompletionTokens: 20, Quota: 100, DiscountRatio: 1,
+			Other: `{"model_ratio":1,"completion_ratio":1}`,
+		},
+		{
+			CreatedAt: ts, Type: model.LogTypeConsume, UsageSource: model.LogUsageSourceText,
+			ModelName: "gpt-4o", TokenID: 2, TokenName: "k2", BillingAccountType: "personal",
+			PromptTokens: 50, CompletionTokens: 10, Quota: 50, DiscountRatio: 1,
+			Other: `{"model_ratio":1,"completion_ratio":1}`,
+		},
+	}
+	allowedKey := usageRowKey{
+		BucketKey:          model.UsageBucketKey(ts, model.SelfUsageDaySeconds),
+		Type:               ModelUsageTypeText,
+		BillingAccountType: "personal",
+		TokenID:            1,
+		TokenName:          "k1",
+		ModelName:          "gpt-4o",
+	}
+	groups, err := collectUsageExportTokenGroups(func(fn func(model.UsageExportLogRow) error) error {
+		for _, log := range logs {
+			if err := fn(log); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, resolver, model.SelfUsageDaySeconds, map[usageRowKey]struct{}{allowedKey: {}})
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	group := groups[allowedKey]
+	require.NotNil(t, group)
+	assert.NotEmpty(t, group.Lines)
 }

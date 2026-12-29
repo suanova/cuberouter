@@ -226,7 +226,13 @@ func buildRatioTokenExportLines(
 ) ([]usageExportLine, bool) {
 	p := rawP
 	c := rawC
-	if !claude {
+	// Historical OpenAI logs derived from Claude usage report prompt_tokens as
+	// text-only even without the Claude markers; settlement skips subtracting
+	// cache tokens for them, so export must preserve the same quantities.
+	legacyClaudeDerived := other.Get("legacy_claude_derived").Bool() ||
+		(!claude && other.Get("usage_semantic").String() == "" && (cc5m > 0 || cc1h > 0))
+	claudePricing := claude || legacyClaudeDerived
+	if !claudePricing {
 		if cr > 0 {
 			p -= cr
 		}
@@ -262,11 +268,11 @@ func buildRatioTokenExportLines(
 	lines := make([]usageExportLine, 0, 8)
 	appendExportLine(&lines, usageItemInputToken, p, p*modelRatio)
 	appendExportLine(&lines, usageItemCacheRead, cr, cr*modelRatio*cacheRatio)
-	if len(cacheCreationParts(ccTotal, cc5m, cc1h, claude)) > 0 {
+	if creationParts := cacheCreationParts(ccTotal, cc5m, cc1h, claudePricing); len(creationParts) > 0 {
 		defaultCreationRatio := otherFloat(other, "cache_creation_ratio", 1)
 		ratio5m := otherFloat(other, "cache_creation_ratio_5m", defaultCreationRatio)
 		ratio1h := otherFloat(other, "cache_creation_ratio_1h", defaultCreationRatio)
-		for _, part := range cacheCreationParts(ccTotal, cc5m, cc1h, claude) {
+		for _, part := range creationParts {
 			ratio := defaultCreationRatio
 			switch part.Type {
 			case usageItemCacheCreation5m:

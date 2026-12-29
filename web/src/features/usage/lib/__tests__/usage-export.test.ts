@@ -213,6 +213,34 @@ describe('buildSelfUsageExportSheet', () => {
     ])
   })
 
+  test('renders fee rows without original-price data without negative discount', () => {
+    const sheet = buildSelfUsageExportSheet(
+      exportData('day', [
+        item({
+          type: 'fee',
+          quantity: 1,
+          original_quota: 0,
+          quota: 20_000,
+        }),
+      ]),
+      translate
+    )
+    const row = sheet.rows[1]
+    expect(row.map(cellValue).slice(4, 15)).toEqual([
+      'fee',
+      null,
+      null,
+      null,
+      1,
+      'Times',
+      null,
+      null,
+      null,
+      null,
+      quotaUnitsToDollars(20_000),
+    ])
+  })
+
   test('renders a total row with only monetary sums and styled notes', () => {
     const items = [
       item({ original_quota: 1_000_000, quota: 800_000 }),

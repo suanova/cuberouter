@@ -143,7 +143,7 @@ func ExportOrganizationUsage(query OrganizationUsageQuery, granularity string) (
 	}
 	groups, err := collectUsageExportTokenGroups(func(fn func(model.UsageExportLogRow) error) error {
 		return model.StreamOrganizationUsageExportLogs(query.OrganizationId, loaderResponsibleUserId, query.StartTs, query.EndTs, fn)
-	}, resolver, bucketSeconds)
+	}, resolver, bucketSeconds, usageExportAllowedKeys(filtered))
 	if err != nil {
 		return dto.SelfUsageExportData{}, err
 	}
