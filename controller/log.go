@@ -117,19 +117,19 @@ func GetLogsStat(c *gin.Context) {
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	tokenName := c.Query("token_name")
-	username := c.Query("username")
-	modelName := c.Query("model_name")
+	filters := model.LogTextFilters{
+		ModelName: c.Query("model_name"), Username: c.Query("username"),
+		TokenName: c.Query("token_name"), Group: c.Query("group"),
+		RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id"),
+	}
 	channel, _ := strconv.Atoi(c.Query("channel"))
-	group := c.Query("group")
 	billingAccountType := c.Query("billing_account_type")
 	organizationId, _ := strconv.Atoi(c.Query("organization_id"))
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, billingAccountType, organizationId)
+	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, filters, channel, billingAccountType, organizationId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, "")
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -143,6 +143,7 @@ func GetLogsStat(c *gin.Context) {
 }
 
 func GetLogsSelfStat(c *gin.Context) {
+	logType, _ := strconv.Atoi(c.Query("type"))
 	userId := c.GetInt("id")
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -156,7 +157,7 @@ func GetLogsSelfStat(c *gin.Context) {
 	organizationId, _ := strconv.Atoi(c.Query("organization_id"))
 	// 个人看板按“我发起的调用”统计：个人账单 + 责任人是我的组织账单。
 	// 组织额度单独返回，不混进个人消费。
-	stat, err := model.GetUserLogStats(userId, startTimestamp, endTimestamp, modelName, tokenName, group, requestId, upstreamRequestId, includeOrganization, billingAccountType, organizationId)
+	stat, err := model.GetUserLogStats(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, group, requestId, upstreamRequestId, includeOrganization, billingAccountType, organizationId)
 	if err != nil {
 		common.ApiError(c, err)
 		return

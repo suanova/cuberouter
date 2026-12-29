@@ -201,41 +201,22 @@ func applyOrganizationLogFilters(tx *gorm.DB, operatorUserId, organizationId int
 	// Type=8 rows are internal usage-accounting records and stay hidden from
 	// every log list, matching the admin and user log queries.
 	tx = tx.Where("type <> ?", model.LogTypeUsageFailure)
+	filters := model.LogTextFilters{
+		ModelName: req.ModelName, TokenName: req.TokenName, Group: req.Group,
+		RequestID: req.RequestId, UpstreamRequestID: req.UpstreamRequestId,
+	}
 	if !actor.Capabilities.CanViewOrganizationWideData {
 		tx = tx.Where("responsible_user_id = ?", operatorUserId)
 	} else if req.ResponsibleUserId > 0 {
 		tx = tx.Where("responsible_user_id = ?", req.ResponsibleUserId)
-	} else if req.ResponsibleName != "" {
-		var err error
-		tx, err = applyResponsibleNameSnapshotFilter(tx, req.ResponsibleName)
-		if err != nil {
-			return nil, err
-		}
+	} else {
+		filters.ResponsibleName = req.ResponsibleName
 	}
 	if req.Type != model.LogTypeUnknown {
 		tx = tx.Where("type = ?", req.Type)
 	}
 	if req.TokenId > 0 {
 		tx = tx.Where("token_id = ?", req.TokenId)
-	}
-	if req.TokenName != "" {
-		tx = tx.Where("token_name = ?", req.TokenName)
-	}
-	if req.ModelName != "" {
-		modelNamePattern, err := model.SanitizeLikePattern(req.ModelName)
-		if err != nil {
-			return nil, err
-		}
-		tx = tx.Where("model_name LIKE ? ESCAPE '!'", modelNamePattern)
-	}
-	if req.Group != "" {
-		tx = tx.Where(model.LogGroupColumn()+" = ?", req.Group)
-	}
-	if req.RequestId != "" {
-		tx = tx.Where("request_id = ?", req.RequestId)
-	}
-	if req.UpstreamRequestId != "" {
-		tx = tx.Where("upstream_request_id = ?", req.UpstreamRequestId)
 	}
 	if includeTimeRange {
 		if req.StartTimestamp > 0 {
@@ -245,16 +226,5 @@ func applyOrganizationLogFilters(tx *gorm.DB, operatorUserId, organizationId int
 			tx = tx.Where("created_at <= ?", req.EndTimestamp)
 		}
 	}
-	return tx, nil
-}
-
-func applyResponsibleNameSnapshotFilter(tx *gorm.DB, responsibleName string) (*gorm.DB, error) {
-	var responsibleUserIds []int
-	if err := model.DB.Model(&model.User{}).Where("username = ? OR display_name = ?", responsibleName, responsibleName).Pluck("id", &responsibleUserIds).Error; err != nil {
-		return nil, err
-	}
-	if len(responsibleUserIds) > 0 {
-		return tx.Where("(username = ? OR responsible_name = ? OR responsible_user_id IN ?)", responsibleName, responsibleName, responsibleUserIds), nil
-	}
-	return tx.Where("(username = ? OR responsible_name = ?)", responsibleName, responsibleName), nil
+	return filters.Apply(tx)
 }

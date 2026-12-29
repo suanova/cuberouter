@@ -48,7 +48,7 @@ func setupTaskQueryFilterTestDB(t *testing.T) {
 
 // createTaskQueryFilterFixture returns alice and a soft-deleted bob. Task t4 has
 // empty Properties so the JSON filter is exercised against NULL. carol's two
-// tasks carry literal-percent values so exact-match semantics can be pinned.
+// tasks distinguish a literal percent in stored data from a wildcard in a filter.
 func createTaskQueryFilterFixture(t *testing.T) (User, User) {
 	t.Helper()
 	DB.Unscoped().Where("username IN ?", []string{"tqf-alice", "tqf-bob", "tqf-carol"}).Delete(&User{})
@@ -63,7 +63,7 @@ func createTaskQueryFilterFixture(t *testing.T) (User, User) {
 	require.NoError(t, DB.Delete(&bob).Error)
 
 	tasks := []Task{
-		{TaskID: "tqf-1", UserId: alice.Id, Platform: "kling", TokenName: "key-a", Group: "default", RequestId: "req-1", Properties: Properties{OriginModelName: "wan3.0-video"}},
+		{TaskID: "tqf-1", Status: TaskStatusSuccess, UserId: alice.Id, Platform: "kling", TokenName: "key-a", Group: "default", RequestId: "req-1", Properties: Properties{OriginModelName: "wan3.0-video"}},
 		{TaskID: "tqf-2", UserId: alice.Id, Platform: "suno", TokenName: "key-b", Group: "vip", RequestId: "req-2", Properties: Properties{OriginModelName: "music-v2"}},
 		{TaskID: "tqf-3", UserId: bob.Id, Platform: "kling", TokenName: "key-c", Group: "default", RequestId: "req-3", Properties: Properties{OriginModelName: "wan3.0-video"}},
 		{TaskID: "tqf-4", UserId: alice.Id, Platform: "kling", TokenName: "key-a", Group: "default", RequestId: "req-4"},
@@ -85,19 +85,22 @@ func runTaskQueryFilterAssertions(t *testing.T) {
 	}{
 		{"model exact", SyncTaskQueryParams{ModelName: "wan3.0-video"}, []string{"tqf-1", "tqf-3"}},
 		{"model wildcard", SyncTaskQueryParams{ModelName: "%video%"}, []string{"tqf-1", "tqf-3"}},
-		{"model excludes null properties", SyncTaskQueryParams{ModelName: "wan3.0-video"}, []string{"tqf-1", "tqf-3"}},
-		{"malformed wildcard falls back to literal", SyncTaskQueryParams{ModelName: "%%"}, nil},
+		{"partial model excludes null properties", SyncTaskQueryParams{ModelName: " WAN3 "}, []string{"tqf-1", "tqf-3"}},
+		{"invalid wildcard cannot broaden results", SyncTaskQueryParams{ModelName: "%%"}, nil},
 		{"token exact", SyncTaskQueryParams{TokenName: "key-b"}, []string{"tqf-2"}},
-		{"token name with percent is literal", SyncTaskQueryParams{TokenName: "key%a"}, []string{"tqf-5"}},
+		{"token wildcard", SyncTaskQueryParams{TokenName: "key%a"}, []string{"tqf-1", "tqf-4", "tqf-5", "tqf-6"}},
 		{"group exact", SyncTaskQueryParams{Group: "vip"}, []string{"tqf-2"}},
-		{"group with percent is literal", SyncTaskQueryParams{Group: "grp%a"}, []string{"tqf-5"}},
+		{"group wildcard", SyncTaskQueryParams{Group: "grp%a"}, []string{"tqf-5", "tqf-6"}},
 		{"request id exact", SyncTaskQueryParams{RequestID: "req-1"}, []string{"tqf-1"}},
-		{"request id with percent is literal", SyncTaskQueryParams{RequestID: "req%a"}, []string{"tqf-5"}},
+		{"request id wildcard", SyncTaskQueryParams{RequestID: "req%a"}, []string{"tqf-5", "tqf-6"}},
 		{"platform exact", SyncTaskQueryParams{Platform: "suno"}, []string{"tqf-2"}},
 		{"username exact", SyncTaskQueryParams{Username: "tqf-alice"}, []string{"tqf-1", "tqf-2", "tqf-4"}},
 		{"username wildcard", SyncTaskQueryParams{Username: "%alice%"}, []string{"tqf-1", "tqf-2", "tqf-4"}},
-		{"deleted user username", SyncTaskQueryParams{Username: "tqf-bob"}, []string{"tqf-3"}},
-		{"combined filters", SyncTaskQueryParams{Username: "tqf-alice", ModelName: "wan3.0-video", Group: "default"}, []string{"tqf-1"}},
+		{"deleted user username", SyncTaskQueryParams{Username: "BoB"}, []string{"tqf-3"}},
+		{"whitespace ignored", SyncTaskQueryParams{TaskID: "TQF-2", Username: "   ", ModelName: "\t"}, []string{"tqf-2"}},
+		{"explicit prefix anchored", SyncTaskQueryParams{Username: "alice%"}, nil},
+		{"exact status", SyncTaskQueryParams{TaskID: "TQF", Status: "SUCC"}, nil},
+		{"combined partial filters", SyncTaskQueryParams{Username: "ALIC", ModelName: "3.0-VI", Group: "FAUL", TaskID: "QF-", Platform: "LIN", TokenName: "EY-", RequestID: "EQ-1"}, []string{"tqf-1"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,7 +115,7 @@ func runTaskQueryFilterAssertions(t *testing.T) {
 	}
 
 	t.Run("user scope keeps its union and applies new filters", func(t *testing.T) {
-		params := SyncTaskQueryParams{IncludeOrganization: true, ModelName: "wan3.0-video"}
+		params := SyncTaskQueryParams{IncludeOrganization: true, ModelName: "VIDEO", Platform: "LIN", TaskID: "TQ"}
 		tasks := TaskGetAllUserTask(alice.Id, 0, 50, params)
 		require.Len(t, tasks, 1)
 		require.Equal(t, "tqf-1", tasks[0].TaskID)
@@ -123,4 +126,5 @@ func runTaskQueryFilterAssertions(t *testing.T) {
 func TestTaskQueryFilters(t *testing.T) {
 	setupTaskQueryFilterTestDB(t)
 	runTaskQueryFilterAssertions(t)
+	t.Run("log and drawing filters", runLogTextSearchAssertions)
 }

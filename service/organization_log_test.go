@@ -144,7 +144,7 @@ func TestOrganizationLogsFiltersByTypeModelTokenGroupRequestId(t *testing.T) {
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeError, 0, "error", model.Log{ModelName: "claude-3-5", Group: "vip", RequestId: "req-error", UpstreamRequestId: "up-error"})
 	insertOrganizationLog(t, organization.Id, adminToken, model.LogTypeConsume, 30, "target", model.Log{TokenName: "admin-log-key", ModelName: "gpt-4o-mini", Group: "vip", RequestId: "req-target", UpstreamRequestId: "up-target"})
 
-	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, Type: model.LogTypeConsume, TokenName: "admin-log-key", ModelName: "gpt-4o%", Group: "vip", RequestId: "req-target", UpstreamRequestId: "up-target"})
+	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, Type: model.LogTypeConsume, TokenName: "MIN-LoG", ModelName: "GPT-4o%", Group: "IP", RequestId: "Q-TAR", UpstreamRequestId: "P-Tar"})
 
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
@@ -175,7 +175,7 @@ func TestOrganizationLogsModelNameUsesSafeLikeSearch(t *testing.T) {
 	require.Contains(t, err.Error(), "%")
 }
 
-func TestOrganizationLogsTokenNameUsesExactMatchNotPrefix(t *testing.T) {
+func TestOrganizationLogPartialTokenMatchesListAndStats(t *testing.T) {
 	admin, _, organization, memberToken, _ := createOrganizationLogFixture(t)
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeConsume, 30, "prefix-a", model.Log{TokenName: "test-org-apikey-0003", RequestId: "prefix-a"})
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeConsume, 40, "prefix-b", model.Log{TokenName: "test-org-apikey-0004", RequestId: "prefix-b"})
@@ -188,13 +188,22 @@ func TestOrganizationLogsTokenNameUsesExactMatchNotPrefix(t *testing.T) {
 	require.Len(t, logs, 1)
 	require.Equal(t, "test-org-apikey-0005", logs[0].TokenName)
 	require.Equal(t, "exact", logs[0].RequestId)
+
+	req := OrganizationLogListRequest{TokenName: "  Org-APIKey  ", RequestId: "EFIX", Limit: 1}
+	logs, total, err = ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, total)
+	require.Len(t, logs, 1)
+	stats, err := GetOrganizationLogStats(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	require.Equal(t, 70, stats.Quota)
 }
 
 func TestOrganizationLogsAdminCanFilterByResponsibleName(t *testing.T) {
 	admin, member, organization, memberToken, _ := createOrganizationLogFixture(t)
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", member.Id).Updates(map[string]interface{}{"username": "responsible-log-owner", "display_name": "Responsible Log Owner"}).Error)
 
-	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, ResponsibleName: "Responsible Log Owner"})
+	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, ResponsibleName: "BLE log"})
 
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
@@ -232,7 +241,7 @@ func TestOrganizationLogsResponsibleNameUsesSnapshotsWithoutLogUsersTable(t *tes
 	}).Error)
 	useStandaloneLogDBWithOrganizationLogs(t, organization.Id)
 
-	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, ResponsibleName: "Standalone Snapshot"})
+	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, ResponsibleName: "LONE snap"})
 
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)

@@ -1,0 +1,153 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package model
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/clickhouse"
+	"gorm.io/gorm"
+)
+
+// Exercise the public list and statistics queries on the same records and dialect.
+func runLogTextSearchAssertions(t *testing.T) {
+	t.Helper()
+	require.NoError(t, DB.AutoMigrate(&Log{}, &Midjourney{}))
+	originalDB, originalLogs := DB, LOG_DB
+	tx := DB.Begin()
+	require.NoError(t, tx.Error)
+	DB, LOG_DB = tx, tx
+	t.Cleanup(func() {
+		DB, LOG_DB = originalDB, originalLogs
+		require.NoError(t, tx.Rollback().Error)
+	})
+	assertLogTextSearch(t)
+	const user = 354
+	require.NoError(t, DB.Create(&[]Midjourney{
+		{MjId: "MJ-Art_354", UserId: user, ChannelId: 1},
+		{MjId: "MJ-Art_354-B", UserId: user + 1, ChannelId: 11},
+		{MjId: "MJ-ArtX354", UserId: user, ChannelId: 1},
+	}).Error)
+	q := TaskQueryParams{MjID: "aRT_35"}
+	assert.Len(t, GetAllTasks(0, 1, q), 1)
+	assert.EqualValues(t, 2, CountAllTasks(q))
+	drawings := GetAllUserTask(user, 0, 10, q)
+	require.Len(t, drawings, 1)
+	assert.Equal(t, "MJ-Art_354", drawings[0].MjId)
+	assert.EqualValues(t, 1, CountAllUserTask(user, q))
+	q.ChannelID = "1"
+	assert.EqualValues(t, 1, CountAllTasks(q))
+	require.Len(t, GetAllTasks(0, 10, q), 1)
+}
+
+func TestLogTextSearchClickHouse(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_CLICKHOUSE_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_CLICKHOUSE_DSN is not configured")
+	}
+	db, err := gorm.Open(clickhouse.Open(normalizeClickHouseDSN(dsn)), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	conn, err := sqlDB.Conn(t.Context())
+	require.NoError(t, err)
+	db.Statement.ConnPool = conn
+	db.Config.ConnPool = conn
+	original, originalType := LOG_DB, common.LogDatabaseType()
+	LOG_DB = db
+	common.SetLogDatabaseType(common.DatabaseTypeClickHouse)
+	initCol()
+	t.Cleanup(func() {
+		LOG_DB = original
+		common.SetLogDatabaseType(originalType)
+		initCol()
+		require.NoError(t, conn.Close())
+		require.NoError(t, sqlDB.Close())
+	})
+	// A session-local Memory table shadows any permanent logs table.
+	schema, _, found := strings.Cut(clickHouseLogCreateTableSQL(0), "ENGINE =")
+	require.True(t, found)
+	schema = strings.Replace(schema, "CREATE TABLE IF NOT EXISTS logs", "CREATE TEMPORARY TABLE logs", 1)
+	require.NoError(t, db.Exec(schema).Error)
+	assertLogTextSearch(t)
+}
+
+func assertLogTextSearch(t *testing.T) {
+	t.Helper()
+	now := time.Now().Unix()
+	const user = 354
+	target := Log{UserId: user, CreatedAt: now, Type: LogTypeConsume, Username: "TQF-Álice",
+		ModelName: "Gpt-6.2-Astra", TokenName: `team_!\A`, Group: "VIP-West",
+		RequestId: "Req-354-Alpha", UpstreamRequestId: "Up-354-Blue",
+		Quota: 30, PromptTokens: 11, CompletionTokens: 13}
+	nearToken, nearRequest, nearUpstream, hidden := target, target, target, target
+	nearToken.TokenName = `teamX!\A`
+	nearRequest.RequestId = "Req-354-Beta"
+	nearUpstream.UpstreamRequestId = "Up-354-Red"
+	hidden.Type = LogTypeUsageFailure
+	require.NoError(t, LOG_DB.Create(&[]Log{target, nearToken, nearRequest, nearUpstream, hidden}).Error)
+
+	for _, tc := range []struct {
+		name    string
+		filters LogTextFilters
+		want    int
+	}{
+		{"contains", LogTextFilters{ModelName: "  GPT-6 ", Username: "áLi", TokenName: `M_!\a`, Group: "P-We", RequestID: "Alp", UpstreamRequestID: "BLU"}, 1},
+		{"explicit prefix", LogTextFilters{ModelName: "GpT%", TokenName: `team_!\a%`}, 3},
+		{"explicit suffix", LogTextFilters{ModelName: "%ASTRA", RequestID: "%BETA"}, 1},
+		{"anchor is significant", LogTextFilters{ModelName: "astra%"}, 0},
+		{"single literal underscore", LogTextFilters{ModelName: "astra", TokenName: "_"}, 3},
+		{"blank ignored", LogTextFilters{ModelName: "astra", Group: "  ", RequestID: "\t"}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := tc.filters
+			rows, total, err := GetAllLogs(LogTypeUnknown, 0, 0, f.ModelName, f.Username, f.TokenName, 0, 10, 0, f.Group, f.RequestID, f.UpstreamRequestID, "", 0)
+			require.NoError(t, err)
+			assert.EqualValues(t, tc.want, total)
+			assert.Len(t, rows, tc.want)
+			stat, err := SumUsedQuota(LogTypeUnknown, 0, 0, f, 0, "", 0)
+			require.NoError(t, err)
+			assert.Equal(t, Stat{Quota: 30 * tc.want, Rpm: tc.want, Tpm: 24 * tc.want}, stat)
+			rows, total, err = GetUserLogs(user, LogTypeUnknown, 0, 0, f.ModelName, f.TokenName, 0, 10, f.Group, f.RequestID, f.UpstreamRequestID, false, "", 0)
+			require.NoError(t, err)
+			assert.EqualValues(t, tc.want, total)
+			assert.Len(t, rows, tc.want)
+			self, err := GetUserLogStats(user, LogTypeUnknown, 0, 0, f.ModelName, f.TokenName, f.Group, f.RequestID, f.UpstreamRequestID, false, "", 0)
+			require.NoError(t, err)
+			assert.Equal(t, stat.Quota, self.PersonalQuota)
+			assert.Equal(t, stat.Quota, self.Quota)
+			assert.Equal(t, stat.Rpm, self.Rpm)
+			assert.Equal(t, stat.Tpm, self.Tpm)
+		})
+	}
+	for _, pattern := range []string{"%%", " % ", "a%", "a%b%c%d", "_%"} {
+		_, _, err := GetAllLogs(LogTypeUnknown, 0, 0, "", "", "", 0, 10, 0, "", pattern, "", "", 0)
+		require.Error(t, err, pattern)
+		_, err = SumUsedQuota(LogTypeUnknown, 0, 0, LogTextFilters{RequestID: pattern}, 0, "", 0)
+		require.Error(t, err, pattern)
+	}
+
+}
