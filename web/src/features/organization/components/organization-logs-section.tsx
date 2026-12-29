@@ -293,6 +293,7 @@ export function OrganizationLogsSection(props: OrganizationLogsSectionProps) {
         // the stat pills in one row, so this section brings its own.
         toolbar={
           <LogsFilterToolbar
+            showTextSearchHint
             table={table}
             primaryFilters={
               <>

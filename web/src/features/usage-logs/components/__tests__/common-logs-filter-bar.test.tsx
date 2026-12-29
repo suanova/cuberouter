@@ -45,7 +45,9 @@ vi.mock('@/components/data-table', () => ({
   DataTableViewOptions: () => null,
 }))
 vi.mock('../common-logs-stats', () => ({ CommonLogsStats: () => null }))
-vi.mock('@/features/organization/api', () => ({ getOrganizations: vi.fn() }))
+vi.mock('@/features/organization/api', () => ({
+  getOrganizations: vi.fn().mockResolvedValue({ data: [] }),
+}))
 
 function renderBar() {
   const client = new QueryClient({
@@ -101,6 +103,35 @@ describe('CommonLogsFilterBar billing filter visibility', () => {
   beforeEach(() => {
     routeState.search = {}
     useAuthStore.getState().auth.setUser(null)
+  })
+
+  test('explains partial matching before the user opens advanced filters', () => {
+    renderBar()
+
+    expect(
+      screen.getByText(
+        'Text filters match partial values regardless of case. Use % as a wildcard.'
+      )
+    ).toBeVisible()
+  })
+
+  test('shows the matching rules inside the mobile filter drawer', async () => {
+    const matchMedia = window.matchMedia
+    const media = vi
+      .spyOn(window, 'matchMedia')
+      .mockImplementation((query) => ({
+        ...matchMedia(query),
+        matches: query === '(max-width: 640px)',
+      }))
+    try {
+      renderBar()
+      await userEvent.click(screen.getByRole('button', { name: 'Filter' }))
+      expect(await screen.findByRole('dialog')).toHaveAccessibleDescription(
+        'Text filters match partial values regardless of case. Use % as a wildcard.'
+      )
+    } finally {
+      media.mockRestore()
+    }
   })
 
   test('admin view hides the billing selector and keeps the organization filter', async () => {

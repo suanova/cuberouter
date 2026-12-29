@@ -45,6 +45,7 @@ interface LogsFilterToolbarProps<TData> {
   mobileFilters?: ReactNode
   mobileFilterCount?: number
   stats?: ReactNode
+  showTextSearchHint?: boolean
   actionStart?: ReactNode
   hasActiveFilters: boolean
   hasAdvancedActiveFilters?: boolean
@@ -92,6 +93,11 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
   const [mobilePanelCollapsed, setMobilePanelCollapsed] = useState(false)
   const isMobile = useMediaQuery('(max-width: 640px)')
 
+  const textSearchHint = props.showTextSearchHint
+    ? t(
+        'Text filters match partial values regardless of case. Use % as a wildcard.'
+      )
+    : null
   const hasAdvancedFilters = props.advancedFilters != null
   const activeAdvancedCount =
     props.advancedFilterCount ?? (props.hasAdvancedActiveFilters ? 1 : 0)
@@ -208,7 +214,8 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
             <DrawerHeader className='border-border/70 border-b px-4 py-3 text-left'>
               <DrawerTitle>{t('Filter')}</DrawerTitle>
               <DrawerDescription>
-                {t('Adjust filters, then search to refresh the logs.')}
+                {textSearchHint ??
+                  t('Adjust filters, then search to refresh the logs.')}
               </DrawerDescription>
             </DrawerHeader>
             <div className='flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-4 py-3'>
@@ -269,6 +276,9 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
 
       <div className='mt-2 flex flex-wrap items-center gap-2'>
         {props.stats}
+        {textSearchHint && (
+          <p className='text-muted-foreground text-xs'>{textSearchHint}</p>
+        )}
         <div className='ms-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2'>
           {props.actionStart}
           <Button

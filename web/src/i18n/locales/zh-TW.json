@@ -6686,6 +6686,7 @@
     "Error Type": "錯誤類型",
     "Error Code": "錯誤碼",
     "Upstream Status Code": "上游狀態碼",
-    "Response Headers": "回應標頭"
+    "Response Headers": "回應標頭",
+    "Text filters match partial values regardless of case. Use % as a wildcard.": "文字篩選支援部分比對，不區分大小寫。可用 % 作為萬用字元。"
   }
 }

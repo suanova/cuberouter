@@ -192,6 +192,7 @@ export function OrganizationMidjourneyTaskList(
       applyHeaderSize
       toolbar={
         <LogsFilterToolbar
+          showTextSearchHint
           table={table}
           hasActiveFilters={columnFilters.length > 0 || window.fromUrl}
           searchLoading={tasks.isFetching}
