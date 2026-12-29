@@ -21,12 +21,14 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -58,6 +60,8 @@ func runAsyncChargeLossCases(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Raw(query).Scan(&version).Error)
 	t.Log(model.DB.Dialector.Name(), version)
+	t.Run("refill-before-write", runAsyncChargeCacheRefillDuringSlowWrite)
+	t.Run("commit-response-lost", runAsyncChargeCommitResponseLost)
 	for _, scenario := range []string{"reserve", "rollback", "wallet-refund", "token-refund", "settle"} {
 		t.Run(scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario) })
 	}
@@ -354,14 +358,40 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string) {
 }
 
 func TestAsyncChargeOrganizationSettlementRollback(t *testing.T) {
-	_, member, org := createOrganizationTokenTestOrg(t)
+	setupServiceTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
-	token, err := insertOrganizationTokenForTest(t, org, member, OrganizationTokenRequest{Name: "org-mj-repair", ExpiredTime: -1, RemainQuota: 600})
+	runOrganizationMidjourneySettlementRollback(t)
+}
+
+func TestAsyncChargeOrganizationSettlementRollbackExternalDatabases(t *testing.T) {
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Task{},
+		&model.Midjourney{}, &model.Log{}, &model.Organization{}, &model.OrganizationMember{},
+		&model.OrganizationBillingSession{}, &model.OrganizationBillingRecord{}, &model.OrganizationExchangeRate{}))
+	runOrganizationMidjourneySettlementRollback(t)
+}
+
+func runOrganizationMidjourneySettlementRollback(t *testing.T) {
+	t.Helper()
+	name := "org-mj-" + common.GetRandomString(8)
+	org := createPlaygroundOrganizationFixture(t, name, "default", 2000, 0)
+	member := createMemberQuotaTestMember(t, org.Id, name, model.OrganizationMemberStatusActive, 1000, 0)
+	token, err := insertOrganizationTokenForTest(t, org, member, OrganizationTokenRequest{Name: name, ExpiredTime: -1, RemainQuota: 600})
 	require.NoError(t, err)
 	ch := model.Channel{Name: "org-mj-repair", Key: "test", UsedQuota: 37}
 	require.NoError(t, model.DB.Create(&ch).Error)
+	t.Cleanup(func() {
+		for _, row := range []any{&model.Midjourney{}, &model.OrganizationBillingRecord{},
+			&model.OrganizationBillingSession{}, &model.OrganizationMember{}} {
+			assert.NoError(t, model.DB.Where("organization_id = ?", org.Id).Delete(row).Error)
+		}
+		assert.NoError(t, model.DB.Unscoped().Delete(token).Error)
+		assert.NoError(t, model.DB.Delete(&ch).Error)
+		assert.NoError(t, model.DB.Delete(org).Error)
+		assert.NoError(t, model.DB.Unscoped().Delete(&member).Error)
+	})
 	info := organizationBillingRelayInfo(token, org.Id)
-	info.RequestId = "org-mj-repair"
+	info.RequestId = name
 	info.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: ch.Id}
 	require.Nil(t, PreConsumeBilling(&gin.Context{}, 100, info))
 	mj := &model.Midjourney{UserId: member.Id, MjId: info.RequestId, ChannelId: ch.Id}
@@ -381,7 +411,11 @@ func TestAsyncChargeOrganizationSettlementRollback(t *testing.T) {
 	require.False(t, billed)
 	require.Positive(t, mj.Id)
 	assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
-	repaired, err := RepairExpiredOrganizationBillingSessions(10, common.GetTimestamp()+OrganizationAsyncTaskBillingTTLSeconds()+100)
+	now := common.GetTimestamp() + OrganizationAsyncTaskBillingTTLSeconds() + 100
+	claimed, err := claimExpiredOrganizationBillingSession(info.OrganizationBillingSessionId, now)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	repaired, err := RepairOrganizationBillingSessions([]model.OrganizationBillingSession{*claimed}, now)
 	require.NoError(t, err)
 	require.Equal(t, 1, repaired)
 	assert.Equal(t, 600, getTokenRemainQuota(t, token.Id))
@@ -394,4 +428,107 @@ func TestAsyncChargeOrganizationSettlementRollback(t *testing.T) {
 	require.True(t, RefundMidjourneyQuota(context.Background(), &stored, "late failure"))
 	assert.EqualValues(t, 37, getChannelUsedQuota(t, ch.Id))
 	assert.Zero(t, getMidjourneyTask(t, mj.Id).Quota)
+}
+
+func runAsyncChargeCacheRefillDuringSlowWrite(t *testing.T) {
+	t.Helper()
+	cache := useMemberModelAccessMiniRedis(t)
+	user := createServiceTestUser(t, common.GetRandomString(8), common.RoleCommonUser)
+	t.Cleanup(func() { assert.NoError(t, model.DB.Unscoped().Delete(&user).Error) })
+	require.NoError(t, model.DB.Model(&user).Update("quota", 1000).Error)
+	_, err := model.GetUserCache(user.Id)
+	require.NoError(t, err)
+	key := fmt.Sprintf("user:%d", user.Id)
+	const callback = "test:refill-before-wallet-write"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table != "users" {
+			return
+		}
+		cache.Del(key)
+		cache.FastForward(11 * time.Second)
+		_, err := model.GetUserCache(user.Id)
+		require.NoError(t, err)
+		assert.Equal(t, "1000", cache.HGet(key, "Quota"))
+	}))
+	t.Cleanup(func() { assert.NoError(t, model.DB.Callback().Update().Remove(callback)) })
+	wallet := &WalletFunding{userId: user.Id, immediate: true}
+	require.NoError(t, wallet.Settle(20))
+	assert.Equal(t, 980, getUserQuota(t, user.Id))
+	assert.Equal(t, "980", cache.HGet(key, "Quota"))
+}
+
+// Lose one acknowledgement only after the real database confirms the write.
+type lostTaskCommitPool struct {
+	gorm.ConnPool
+	db        *sql.DB
+	remaining int
+}
+
+func (pool *lostTaskCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := pool.db.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	pool.remaining--
+	if pool.remaining == 0 {
+		return &lostTaskCommit{tx}, nil
+	}
+	return tx, nil
+}
+
+type lostTaskCommit struct{ *sql.Tx }
+
+func (tx lostTaskCommit) Commit() error {
+	if err := tx.Tx.Commit(); err != nil {
+		return err
+	}
+	return errors.New("lost COMMIT acknowledgement")
+}
+
+func runAsyncChargeCommitResponseLost(t *testing.T) {
+	t.Helper()
+	for _, tc := range []struct {
+		name             string
+		lost, tokenQuota int
+	}{
+		{"wallet", 1, 500}, {"token", 2, 540},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := common.GetRandomString(8)
+			u := createServiceTestUser(t, name, common.RoleCommonUser)
+			require.NoError(t, model.DB.Model(&u).Update("quota", 1000).Error)
+			token := model.Token{UserId: u.Id, Key: "ack-" + name, RemainQuota: 600, Status: common.TokenStatusEnabled}
+			require.NoError(t, token.Insert())
+			info := &relaycommon.RelayInfo{UserId: u.Id, TokenId: token.Id, TokenKey: token.Key, ForcePreConsume: true}
+			info.UserSetting.BillingPreference = "wallet_only"
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+			session, apiErr := NewBillingSession(ctx, info, 100)
+			require.Nil(t, apiErr)
+			model.WaitForQuotaCacheWorkers()
+			db := model.DB
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			model.DB = db.Session(&gorm.Session{Context: context.Background()})
+			model.DB.Statement.ConnPool = &lostTaskCommitPool{ConnPool: db.Statement.ConnPool, db: sqlDB, remaining: tc.lost}
+			t.Cleanup(func() {
+				WaitForBackgroundWork()
+				model.WaitForQuotaCacheWorkers()
+				model.DB = db
+				assert.NoError(t, db.Unscoped().Delete(&token).Error)
+				assert.NoError(t, db.Unscoped().Delete(&u).Error)
+			})
+			require.ErrorContains(t, session.Settle(60), "lost COMMIT acknowledgement")
+			assert.Equal(t, 940, getUserQuota(t, u.Id))
+			assert.Equal(t, tc.tokenQuota, getTokenRemainQuota(t, token.Id))
+			assert.False(t, session.NeedsRefund())
+			assert.ErrorIs(t, session.Settle(60), errTaskQuotaCommitUnknown)
+			assert.ErrorIs(t, session.Reserve(120), errTaskQuotaCommitUnknown)
+			session.Refund(ctx)
+			WaitForBackgroundWork()
+			assert.Equal(t, 940, getUserQuota(t, u.Id))
+			assert.Equal(t, tc.tokenQuota, getTokenRemainQuota(t, token.Id))
+			assert.Equal(t, 600-tc.tokenQuota, getTokenUsedQuota(t, token.Id))
+		})
+	}
 }

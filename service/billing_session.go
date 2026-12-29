@@ -23,16 +23,17 @@ import (
 // BillingSession 封装单次请求的预扣费/结算/退款生命周期。
 // 实现 relaycommon.BillingSettler 接口。
 type BillingSession struct {
-	relayInfo        *relaycommon.RelayInfo
-	funding          FundingSource
-	preConsumedQuota int  // 实际预扣额度（信任用户可能为 0）
-	tokenConsumed    int  // 令牌额度实际扣减量
-	extraReserved    int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
-	trusted          bool // 是否命中信任额度旁路
-	fundingSettled   bool // funding.Settle 已成功，资金来源已提交
-	settled          bool // Settle 全部完成（资金 + 令牌）
-	refunded         bool // Refund 已调用
-	mu               sync.Mutex
+	relayInfo         *relaycommon.RelayInfo
+	funding           FundingSource
+	preConsumedQuota  int   // 实际预扣额度（信任用户可能为 0）
+	tokenConsumed     int   // 令牌额度实际扣减量
+	extraReserved     int   // 发送前补充预扣的额度（订阅退款时需要单独回滚）
+	trusted           bool  // 是否命中信任额度旁路
+	settlementUnknown error // A lost COMMIT response requires reconciliation before any replay.
+	fundingSettled    bool  // funding.Settle 已成功，资金来源已提交
+	settled           bool  // Settle 全部完成（资金 + 令牌）
+	refunded          bool  // Refund 已调用
+	mu                sync.Mutex
 }
 
 // Settle 根据实际消耗额度进行结算。
@@ -41,6 +42,9 @@ type BillingSession struct {
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.settlementUnknown != nil {
+		return s.settlementUnknown
+	}
 	// 组织计费把「资金」和「令牌」放在同一个事务里结算，而且 delta==0 时
 	// 仍然要落账（请求数得记一次），所以不能走下面那条 delta==0 直接返回的捷径。
 	if org, ok := s.funding.(*OrganizationFunding); ok {
@@ -67,6 +71,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
 	if !s.fundingSettled {
 		if err := s.funding.Settle(delta); err != nil {
+			if errors.Is(err, errTaskQuotaCommitUnknown) {
+				s.settlementUnknown = err
+			}
 			return err
 		}
 		s.fundingSettled = true
@@ -88,6 +95,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		}
 	}
 	if tokenErr != nil && s.relayInfo.ForcePreConsume {
+		if errors.Is(tokenErr, errTaskQuotaCommitUnknown) {
+			s.settlementUnknown = tokenErr
+		}
 		return tokenErr
 	}
 	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
@@ -161,7 +171,7 @@ func (s *BillingSession) NeedsRefund() bool {
 }
 
 func (s *BillingSession) needsRefundLocked() bool {
-	if s.settled || s.refunded || s.fundingSettled {
+	if s.settled || s.refunded || s.fundingSettled || s.settlementUnknown != nil {
 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
 		return false
 	}
@@ -189,6 +199,9 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.settlementUnknown != nil {
+		return s.settlementUnknown
+	}
 	if s.settled || s.refunded || s.trusted || targetQuota <= s.preConsumedQuota {
 		return nil
 	}

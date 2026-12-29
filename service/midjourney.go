@@ -111,12 +111,6 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 		return err == nil, err, nil
 	}
 	var walletCache, tokenCache model.QuotaCacheChange
-	if !organization && row.Quota > 0 {
-		walletCache = model.TrackUserQuotaCache(row.UserId)
-		if !info.IsPlayground {
-			tokenCache = model.TrackTokenQuotaCache(info.TokenId, info.TokenKey)
-		}
-	}
 	insertErr = model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&row).Error; err != nil {
 			return err
@@ -137,6 +131,16 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 			return err
 		}
 		billed = true
+		if !organization && row.Quota > 0 {
+			// Take the cache generation after the last SQL write, including
+			// any token lock wait. Rollbacks never publish these handles.
+			defer func() {
+				walletCache = model.TrackUserQuotaCache(row.UserId)
+				if row.TokenId > 0 {
+					tokenCache = model.TrackTokenQuotaCache(row.TokenId, info.TokenKey)
+				}
+			}()
+		}
 		if info.IsPlayground || info.TokenId <= 0 || (organization && info.TokenUnlimited) {
 			return nil
 		}

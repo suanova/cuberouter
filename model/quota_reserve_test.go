@@ -261,25 +261,41 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	assert.Equal(t, 100, cached.RemainQuota)
 }
 
+func TestAsyncChargeCachePublicationAfterHydrationExternalDatabases(t *testing.T) {
+	runQuotaExternalDatabases(t, runQuotaCachePublicationAfterHydration)
+}
+
 func TestAsyncChargeCachePublicationAfterHydration(t *testing.T) {
+	runQuotaCachePublicationAfterHydration(t)
+}
+
+func runQuotaCachePublicationAfterHydration(t *testing.T) {
+	t.Helper()
 	for _, rehydrate := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rehydrate=%t", rehydrate), func(t *testing.T) {
-			truncateTables(t)
 			resetBatchUpdateTestState(t)
 			server := useUserCacheMiniRedis(t)
 			user := createReserveTestUser(t, 150)
 			token := createReserveTestToken(t, 150)
+			t.Cleanup(func() {
+				assert.NoError(t, DB.Unscoped().Delete(&token).Error)
+				assert.NoError(t, DB.Unscoped().Delete(&user).Error)
+			})
 			require.NoError(t, populateUserCache(user))
 			_, err := GetTokenByKey(token.Key, true)
 			require.NoError(t, err)
 
-			walletChange := TrackUserQuotaCache(user.Id)
-			tokenChange := TrackTokenQuotaCache(token.Id, token.Key)
+			var walletChange, tokenChange QuotaCacheChange
 			require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
 				if err := UpdateUserQuotaForSettlementTx(tx, user.Id, -100); err != nil {
 					return err
 				}
-				return ApplyTokenQuotaDeltaTx(tx, token.Id, -100)
+				if err := ApplyTokenQuotaDeltaTx(tx, token.Id, -100); err != nil {
+					return err
+				}
+				walletChange = TrackUserQuotaCache(user.Id)
+				tokenChange = TrackTokenQuotaCache(token.Id, token.Key)
+				return nil
 			}))
 			if rehydrate {
 				server.Del(getUserCacheKey(user.Id))

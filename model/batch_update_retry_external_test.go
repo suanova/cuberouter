@@ -40,6 +40,40 @@ import (
 // 用例通过临时重命名 users / tokens 表注入失败（不依赖任何方言的错误码），因此必须
 // 指向一次性库；未设置 BATCH_UPDATE_TEST_ALLOW_DESTRUCTIVE=1 时跳过，避免误伤。
 func TestBatchUpdateRetryOnExternalDatabases(t *testing.T) {
+	runQuotaExternalDatabases(t, func(t *testing.T) {
+		user := createReserveTestUser(t, 1000)
+		token := createReserveTestToken(t, 1000)
+		addNewRecord(BatchUpdateTypeUserQuota, user.Id, -100)
+		addNewRecord(BatchUpdateTypeTokenQuota, token.Id, -100)
+
+		require.NoError(t, DB.Exec("ALTER TABLE users RENAME TO users_batch_hidden").Error)
+		require.NoError(t, DB.Exec("ALTER TABLE tokens RENAME TO tokens_batch_hidden").Error)
+		t.Cleanup(func() {
+			// 断言失败也要把表名恢复回去，避免污染同一库上的后续用例。
+			DB.Exec("ALTER TABLE users_batch_hidden RENAME TO users")
+			DB.Exec("ALTER TABLE tokens_batch_hidden RENAME TO tokens")
+		})
+
+		batchUpdate()
+
+		assert.Equal(t, -100, batchStoreDelta(t, BatchUpdateTypeUserQuota, user.Id), "失败条目必须回填缓冲")
+		assert.Equal(t, -100, batchStoreDelta(t, BatchUpdateTypeTokenQuota, token.Id), "失败条目必须回填缓冲")
+
+		require.NoError(t, DB.Exec("ALTER TABLE users_batch_hidden RENAME TO users").Error)
+		require.NoError(t, DB.Exec("ALTER TABLE tokens_batch_hidden RENAME TO tokens").Error)
+
+		batchUpdate()
+		batchUpdate() // 再跑一轮：不得重复写
+
+		assert.Equal(t, 900, getUserQuotaFromDB(t, user.Id), "恢复后应恰好写一次")
+		assert.Equal(t, 900, getTokenFromDB(t, token.Id).RemainQuota, "恢复后应恰好写一次")
+		assert.Zero(t, batchStoreLen(t, BatchUpdateTypeUserQuota), "写成功后缓冲应清空")
+		assert.Zero(t, batchStoreLen(t, BatchUpdateTypeTokenQuota), "写成功后缓冲应清空")
+	})
+}
+
+func runQuotaExternalDatabases(t *testing.T, test func(*testing.T)) {
+	t.Helper()
 	cases := []struct {
 		name  string
 		env   string
@@ -71,7 +105,7 @@ func TestBatchUpdateRetryOnExternalDatabases(t *testing.T) {
 				t.Skipf("%s is not configured", tc.env)
 			}
 			require.Equal(t, "1", os.Getenv("BATCH_UPDATE_TEST_ALLOW_DESTRUCTIVE"),
-				"用例会重命名 users / tokens 表，确认指向一次性库后再打开")
+				"请确认指向一次性额度测试库后再打开")
 
 			db, err := tc.open(dsn)
 			require.NoError(t, err)
@@ -93,34 +127,7 @@ func TestBatchUpdateRetryOnExternalDatabases(t *testing.T) {
 			require.NoError(t, db.AutoMigrate(&User{}, &Token{}))
 			resetBatchUpdateTestState(t)
 
-			user := createReserveTestUser(t, 1000)
-			token := createReserveTestToken(t, 1000)
-			addNewRecord(BatchUpdateTypeUserQuota, user.Id, -100)
-			addNewRecord(BatchUpdateTypeTokenQuota, token.Id, -100)
-
-			require.NoError(t, DB.Exec("ALTER TABLE users RENAME TO users_batch_hidden").Error)
-			require.NoError(t, DB.Exec("ALTER TABLE tokens RENAME TO tokens_batch_hidden").Error)
-			t.Cleanup(func() {
-				// 断言失败也要把表名恢复回去，避免污染同一库上的后续用例。
-				DB.Exec("ALTER TABLE users_batch_hidden RENAME TO users")
-				DB.Exec("ALTER TABLE tokens_batch_hidden RENAME TO tokens")
-			})
-
-			batchUpdate()
-
-			assert.Equal(t, -100, batchStoreDelta(t, BatchUpdateTypeUserQuota, user.Id), "失败条目必须回填缓冲")
-			assert.Equal(t, -100, batchStoreDelta(t, BatchUpdateTypeTokenQuota, token.Id), "失败条目必须回填缓冲")
-
-			require.NoError(t, DB.Exec("ALTER TABLE users_batch_hidden RENAME TO users").Error)
-			require.NoError(t, DB.Exec("ALTER TABLE tokens_batch_hidden RENAME TO tokens").Error)
-
-			batchUpdate()
-			batchUpdate() // 再跑一轮：不得重复写
-
-			assert.Equal(t, 900, getUserQuotaFromDB(t, user.Id), "恢复后应恰好写一次")
-			assert.Equal(t, 900, getTokenFromDB(t, token.Id).RemainQuota, "恢复后应恰好写一次")
-			assert.Zero(t, batchStoreLen(t, BatchUpdateTypeUserQuota), "写成功后缓冲应清空")
-			assert.Zero(t, batchStoreLen(t, BatchUpdateTypeTokenQuota), "写成功后缓冲应清空")
+			test(t)
 		})
 	}
 }

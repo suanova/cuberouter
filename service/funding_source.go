@@ -78,6 +78,8 @@ func (w *WalletFunding) Refund() error {
 	return w.Settle(-w.consumed)
 }
 
+var errTaskQuotaCommitUnknown = errors.New("task quota commit outcome unknown")
+
 // A failed submission has no task row to drive refund recovery. Keep each
 // unapplied credit separately so a retry never repeats its successful peer.
 type taskQuotaAdjustment struct {
@@ -88,11 +90,6 @@ type taskQuotaAdjustment struct {
 
 func (a taskQuotaAdjustment) apply() (retry bool, err error) {
 	var cache model.QuotaCacheChange
-	if a.userID > 0 {
-		cache = model.TrackUserQuotaCache(a.userID)
-	} else {
-		cache = model.TrackTokenQuotaCache(a.tokenID, a.tokenKey)
-	}
 	// Only retry failures before COMMIT. The outcome of a lost commit
 	// response is ambiguous and an additive credit is not idempotent.
 	committing := false
@@ -106,11 +103,23 @@ func (a taskQuotaAdjustment) apply() (retry bool, err error) {
 		default:
 			writeErr = model.UpdateUserQuotaForSettlementTx(tx, a.userID, a.delta)
 		}
+		// A hash filled while SQL waits on a row lock still contains the
+		// previous balance. Observe it after the write, just before commit.
+		if writeErr == nil {
+			if a.userID > 0 {
+				cache = model.TrackUserQuotaCache(a.userID)
+			} else {
+				cache = model.TrackTokenQuotaCache(a.tokenID, a.tokenKey)
+			}
+		}
 		committing = writeErr == nil
 		return writeErr
 	})
 	if err != nil {
-		return !committing && !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, model.ErrWalletQuotaLimitExceeded), err
+		if committing {
+			return false, fmt.Errorf("%w (user=%d token=%d delta=%d): %w", errTaskQuotaCommitUnknown, a.userID, a.tokenID, a.delta, err)
+		}
+		return !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, model.ErrWalletQuotaLimitExceeded), err
 	}
 	cache.Apply(a.delta)
 	return false, nil
