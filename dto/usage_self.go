@@ -103,15 +103,43 @@ type SelfUsageTotals struct {
 	Quota            int `json:"quota"`
 }
 
-// SelfUsageExportData is the response of GET /api/usage/self/export. Rows use
-// the same columns as the usage table; Date is YYYY-MM-DD for day buckets and
-// YYYY-MM-DD HH:00 for hour buckets. Total counts every filtered row before
-// the export row cap, so the client can warn when Truncated is true.
+// SelfUsageExportData is the response of GET /api/usage/self/export. Items are
+// line-item usage rows: token-billed groups split into per-usage-type items,
+// while request-billed groups emit one request item. Date is YYYY-MM-DD for
+// day buckets and YYYY-MM-DD HH:00 for hour buckets. Total/Exported/Truncated
+// count usage groups before/after the export cap, so one group is never split
+// across the cap.
 type SelfUsageExportData struct {
-	Granularity string         `json:"granularity"`
-	Rows        []SelfUsageRow `json:"rows"`
-	Total       int            `json:"total"`
-	Truncated   bool           `json:"truncated"`
+	Granularity string                `json:"granularity"`
+	Items       []SelfUsageExportItem `json:"items"`
+	Total       int                   `json:"total"`
+	Exported    int                   `json:"exported"`
+	Truncated   bool                  `json:"truncated"`
+}
+
+// SelfUsageExportItem is one export line item. Quantity is a token count for
+// token item types (the client renders thousands of tokens) or the billable
+// success count for request items. OriginalQuota/Quota are quota units; the
+// client converts them with the site display currency.
+type SelfUsageExportItem struct {
+	Date               string  `json:"date"`
+	Type               string  `json:"type"`
+	BillingAccountType string  `json:"billing_account_type"`
+	OrganizationId     int     `json:"organization_id"`
+	OrganizationName   string  `json:"organization_name"`
+	UserId             int     `json:"user_id,omitempty"`
+	UserName           string  `json:"user_name,omitempty"`
+	ResponsibleUserId  int     `json:"responsible_user_id,omitempty"`
+	ResponsibleName    string  `json:"responsible_name,omitempty"`
+	TokenId            int     `json:"token_id"`
+	TokenName          string  `json:"token_name"`
+	ModelName          string  `json:"model_name"`
+	Quantity           float64 `json:"quantity"`
+	RequestCount       int     `json:"request_count"`
+	SuccessCount       int     `json:"success_count"`
+	FailureCount       int     `json:"failure_count"`
+	OriginalQuota      float64 `json:"original_quota"`
+	Quota              float64 `json:"quota"`
 }
 
 // SelfUsageChartPoint is one day/model bucket of the filtered usage rows. The

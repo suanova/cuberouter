@@ -245,16 +245,28 @@ func ExportSiteUsage(query SiteUsageQuery, granularity string) (dto.SelfUsageExp
 	if truncated {
 		filtered = filtered[:MaxSelfUsageExportRows]
 	}
-	rows := make([]dto.SelfUsageRow, 0, len(filtered))
-	for _, row := range filtered {
-		item := toSiteUsageDTO(row)
-		item.Date = formatSelfUsageBucket(row.BucketKey, normalized)
-		rows = append(rows, item)
+	resolver, err := LoadModelTypeResolver()
+	if err != nil {
+		return dto.SelfUsageExportData{}, err
 	}
+	filter := model.SiteUsageFilter{
+		ActorUserId:        query.UserId,
+		OrganizationId:     query.OrganizationID,
+		TokenId:            query.TokenId,
+		BillingAccountType: query.BillingAccountType,
+	}
+	groups, err := collectUsageExportTokenGroups(func(fn func(model.UsageExportLogRow) error) error {
+		return model.StreamSiteUsageExportLogs(filter, query.StartTs, query.EndTs, fn)
+	}, resolver, bucketSeconds)
+	if err != nil {
+		return dto.SelfUsageExportData{}, err
+	}
+	items := buildUsageExportItems(filtered, normalized, usageExportVariantSite, groups)
 	return dto.SelfUsageExportData{
 		Granularity: normalized,
-		Rows:        rows,
+		Items:       items,
 		Total:       total,
+		Exported:    len(filtered),
 		Truncated:   truncated,
 	}, nil
 }

@@ -78,6 +78,9 @@ type usageRow struct {
 	Quota              int
 	DiscountableQuota  int
 	OriginalQuota      float64
+	// Async marks groups that include task/Midjourney usage and therefore
+	// export as request-billed request rows instead of token lines.
+	Async bool
 }
 
 type usageRowKey struct {
@@ -168,6 +171,7 @@ func mergeSelfUsageRows(
 			ModelName:          item.ModelName,
 		}
 		row := getOrCreate(key, item.ResponsibleName)
+		row.Async = true
 		row.RequestCount += item.RequestCount
 		row.SuccessCount += item.SuccessCount
 		row.FailureCount += item.FailureCount
@@ -189,6 +193,7 @@ func mergeSelfUsageRows(
 			ModelName:          item.ModelName,
 		}
 		row := getOrCreate(key, item.ResponsibleName)
+		row.Async = true
 		row.RequestCount += item.RequestCount
 		row.SuccessCount += item.SuccessCount
 		row.FailureCount += item.FailureCount
@@ -740,16 +745,22 @@ func ExportSelfUsage(query SelfUsageQuery, granularity string) (dto.SelfUsageExp
 	if truncated {
 		filtered = filtered[:MaxSelfUsageExportRows]
 	}
-	rows := make([]dto.SelfUsageRow, 0, len(filtered))
-	for _, row := range filtered {
-		item := toSelfUsageDTO(row)
-		item.Date = formatSelfUsageBucket(row.BucketKey, normalized)
-		rows = append(rows, item)
+	resolver, err := LoadModelTypeResolver()
+	if err != nil {
+		return dto.SelfUsageExportData{}, err
 	}
+	groups, err := collectUsageExportTokenGroups(func(fn func(model.UsageExportLogRow) error) error {
+		return model.StreamSelfUsageExportLogs(query.ActorUserId, query.StartTs, query.EndTs, fn)
+	}, resolver, bucketSeconds)
+	if err != nil {
+		return dto.SelfUsageExportData{}, err
+	}
+	items := buildUsageExportItems(filtered, normalized, usageExportVariantPersonal, groups)
 	return dto.SelfUsageExportData{
 		Granularity: normalized,
-		Rows:        rows,
+		Items:       items,
 		Total:       total,
+		Exported:    len(filtered),
 		Truncated:   truncated,
 	}, nil
 }

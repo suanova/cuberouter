@@ -238,11 +238,12 @@ func TestExportOrganizationUsageGroupsByHourAndKeepsResponsibleUser(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, SelfUsageGranularityHour, data.Granularity)
 	assert.Equal(t, 6, data.Total)
-	require.Len(t, data.Rows, 6)
+	assert.Equal(t, 6, data.Exported)
+	require.NotEmpty(t, data.Items)
 	dates := map[string]bool{}
-	for _, row := range data.Rows {
-		dates[row.Date] = true
-		assert.NotZero(t, row.ResponsibleUserId)
+	for _, item := range data.Items {
+		dates[item.Date] = true
+		assert.NotZero(t, item.ResponsibleUserId)
 	}
 	assert.True(t, dates["2026-11-03 10:00"])
 	assert.True(t, dates["2026-11-03 11:00"])

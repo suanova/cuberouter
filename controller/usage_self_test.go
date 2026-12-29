@@ -116,10 +116,12 @@ func TestExportSelfUsageControllerDefaultsToDayAndAcceptsHour(t *testing.T) {
 	day := run("")
 	assert.Contains(t, day, `"granularity":"day"`)
 	assert.Contains(t, day, `"date":"2026-11-03"`)
-	assert.Contains(t, day, `"request_count":3`)
+	assert.Contains(t, day, `"exported":1`)
+	assert.Contains(t, day, `"items":[`)
 
 	hour := run("&granularity=hour")
 	assert.Contains(t, hour, `"granularity":"hour"`)
 	assert.Contains(t, hour, `"date":"2026-11-03 10:00"`)
 	assert.Contains(t, hour, `"date":"2026-11-03 11:00"`)
+	assert.Contains(t, hour, `"exported":2`)
 }

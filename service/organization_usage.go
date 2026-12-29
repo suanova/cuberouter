@@ -133,16 +133,26 @@ func ExportOrganizationUsage(query OrganizationUsageQuery, granularity string) (
 	if truncated {
 		filtered = filtered[:MaxSelfUsageExportRows]
 	}
-	rows := make([]dto.SelfUsageRow, 0, len(filtered))
-	for _, row := range filtered {
-		item := toSelfUsageDTO(row)
-		item.Date = formatSelfUsageBucket(row.BucketKey, normalized)
-		rows = append(rows, item)
+	resolver, err := LoadModelTypeResolver()
+	if err != nil {
+		return dto.SelfUsageExportData{}, err
 	}
+	loaderResponsibleUserId := 0
+	if !actor.Capabilities.CanViewOrganizationWideData {
+		loaderResponsibleUserId = query.OperatorUserId
+	}
+	groups, err := collectUsageExportTokenGroups(func(fn func(model.UsageExportLogRow) error) error {
+		return model.StreamOrganizationUsageExportLogs(query.OrganizationId, loaderResponsibleUserId, query.StartTs, query.EndTs, fn)
+	}, resolver, bucketSeconds)
+	if err != nil {
+		return dto.SelfUsageExportData{}, err
+	}
+	items := buildUsageExportItems(filtered, normalized, usageExportVariantOrganization, groups)
 	return dto.SelfUsageExportData{
 		Granularity: normalized,
-		Rows:        rows,
+		Items:       items,
 		Total:       total,
+		Exported:    len(filtered),
 		Truncated:   truncated,
 	}, nil
 }
