@@ -337,6 +337,15 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 			_, err := GetTokenByKey(token.Key, true)
 			require.NoError(t, err)
 
+			if scenario == "publish-error" {
+				common.BatchUpdateEnabled = true
+				reserved, err := TryReserveUserQuota(user.Id, 30)
+				require.NoError(t, err)
+				require.True(t, reserved)
+				reserved, err = TryReserveTokenQuota(token.Id, token.Key, 30, false)
+				require.NoError(t, err)
+				require.True(t, reserved)
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var walletChange, tokenChange QuotaCacheChange
@@ -374,15 +383,15 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 				require.NoError(t, err)
 			}
 			if scenario == "publish-error" || scenario == "replacement-publish-error" {
-				// Redis rejects publication and the first repair for each key.
-				// Let the worker through without relying on wall-clock timing.
+				// Reject the first four publications per key. Only the
+				// original live hash needs the delta after Redis recovers.
 				var walletFailures, tokenFailures atomic.Int32
 				server.Server().SetPreHook(func(peer *redisserver.Peer, cmd string, args ...string) bool {
 					if cmd != "EVAL" || len(args) < 3 {
 						return false
 					}
-					if (args[2] == getUserCacheKey(user.Id) && walletFailures.Add(1) <= 2) ||
-						(args[2] == getTokenCacheKey(token.Key) && tokenFailures.Add(1) <= 2) {
+					if (args[2] == getUserCacheKey(user.Id) && walletFailures.Add(1) <= 4) ||
+						(args[2] == getTokenCacheKey(token.Key) && tokenFailures.Add(1) <= 4) {
 						peer.WriteError("ERR cache temporarily unavailable")
 						return true
 					}
@@ -393,7 +402,7 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 			tokenChange.Apply(-100)
 			WaitForQuotaCacheWorkers()
 			server.Server().SetPreHook(nil)
-			if scenario == "track-error" || scenario == "publish-error" {
+			if scenario == "track-error" {
 				// Neither an old cache nor a reader holding a pre-commit
 				// snapshot may admit a reservation against the old 150.
 				require.NoError(t, populateUserCache(user))
@@ -413,13 +422,29 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 				_, err = GetTokenByKey(token.Key, true)
 				require.NoError(t, err)
 			}
+			remaining := 50
+			if scenario == "publish-error" {
+				// Replay after an unacknowledged successful publication. The
+				// original batch reservation is still present only in Redis.
+				walletChange.Apply(-100)
+				tokenChange.Apply(-100)
+				assert.Equal(t, 50, getUserQuotaFromDB(t, user.Id))
+				assert.Equal(t, 50, getTokenFromDB(t, token.Id).RemainQuota)
+				reserved, err := TryReserveUserQuota(user.Id, 21)
+				require.NoError(t, err)
+				assert.False(t, reserved)
+				reserved, err = TryReserveTokenQuota(token.Id, token.Key, 21, false)
+				require.NoError(t, err)
+				assert.False(t, reserved)
+				remaining = 20
+			}
 			cachedUser, err := cacheGetUserBase(user.Id)
 			require.NoError(t, err)
-			assert.Equal(t, 50, cachedUser.Quota)
+			assert.Equal(t, remaining, cachedUser.Quota)
 			cachedToken, err := cacheGetTokenByKey(token.Key)
 			require.NoError(t, err)
-			assert.Equal(t, 50, cachedToken.RemainQuota)
-			assert.Equal(t, 100, cachedToken.UsedQuota)
+			assert.Equal(t, remaining, cachedToken.RemainQuota)
+			assert.Equal(t, 150-remaining, cachedToken.UsedQuota)
 		})
 	}
 }

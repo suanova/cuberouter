@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
 
@@ -32,12 +33,12 @@ redis.call('HINCRBY', KEYS[1], 'Quota', -tonumber(ARGV[1]))
 return 1`
 
 const userQuotaDeltaScript = `
-if ARGV[4] and redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[4] then
-  return -1
-end
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
   or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
+  return -1
+end
+if ARGV[4] and redis.call('HDEL', KEYS[1], ARGV[4]) == 0 then
   return -1
 end
 redis.call('HINCRBY', KEYS[1], 'Quota', tonumber(ARGV[1]))
@@ -59,12 +60,12 @@ redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
 return 1`
 
 const tokenQuotaDeltaScript = `
-if ARGV[4] and redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[4] then
-  return -1
-end
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
   or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
+  return -1
+end
+if ARGV[4] and redis.call('HDEL', KEYS[1], ARGV[4]) == 0 then
   return -1
 end
 redis.call('HINCRBY', KEYS[1], 'RemainQuota', tonumber(ARGV[1]))
@@ -152,10 +153,10 @@ func ApplyTokenQuotaDeltaTx(tx *gorm.DB, id int, delta int) error {
 // QuotaCacheChange targets only the live hash that preceded a database
 // adjustment. A replacement hash may already include the committed delta.
 type QuotaCacheChange struct {
-	key, generation string
-	id              int
-	token           bool
-	trackingFailed  bool
+	key, marker    string
+	id             int
+	token          bool
+	trackingFailed bool
 }
 
 func TrackUserQuotaCache(ctx context.Context, id int) QuotaCacheChange {
@@ -173,19 +174,28 @@ func trackQuotaCache(ctx context.Context, key string, id int, token bool) QuotaC
 	if !common.RedisEnabled || id <= 0 {
 		return QuotaCacheChange{}
 	}
-	// Fence cold fills during the write. Keep live hashes and their pending
-	// batched deltas. HSETNX lets concurrent writers share one generation.
+	// Each writer gets a single-use field in the live hash. A successful
+	// delta consumes its field atomically. A cold fill after eviction has
+	// no such field, so it cannot replay a change already included by SQL.
 	const script = `
 redis.call('SET', KEYS[2], 1, 'EX', ARGV[1])
 if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 0 then return '' end
-redis.call('HSETNX', KEYS[1], 'QuotaGeneration', ARGV[3])
-return redis.call('HGET', KEYS[1], 'QuotaGeneration')`
+redis.call('HSET', KEYS[1], ARGV[3], 1)
+return ARGV[3]`
 	field := "Quota"
 	if token {
 		field = "RemainQuota"
 	}
-	generation, err := common.RDB.Eval(context.Background(), script, []string{key, key + ":quota-fence"},
-		tokenCacheFenceSeconds, field, common.GetUUID()).Text()
+	pending := "QuotaPending:" + common.GetUUID()
+	track := func() (string, error) {
+		return common.RDB.Eval(context.Background(), script, []string{key, key + ":quota-fence"},
+			tokenCacheFenceSeconds, field, pending).Text()
+	}
+	marker, err := track()
+	if err != nil {
+		// A lost reply can leave the field set. Reuse the same marker.
+		marker, err = track()
+	}
 	if err != nil {
 		// We cannot tell a live stale hash from a cold miss. Only invalidate
 		// after the caller confirms SQL committed, never on rollback.
@@ -212,52 +222,49 @@ return redis.call('HGET', KEYS[1], 'QuotaGeneration')`
 		}
 	})
 	context.AfterFunc(ctx, func() { timer.Stop() })
-	return QuotaCacheChange{key: key, generation: generation, id: id, token: token}
+	return QuotaCacheChange{key: key, marker: marker, id: id, token: token}
 }
 
 // Apply publishes a committed change, preserving unrelated Redis reservations.
 func (c QuotaCacheChange) Apply(delta int) {
-	if delta == 0 || (c.generation == "" && !c.trackingFailed) {
+	if delta == 0 || (c.marker == "" && !c.trackingFailed) {
 		return
 	}
 	client := common.RDB
-	if !c.trackingFailed {
-		script, arg := userQuotaDeltaScript, int64(userCacheSchemaVersion)
-		if c.token {
-			script, arg = tokenQuotaDeltaScript, common.GetTimestamp()
-		}
-		err := client.Eval(context.Background(), script, []string{c.key}, delta, c.id, arg, c.generation).Err()
-		if err == nil {
-			return
-		}
-		common.SysError("failed to sync task quota cache: " + err.Error())
+	script, arg := userQuotaDeltaScript, int64(userCacheSchemaVersion)
+	if c.token {
+		script, arg = tokenQuotaDeltaScript, common.GetTimestamp()
 	}
-
-	// An EVAL response can be lost after the delta was applied. Retry only
-	// invalidation, never the additive change. Fence late pre-commit snapshots
-	// and leave a known replacement generation (and its reservations) alone.
-	const invalidate = `
-if ARGV[1] ~= '' and redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[1] then
-  return 0
-end
-redis.call('SET', KEYS[2], 1, 'EX', ARGV[2])
+	publish := func() error {
+		if c.trackingFailed {
+			const invalidate = `
+redis.call('SET', KEYS[2], 1, 'EX', ARGV[1])
 return redis.call('DEL', KEYS[1])`
-	repair := func() error {
-		return client.Eval(context.Background(), invalidate, []string{c.key, c.key + ":quota-fence"},
-			c.generation, tokenCacheFenceSeconds).Err()
+			return client.Eval(context.Background(), invalidate, []string{c.key, c.key + ":quota-fence"},
+				tokenCacheFenceSeconds).Err()
+		}
+		return client.Eval(context.Background(), script, []string{c.key}, delta, c.id, arg, c.marker).Err()
 	}
-	if err := repair(); err == nil {
+	err := publish()
+	if err == nil {
 		return
 	}
+	common.SysError(fmt.Sprintf("failed to publish committed task quota (id=%d token=%t): %v", c.id, c.token, err))
+	// Do not evict a tracked hash: its balance may include ordinary
+	// reservations on other nodes which have not yet reached SQL.
 	goQuotaCacheUpdate(func() {
-		var err error
-		for _, delay := range []time.Duration{100 * time.Millisecond, time.Second, 3 * time.Second} {
+		for delay := 100 * time.Millisecond; ; delay = min(2*delay, 30*time.Second) {
 			time.Sleep(delay)
-			if err = repair(); err == nil {
+			err := publish()
+			if err == nil || errors.Is(err, redis.ErrClosed) {
+				return
+			}
+			// Without a marker a late eviction could hit a replacement hash.
+			if c.trackingFailed && delay >= time.Second {
+				common.SysError(fmt.Sprintf("failed to invalidate untracked quota cache (id=%d token=%t): %v", c.id, c.token, err))
 				return
 			}
 		}
-		common.SysError(fmt.Sprintf("failed to invalidate committed task quota cache (id=%d token=%t): %v", c.id, c.token, err))
 	})
 }
 
