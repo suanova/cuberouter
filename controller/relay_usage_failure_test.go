@@ -96,6 +96,7 @@ func setupRelayUsageFailureTestDB(t *testing.T) *gorm.DB {
 		common.BatchUpdateEnabled = previousBatch
 		common.DataExportEnabled = previousDataExport
 		constant.ErrorLogEnabled = previousErrorLog
+		require.NoError(t, sqlDB.Close())
 	})
 	require.NoError(t, db.AutoMigrate(
 		&model.User{},

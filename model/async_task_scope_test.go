@@ -43,7 +43,12 @@ func setupAsyncTaskScopeTestDB(t *testing.T) asyncTaskScopeFixture {
 	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/async-task-scope.db?_pragma=busy_timeout(30000)"), &gorm.Config{})
 	require.NoError(t, err)
 	DB = db
-	t.Cleanup(func() { DB = previousDB })
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		DB = previousDB
+		require.NoError(t, sqlDB.Close())
+	})
 	require.NoError(t, DB.AutoMigrate(&User{}, &Organization{}, &Task{}, &Midjourney{}))
 
 	fixture := asyncTaskScopeFixture{
