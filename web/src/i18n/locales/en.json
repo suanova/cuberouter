@@ -6687,6 +6687,16 @@
     "Error Code": "Error Code",
     "Upstream Status Code": "Upstream Status Code",
     "Response Headers": "Response Headers",
-    "Available rewards are below the minimum transfer amount": "Available rewards are below the minimum transfer amount"
+    "Available rewards are below the minimum transfer amount": "Available rewards are below the minimum transfer amount",
+    "Unit": "Unit",
+    "Unit Price": "Unit Price",
+    "Discount Amount": "Discount Amount",
+    "Thousand tokens": "Thousand tokens",
+    "Times": "Times",
+    "Daily Details": "Daily Details",
+    "Hourly Details": "Hourly Details",
+    "Original amount = usage × unit price (list price); discount is weighted by original amount; discount amount = original amount − actual amount; request-billed models are charged on the request row: usage is the billable success count and unit price = original amount ÷ success count (weighted across tiers).": "Original amount = usage × unit price (list price); discount is weighted by original amount; discount amount = original amount − actual amount; request-billed models are charged on the request row: usage is the billable success count and unit price = original amount ÷ success count (weighted across tiers).",
+    "Requests, Success, and Failed are filled only on request rows (blank on token rows); Requests = Success + Failed.": "Requests, Success, and Failed are filled only on request rows (blank on token rows); Requests = Success + Failed.",
+    "Failed requests incur no charge and are excluded from usage; unbilled error requests are not listed.": "Failed requests incur no charge and are excluded from usage; unbilled error requests are not listed."
   }
 }

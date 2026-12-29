@@ -211,7 +211,7 @@ export function UsagePage(props: UsagePageProps) {
         toast.error(response.message || t('The export could not be prepared.'))
         return
       }
-      if (response.data.rows.length === 0) {
+      if (response.data.items.length === 0) {
         toast.info(t('No usage in this period.'))
         return
       }
@@ -223,7 +223,7 @@ export function UsagePage(props: UsagePageProps) {
       if (response.data.truncated) {
         toast.warning(
           t('Exported the first {{exported}} of {{total}} records.', {
-            exported: response.data.rows.length,
+            exported: response.data.exported,
             total: response.data.total,
           })
         )
