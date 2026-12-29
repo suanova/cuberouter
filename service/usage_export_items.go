@@ -88,13 +88,6 @@ func decodeExportExpr(other gjson.Result) string {
 	return string(decoded)
 }
 
-func positiveOr(value, fallback float64) float64 {
-	if value > 0 {
-		return value
-	}
-	return fallback
-}
-
 func legacyExportLines(promptTokens, completionTokens int) []usageExportLine {
 	lines := make([]usageExportLine, 0, 2)
 	if promptTokens > 0 {
