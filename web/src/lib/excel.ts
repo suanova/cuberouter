@@ -23,12 +23,16 @@ export interface ExcelSheet {
   rows: SheetData
   columns: Array<{ width: number }>
   filename: string
+  sheet?: string
+  stickyRowsCount?: number
 }
 
 /** Writes a sheet through the browser build, which triggers a download. */
 export async function writeExcelSheet(sheet: ExcelSheet): Promise<void> {
   const { default: writeExcelFile } = await import('write-excel-file/browser')
-  await writeExcelFile(sheet.rows, { columns: sheet.columns }).toFile(
-    sheet.filename
-  )
+  await writeExcelFile(sheet.rows, {
+    columns: sheet.columns,
+    ...(sheet.sheet ? { sheet: sheet.sheet } : {}),
+    ...(sheet.stickyRowsCount ? { stickyRowsCount: sheet.stickyRowsCount } : {}),
+  }).toFile(sheet.filename)
 }

@@ -3,6 +3,7 @@ package billingexpr
 import (
 	"crypto/sha256"
 	"fmt"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/shopspring/decimal"
@@ -12,6 +13,9 @@ type RequestInput struct {
 	Headers map[string]string
 	Body    []byte
 	Usage   map[string]any
+	// Now freezes the wall clock used by hour/minute/weekday/month/day
+	// conditions. A zero value keeps the historical time.Now() behavior.
+	Now time.Time
 }
 
 // TokenParams holds all token dimensions passed into an Expr evaluation.

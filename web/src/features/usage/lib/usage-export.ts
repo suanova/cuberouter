@@ -17,38 +17,223 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { Cell, CellObject } from 'write-excel-file/browser'
+
 import { getCurrencyLabel } from '@/lib/currency'
 import dayjs from '@/lib/dayjs'
 import { writeExcelSheet, type ExcelSheet } from '@/lib/excel'
 import { quotaUnitsToDollars } from '@/lib/format'
 
-import type { SelfUsageExportData, UsageTableVariant } from '../types'
-import { usageFailureValue, usageSuccessValue } from './usage-row'
-import { usageTypeLabelKey } from './usage-type'
+import type {
+  SelfUsageExportData,
+  SelfUsageExportItem,
+  UsageTableVariant,
+} from '../types'
 
-const TOKEN_FORMAT = '#,##0'
-const MONEY_FORMAT = '#,##0.0000'
+const COUNT_FORMAT = '#,##0'
+const QUANTITY_FORMAT = '#,##0.000'
+const PRICE_FORMAT = '0.######'
+const MONEY_FORMAT = '#,##0.######'
+const DISCOUNT_FORMAT = '0.00%'
+
+const HEADER_FILL = '#1F4E79'
+const TOTAL_FILL = '#D9E1F2'
+const NOTE_COLOR = '#808080'
+const FONT_FAMILY = 'Microsoft YaHei'
+
+const NOTE_ORIGINAL_AMOUNT =
+  'Original amount = usage × unit price (list price); discount is weighted by original amount; discount amount = original amount − actual amount; request-billed models are charged on the request row: usage is the billable success count and unit price = original amount ÷ success count (weighted across tiers).'
+const NOTE_REQUEST_COLUMNS =
+  'Requests, Success, and Failed are filled only on request rows (blank on token rows); Requests = Success + Failed.'
+const NOTE_FAILED_REQUESTS =
+  'Failed requests incur no charge and are excluded from usage; unbilled error requests are not listed.'
+
+const BASE_STYLE: Partial<CellObject> = {
+  fontFamily: FONT_FAMILY,
+  fontSize: 10,
+}
+
+const HEADER_STYLE: Partial<CellObject> = {
+  ...BASE_STYLE,
+  fontWeight: 'bold',
+  textColor: '#FFFFFF',
+  backgroundColor: HEADER_FILL,
+  align: 'center',
+  alignVertical: 'center',
+  wrap: true,
+}
+
+const TOTAL_STYLE: Partial<CellObject> = {
+  ...BASE_STYLE,
+  fontWeight: 'bold',
+  backgroundColor: TOTAL_FILL,
+}
+
+const NOTE_STYLE: Partial<CellObject> = {
+  fontFamily: FONT_FAMILY,
+  fontSize: 9,
+  fontStyle: 'italic',
+  textColor: NOTE_COLOR,
+}
 
 export interface UsageExportSheetOptions {
   variant?: UsageTableVariant
   filenamePrefix?: string
 }
 
-function tokenCell(value: number) {
-  return { value, type: Number, format: TOKEN_FORMAT }
+interface ExportColumn {
+  key: string
+  header: string
+  width: number
 }
 
-function moneyCell(value: number) {
-  return { value, type: Number, format: MONEY_FORMAT }
+function textCell(value: string, style: Partial<CellObject> = {}): CellObject {
+  return { ...BASE_STYLE, ...style, value }
 }
 
-function headerCell(value: string) {
-  return { value, fontWeight: 'bold' as const }
+function numberCell(
+  value: number,
+  format: string,
+  style: Partial<CellObject> = {}
+): CellObject {
+  return { ...BASE_STYLE, ...style, value, type: Number, format }
+}
+
+function emptyCell(style: Partial<CellObject> = {}): CellObject {
+  return { ...BASE_STYLE, ...style }
+}
+
+function buildColumns(
+  t: (key: string) => string,
+  options: {
+    showUser: boolean
+    showBillingAccount: boolean
+    timeHeader: string
+    currency: string
+  }
+): ExportColumn[] {
+  const columns: ExportColumn[] = [
+    { key: 'date', header: options.timeHeader, width: 13 },
+  ]
+  if (options.showUser) {
+    columns.push({ key: 'user', header: t('User'), width: 16 })
+  }
+  if (options.showBillingAccount) {
+    columns.push({
+      key: 'billingAccount',
+      header: t('Billing Account'),
+      width: 18,
+    })
+  }
+  columns.push(
+    { key: 'model', header: t('Model'), width: 26 },
+    { key: 'apiKey', header: t('API Key'), width: 20 },
+    { key: 'type', header: t('Type'), width: 30 },
+    { key: 'requests', header: t('Requests'), width: 10 },
+    { key: 'success', header: t('Success'), width: 10 },
+    { key: 'failed', header: t('Failed'), width: 10 },
+    { key: 'usage', header: t('Usage'), width: 16 },
+    { key: 'unit', header: t('Unit'), width: 10 },
+    {
+      key: 'unitPrice',
+      header: `${t('Unit Price')} (${options.currency})`,
+      width: 18,
+    },
+    { key: 'discount', header: t('Discount Rate'), width: 9 },
+    {
+      key: 'original',
+      header: `${t('Original Cost')} (${options.currency})`,
+      width: 17,
+    },
+    {
+      key: 'discountAmount',
+      header: `${t('Discount Amount')} (${options.currency})`,
+      width: 17,
+    },
+    {
+      key: 'actual',
+      header: `${t('Actual Cost')} (${options.currency})`,
+      width: 17,
+    }
+  )
+  return columns
+}
+
+function isTokenItem(itemType: string): boolean {
+  return itemType !== 'request' && itemType !== 'fee' && itemType !== 'other'
+}
+
+function userCellValue(
+  item: SelfUsageExportItem,
+  variant: UsageTableVariant | undefined
+): string {
+  if (variant === 'site') {
+    return item.user_name || item.responsible_name || '-'
+  }
+  return item.responsible_name || '-'
+}
+
+function buildItemCells(
+  item: SelfUsageExportItem,
+  t: (key: string) => string,
+  variant: UsageTableVariant | undefined
+): Record<string, Cell> {
+  const isRequest = item.type === 'request'
+  const tokenItem = isTokenItem(item.type)
+  const displayQuantity = tokenItem ? item.quantity / 1000 : item.quantity
+  const missingOriginalAmount = item.original_quota <= 0 && item.quota !== 0
+  const originalAmount = quotaUnitsToDollars(item.original_quota)
+  const actualAmount = quotaUnitsToDollars(item.quota)
+  const discountAmount = quotaUnitsToDollars(item.original_quota - item.quota)
+  const unitPrice =
+    !missingOriginalAmount && displayQuantity > 0
+      ? originalAmount / displayQuantity
+      : null
+  const discount =
+    !missingOriginalAmount && item.original_quota > 0
+      ? item.quota / item.original_quota
+      : null
+  const billingAccount =
+    item.billing_account_type === 'organization'
+      ? item.organization_name || '-'
+      : t('Personal')
+
+  return {
+    date: textCell(item.date),
+    user: textCell(userCellValue(item, variant)),
+    billingAccount: textCell(billingAccount),
+    model: textCell(item.model_name || '-'),
+    apiKey: textCell(item.token_name || '-'),
+    type: textCell(item.type),
+    requests: isRequest
+      ? numberCell(item.request_count, COUNT_FORMAT)
+      : emptyCell(),
+    success: isRequest
+      ? numberCell(item.success_count, COUNT_FORMAT)
+      : emptyCell(),
+    failed: isRequest
+      ? numberCell(item.failure_count, COUNT_FORMAT)
+      : emptyCell(),
+    usage: numberCell(displayQuantity, QUANTITY_FORMAT),
+    unit: textCell(tokenItem ? t('Thousand tokens') : t('Times')),
+    unitPrice:
+      unitPrice === null ? emptyCell() : numberCell(unitPrice, PRICE_FORMAT),
+    discount:
+      discount === null ? emptyCell() : numberCell(discount, DISCOUNT_FORMAT),
+    original: missingOriginalAmount
+      ? emptyCell()
+      : numberCell(originalAmount, MONEY_FORMAT),
+    discountAmount: missingOriginalAmount
+      ? emptyCell()
+      : numberCell(discountAmount, MONEY_FORMAT),
+    actual: numberCell(actualAmount, MONEY_FORMAT),
+  }
 }
 
 /**
- * The spreadsheet mirrors the usage table. The backend has already aggregated
- * the rows at the requested bucket size, so this layer only formats columns.
+ * The spreadsheet mirrors the unified usage export spec: token-billed usage
+ * splits into per-type line items, request-billed models emit one request row,
+ * and the total row sums only monetary columns.
  */
 export function buildSelfUsageExportSheet(
   data: SelfUsageExportData,
@@ -56,44 +241,60 @@ export function buildSelfUsageExportSheet(
   options: UsageExportSheetOptions = {}
 ): ExcelSheet {
   const currency = getCurrencyLabel()
-  const costHeader = `${t('Cost')} (${currency})`
   const timeHeader = data.granularity === 'hour' ? t('Time') : t('Date')
   const organization = options.variant === 'organization'
   const site = options.variant === 'site'
   const showUser = site || organization
   const showBillingAccount = site || !organization
 
-  const headers = [
-    headerCell(timeHeader),
-    ...(showUser ? [headerCell(t('User'))] : []),
-    headerCell(t('Type')),
-    ...(showBillingAccount ? [headerCell(t('Billing Account'))] : []),
-    headerCell(t('API Key')),
-    headerCell(t('Model')),
-    headerCell(t('Requests')),
-    headerCell(t('Success')),
-    headerCell(t('Failed')),
-    headerCell(t('Input Tokens')),
-    headerCell(t('Output Tokens')),
-    headerCell(t('Cache Tokens')),
-    headerCell(costHeader),
-  ]
+  const exportColumns = buildColumns(t, {
+    showUser,
+    showBillingAccount,
+    timeHeader,
+    currency,
+  })
 
-  const columnWidths = [
-    { width: 18 },
-    ...(showUser ? [{ width: 16 }] : []),
-    { width: 10 },
-    ...(showBillingAccount ? [{ width: 18 }] : []),
-    { width: 20 },
-    { width: 22 },
-    { width: 10 },
-    { width: 10 },
-    { width: 10 },
-    { width: 14 },
-    { width: 14 },
-    { width: 16 },
-    { width: 18 },
-  ]
+  const headers = exportColumns.map((column) =>
+    textCell(column.header, HEADER_STYLE)
+  )
+
+  const itemRows = data.items.map((item) => {
+    const cells = buildItemCells(item, t, options.variant)
+    return exportColumns.map((column) => cells[column.key] ?? emptyCell())
+  })
+
+  const totalOriginalQuota = data.items.reduce(
+    (sum, item) => sum + item.original_quota,
+    0
+  )
+  const totalQuota = data.items.reduce((sum, item) => sum + item.quota, 0)
+  const totalCells: Record<string, Cell> = {
+    date: textCell(t('Total'), TOTAL_STYLE),
+    original: numberCell(
+      quotaUnitsToDollars(totalOriginalQuota),
+      MONEY_FORMAT,
+      TOTAL_STYLE
+    ),
+    discountAmount: numberCell(
+      quotaUnitsToDollars(totalOriginalQuota - totalQuota),
+      MONEY_FORMAT,
+      TOTAL_STYLE
+    ),
+    actual: numberCell(
+      quotaUnitsToDollars(totalQuota),
+      MONEY_FORMAT,
+      TOTAL_STYLE
+    ),
+  }
+  const totalRow = exportColumns.map(
+    (column) => totalCells[column.key] ?? emptyCell(TOTAL_STYLE)
+  )
+
+  const noteRows = [
+    NOTE_ORIGINAL_AMOUNT,
+    NOTE_REQUEST_COLUMNS,
+    NOTE_FAILED_REQUESTS,
+  ].map((note) => [textCell(t(note), NOTE_STYLE)])
 
   let defaultFilenamePrefix = 'usage'
   if (organization) {
@@ -104,38 +305,12 @@ export function buildSelfUsageExportSheet(
   }
 
   return {
-    rows: [
-      headers,
-      ...data.rows.map((row) => [
-        row.date,
-        ...(showUser
-          ? [
-              site
-                ? row.user_name || row.responsible_name || '-'
-                : row.responsible_name || '-',
-            ]
-          : []),
-        t(usageTypeLabelKey(row.type)),
-        ...(showBillingAccount
-          ? [
-              row.billing_account_type === 'organization'
-                ? row.organization_name || '-'
-                : t('Personal'),
-            ]
-          : []),
-        row.token_name || '-',
-        row.model_name || '-',
-        tokenCell(row.request_count),
-        tokenCell(usageSuccessValue(row)),
-        tokenCell(usageFailureValue(row)),
-        tokenCell(row.prompt_tokens),
-        tokenCell(row.completion_tokens),
-        tokenCell(row.cache_tokens),
-        moneyCell(quotaUnitsToDollars(row.quota)),
-      ]),
-    ],
-    columns: columnWidths,
+    rows: [headers, ...itemRows, totalRow, ...noteRows],
+    columns: exportColumns.map((column) => ({ width: column.width })),
     filename: `${options.filenamePrefix ?? defaultFilenamePrefix}-${data.granularity}-${dayjs().format('YYYY-MM-DD-HHmmss')}.xlsx`,
+    sheet:
+      data.granularity === 'hour' ? t('Hourly Details') : t('Daily Details'),
+    stickyRowsCount: 1,
   }
 }
 

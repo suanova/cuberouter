@@ -169,10 +169,32 @@ export interface SelfUsageEnvelope {
 
 export type UsageExportGranularity = 'day' | 'hour'
 
+export interface SelfUsageExportItem {
+  date: string
+  type: string
+  billing_account_type: 'personal' | 'organization'
+  organization_id: number
+  organization_name: string
+  user_id?: number
+  user_name?: string
+  responsible_user_id?: number
+  responsible_name?: string
+  token_id: number
+  token_name: string
+  model_name: string
+  quantity: number
+  request_count: number
+  success_count: number
+  failure_count: number
+  original_quota: number
+  quota: number
+}
+
 export interface SelfUsageExportData {
   granularity: UsageExportGranularity
-  rows: SelfUsageRow[]
+  items: SelfUsageExportItem[]
   total: number
+  exported: number
   truncated: boolean
 }
 

@@ -6687,6 +6687,16 @@
     "Error Code": "錯誤碼",
     "Upstream Status Code": "上游狀態碼",
     "Response Headers": "回應標頭",
-    "Available rewards are below the minimum transfer amount": "可用獎勵低於最低轉移金額"
+    "Available rewards are below the minimum transfer amount": "可用獎勵低於最低轉移金額",
+    "Unit": "單位",
+    "Unit Price": "單價",
+    "Discount Amount": "優惠金額",
+    "Thousand tokens": "千token",
+    "Times": "次",
+    "Daily Details": "按天明細",
+    "Hourly Details": "按小時明細",
+    "Original amount = usage × unit price (list price); discount is weighted by original amount; discount amount = original amount − actual amount; request-billed models are charged on the request row: usage is the billable success count and unit price = original amount ÷ success count (weighted across tiers).": "原價 = 用量 × 單價（列表價）；折扣 = 定價折扣（按原價加權）；優惠金額 = 原價 − 實付；按請求計費的模型在 request 行計費，用量為成功計費次數，單價 = 原價 ÷ 成功次數（跨檔位按用量加權）。",
+    "Requests, Success, and Failed are filled only on request rows (blank on token rows); Requests = Success + Failed.": "請求數 / 成功 / 失敗 只在按請求計費的 request 行填寫（token 計費行留空）；請求數 = 成功 + 失敗。",
+    "Failed requests incur no charge and are excluded from usage; unbilled error requests are not listed.": "失敗請求未產生費用，不計入用量；未計費錯誤請求不列入明細。"
   }
 }
