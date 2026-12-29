@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -237,9 +238,13 @@ func ensureLogRequestId(log *Log) {
 }
 
 func createLog(log *Log) error {
+	return createLogTx(LOG_DB, log)
+}
+
+func createLogTx(tx *gorm.DB, log *Log) error {
 	NormalizeLogScope(log)
 	ensureLogRequestId(log)
-	return LOG_DB.Create(log).Error
+	return tx.Create(log).Error
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -994,9 +999,6 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled {
 		return
 	}
-	if params.UsageSource == "" {
-		params.UsageSource = LogUsageSourceTask
-	}
 	username, _ := GetUsernameById(params.UserId, false)
 	tokenName := ""
 	if params.TokenId > 0 {
@@ -1004,11 +1006,51 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 			tokenName = token.Name
 		}
 	}
-	createdAt := common.GetTimestamp()
-	log := &Log{
+	log := newTaskBillingLog(params, username, tokenName, common.MapToJsonStr(params.Other))
+	if err := createLog(log); err != nil {
+		common.SysLog("failed to record task billing log: " + err.Error())
+	}
+	ExportTaskBillingLog(log, params.NodeName)
+}
+
+// RecordTaskBillingLogTx writes a task adjustment in the settlement transaction
+// when the log and main database share a handle. Export the returned log only
+// after commit, since the quota data cache cannot be rolled back.
+func RecordTaskBillingLogTx(tx *gorm.DB, params RecordTaskBillingLogParams) (*Log, error) {
+	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled {
+		return nil, nil
+	}
+	// Use the transaction for both lookups. The global pool may have only one
+	// connection. Missing or soft-deleted rows and legacy NULL names all
+	// leave the display fields blank. Query failures must still roll back.
+	var username, tokenName sql.NullString
+	if err := tx.Model(&User{}).Select("username").Where("id = ?", params.UserId).Find(&username).Error; err != nil {
+		return nil, err
+	}
+	if params.TokenId > 0 {
+		if err := tx.Model(&Token{}).Select("name").Where("id = ?", params.TokenId).Find(&tokenName).Error; err != nil {
+			return nil, err
+		}
+	}
+	other, err := common.Marshal(params.Other)
+	if err != nil {
+		return nil, err
+	}
+	log := newTaskBillingLog(params, username.String, tokenName.String, string(other))
+	if err := createLogTx(tx, log); err != nil {
+		return nil, err
+	}
+	return log, nil
+}
+
+func newTaskBillingLog(params RecordTaskBillingLogParams, username, tokenName, other string) *Log {
+	if params.UsageSource == "" {
+		params.UsageSource = LogUsageSourceTask
+	}
+	return &Log{
 		UserId:    params.UserId,
 		Username:  username,
-		CreatedAt: createdAt,
+		CreatedAt: common.GetTimestamp(),
 		Type:      params.LogType,
 		Content:   params.Content,
 		TokenName: tokenName,
@@ -1017,7 +1059,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		ChannelId: params.ChannelId,
 		TokenId:   params.TokenId,
 		Group:     params.Group,
-		Other:     common.MapToJsonStr(params.Other),
+		Other:     other,
 
 		ScopeType:          params.ScopeType,
 		ScopeId:            params.ScopeId,
@@ -1027,37 +1069,34 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		ResponsibleUserId:  params.ResponsibleUserId,
 		UsageSource:        params.UsageSource,
 	}
-	// 调用方没回填作用域时退回个人：缺省就是个人，绝不能留空串，
-	// 空串在 personalLogScopeQuery 里虽然也算个人，但会在按作用域分组时变成第三类。
-	NormalizeLogScope(log)
-	err := createLog(log)
-	if err != nil {
-		common.SysLog("failed to record task billing log: " + err.Error())
-	}
-	if params.LogType == LogTypeConsume && common.DataExportEnabled {
-		nodeName := params.NodeName
-		if nodeName == "" {
-			nodeName = common.NodeName
-		}
-		LogQuotaData(QuotaDataLogParams{
-			UserID:    params.UserId,
-			Username:  username,
-			ModelName: params.ModelName,
-			Quota:     params.Quota,
-			CreatedAt: createdAt,
-			UseGroup:  params.Group,
-			TokenID:   params.TokenId,
-			ChannelID: params.ChannelId,
-			NodeName:  nodeName,
+}
 
-			ScopeType:          params.ScopeType,
-			ScopeId:            params.ScopeId,
-			BillingAccountType: params.BillingAccountType,
-			BillingAccountId:   params.BillingAccountId,
-			OrganizationId:     params.OrganizationId,
-			ResponsibleUserId:  params.ResponsibleUserId,
-		})
+// ExportTaskBillingLog adds a committed task charge to the usage cache.
+func ExportTaskBillingLog(log *Log, nodeName string) {
+	if log == nil || log.Type != LogTypeConsume || !common.DataExportEnabled {
+		return
 	}
+	if nodeName == "" {
+		nodeName = common.NodeName
+	}
+	LogQuotaData(QuotaDataLogParams{
+		UserID:    log.UserId,
+		Username:  log.Username,
+		ModelName: log.ModelName,
+		Quota:     log.Quota,
+		CreatedAt: log.CreatedAt,
+		UseGroup:  log.Group,
+		TokenID:   log.TokenId,
+		ChannelID: log.ChannelId,
+		NodeName:  nodeName,
+
+		ScopeType:          log.ScopeType,
+		ScopeId:            log.ScopeId,
+		BillingAccountType: log.BillingAccountType,
+		BillingAccountId:   log.BillingAccountId,
+		OrganizationId:     log.OrganizationId,
+		ResponsibleUserId:  log.ResponsibleUserId,
+	})
 }
 
 func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestId string, upstreamRequestId string, billingAccountType string, organizationId int) (logs []*Log, total int64, err error) {

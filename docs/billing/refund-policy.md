@@ -171,9 +171,9 @@
 
 ### 3.3 异步任务成功后的差额
 
-- 任务成功进入 `settleTaskBillingOnComplete`：
+- 任务轮询成功后按下列规则结算：
   - 个人任务：tiered_expr 按成功任务 usage facts 结算、自动时长按实际上游时长折算、adaptor `AdjustBillingOnComplete` 调整、token 重算
-  - **组织任务限制**：组织任务在提交落库后已按提交额度完成组织账本结算；完成阶段 `settleTaskBillingOnComplete` 对组织自动时长任务明确跳过折算，且已结算的组织会话不能以不同金额再次结算（`organization idempotency conflict`）。因此**不能承诺组织任务按完成时实际金额退补**，通常保持提交时的预扣/结算额；对账按提交阶段结算额核对。
+  - **组织任务限制**：组织任务在提交落库后已按提交额度完成组织账本结算；完成阶段对组织自动时长任务明确跳过折算，且已结算的组织会话不能以不同金额再次结算（`organization idempotency conflict`）。因此**不能承诺组织任务按完成时实际金额退补**，通常保持提交时的预扣/结算额；对账按提交阶段结算额核对。
 - 个人任务 `RecalculateTaskQuota` 计算 `actualQuota - preConsumedQuota`：
   - 负数：退差额，写 `LogTypeRefund` 退款日志（`pre_consumed_quota` / `actual_quota`）
   - 正数：补扣差额，写消费日志
@@ -247,6 +247,7 @@
 `executeTaskSubmissionWith`（`controller/relay.go`）：
 
 - 预扣发生在调用上游之前（`PreConsumeBilling`）。
+- 普通组织任务在上游请求期间续租。插入前先锁定账本会话，已退款的会话不能再绑定新任务。渠道初始用量和任务一同写入，后续结算只计差额。插件直接返回 `SUCCESS` 时，插入时保存按提交额度结算的计划。直接返回无用量的 `FAILURE` 时，保留实际预扣并写入全额退款决定。两条路径在提交中断后都能由重试任务接管。
 - 任务成功插入 DB 前（`durable=false`）任何失败都会在 defer 中执行 `Billing.Refund`：
   - 选渠道失败、请求体读取失败
   - 上游提交失败 / 重试耗尽
@@ -298,7 +299,15 @@
 
 `RecalculateTaskQuota` 负差额写退款日志（type=6），正差额补扣。
 
-**组织任务限制**：组织任务在提交落库后已按提交时额度完成组织账本结算。完成阶段 `settleTaskBillingOnComplete` 对组织自动时长任务明确跳过折算（`IsOrganizationBilling` 分支），且已结算的组织会话不能以不同金额再次结算（`organization idempotency conflict`；tiered/adaptor 调整若金额不同也可能失败并保留原结算）。因此**不能承诺组织任务按实际用量退补**，对账按提交阶段的组织结算额核对。
+轮询拿到成功结果后，在写入 `SUCCESS` 的同一次条件更新中保存结算计划和待结算标记。计划包含目标额度、精确值可用性、用量和饱和信息。固定价格等无需调整的任务直接保留预扣。零预扣任务如有实际费用，也会进入结算。
+
+首次结算与后台重试使用同一份计划。进程中断或数据库写入失败时，`async_refund_retry` 可在租约释放或过期后接管，无需重新请求上游或读取最新价格。成功任务只处理差额，不能进入失败任务的整笔退款流程。历史上没有待结算标记的成功任务不会被批量重新扣费。
+
+旧版失败任务可能带有待结算标记但没有计费计划。重试者取得租约后先重新读取任务，在扣退之前单独保存缺失的计划。即使后续账务事务回滚或模型价格改变，再次接管仍使用首次保存的决定。
+
+资金、令牌、渠道用量和任务状态在同一事务提交。使用主库记录差额日志时，日志写入失败也会回滚该事务。独立日志库沿用提交后写入方式，单独的日志写入失败不会触发重复扣退。使用组织会话时以组织账本为准。
+
+**组织任务限制**：组织任务在提交落库后已按提交时额度完成组织账本结算。完成阶段对组织自动时长任务明确跳过折算（`IsOrganizationBilling` 分支），且已结算的组织会话不能以不同金额再次结算（`organization idempotency conflict`；tiered/adaptor 调整若金额不同也可能失败并保留原结算）。因此**不能承诺组织任务按实际用量退补**，对账按提交阶段的组织结算额核对。
 
 ### 5.4 Midjourney 任务
 
@@ -323,7 +332,10 @@
 崩溃/超时由 `organization_billing_repair_task` 每分钟回收：
 - `pre_consumed` / `failed` 且 `expires_at` 已到期的会话；
 - `repairing` 但 `last_heartbeat_at` 超过 60 秒租约的会话；
-- 认领后再次校验状态，调用 `RefundWithToken` 退款；失败标记 `failed` 并保留重试。
+- 认领后按会话、普通异步任务（`model.Task`）的顺序加锁复核。普通任务仍在执行或等待结算时跳过退款，由任务轮询、超时处理或结算重试接管。没有关联普通任务的过期会话仍可退款，退款失败标记 `failed` 并保留重试。
+- 此检查不查询 `model.Midjourney`。如果 Midjourney 任务插入后、提交结算前进程中断，即使任务仍在运行，过期修复也可能退回预扣。遇到这种情况应按会话和任务 ID 核对组织账本。
+- 成功轮询按相同顺序加锁并保存终态。若提交时的组织结算被中断，即使是固定价格任务也会保存原额度等待结算。已结算会话沿用原账本金额。
+- 已退款会话晚到的成功结果仍保留 `SUCCESS`，任务净扣费记为 0，并在 `billing_context.organization_session_refunded` 留下核账标记。只有与任务同时记入渠道用量、带有 `channel_quota_recorded` 标记的任务，才在同一事务冲回对应额度。旧任务无法仅凭预扣证明渠道已入账，需人工核对。
 
 会话 TTL 为 `2 × StreamingTimeout`：默认 `STREAMING_TIMEOUT=300s` → 600s；仅当 `2 × StreamingTimeout <= 0`（如设为 0 或负数）时回退 60 秒，**没有 60 秒下限**（例如 `STREAMING_TIMEOUT=1` 时 TTL 为 2 秒）。长流、非流式和异步任务有各自心跳续租（长任务轮询时也 touch 会话），正常请求不会因单次心跳抖动被当孤儿退款。
 

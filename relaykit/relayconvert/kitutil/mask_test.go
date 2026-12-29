@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package kitutil
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -167,6 +168,11 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 			want:  "api_key:***",
 		},
 		{
+			name:  "ampersand inside a plain credential",
+			input: "password=***&private=***",
+			want:  "password=***",
+		},
+		{
 			name:  "api key starting with comma",
 			input: "api_key:,example",
 			want:  "api_key:***",
@@ -241,6 +247,28 @@ func TestMaskSensitiveInfoMasksURLsAndAddresses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, MaskSensitiveInfo(tt.input))
 		})
+	}
+}
+
+func TestMaskSignedURLPreservesMaskedQueryFields(t *testing.T) {
+	signedFields := []string{"X-Amz-Credential=***", "X-Amz-Signature=***"}
+	tests := []struct {
+		query string
+		want  []string
+	}{
+		{"X-Amz-Credential=private&X-Amz-Signature=signed", signedFields},
+		{"X-Amz-Signature=signed&X-Amz-Credential=private", signedFields},
+		{"api_key=private&token=secret&authorization=signed", []string{"api_key=***", "token=***", "authorization=***"}},
+	}
+	for _, tc := range tests {
+		for _, mask := range []func(string) string{MaskSensitiveInfo, MaskSensitiveURLsAndKeys} {
+			got := mask("https://bucket.example.com/path?" + tc.query + " password=outside")
+			base, query, _ := strings.Cut(got, "?")
+			fields, rest, _ := strings.Cut(query, " ")
+			assert.Equal(t, "https://***.com/***", base)
+			assert.ElementsMatch(t, tc.want, strings.Split(fields, "&"))
+			assert.Equal(t, "password=***", rest)
+		}
 	}
 }
 

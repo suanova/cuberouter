@@ -91,6 +91,9 @@ func setupOrganizationExternalConcurrencyDB(t *testing.T) (*gorm.DB, string) {
 	sqlDB.SetMaxIdleConns(4)
 
 	serviceTestDBMu.Lock()
+	// 结算提交后仍有异步缓存更新。切换全局数据库和 Redis 配置前先等待它们结束。
+	WaitForBackgroundWork()
+	model.WaitForQuotaCacheWorkers()
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedisEnabled := common.RedisEnabled
@@ -102,6 +105,8 @@ func setupOrganizationExternalConcurrencyDB(t *testing.T) (*gorm.DB, string) {
 		common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
 	}
 	t.Cleanup(func() {
+		WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
 		model.DB, model.LOG_DB = oldDB, oldLogDB
 		common.SetDatabaseTypes(oldMainType, oldLogType)
 		common.RedisEnabled = oldRedisEnabled

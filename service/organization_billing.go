@@ -581,8 +581,8 @@ func (f *OrganizationFunding) PreConsumeWithToken(amount int) error {
 // 报价，分层计费的自动分组重试也可能切到更贵的组。这时会话已经建好，
 // 重新走 PreConsumeWithToken 会撞上「同键不同额」的幂等冲突，只能就地加码。
 //
-// delta <= 0 由调用方保证；会话已经结算/退款/正在修复时静默跳过——
-// 那些状态下账已经动过，再加码只会让两边对不上。
+// 已结算或已退款的会话不能再加码。修复仅认领、尚未退款时，持锁
+// 追加预扣并恢复会话租约，使旧修复者在复核状态时退出。
 func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) || delta <= 0 {
 		return nil
@@ -600,8 +600,8 @@ func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 			return err
 		}
 		switch session.Status {
-		case model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed:
-			// 仍可加码：失败态会被修复协程按 refunded_quota 重算，不会漏退。
+		case model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed, model.OrganizationBillingSessionStatusRepairing:
+			session.Status = model.OrganizationBillingSessionStatusPreConsumed
 		default:
 			f.session = &session
 			f.tokenConsumed = session.TokenRemainDeductedQuota
@@ -624,6 +624,7 @@ func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 		session.ExpiresAt = now + organizationBillingSessionTTLSeconds()
 		session.UpdatedAt = now
 		if err := tx.Model(&session).Updates(map[string]any{
+			"status":                      session.Status,
 			"pre_consumed_quota":          session.PreConsumedQuota,
 			"token_pre_consumed_quota":    session.TokenPreConsumedQuota,
 			"token_remain_deducted_quota": session.TokenRemainDeductedQuota,
@@ -664,6 +665,12 @@ func (f *OrganizationFunding) SettleWithToken(delta int) error {
 	return f.SettleWithTokenActual(f.session.PreConsumedQuota + delta)
 }
 
+var (
+	errOrganizationSettlementConflict = errors.New("organization idempotency conflict")
+	errOrganizationSessionRefunded    = errors.New("organization billing session already refunded")
+	errOrganizationRepairSuperseded   = errors.New("organization repair superseded by task settlement")
+)
+
 // validateOrganizationSettledQuota 让重复结算变成幂等操作：
 // 结算过且金额一致就直接放行，金额不一致说明同一把幂等键被用来结两笔不同的账，报错。
 func validateOrganizationSettledQuota(session model.OrganizationBillingSession, actualQuota int) error {
@@ -671,7 +678,7 @@ func validateOrganizationSettledQuota(session model.OrganizationBillingSession, 
 		return nil
 	}
 	if session.SettledQuota != actualQuota {
-		return errors.New("organization idempotency conflict")
+		return errOrganizationSettlementConflict
 	}
 	return nil
 }
@@ -726,7 +733,7 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 		}
 		settledReplay = false
 		if session.Status == model.OrganizationBillingSessionStatusRefunded {
-			return errors.New("organization billing session already refunded")
+			return errOrganizationSessionRefunded
 		}
 		tokenRelayInfo := organizationBillingTokenQuotaRelayInfo(&session, f.relayInfo)
 		delta := actualQuota - session.PreConsumedQuota
@@ -811,7 +818,7 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 // 已结算的会话要按 settled 而不是预扣金额退——中间那次结算可能已经改过账。
 // RefundedQuota 让重复调用只退差额，令牌额度则靠 TokenRefunded 标志保证只退一次。
 func (f *OrganizationFunding) RefundWithToken() error {
-	return f.refundWithToken(nil)
+	return f.refundWithToken(false, nil)
 }
 
 // RefundWithTokenAndThen runs afterRefund inside the same transaction after the
@@ -819,10 +826,10 @@ func (f *OrganizationFunding) RefundWithToken() error {
 // whether the session was already refunded so it can reject a stale caller
 // whose task quota was cleared without owning the refund.
 func (f *OrganizationFunding) RefundWithTokenAndThen(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
-	return f.refundWithToken(afterRefund)
+	return f.refundWithToken(false, afterRefund)
 }
 
-func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
+func (f *OrganizationFunding) refundWithToken(repair bool, afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -836,6 +843,25 @@ func (f *OrganizationFunding) refundWithToken(afterRefund func(tx *gorm.DB, alre
 		var session model.OrganizationBillingSession
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
 			return err
+		}
+		if repair {
+			// Lock session then task, in the same order as a successful poll.
+			// Before the terminal CAS the task still owns its precharge. After
+			// the CAS the durable settlement plan owns it, even on failure.
+			if session.Status != model.OrganizationBillingSessionStatusRepairing {
+				return errOrganizationRepairSuperseded
+			}
+			var pending model.Task
+			result := model.LockForUpdate(tx).Select("id").
+				Where("organization_billing_session_id = ? AND organization_billing_session_key = ?", session.Id, session.IdempotencyKey).
+				Where("(status NOT IN ? OR settlement_pending = ?)", []model.TaskStatus{model.TaskStatusSuccess, model.TaskStatusFailure}, true).
+				Limit(1).Find(&pending)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 0 {
+				return errOrganizationRepairSuperseded
+			}
 		}
 		if session.Status == model.OrganizationBillingSessionStatusRefunded {
 			f.session = &session
@@ -1074,7 +1100,10 @@ func RepairOrganizationBillingSessions(sessions []model.OrganizationBillingSessi
 		}
 		relayInfo := organizationBillingRelayInfoFromSession(&session)
 		funding := &OrganizationFunding{relayInfo: relayInfo, session: &session, tokenConsumed: session.TokenRemainDeductedQuota}
-		if err := funding.RefundWithToken(); err != nil {
+		if err := funding.refundWithToken(true, nil); err != nil {
+			if errors.Is(err, errOrganizationRepairSuperseded) {
+				continue
+			}
 			if firstErr == nil {
 				firstErr = err
 			}

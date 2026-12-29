@@ -177,3 +177,23 @@ func TestWalletQuotaFromDecimalStrict(t *testing.T) {
 	assert.Equal(t, "WalletQuotaFromDecimal", clamp.Op)
 	assert.Equal(t, QuotaClampOverflow, clamp.Kind)
 }
+
+func TestQuotaClampAuditMapSurvivesLogSerialization(t *testing.T) {
+	for _, tc := range []struct {
+		input float64
+		want  any
+	}{
+		{math.Inf(1), "+Inf"},
+		{math.Inf(-1), "-Inf"},
+		{math.NaN(), "NaN"},
+		{overflowingProduct, float64(overflowingProduct)},
+	} {
+		_, clamp := QuotaFromFloatChecked(tc.input)
+		require.NotNil(t, clamp)
+		data, err := Marshal(clamp.AuditMap())
+		require.NoError(t, err)
+		var audit map[string]any
+		require.NoError(t, Unmarshal(data, &audit))
+		assert.Equal(t, tc.want, audit["original"])
+	}
+}
