@@ -105,8 +105,8 @@ func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResul
 
 // persistUserQuotaDelta 把已在缓存侧预扣成功的增量落库；批量模式下入队，
 // 直写模式下要求行存在（用户已删除时报错，交由调用方补偿缓存）。
-func persistUserQuotaDelta(id int, delta int) error {
-	if common.BatchUpdateEnabled {
+func persistUserQuotaDelta(id int, delta int, immediate bool) error {
+	if !immediate && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, delta)
 		return nil
 	}
@@ -120,12 +120,13 @@ func persistUserQuotaDelta(id int, delta int) error {
 	return nil
 }
 
-func persistTokenQuotaDelta(id int, delta int) error {
-	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, id, delta)
+// ApplyTokenQuotaDeltaTx preserves personal token accounting, including the
+// remain/used pair on unlimited tokens. The caller syncs Redis after commit.
+func ApplyTokenQuotaDeltaTx(tx *gorm.DB, id int, delta int) error {
+	if delta == 0 {
 		return nil
 	}
-	result := DB.Model(&Token{}).Where("id = ?", id).Updates(
+	result := tx.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]interface{}{
 			"remain_quota":  gorm.Expr("remain_quota + ?", delta),
 			"used_quota":    gorm.Expr("used_quota - ?", delta),
@@ -138,6 +139,24 @@ func persistTokenQuotaDelta(id int, delta int) error {
 	if result.RowsAffected != 1 {
 		return gorm.ErrRecordNotFound
 	}
+	return nil
+}
+
+func SyncTokenQuotaCacheForDelta(id int, key string, delta int) {
+	if !common.RedisEnabled || delta == 0 {
+		return
+	}
+	if _, err := cacheApplyTokenQuotaDelta(id, key, int64(delta)); err != nil {
+		common.SysLog("failed to sync token quota: " + err.Error())
+	}
+}
+
+// ApplyTokenQuotaDeltaNow bypasses the process-local batch for async tasks.
+func ApplyTokenQuotaDeltaNow(id int, key string, delta int) error {
+	if err := ApplyTokenQuotaDeltaTx(DB, id, delta); err != nil {
+		return err
+	}
+	SyncTokenQuotaCacheForDelta(id, key, delta)
 	return nil
 }
 
@@ -163,6 +182,12 @@ func reserveTokenQuotaDB(id int, quota int) (bool, error) {
 // 缓存命中时以缓存余额为准（避免批量模式下过期的数据库余额放大并发超扣）；
 // Redis 异常或水合失败时降级为数据库条件更新，保证服务可用。
 func TryReserveUserQuota(id int, quota int) (bool, error) {
+	return ReserveUserQuota(id, quota, false)
+}
+
+// ReserveUserQuota keeps Redis admission authoritative, but an async caller
+// must persist the debit before a different process can refund the task.
+func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 	if quota < 0 {
 		return false, errors.New("quota 不能为负数！")
 	}
@@ -188,7 +213,7 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 	if result == cacheQuotaInsufficient {
 		return false, nil
 	}
-	if err = persistUserQuotaDelta(id, -quota); err != nil {
+	if err = persistUserQuotaDelta(id, -quota, immediate); err != nil {
 		compensated, compensateErr := cacheApplyUserQuotaDelta(id, int64(quota))
 		if compensateErr != nil || compensated != cacheQuotaOK {
 			common.SysError(fmt.Sprintf("failed to compensate reserved user quota: result=%d error=%v", compensated, compensateErr))
@@ -201,6 +226,11 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 // TryReserveTokenQuota atomically checks and deducts a token quota. Unlimited
 // tokens skip the balance check but still update remain/used accounting.
 func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, error) {
+	return ReserveTokenQuota(id, key, quota, unlimited, false)
+}
+
+// ReserveTokenQuota uses the same persistence policy as the funding source.
+func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool) (bool, error) {
 	if quota < 0 {
 		return false, errors.New("quota 不能为负数！")
 	}
@@ -208,6 +238,9 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 		return true, nil
 	}
 	if unlimited {
+		if immediate {
+			return true, ApplyTokenQuotaDeltaNow(id, key, -quota)
+		}
 		return true, DecreaseTokenQuota(id, key, quota)
 	}
 	if !common.RedisEnabled {
@@ -229,7 +262,11 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 	if result == cacheQuotaInsufficient {
 		return false, nil
 	}
-	if err = persistTokenQuotaDelta(id, -quota); err != nil {
+	if !immediate && common.BatchUpdateEnabled {
+		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
+		return true, nil
+	}
+	if err = ApplyTokenQuotaDeltaTx(DB, id, -quota); err != nil {
 		compensated, compensateErr := cacheApplyTokenQuotaDelta(id, key, int64(quota))
 		if compensateErr != nil || compensated != cacheQuotaOK {
 			common.SysError(fmt.Sprintf("failed to compensate reserved token quota: result=%d error=%v", compensated, compensateErr))

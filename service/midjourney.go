@@ -47,7 +47,7 @@ func IsMidjourneyFailureStatus(status string) bool {
 	}
 }
 
-// PrepareMidjourneyTaskBilling sets the durable refund marker before the task is inserted.
+// PrepareMidjourneyTaskBilling prepares the proposed charge for InsertMidjourneyTask.
 func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.Midjourney, quota int, shouldBill bool) (bool, error) {
 	if task == nil {
 		return false, errors.New("Midjourney task is nil")
@@ -76,50 +76,87 @@ func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.
 	return true, nil
 }
 
-// SettleMidjourneyTaskBilling charges a persisted legacy task and records the applied stages.
-func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) (bool, error) {
+// InsertMidjourneyTask distinguishes a persisted job with a billing error
+// from an insert failure. A poller must never see a refundable personal
+// charge before the corresponding wallet and token writes commit.
+func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) (billed bool, billingErr, insertErr error) {
+	if task == nil || (prepared && info == nil) {
+		return false, nil, errors.New("missing Midjourney submission")
+	}
 	if !prepared {
-		return false, nil
+		return false, nil, task.Insert()
 	}
-	if relayInfo == nil {
-		return false, errors.New("relay info is nil")
+	if task.Quota < 0 {
+		return false, nil, errors.New("negative Midjourney quota")
 	}
-	if task == nil || task.Id == 0 {
-		return false, errors.New("Midjourney task must be persisted before billing")
+	model.NormalizeMidjourneyBillingScope(task)
+	row := *task
+	organization := IsOrganizationBilling(info)
+	precharged := organization && row.OrganizationBillingSessionId > 0
+	if precharged {
+		// The session already owns the token debit. Publish the token with
+		// the row so settlement cannot overwrite a concurrent refund.
+		row.TokenId = info.TokenId
 	}
-
-	// 组织计费在提交前就预扣过一笔账本会话（见 RelayMidjourneySubmit / RelaySwapFace），
-	// 这里只能结算同一笔会话，不能再 post-consume 一次，否则组织被扣两遍。
-	if IsOrganizationBilling(relayInfo) && task.OrganizationBillingSessionId > 0 {
-		if settleErr := (&OrganizationFunding{relayInfo: relayInfo}).SettleWithTokenActual(task.Quota); settleErr != nil {
-			return false, settleErr
+	insertErr = model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&row).Error; err != nil {
+			return err
 		}
-		task.TokenId = relayInfo.TokenId
-		if updateErr := task.UpdateBillingState(); updateErr != nil {
-			return true, fmt.Errorf("update Midjourney billing state: %w", updateErr)
+		if !precharged {
+			// Savepoints preserve the funding/partial-token failure contract
+			// even on PostgreSQL, where a failed statement aborts the transaction.
+			billingErr = tx.Transaction(func(tx *gorm.DB) error {
+				if organization {
+					return consumeOrganizationAndTokenQuotaTx(tx, info, row.Quota, row.Quota > 0, nil)
+				}
+				return recordSubmittedUserUsageTx(tx, row.UserId, row.Quota, true)
+			})
+			if billingErr != nil {
+				row.Quota, row.BillingChannelId = 0, 0
+				return tx.Model(&row).Select("quota", "billing_channel_id").Updates(&row).Error
+			}
 		}
-		return true, nil
-	}
-
-	result, billingErr := postConsumeQuotaWithResult(relayInfo, task.Quota, 0, true)
-	if !result.FundingApplied {
-		task.Quota = 0
-		task.TokenId = 0
-		task.BillingChannelId = 0
-		if updateErr := task.UpdateBillingState(); updateErr != nil {
-			return false, errors.Join(billingErr, fmt.Errorf("clear Midjourney billing state: %w", updateErr))
+		if err := recordSubmittedChannelUsageTx(tx, row.GetBillingChannelId(), row.Quota); err != nil {
+			return err
 		}
-		return false, billingErr
+		billed = true
+		if precharged || info.IsPlayground || info.TokenId <= 0 || (organization && info.TokenUnlimited) {
+			return nil
+		}
+		if !organization {
+			billingErr = tx.Transaction(func(tx *gorm.DB) error {
+				return model.ApplyTokenQuotaDeltaTx(tx, info.TokenId, -row.Quota)
+			})
+			if billingErr != nil {
+				return nil
+			}
+		}
+		row.TokenId = info.TokenId
+		return tx.Model(&row).Update("token_id", row.TokenId).Error
+	})
+	if insertErr != nil {
+		return false, nil, insertErr
 	}
-
-	task.TokenId = 0
-	if result.TokenApplied {
-		task.TokenId = relayInfo.TokenId
+	*task = row
+	if !billed {
+		return false, billingErr, nil
 	}
-	if updateErr := task.UpdateBillingState(); updateErr != nil {
-		return true, errors.Join(billingErr, fmt.Errorf("update Midjourney billing state: %w", updateErr))
+	if precharged {
+		err := (&OrganizationFunding{relayInfo: info}).SettleWithTokenActual(row.Quota)
+		return err == nil, err, nil
 	}
-	return true, billingErr
+	if organization {
+		invalidateOrganizationTokenCaches(info.TokenKey)
+		return true, nil, nil
+	}
+	model.SyncUserQuotaCacheForDelta(row.UserId, -row.Quota)
+	if row.TokenId > 0 {
+		model.SyncTokenQuotaCacheForDelta(row.TokenId, info.TokenKey, -row.Quota)
+	}
+	if billingErr == nil && row.Quota > 0 {
+		checkAndSendQuotaNotify(info, row.Quota, 0)
+	}
+	return true, billingErr, nil
 }
 
 // RefundMidjourneyQuota reverses every accounting element recorded for a billed legacy task.

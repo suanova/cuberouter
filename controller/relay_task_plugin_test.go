@@ -501,6 +501,14 @@ func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *
 	previousDB := model.DB
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}))
+	require.NoError(t, database.Create(&model.User{
+		Id: 1, Username: "task-user", Password: "password", AffCode: "aff-task",
+		Quota: 1_000_000, Status: common.UserStatusEnabled, Group: "default",
+	}).Error)
+	require.NoError(t, database.Create(&model.Channel{
+		Id: 1, Name: "plugin", Key: "sk-test", Status: common.ChannelStatusEnabled, Group: "default",
+	}).Error)
 	require.NoError(t, database.Callback().Create().Before("gorm:create").Register("test:task-submit-order", func(*gorm.DB) {
 		*events = append(*events, "insert")
 	}))

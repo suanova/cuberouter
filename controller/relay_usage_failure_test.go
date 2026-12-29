@@ -406,14 +406,7 @@ func setupTaskUsageFailureRun(t *testing.T, migrateTask bool) (*gorm.DB, *[]stri
 	events := make([]string, 0, 3)
 	db := setupTaskSubmissionDatabase(t, migrateTask, &events)
 	db.Logger = gormlogger.Default.LogMode(gormlogger.Silent)
-	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.User{}, &model.Channel{}))
-	require.NoError(t, db.Create(&model.User{
-		Id: 1, Username: "task-user", Password: "password", AffCode: "aff-task",
-		Quota: 1_000_000, Status: common.UserStatusEnabled, Group: "default",
-	}).Error)
-	require.NoError(t, db.Create(&model.Channel{
-		Id: 1, Name: "plugin", Key: "sk-test", Status: common.ChannelStatusEnabled, Group: "default",
-	}).Error)
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
 
 	previousLogDB := model.LOG_DB
 	previousRedis := common.RedisEnabled
