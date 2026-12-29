@@ -21,6 +21,7 @@ package model
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -97,6 +98,36 @@ func TestLogTextSearchClickHouse(t *testing.T) {
 	schema = strings.Replace(schema, "CREATE TABLE IF NOT EXISTS logs", "CREATE TEMPORARY TABLE logs", 1)
 	require.NoError(t, db.Exec(schema).Error)
 	assertLogTextSearch(t)
+	t.Run("selective current name with many logs and a historical snapshot", func(t *testing.T) {
+		owner := User{Username: "lunar-owner", DisplayName: "Lunar Member", AffCode: "ch-lunar"}
+		require.NoError(t, DB.Create(&owner).Error)
+		logs := make([]Log, 501)
+		for i := range logs {
+			logs[i] = Log{ResponsibleUserId: owner.Id, CreatedAt: int64(1000 + i), Quota: 1}
+		}
+		logs[0].ResponsibleName = "Lunar"
+		logs[1].ResponsibleUserId, logs[1].ResponsibleName = 0, "Lunar Archive"
+		logs[2].ResponsibleUserId = 0
+		require.NoError(t, LOG_DB.Create(&logs).Error)
+		var total int64
+		err := ForEachResponsibleLogBatch(LOG_DB.Model(&Log{}).Where("created_at BETWEEN ? AND ?", 1000, 1500), "LuNaR", func(query *gorm.DB) error {
+			var count int64
+			if err := query.Count(&count).Error; err != nil {
+				return err
+			}
+			total += count
+			return nil
+		})
+		require.NoError(t, err)
+		assert.EqualValues(t, 500, total)
+	})
+	// Both names below match more users than can fit into one bounded ID lookup.
+	users := make([]User, 500)
+	for i := range users {
+		name := "ch-wide-" + strconv.Itoa(i)
+		users[i] = User{Username: name, DisplayName: "Atlas Orbit", AffCode: name}
+	}
+	require.NoError(t, DB.CreateInBatches(&users, 50).Error)
 	t.Run("separate users with a zero-ID tie larger than one lookup batch", func(t *testing.T) {
 		owner := User{Username: "current-owner", DisplayName: "Atlas Member", AffCode: "ch-owner"}
 		require.NoError(t, DB.Create(&owner).Error)

@@ -153,13 +153,26 @@ func ForEachResponsibleLogBatch(tx *gorm.DB, name string, visit func(*gorm.DB) e
 		return visit(tx.Where(names.Or("logs.responsible_user_id IN (?)", users.Select("id"))))
 	}
 
-	// Only look up users on logs in the caller's filtered scope. ClickHouse
+	// Most names match few users. Probe one beyond the bound so we can push
+	// the full predicate to the log DB without walking every log in the scope.
+	const batchSize = 500
+	var matchingIDs []int
+	if err := users.Limit(batchSize+1).Pluck("id", &matchingIDs).Error; err != nil {
+		return err
+	}
+	if len(matchingIDs) <= batchSize {
+		if len(matchingIDs) > 0 {
+			names = names.Or("logs.responsible_user_id IN ?", matchingIDs)
+		}
+		return visit(tx.Where(names))
+	}
+
+	// For broad names only look up owners in the caller's filtered scope. ClickHouse
 	// rows can share ID 0, so page those by time. Keep ties for the same user together.
 	sortKey := "logs.id"
 	if dialect == common.DatabaseTypeClickHouse {
 		sortKey = "logs.created_at"
 	}
-	const batchSize = 500
 	const owner = "COALESCE(logs.responsible_user_id, 0)"
 	base := tx.Session(&gorm.Session{})
 	var beforeKey int64
