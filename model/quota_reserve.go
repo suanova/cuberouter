@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -356,15 +357,55 @@ func (c QuotaCacheChange) Apply(delta int) {
 	common.SysError(fmt.Sprintf("failed to publish committed task quota (id=%d token=%t): %v", c.id, c.token, err))
 	// Do not evict a tracked hash: its balance may include ordinary
 	// reservations on other nodes which have not yet reached SQL.
-	goQuotaCacheUpdate(func() {
-		for delay := 100 * time.Millisecond; ; delay = min(2*delay, 30*time.Second) {
-			time.Sleep(delay)
-			err := publish()
-			if err == nil || errors.Is(err, redis.ErrClosed) {
-				return
-			}
+	// Share a timer across failed publications. A Redis outage must not
+	// occupy a gopool worker per committed change during backoff.
+	quotaCacheRetries.Lock()
+	defer quotaCacheRetries.Unlock()
+	quotaCacheRetries.pending = append(quotaCacheRetries.pending, publish)
+	if !quotaCacheRetries.running {
+		quotaCacheRetries.running = true
+		quotaCacheRetries.delay = 100 * time.Millisecond
+		quotaCacheWG.Add(1)
+		time.AfterFunc(quotaCacheRetries.delay, retryQuotaCacheChanges)
+	}
+}
+
+var quotaCacheRetries struct {
+	sync.Mutex
+	running bool
+	delay   time.Duration
+	pending []func() error
+}
+
+func retryQuotaCacheChanges() {
+	quotaCacheRetries.Lock()
+	pending := quotaCacheRetries.pending
+	quotaCacheRetries.pending = nil
+	quotaCacheRetries.Unlock()
+
+	// Keep each marker independent. Combining deltas would lose the
+	// distinction between an applied change and one still awaiting Redis.
+	var failed []func() error
+	for _, publish := range pending {
+		if err := publish(); err != nil && !errors.Is(err, redis.ErrClosed) {
+			failed = append(failed, publish)
 		}
-	})
+	}
+
+	quotaCacheRetries.Lock()
+	defer quotaCacheRetries.Unlock()
+	if len(failed) == 0 {
+		quotaCacheRetries.delay = 100 * time.Millisecond
+	} else {
+		quotaCacheRetries.delay = min(2*quotaCacheRetries.delay, 30*time.Second)
+	}
+	quotaCacheRetries.pending = append(quotaCacheRetries.pending, failed...)
+	if len(quotaCacheRetries.pending) == 0 {
+		quotaCacheRetries.running = false
+		quotaCacheWG.Done()
+		return
+	}
+	time.AfterFunc(quotaCacheRetries.delay, retryQuotaCacheChanges)
 }
 
 // TryReserveUserQuota atomically checks and deducts a user's wallet quota.
