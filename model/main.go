@@ -410,6 +410,7 @@ func migrateDB() error {
 		&OrganizationQuotaAdjustment{},
 		&OrganizationJoinRule{},
 		&OrganizationExchangeRate{},
+		&OrganizationAssetLibrary{},
 		&AssetGroup{},
 		&Asset{},
 	)
@@ -533,6 +534,7 @@ func migrateDBFast() error {
 		{&OrganizationQuotaAdjustment{}, "OrganizationQuotaAdjustment"},
 		{&OrganizationJoinRule{}, "OrganizationJoinRule"},
 		{&OrganizationExchangeRate{}, "OrganizationExchangeRate"},
+		{&OrganizationAssetLibrary{}, "OrganizationAssetLibrary"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
