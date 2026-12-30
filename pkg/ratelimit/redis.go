@@ -37,10 +37,11 @@ for i,key in ipairs(KEYS) do
  local amount = tonumber(ARGV[offset+1])
  local limit = tonumber(ARGV[offset+2])
  local old = redis.call('HGET',key,id)
+ if op=='renew' and not old then return redis.error_reply('missing rate limit reservation') end
  if op=='reserve' or old then
   local used = tonumber(redis.call('HGET',key,'used') or '0')
   local delta = amount - tonumber(old or '0')
-  if (op=='reserve' or op=='retry') and delta>0 and used+delta>limit then
+  if (op=='reserve' or op=='retry' or op=='renew') and delta>0 and used+delta>limit then
    table.insert(denied,i)
   end
   totals[i]=math.min(4503599627370496,used+delta)

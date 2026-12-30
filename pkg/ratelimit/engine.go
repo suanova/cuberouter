@@ -142,6 +142,39 @@ func (l *Lease) Observe(tokens int64, final bool) error {
 	return nil
 }
 
+// ReserveRealtimeTurn admits another generation on the same socket. The
+// previous turn was already observed, even if it ran over its reservation.
+// Never move an existing connection into a fresh token window.
+func (l *Lease) ReserveRealtimeTurn(ctx context.Context, cumulative int64) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.final {
+		return false, nil
+	}
+	if l.estimate == 0 {
+		return true, nil // RPM only
+	}
+	if cumulative <= 0 || cumulative > MaxCount-l.estimate {
+		return false, nil
+	}
+	now, err := l.engine.now(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, item := range l.items {
+		if item.rule.Metric == Tokens && item.end <= now {
+			return false, nil
+		}
+	}
+	next := max(l.current, cumulative+l.estimate)
+	deny, err := l.apply(ctx, now, "renew", l.previous+l.current, l.previous+next, 1)
+	if err != nil || deny != nil {
+		return false, err
+	}
+	l.current = next
+	return true, nil
+}
+
 // Retry reserves a new output budget only if the previous attempt left
 // the gateway. All attempts share the original RPM slot and window.
 func (l *Lease) Retry(ctx context.Context) (*Denial, error) {
@@ -230,7 +263,7 @@ func (l *Lease) apply(ctx context.Context, now int64, op string, old, tokens, rp
 		} else if op != "reserve" {
 			continue
 		}
-		if (op == "reserve" || op == "retry") && delta > 0 && used > item.rule.Limit-delta {
+		if (op == "reserve" || op == "retry" || op == "renew") && delta > 0 && used > item.rule.Limit-delta {
 			deny.Rules = append(deny.Rules, item.rule)
 			deny.RetryAfter = max(deny.RetryAfter, item.end-now)
 		}
