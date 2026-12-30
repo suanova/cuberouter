@@ -133,6 +133,18 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 	return nil
 }
 
+// AdmitCountOnly checks request limits without reserving tokens for a
+// local utility call that will never run inference.
+func (m ModelLimits) AdmitCountOnly(c *gin.Context) bool {
+	var limits ModelLimits
+	for _, rule := range m.rules {
+		if rule.Metric == ratelimit.Requests {
+			limits.rules = append(limits.rules, rule)
+		}
+	}
+	return limits.Admit(c, nil, 0, 0)
+}
+
 func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) bool {
 	if len(m.rules) == 0 {
 		return true

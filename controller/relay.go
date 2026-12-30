@@ -281,6 +281,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				return
 			}
 		}
+		// Bedrock constructs its own HTTP request from the inbound context.
+		// Scope the write trace to that attempt, including SDK retries.
+		inbound := c.Request
+		traceSDK := channel.Type == constant.ChannelTypeAws && service.RateLease(c) != nil
+		if traceSDK {
+			c.Request = service.TraceRateLimitSend(c, inbound)
+		}
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -292,7 +299,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 
+		if traceSDK {
+			c.Request = inbound
+		}
 		if newAPIError == nil {
+			// Adaptors with a private transport may not expose write hooks.
+			service.MarkRateLimitSent(c)
 			relayInfo.LastError = nil
 			return
 		}
@@ -326,7 +338,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 // It deliberately skips upstream generation and billing; callers use this
 // endpoint to size prompts before creating a Message.
 func CountClaudeTokens(c *gin.Context) {
-	if !middleware.RequestLimits(c, c.GetString("original_model")).Admit(c, nil, 0, 0) {
+	if !middleware.RequestLimits(c, c.GetString("original_model")).AdmitCountOnly(c) {
 		return
 	}
 	request, err := helper.GetAndValidateClaudeRequest(c)
@@ -1152,6 +1164,9 @@ func executeTaskSubmissionWith(
 			}
 		}
 		result, taskErr = submit(c, relayInfo)
+		if taskErr == nil && result != nil {
+			service.MarkRateLimitSent(c)
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)

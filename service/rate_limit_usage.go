@@ -38,6 +38,12 @@ const RateLeaseKey = "relay.rate.lease"
 
 type rateLeaseContextKey struct{}
 
+func MarkRateLimitSent(c *gin.Context) {
+	if lease := RateLease(c); lease != nil {
+		lease.Sent()
+	}
+}
+
 func RateLease(c *gin.Context) *ratelimit.Lease {
 	if c == nil {
 		return nil

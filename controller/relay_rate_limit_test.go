@@ -32,6 +32,8 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/ratelimit"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -44,6 +46,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/go-redis/redis/v8"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -138,7 +141,7 @@ func TestRateLimitHTTPFailureAccounting(t *testing.T) {
 						size = 1
 					}
 					if limits.Admit(c, nil, 0, size) {
-						service.MarkUpstreamAttempted(c)
+						service.MarkRateLimitSent(c)
 					}
 					return
 				}
@@ -152,7 +155,7 @@ func TestRateLimitHTTPFailureAccounting(t *testing.T) {
 				}
 				req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL, nil)
 				require.NoError(t, err)
-				service.RecordUpstreamAttempt(c)
+				service.MarkUpstreamAttempted(c)
 				resp, err := upstream.Client().Do(service.TraceRateLimitSend(c, req))
 				if scenario == "cancel" {
 					require.ErrorIs(t, err, context.Canceled)
@@ -243,8 +246,10 @@ func TestRateLimitSharesActorAcrossGroupsAndReleasesUnsentFailures(t *testing.T)
 		if !middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0) {
 			return
 		}
+		service.MarkUpstreamAttempted(c)
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted))
 		if c.GetHeader("X-Scenario") == "sent" {
-			service.MarkUpstreamAttempted(c)
+			service.RateLease(c).Sent()
 		}
 		c.Status(http.StatusBadGateway)
 	})
@@ -269,7 +274,7 @@ func TestRateLimitHTTPLegacyFallbackKeepsSeparateGroupCounters(t *testing.T) {
 	const legacy = `{"mode":"legacy","rules":[]}`
 	r := rateLimitRouter(t, rules, func(c *gin.Context) {
 		if middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0) {
-			service.MarkUpstreamAttempted(c)
+			service.MarkRateLimitSent(c)
 			c.Status(http.StatusOK)
 		}
 	})
@@ -295,7 +300,7 @@ func TestStreamCumulativeUsageAndFinalCorrection(t *testing.T) {
 			if !limits.Admit(c, nil, 20, 0) {
 				return
 			}
-			service.MarkUpstreamAttempted(c)
+			service.MarkRateLimitSent(c)
 			resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":45}}\n\ndata: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":45}}\n\ndata: [DONE]\n"))}
 			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}, DisablePing: true}
 			helper.StreamScannerHandler(c, resp, info, func(_ string, _ *helper.StreamResult) {})
@@ -307,11 +312,11 @@ func TestStreamCumulativeUsageAndFinalCorrection(t *testing.T) {
 			service.ObserveRateUsage(c, &dto.Usage{PromptTokens: 20, CompletionTokens: 12, TotalTokens: 32}, true)
 		case "other":
 			if middleware.RequestLimits(c, "other").Admit(c, nil, 0, 32) {
-				service.MarkUpstreamAttempted(c)
+				service.MarkRateLimitSent(c)
 			}
 		case "exact":
 			if limits.Admit(c, nil, 0, 68) {
-				service.MarkUpstreamAttempted(c)
+				service.MarkRateLimitSent(c)
 			}
 		default:
 			limits.Admit(c, nil, 0, 1)
@@ -338,6 +343,73 @@ func TestRateLimitHTTPRealtimeRejectsBeforeWebSocketUpgrade(t *testing.T) {
 	assert.Equal(t, "1", res.Header().Get("Retry-After"))
 }
 
+func TestRateLimitHTTPRealtimeEndsAtTurnBoundary(t *testing.T) {
+	accepted := make(chan *websocket.Conn, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if assert.NoError(t, err) {
+			accepted <- conn
+		}
+	}))
+	defer server.Close()
+	clients := make([]*websocket.Conn, 2)
+	peers := make([]*websocket.Conn, 2)
+	for i := range clients {
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		require.NoError(t, err)
+		defer conn.Close()
+		clients[i] = conn
+		peers[i] = <-accepted
+	}
+	info := &relaycommon.RelayInfo{ClientWs: peers[0], TargetWs: peers[1], UsePrice: true}
+	defer info.ClientWs.Close()
+	defer info.TargetWs.Close()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	srv := miniredis.RunT(t)
+	srv.SetTime(time.Unix(359, 0))
+	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer client.Close()
+	engine := ratelimit.NewEngine(client)
+	rules := []ratelimit.Rule{{ID: 1, Metric: ratelimit.Tokens, Window: time.Hour, Limit: 100}}
+	lease, deny, err := engine.Reserve(c.Request.Context(), rules, 40)
+	require.NoError(t, err)
+	require.Nil(t, deny)
+	c.Set(service.RateLeaseKey, lease)
+	lease.Sent()
+	done := make(chan *dto.RealtimeUsage, 1)
+	go func() {
+		_, usage := openai.OpenaiRealtimeHandler(c, info)
+		done <- usage
+	}()
+	require.NoError(t, clients[0].SetReadDeadline(time.Now().Add(5*time.Second)))
+	for _, total := range []int{30, 35} {
+		data, err := common.Marshal(dto.RealtimeEvent{Type: dto.RealtimeEventTypeResponseDone, Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{TotalTokens: total, InputTokens: 10, OutputTokens: total - 10}}})
+		require.NoError(t, err)
+		require.NoError(t, clients[1].WriteMessage(websocket.TextMessage, data))
+		_, forwarded, err := clients[0].ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, data, forwarded)
+	}
+	_, _, err = clients[0].ReadMessage()
+	require.True(t, websocket.IsCloseError(err, websocket.ClosePolicyViolation), "%v", err)
+	select {
+	case usage := <-done:
+		require.NotNil(t, usage)
+		assert.Equal(t, 65, usage.TotalTokens)
+	case <-time.After(5 * time.Second):
+		t.Fatal("realtime session did not end after the denied renewal")
+	}
+	require.NoError(t, lease.Close())
+}
+
+func TestRateLimitHTTPCountOnlyDoesNotReserveOutput(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":51,"rules":[{"id":905,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true}]}`, CountClaudeTokens)
+	res := limitRequest(r, "")
+	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	assert.True(t, gjson.Get(res.Body.String(), "input_tokens").Exists())
+}
+
 func TestRateLimitHTTPReservesAllCandidatesAndGuardsOverflow(t *testing.T) {
 	r := rateLimitRouter(t, `{"mode":"rules","output_budget":10,"rules":[{"id":5,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
 		n, input := 2, 20
@@ -349,7 +421,7 @@ func TestRateLimitHTTPReservesAllCandidatesAndGuardsOverflow(t *testing.T) {
 		}
 		request := &dto.GeneralOpenAIRequest{N: &n, MaxCompletionTokens: common.GetPointer(uint(40))}
 		if middleware.RequestLimits(c, "public").Admit(c, request, input, request.GetTokenCountMeta().MaxTokens) {
-			service.MarkUpstreamAttempted(c)
+			service.MarkRateLimitSent(c)
 		}
 	})
 	assert.Equal(t, 400, limitRequest(r, "overflow").Code)
@@ -389,7 +461,9 @@ func TestRateLimitHTTPUpstreamReceivesDefaultOutput(t *testing.T) {
 		common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: c.GetHeader("X-Raw") == "yes"})
 		Relay(c, types.RelayFormatOpenAI)
 	})
-	for _, raw := range []string{"no", "yes"} {
+	// Three 40-token reservations cannot fit in a 100-token window unless
+	// the real relay settlement releases unused capacity after each call.
+	for _, raw := range []string{"no", "yes", "no"} {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"public","messages":[{"role":"user","content":"hi"}],"extra":42}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Raw", raw)
