@@ -216,7 +216,7 @@ type OrganizationAssetLibrary struct {
   - 列表：库 ID、Project、Endpoint、Region、QPS、脱敏 AK/SK、更新时间；操作按钮受 `can_manage_organization_asset_libraries` 与 `readOnly` 门控。
   - 新建/编辑对话框：library_id（编辑时只读）、AK/SK（编辑时留空不修改）、project_name、endpoint、region、qps；提交调用 API，成功后刷新与 toast；409/400 错误就地展示。
   - 删除确认：有存量素材时提示将被拒绝，并提供“强制删除（库下素材将不可再访问）”二次确认路径（带 `force=true`）。
-  - 顶部提示（Alert）：AK/SK 必须与组织成员视频生成所用火山账号一致、ProjectName 必须与推理 Key 可访问项目一致；不匹配表现为素材可上传但生成报素材不存在；系统不自动校验。
+  - 顶部提示（Alert）：AK/SK 必须与组织成员视频生成所用火山账号一致、ProjectName 必须与上游 API Key 可访问项目一致；不匹配表现为素材可上传但生成报素材不存在；系统不自动校验。
 - 成员分配：`organization-members-section.tsx` 行操作菜单增加入口，**不受 `flags.canChangeStatus` 门控**——组织管理员（有 `can_manage_member_asset_libraries`）对任意 active 成员行（包括 owner、自己、其他管理员）都应看到入口，且即使该行没有其他可执行动作也要能渲染菜单（单独的行级可见性判断）；平台管理员行菜单保持不提供（与现有 Model Settings 说明一致）。打开新对话框 `organization-member-asset-libraries-dialog.tsx`：加载成员已分配 ID 与本组织可用库摘要，多选勾选（空 = 不使用任何组织素材库），保存 PUT 全量替换。
 - `api.ts` / `types.ts`：新增组织库与成员分配的请求/响应类型与函数，沿用 `organizationResourceBase(surface, id)`，成员分配仅成员面。
 - 审计界面：`organization-audit.ts` 增加新动作标签、`asset_library` target 标签与色调。
@@ -228,7 +228,7 @@ type OrganizationAssetLibrary struct {
   - 鉴权说明改为：个人 API Key 使用平台全局素材库；组织 API Key（私有/共享）使用组织管理员配置并分配给责任成员的组织素材库。
   - 写明共享组织 Key 的素材归属与权限跟随责任成员。
   - 写明 `library_id` 选择规则（0/1/多库、显式未分配 403、不存在 404）。
-  - 增加“组织配置前提”：AK/SK 与成员视频生成火山账号一致、ProjectName 与推理 Key 可访问项目一致，不匹配表现；组织管理员配置入口与成员分配说明。
+  - 增加“组织配置前提”：AK/SK 与成员视频生成火山账号一致、ProjectName 与上游 API Key 可访问项目一致，不匹配表现；组织管理员配置入口与成员分配说明。
 - `docs-site/user/docs/guide/asset-library.md`（及 `en/`、`zh-Hant/`）：补充组织素材库使用前提与配置说明。
 
 ## 6. 安全与兼容性不变量
@@ -278,7 +278,7 @@ type OrganizationAssetLibrary struct {
 2. 一个组织可配置多个素材库，每个库包含：库 ID（组织管理员命名）、AK/SK、ProjectName、Endpoint、Region（缺省沿用现有默认值）、QPS（缺省沿用默认值）。
 3. 库 ID 在站点内唯一，不会与平台全局素材库 ID 冲突；创建/编辑/删除写入组织审计日志。
 4. AK/SK 保存后接口与界面只展示脱敏信息，不再返回明文。
-5. 配置界面与文档明确提示：**AK/SK 必须与组织成员视频生成所用火山账号一致，ProjectName 必须与推理 Key 可访问的项目一致**；不匹配时表现为“素材上传成功但生成时报素材不存在”。系统不做自动校验或阻断。
+5. 配置界面与文档明确提示：**AK/SK 必须与组织成员视频生成所用火山账号一致，ProjectName 必须与上游 API Key 可访问的项目一致**；不匹配时表现为“素材上传成功但生成时报素材不存在”。系统不做自动校验或阻断。
 6. 组织禁用/解散时，组织素材库不可用。
 
 ### Story 2：组织管理员为成员分配素材库

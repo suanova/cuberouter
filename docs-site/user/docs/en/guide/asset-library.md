@@ -20,7 +20,7 @@ Organizations can configure their own Volcengine Ark asset libraries. An organiz
 
 **Prerequisites**
 
-- The organization library's Access Key and Secret Key must belong to the same Volcengine Ark account that organization members use for video generation; `ProjectName` must match a project the inference API key can access.
+- The organization library's Access Key and Secret Key must belong to the same Volcengine Ark account that organization members use for video generation; `ProjectName` must match a project the upstream API key can access.
 - On a mismatch, **uploads still succeed, but video generation reports that the asset does not exist**. The system does not validate this automatically; verify before saving.
 
 **Organization administrator setup and assignment**
