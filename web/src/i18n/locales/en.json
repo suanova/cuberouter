@@ -1,5 +1,6 @@
 {
   "translation": {
+    "No rules are enabled. Save without user, model or group limits?": "No rules are enabled. Save without user, model or group limits?",
     "Cannot read the rate limit policy. Check the saved configuration.": "Cannot read the rate limit policy. Check the saved configuration.",
     "Use user and model limits": "Use user and model limits",
     "Rule mode replaces group limits. All matching limits apply. Requests with no matching rule are unlimited.": "Rule mode replaces group limits. All matching limits apply. Requests with no matching rule are unlimited.",

@@ -91,9 +91,6 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
   const options = useSystemOptions()
-  const policy = options.data?.data.find(
-    (item) => item.key === 'ModelRateLimitPolicy'
-  )?.value
   const [useVisualEditor, setUseVisualEditor] = useState(true)
 
   const rateLimitSchema = createRateLimitSchema(t)
@@ -119,6 +116,21 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
     }
   }
 
+  if (options.isPending) return <p role='status'>{t('Loading...')}</p>
+  if (
+    !options.isSuccess ||
+    !options.data?.success ||
+    !Array.isArray(options.data.data)
+  ) {
+    return (
+      <p role='alert'>
+        {t('Cannot read the rate limit policy. Check the saved configuration.')}
+      </p>
+    )
+  }
+  const policy = options.data.data.find(
+    (item) => item.key === 'ModelRateLimitPolicy'
+  )?.value
   return (
     <RatePolicyEditor
       key={policy}

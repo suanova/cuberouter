@@ -1,5 +1,6 @@
 {
   "translation": {
+    "No rules are enabled. Save without user, model or group limits?": "沒有啟用的規則。儲存後使用者、模型和群組均不限流，仍要儲存嗎？",
     "Cannot read the rate limit policy. Check the saved configuration.": "無法讀取限流規則，請檢查已儲存的設定。",
     "Use user and model limits": "啟用使用者和模型限流",
     "Rule mode replaces group limits. All matching limits apply. Requests with no matching rule are unlimited.": "啟用後停用舊分組限流。所有符合的規則同時生效，未符合時不限。",

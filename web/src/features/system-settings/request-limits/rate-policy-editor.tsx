@@ -89,9 +89,14 @@ export function RatePolicyEditor(props: Props) {
   const [model, setModel] = useState('')
   if (!saved) {
     return (
-      <p role='alert'>
-        {t('Cannot read the rate limit policy. Check the saved configuration.')}
-      </p>
+      <SettingsSection title={t('Rate Limiting')}>
+        <p role='alert'>
+          {t(
+            'Cannot read the rate limit policy. Check the saved configuration.'
+          )}
+        </p>
+        {props.children}
+      </SettingsSection>
     )
   }
   const preview = Boolean(user && model.trim())
@@ -106,9 +111,20 @@ export function RatePolicyEditor(props: Props) {
     <SettingsSection title={t('Rate Limiting')}>
       <form
         className='space-y-4'
-        onSubmit={form.handleSubmit((value) =>
+        onSubmit={form.handleSubmit((value) => {
+          if (
+            value.mode === 'rules' &&
+            !value.rules.some((rule) => rule.enabled) &&
+            !window.confirm(
+              t(
+                'No rules are enabled. Save without user, model or group limits?'
+              )
+            )
+          ) {
+            return
+          }
           props.save(JSON.stringify(value))
-        )}
+        })}
       >
         <fieldset disabled={saving} className='space-y-4'>
           <label className='flex items-center gap-3 font-medium'>

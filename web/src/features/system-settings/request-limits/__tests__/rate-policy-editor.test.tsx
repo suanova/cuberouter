@@ -21,9 +21,40 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi } from 'vitest'
 
+import { RateLimitSection } from '../rate-limit-section'
 import { RatePolicyEditor } from '../rate-policy-editor'
 
+const query = vi.hoisted(() => vi.fn())
+vi.mock('../../hooks/use-system-options', () => ({ useSystemOptions: query }))
+vi.mock('../../hooks/use-update-option', () => ({
+  useUpdateOption: () => ({ isPending: false }),
+}))
+
 describe('RatePolicyEditor', () => {
+  it('keeps the policy unavailable on loading and option query errors', () => {
+    const section = (
+      <RateLimitSection
+        defaultValues={{
+          ModelRequestRateLimitEnabled: false,
+          ModelRequestRateLimitDurationMinutes: 1,
+          ModelRequestRateLimitCount: 10,
+          ModelRequestRateLimitSuccessCount: 1,
+        }}
+      />
+    )
+    query.mockReturnValue({ isPending: true })
+    const { rerender } = render(section)
+    expect(screen.getByRole('status')).toBeVisible()
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+    query.mockReturnValue({ isSuccess: false })
+    rerender(<RateLimitSection {...section.props} />)
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+    query.mockReturnValue({ isSuccess: true, data: { success: false } })
+    rerender(<RateLimitSection {...section.props} />)
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+  })
   it('submits the legacy form independently of the policy form', async () => {
     const user = userEvent.setup()
     const save = vi.fn()
@@ -128,6 +159,34 @@ describe('RatePolicyEditor', () => {
     expect(preview.getAllByRole('listitem')).toHaveLength(1)
     expect(preview.getByText(/#3/)).toBeVisible()
   })
+  it('asks before disabling all limits and respects cancellation', async () => {
+    const user = userEvent.setup()
+    const save = vi.fn()
+    const confirm = vi
+      .spyOn(window, 'confirm')
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true)
+    try {
+      render(
+        <RatePolicyEditor pending={false} save={save}>
+          Legacy controls
+        </RatePolicyEditor>
+      )
+      await user.click(
+        screen.getByRole('switch', { name: 'Use user and model limits' })
+      )
+      const button = screen.getByRole('button', {
+        name: 'Save rate limit policy',
+      })
+      await user.click(button)
+      await waitFor(() => expect(confirm).toHaveBeenCalledOnce())
+      expect(save).not.toHaveBeenCalled()
+      await user.click(button)
+      await waitFor(() => expect(save).toHaveBeenCalledOnce())
+    } finally {
+      confirm.mockRestore()
+    }
+  })
   it('prevents overwriting unreadable policy data', () => {
     render(
       <RatePolicyEditor raw='{' pending={false} save={vi.fn()}>
@@ -135,6 +194,7 @@ describe('RatePolicyEditor', () => {
       </RatePolicyEditor>
     )
     expect(screen.getByRole('alert')).toBeVisible()
+    expect(screen.getByText('Legacy controls')).toBeVisible()
     expect(screen.queryByRole('button')).not.toBeInTheDocument()
   })
 })
