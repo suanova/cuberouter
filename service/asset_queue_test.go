@@ -27,6 +27,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -51,7 +54,7 @@ func TestAssetQueueTimeoutWhenWorkerBusy(t *testing.T) {
 	defer releaseWorker()
 	firstErr := make(chan error, 1)
 	go func() {
-		firstErr <- queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+		firstErr <- queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 			close(started)
 			<-release
 			return nil
@@ -61,7 +64,7 @@ func TestAssetQueueTimeoutWhenWorkerBusy(t *testing.T) {
 
 	var secondRan atomic.Bool
 	start := time.Now()
-	err := queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+	err := queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 		secondRan.Store(true)
 		return nil
 	})
@@ -71,7 +74,7 @@ func TestAssetQueueTimeoutWhenWorkerBusy(t *testing.T) {
 
 	releaseWorker()
 	require.NoError(t, <-firstErr)
-	require.NoError(t, queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+	require.NoError(t, queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 		return nil
 	}))
 	assert.False(t, secondRan.Load(), "expired queue item must not run after worker release")
@@ -86,7 +89,7 @@ func TestAssetQueueTimeoutWhenFull(t *testing.T) {
 	defer releaseWorker()
 	firstErr := make(chan error, 1)
 	go func() {
-		firstErr <- queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+		firstErr <- queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 			close(started)
 			<-release
 			return nil
@@ -94,16 +97,16 @@ func TestAssetQueueTimeoutWhenFull(t *testing.T) {
 	}()
 	waitForQueueJobStart(t, started, firstErr)
 
-	state := queue.channelState(1)
+	state := queue.channelState("channel:54")
 	secondErr := make(chan error, 1)
 	go func() {
-		secondErr <- queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+		secondErr <- queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 			return nil
 		})
 	}()
 	require.Eventually(t, func() bool { return len(state.items) == 1 }, time.Second, time.Millisecond)
 
-	err := queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+	err := queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 		return nil
 	})
 	assert.ErrorIs(t, err, ErrAssetQueueTimeout)
@@ -129,7 +132,7 @@ func TestAssetQueueFIFO(t *testing.T) {
 	var order []int
 	firstErr := make(chan error, 1)
 	go func() {
-		firstErr <- queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+		firstErr <- queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 			mu.Lock()
 			order = append(order, 1)
 			mu.Unlock()
@@ -140,14 +143,14 @@ func TestAssetQueueFIFO(t *testing.T) {
 	}()
 	waitForQueueJobStart(t, started, firstErr)
 
-	state := queue.channelState(1)
+	state := queue.channelState("channel:54")
 	var wg sync.WaitGroup
 	for id := 2; id <= 4; id++ {
 		current := id
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+			err := queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 				mu.Lock()
 				order = append(order, current)
 				mu.Unlock()
@@ -169,8 +172,72 @@ func TestAssetQueueFIFO(t *testing.T) {
 func TestAssetQueuePassesCallError(t *testing.T) {
 	queue := newAssetQueue(4, time.Second)
 	sentinel := errors.New("upstream failed")
-	err := queue.Run(context.Background(), 1, 10000, func(ctx context.Context) error {
+	err := queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 		return sentinel
 	})
 	assert.ErrorIs(t, err, sentinel)
+}
+
+func TestAssetQueueSeparatesStringKeys(t *testing.T) {
+	queue := newAssetQueue(1, 60*time.Millisecond)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseWorker()
+	firstErr := make(chan error, 1)
+	go func() {
+		firstErr <- queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	waitForQueueJobStart(t, started, firstErr)
+
+	var anotherKeyRan atomic.Bool
+	err := queue.Run(context.Background(), "org_library:wumi-ark", 10000, func(ctx context.Context) error {
+		anotherKeyRan.Store(true)
+		return nil
+	})
+	require.NoError(t, err)
+	assert.True(t, anotherKeyRan.Load(), "a different queue key must use its own worker")
+	assert.NotSame(t, queue.channelState("channel:54"), queue.channelState("org_library:wumi-ark"))
+
+	var blockedKeyRan atomic.Bool
+	err = queue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
+		blockedKeyRan.Store(true)
+		return nil
+	})
+	assert.ErrorIs(t, err, ErrAssetQueueTimeout)
+	assert.False(t, blockedKeyRan.Load())
+
+	releaseWorker()
+	require.NoError(t, <-firstErr)
+}
+
+func TestAssetQueueRedisLimiterKeyUsesQueueKey(t *testing.T) {
+	previousRedisEnabled := common.RedisEnabled
+	previousRDB := common.RDB
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	common.RedisEnabled = true
+	common.RDB = client
+	t.Cleanup(func() {
+		_ = client.Close()
+		common.RedisEnabled = previousRedisEnabled
+		common.RDB = previousRDB
+	})
+
+	queue := newAssetQueue(4, time.Second)
+	require.NoError(t, queue.Run(context.Background(), "channel:54", 8, func(ctx context.Context) error {
+		return nil
+	}))
+	require.NoError(t, queue.Run(context.Background(), "org_library:wumi-ark", 8, func(ctx context.Context) error {
+		return nil
+	}))
+	assert.ElementsMatch(t, []string{
+		"asset:qps:channel:54",
+		"asset:qps:org_library:wumi-ark",
+	}, server.Keys())
 }

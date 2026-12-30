@@ -960,7 +960,7 @@ func TestQueueTimeoutMapsToRateLimited(t *testing.T) {
 	}
 	defer releaseWorker()
 	go func() {
-		blockDone <- assetQueue.Run(context.Background(), 54, 10000, func(ctx context.Context) error {
+		blockDone <- assetQueue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 			close(blockStarted)
 			<-release
 			return nil

@@ -72,36 +72,36 @@ type assetQueueRunner struct {
 	capacity    int
 	waitTimeout time.Duration
 	mu          sync.Mutex
-	channels    map[int]*assetChannelQueue
+	channels    map[string]*assetChannelQueue
 }
 
 func newAssetQueue(capacity int, waitTimeout time.Duration) *assetQueueRunner {
 	return &assetQueueRunner{
 		capacity:    capacity,
 		waitTimeout: waitTimeout,
-		channels:    make(map[int]*assetChannelQueue),
+		channels:    make(map[string]*assetChannelQueue),
 	}
 }
 
 var assetQueue = newAssetQueue(assetQueueCapacity, assetQueueWaitTimeout)
 
-func (q *assetQueueRunner) channelState(channelID int) *assetChannelQueue {
+func (q *assetQueueRunner) channelState(queueKey string) *assetChannelQueue {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	state, ok := q.channels[channelID]
+	state, ok := q.channels[queueKey]
 	if !ok {
 		state = &assetChannelQueue{items: make(chan *assetQueueItem, q.capacity)}
-		q.channels[channelID] = state
-		go q.worker(channelID, state)
+		q.channels[queueKey] = state
+		go q.worker(queueKey, state)
 	}
 	return state
 }
 
-func (q *assetQueueRunner) Run(ctx context.Context, channelID, qps int, fn func(context.Context) error) error {
+func (q *assetQueueRunner) Run(ctx context.Context, queueKey string, qps int, fn func(context.Context) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	state := q.channelState(channelID)
+	state := q.channelState(queueKey)
 	deadline := time.Now().Add(q.waitTimeout)
 	item := &assetQueueItem{
 		ctx:      ctx,
@@ -164,14 +164,14 @@ func (q *assetQueueRunner) Run(ctx context.Context, channelID, qps int, fn func(
 	}
 }
 
-func (q *assetQueueRunner) worker(channelID int, state *assetChannelQueue) {
+func (q *assetQueueRunner) worker(queueKey string, state *assetChannelQueue) {
 	for item := range state.items {
 		if item.state.Load() != assetQueueItemPending {
 			close(item.done)
 			continue
 		}
 		acquireCtx, cancel := context.WithDeadline(item.ctx, item.deadline)
-		err := q.acquire(acquireCtx, channelID, state, item.qps)
+		err := q.acquire(acquireCtx, queueKey, state, item.qps)
 		cancel()
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -194,13 +194,13 @@ func (q *assetQueueRunner) worker(channelID int, state *assetChannelQueue) {
 	}
 }
 
-func (q *assetQueueRunner) acquire(ctx context.Context, channelID int, state *assetChannelQueue, qps int) error {
+func (q *assetQueueRunner) acquire(ctx context.Context, queueKey string, state *assetChannelQueue, qps int) error {
 	if qps <= 0 {
 		qps = defaultAssetChannelQPS
 	}
 	if common.RedisEnabled && common.RDB != nil {
 		rateLimiter := limiter.New(ctx, common.RDB)
-		key := fmt.Sprintf("asset:qps:%d", channelID)
+		key := fmt.Sprintf("asset:qps:%s", queueKey)
 		for {
 			allowed, err := rateLimiter.Allow(
 				ctx,
@@ -226,19 +226,19 @@ func (q *assetQueueRunner) acquire(ctx context.Context, channelID int, state *as
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	q.warnInProcessOnce(channelID, state)
+	q.warnInProcessOnce(queueKey, state)
 	return q.acquireInProcess(ctx, state, qps)
 }
 
-func (q *assetQueueRunner) warnInProcessOnce(channelID int, state *assetChannelQueue) {
+func (q *assetQueueRunner) warnInProcessOnce(queueKey string, state *assetChannelQueue) {
 	q.mu.Lock()
 	first := !state.warned
 	state.warned = true
 	q.mu.Unlock()
 	if first {
 		common.SysError(fmt.Sprintf(
-			"asset queue channel %d: redis rate limiter unavailable, using in-process token bucket; multi-instance aggregate QPS may exceed budget",
-			channelID,
+			"asset queue %s: redis rate limiter unavailable, using in-process token bucket; multi-instance aggregate QPS may exceed budget",
+			queueKey,
 		))
 	}
 }

@@ -134,11 +134,20 @@ type assetUpstream struct {
 	libraryID   string
 	provider    string
 	channelID   int
+	queueKey    string
 	qps         int
 	projectName string
 	endpoint    string
 	region      string
 	client      *arkasset.Client
+}
+
+func assetChannelQueueKey(channelID int) string {
+	return fmt.Sprintf("channel:%d", channelID)
+}
+
+func organizationAssetLibraryQueueKey(libraryID string) string {
+	return fmt.Sprintf("org_library:%s", libraryID)
 }
 
 func parseArkCredential(raw string) (accessKey, secretKey string, err error) {
@@ -464,6 +473,7 @@ func resolveAssetUpstreamForTarget(libraryID string, channelConfig setting.Asset
 		libraryID:   libraryID,
 		provider:    provider,
 		channelID:   channelID,
+		queueKey:    assetChannelQueueKey(channelID),
 		qps:         channelConfig.Qps,
 		projectName: projectName,
 		endpoint:    endpoint,
@@ -472,8 +482,64 @@ func resolveAssetUpstreamForTarget(libraryID string, channelConfig setting.Asset
 	}, nil
 }
 
+func buildOrganizationAssetUpstream(library *model.OrganizationAssetLibrary, projectName, endpoint, region string) (*assetUpstream, *AssetAPIError) {
+	if library == nil {
+		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "organization asset library is unavailable")
+	}
+	accessKey := strings.TrimSpace(library.AccessKey)
+	secretKey := strings.TrimSpace(library.SecretKey)
+	if accessKey == "" || secretKey == "" {
+		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "organization asset library credential is invalid")
+	}
+	projectName = strings.TrimSpace(projectName)
+	if projectName == "" {
+		projectName = strings.TrimSpace(library.ProjectName)
+	}
+	if projectName == "" {
+		projectName = setting.DefaultAssetProjectName
+	}
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(library.Endpoint)
+	}
+	if endpoint == "" {
+		endpoint = setting.DefaultAssetEndpoint
+	}
+	endpoint = normalizeAssetEndpoint(endpoint)
+	region = strings.TrimSpace(region)
+	if region == "" {
+		region = strings.TrimSpace(library.Region)
+	}
+	if region == "" {
+		region = setting.DefaultAssetRegion
+	}
+	qps := library.Qps
+	if qps <= 0 {
+		qps = setting.DefaultAssetQPS
+	}
+	client := arkasset.NewClient(
+		endpoint,
+		region,
+		projectName,
+		accessKey,
+		secretKey,
+		assetUpstreamHTTPClient,
+	)
+	return &assetUpstream{
+		libraryID:   library.LibraryId,
+		provider:    setting.AssetProviderArk,
+		channelID:   0,
+		queueKey:    organizationAssetLibraryQueueKey(library.LibraryId),
+		qps:         qps,
+		projectName: projectName,
+		endpoint:    endpoint,
+		region:      region,
+		client:      client,
+	}, nil
+}
+
 func callAssetUpstream(ctx context.Context, up *assetUpstream, call func(context.Context) error) *AssetAPIError {
-	err := assetQueue.Run(ctx, up.channelID, up.qps, call)
+	err := assetQueue.Run(ctx, up.queueKey, up.qps, call)
 	if err == nil {
 		return nil
 	}
