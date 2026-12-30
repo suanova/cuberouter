@@ -427,6 +427,92 @@ func TestEvaluateOrganizationPolicyUsesOwnerUserIdAsOwnerSourceOfTruth(t *testin
 	require.False(t, decision.HasCapability(OrganizationCapabilityDissolveOrganization))
 }
 
+func TestOrganizationAssetLibraryCapabilities(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		platformRole  int
+		memberRole    string
+		accessMode    string
+		status        string
+		wantManageOrg bool
+		wantManageMem bool
+	}{
+		{
+			name:          "organization owner can manage organization and member asset libraries",
+			platformRole:  common.RoleCommonUser,
+			memberRole:    model.OrganizationRoleOwner,
+			accessMode:    OrganizationAccessModeManagement,
+			status:        model.OrganizationStatusActive,
+			wantManageOrg: true,
+			wantManageMem: true,
+		},
+		{
+			name:          "organization admin can manage organization and member asset libraries",
+			platformRole:  common.RoleCommonUser,
+			memberRole:    model.OrganizationRoleAdmin,
+			accessMode:    OrganizationAccessModeManagement,
+			status:        model.OrganizationStatusActive,
+			wantManageOrg: true,
+			wantManageMem: true,
+		},
+		{
+			name:          "organization member cannot manage asset libraries",
+			platformRole:  common.RoleCommonUser,
+			memberRole:    model.OrganizationRoleMember,
+			accessMode:    OrganizationAccessModeWorkspace,
+			status:        model.OrganizationStatusActive,
+			wantManageOrg: false,
+			wantManageMem: false,
+		},
+		{
+			name:          "platform admin can manage organization asset libraries only",
+			platformRole:  common.RoleAdminUser,
+			memberRole:    "",
+			accessMode:    OrganizationAccessModeAdmin,
+			status:        model.OrganizationStatusActive,
+			wantManageOrg: true,
+			wantManageMem: false,
+		},
+		{
+			name:          "disabled organization management surface cannot manage asset libraries",
+			platformRole:  common.RoleCommonUser,
+			memberRole:    model.OrganizationRoleOwner,
+			accessMode:    OrganizationAccessModeManagement,
+			status:        model.OrganizationStatusDisabled,
+			wantManageOrg: false,
+			wantManageMem: false,
+		},
+	}
+
+	for i, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			input := baseOrganizationPolicyInput(200+i, tc.platformRole, tc.memberRole, tc.accessMode)
+			input.Organization.Status = tc.status
+
+			decision := EvaluateOrganizationPolicy(input)
+
+			require.True(t, decision.Allowed)
+			require.Equal(t, tc.wantManageOrg, decision.HasCapability(OrganizationCapabilityManageOrganizationAssetLibraries))
+			require.Equal(t, tc.wantManageMem, decision.HasCapability(OrganizationCapabilityManageMemberAssetLibraries))
+
+			capabilities := organizationActorCapabilitiesFromPolicy(decision)
+			require.Equal(t, tc.wantManageOrg, capabilities.CanManageOrganizationAssetLibraries)
+			require.Equal(t, tc.wantManageMem, capabilities.CanManageMemberAssetLibraries)
+
+			encoded, err := common.Marshal(capabilities)
+			require.NoError(t, err)
+			var jsonCapabilities map[string]any
+			require.NoError(t, common.Unmarshal(encoded, &jsonCapabilities))
+			require.Equal(t, tc.wantManageOrg, jsonCapabilities["can_manage_organization_asset_libraries"])
+			require.Equal(t, tc.wantManageMem, jsonCapabilities["can_manage_member_asset_libraries"])
+		})
+	}
+}
+
 func baseOrganizationPolicyInput(userId int, platformRole int, memberRole string, accessMode string) OrganizationPolicyInput {
 	input := OrganizationPolicyInput{
 		CurrentUser: OrganizationPolicyUser{Id: userId, PlatformRole: platformRole},
