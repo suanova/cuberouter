@@ -1005,9 +1005,11 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 }
 
 func RelayTaskFetch(c *gin.Context) {
-	if !middleware.RequestLimits(c, c.GetString("original_model")).Admit(c, nil, 0, 0) {
+	// A lookup may poll a provider, but it never starts another generation.
+	if !middleware.BindRatePolicy(c) || !middleware.RequestLimits(c, c.GetString("original_model")).AdmitCountOnly(c) {
 		return
 	}
+	defer middleware.CloseRateLease(c)
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, &taskdto.TaskError{

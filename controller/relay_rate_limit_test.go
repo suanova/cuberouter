@@ -352,6 +352,24 @@ func TestRateLimitHTTPNativeTaskPolicy(t *testing.T) {
 	}
 }
 
+func TestRateLimitHTTPTaskFetchChecksExistingUserBucket(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","rules":[{"id":42,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`, func(c *gin.Context) {
+		if middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0) {
+			service.MarkRateLimitSent(c)
+		}
+	})
+	require.Equal(t, http.StatusOK, limitRequest(r, "").Code)
+	direct := gin.New()
+	direct.GET("/v1/video/generations/:task_id", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyActorUserId, 7)
+	}, RelayTaskFetch)
+	rec := httptest.NewRecorder()
+	direct.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/video/generations/task-1", nil))
+	require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "user/RPM #42")
+	assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+}
+
 func TestRateLimitHTTPWebsocketWriteWithoutResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, _, err := w.(http.Hijacker).Hijack()
@@ -511,10 +529,11 @@ func TestRateLimitHTTPGeminiBatchRequiresPerItemAccounting(t *testing.T) {
 }
 
 func TestRateLimitHTTPCountOnlyDoesNotReserveOutput(t *testing.T) {
-	r := rateLimitRouter(t, `{"mode":"rules","output_budget":51,"rules":[{"id":905,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true}]}`, CountClaudeTokens)
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":51,"rules":[{"id":905,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true},{"id":906,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`, CountClaudeTokens)
 	res := limitRequest(r, "")
 	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
 	assert.True(t, gjson.Get(res.Body.String(), "input_tokens").Exists())
+	assert.Equal(t, http.StatusOK, limitRequest(r, "").Code, "local counting never dispatches an upstream request")
 }
 
 func TestRateLimitHTTPReservesAllCandidatesAndGuardsOverflow(t *testing.T) {
