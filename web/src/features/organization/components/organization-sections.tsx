@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { OrganizationDetailTabKey } from '../constants'
 import type { OrganizationDetail } from '../types'
+import { OrganizationAssetLibrariesSection } from './organization-asset-libraries-section'
 import { OrganizationAuditSection } from './organization-audit-section'
 import { OrganizationInvitesSection } from './organization-invites-section'
 import { OrganizationLogsSection } from './organization-logs-section'
@@ -177,6 +178,16 @@ export function OrganizationSections(props: OrganizationSectionsProps) {
         <OrganizationAuditSection
           organizationId={organization.id}
           canViewAudit={capabilities.can_view_audit}
+          onForbidden={props.onForbidden}
+        />
+      )
+    case 'asset-libraries':
+      return (
+        <OrganizationAssetLibrariesSection
+          organizationId={organization.id}
+          canManage={capabilities.can_manage_organization_asset_libraries}
+          readOnly={props.readOnly}
+          onUpdated={props.onUpdated}
           onForbidden={props.onForbidden}
         />
       )

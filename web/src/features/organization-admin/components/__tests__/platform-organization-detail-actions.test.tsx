@@ -64,6 +64,8 @@ const fixtures = vi.hoisted(() => ({
         can_disable_organization: true,
         can_enable_organization: false,
         can_manage_members: true,
+        can_manage_organization_asset_libraries: true,
+        can_manage_member_asset_libraries: false,
         can_transfer_owner: false,
         can_add_members_directly: true,
         can_exit_organization: false,

@@ -49,6 +49,7 @@ export const PLATFORM_ORGANIZATION_TAB_KEYS = [
   'tasks',
   'usage',
   'audit-logs',
+  'asset-libraries',
   'join-rules',
   'owner-repair',
 ] as const
@@ -80,6 +81,7 @@ export const PLATFORM_ORGANIZATION_TAB_LABEL_KEYS: Record<
   tasks: 'Tasks',
   usage: 'Usage',
   'audit-logs': 'Audit Logs',
+  'asset-libraries': 'Asset Libraries',
   'join-rules': 'Join Rules',
   'owner-repair': 'Transfer Ownership',
 }
@@ -200,6 +202,10 @@ export function getPlatformOrganizationTabs(input: {
     { key: 'tasks', visible: capabilities.can_view_organization_logs },
     { key: 'usage', visible: capabilities.can_view_organization_usage },
     { key: 'audit-logs', visible: capabilities.can_view_audit },
+    {
+      key: 'asset-libraries',
+      visible: capabilities.can_manage_organization_asset_libraries,
+    },
     // The join rules decide who becomes a member, so unlike every other section
     // here they are not read from the capability set — the backend answers every
     // platform administrator with the same one, root or not.
