@@ -43,10 +43,9 @@ import {
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
-import { useSystemOptions } from '../hooks/use-system-options'
+import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
 import { RateLimitVisualEditor } from './rate-limit-visual-editor'
-import { RatePolicyEditor } from './rate-policy-editor'
 
 const isValidJSON = (value: string | undefined) => {
   if (!value || value.trim() === '') return true
@@ -90,7 +89,6 @@ type RateLimitSectionProps = {
 export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
-  const options = useSystemOptions()
   const [useVisualEditor, setUseVisualEditor] = useState(true)
 
   const rateLimitSchema = createRateLimitSchema(t)
@@ -116,30 +114,8 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
     }
   }
 
-  if (options.isPending) return <p role='status'>{t('Loading...')}</p>
-  if (
-    !options.isSuccess ||
-    !options.data?.success ||
-    !Array.isArray(options.data.data)
-  ) {
-    return (
-      <p role='alert'>
-        {t('Cannot read the rate limit policy. Check the saved configuration.')}
-      </p>
-    )
-  }
-  const policy = options.data.data.find(
-    (item) => item.key === 'ModelRateLimitPolicy'
-  )?.value
   return (
-    <RatePolicyEditor
-      key={policy}
-      raw={policy}
-      pending={updateOption.isPending}
-      save={(value) => {
-        updateOption.mutate({ key: 'ModelRateLimitPolicy', value })
-      }}
-    >
+    <SettingsSection title={t('Rate Limiting')}>
       <Form {...form}>
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
           <SettingsPageFormActions
@@ -185,7 +161,7 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
                         step={1}
                         {...field}
                         onChange={(e) =>
-                          field.onChange(Number.parseInt(e.target.value) || 0)
+                          field.onChange(parseInt(e.target.value) || 0)
                         }
                       />
                       <span className='text-muted-foreground text-sm'>
@@ -216,7 +192,7 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
                         step={1}
                         {...field}
                         onChange={(e) =>
-                          field.onChange(Number.parseInt(e.target.value) || 0)
+                          field.onChange(parseInt(e.target.value) || 0)
                         }
                       />
                       <span className='text-muted-foreground text-sm'>
@@ -247,7 +223,7 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
                         step={1}
                         {...field}
                         onChange={(e) =>
-                          field.onChange(Number.parseInt(e.target.value) || 1)
+                          field.onChange(parseInt(e.target.value) || 1)
                         }
                       />
                       <span className='text-muted-foreground text-sm'>
@@ -343,6 +319,6 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
           />
         </SettingsForm>
       </Form>
-    </RatePolicyEditor>
+    </SettingsSection>
   )
 }
