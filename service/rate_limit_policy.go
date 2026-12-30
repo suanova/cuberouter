@@ -133,6 +133,15 @@ end
 return 1
 `)
 
+// Extend the fence only while the same writer still owns it. A disconnected
+// administrator does not cancel the in-progress option transaction.
+func renewPolicySave(ctx context.Context, client *redis.Client, marker string, ttl int) (bool, error) {
+	attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ok, err := finishPolicySave.Run(attempt, client, []string{policyKey}, marker, marker, ttl).Int()
+	return ok == 1, err
+}
+
 func SaveRateLimitPolicy(ctx context.Context, raw string) error {
 	policy, err := ParseRateLimitPolicy(raw)
 	if err != nil {
@@ -140,15 +149,44 @@ func SaveRateLimitPolicy(ctx context.Context, raw string) error {
 	}
 	var previous, marker string
 	ttl := max(60, common.SyncFrequency) * 3
+	client := common.RDB
 	if common.RedisEnabled {
-		if common.RDB == nil {
+		if client == nil {
 			return errors.New("rate limit Redis client unavailable")
 		}
 		marker = publishingPrefix + uuid.NewString()
-		previous, err = beginPolicySave.Run(ctx, common.RDB, []string{policyKey}, publishingPrefix, marker, ttl).Text()
+		previous, err = beginPolicySave.Run(ctx, client, []string{policyKey}, publishingPrefix, marker, ttl).Text()
 		if err != nil {
 			return fmt.Errorf("cannot start rate limit policy update: %w", err)
 		}
+		keepAlive, stop := context.WithCancel(context.WithoutCancel(ctx))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(time.Duration(ttl/3) * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-keepAlive.Done():
+					return
+				case <-ticker.C:
+					owned, err := renewPolicySave(keepAlive, client, marker, ttl)
+					if err != nil {
+						if keepAlive.Err() == nil {
+							common.SysError("rate limit policy renewal failed: " + err.Error())
+						}
+						continue
+					}
+					if !owned {
+						return
+					}
+				}
+			}
+		}()
+		defer func() {
+			stop()
+			<-done
+		}()
 	}
 	saveErr := model.UpdateOptionsBulk(map[string]string{RateLimitOption: raw})
 	if saveErr == nil {
@@ -163,7 +201,7 @@ func SaveRateLimitPolicy(ctx context.Context, raw string) error {
 	if saveErr != nil {
 		raw = previous
 	}
-	ok, err := finishPolicySave.Run(publishCtx, common.RDB, []string{policyKey}, marker, raw, ttl).Int()
+	ok, err := finishPolicySave.Run(publishCtx, client, []string{policyKey}, marker, raw, ttl).Int()
 	if err != nil || ok != 1 {
 		if saveErr != nil {
 			return fmt.Errorf("Redis policy restoration unconfirmed after save failure: %w", saveErr)

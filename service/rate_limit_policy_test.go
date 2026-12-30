@@ -38,6 +38,33 @@ import (
 
 const testRatePolicy = `{"mode":"rules","output_budget":512,"rules":[{"id":7,"user_id":15,"model":"chat","metric":"tokens","limit":2048,"window_seconds":90,"enabled":true}]}`
 
+func TestSaveAndReloadRateLimitPolicyFence(t *testing.T) {
+	srv := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer client.Close()
+	ctx := context.Background()
+	owner := publishingPrefix + "first"
+	competitor := publishingPrefix + "second"
+	start := func(marker string) error {
+		return beginPolicySave.Run(ctx, client, []string{policyKey}, publishingPrefix, marker, 90).Err()
+	}
+	require.NoError(t, start(owner))
+	srv.FastForward(60 * time.Second)
+	owned, err := renewPolicySave(ctx, client, owner, 90)
+	require.NoError(t, err)
+	require.True(t, owned)
+	srv.FastForward(40 * time.Second)
+	require.ErrorContains(t, start(competitor), "in progress")
+	srv.FastForward(51 * time.Second)
+	require.NoError(t, start(competitor))
+	owned, err = renewPolicySave(ctx, client, owner, 90)
+	require.NoError(t, err)
+	assert.False(t, owned)
+	current, err := srv.Get(policyKey)
+	require.NoError(t, err)
+	assert.Equal(t, competitor, current)
+}
+
 func TestSaveAndReloadRateLimitPolicy(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"))
 	require.NoError(t, err)
