@@ -213,6 +213,8 @@ func TestRuleAdmission(t *testing.T) {
 			require.Nil(t, deny)
 			stream.Sent()
 			now = now.Add(time.Minute)
+			_, err = stream.Retry(ctx)
+			require.ErrorContains(t, err, "token reservation expired")
 			other, deny, err := b.Reserve(ctx, []Rule{model}, 9)
 			require.NoError(t, err)
 			require.Nil(t, deny)
@@ -254,11 +256,35 @@ func TestRuleAdmission(t *testing.T) {
 			ok, err = socket.ReserveRealtimeTurn(ctx, 20)
 			require.NoError(t, err)
 			require.False(t, ok)
+			_, err = socket.Retry(ctx)
+			require.ErrorContains(t, err, "token reservation expired", "an unsent attempt cannot reuse an expired budget")
 			require.NoError(t, socket.Close())
 			_, deny, err = a.Reserve(ctx, []Rule{turn}, 100)
 			require.NoError(t, err)
 			require.Nil(t, deny)
 		})
+	}
+}
+
+func TestRetryKeepsOneReservationOrStopsOnLostRedisState(t *testing.T) {
+	srv := miniredis.RunT(t)
+	srv.SetTime(time.Unix(359, 0))
+	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer client.Close()
+	ctx := context.Background()
+	engine := NewEngine(client)
+	for _, sent := range []bool{false, true} {
+		lease, deny, err := engine.Reserve(ctx, []Rule{{ID: 2, Metric: Tokens, Limit: 100, Window: time.Minute}}, 40)
+		require.NoError(t, err)
+		require.Nil(t, deny)
+		if sent {
+			lease.Sent()
+		}
+		srv.FlushAll()
+		_, err = lease.Retry(ctx)
+		require.ErrorContains(t, err, "missing rate limit reservation")
+		require.NoError(t, lease.Close())
+		assert.Empty(t, srv.Keys())
 	}
 }
 

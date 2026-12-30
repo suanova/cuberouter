@@ -284,14 +284,25 @@ func (l *Lease) ReserveRealtimeTurn(ctx context.Context, cumulative int64) (bool
 func (l *Lease) Retry(ctx context.Context) (*Denial, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed || !l.sent {
-		return nil, nil
+	if l.closed {
+		return nil, errors.New("rate limit reservation closed")
 	}
 	now, err := l.engine.now(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// A retry starts new work, unlike a late usage adjustment. Neither
+	// reuse an expired reservation nor charge a later token window.
+	for _, item := range l.items {
+		if item.rule.Metric == Tokens && item.end <= now {
+			return nil, errors.New("token reservation expired")
+		}
+	}
 	total := l.previous + l.current
+	if !l.sent {
+		// Reuse the original budget, but verify Redis still holds it.
+		return l.apply(ctx, now, "retry", total, total, 1)
+	}
 	deny, err := l.apply(ctx, now, "retry", total, total+l.estimate, 1)
 	if err != nil || deny != nil {
 		return deny, err
@@ -405,7 +416,7 @@ for i,key in ipairs(KEYS) do
  local amount = tonumber(ARGV[offset+1])
  local limit = tonumber(ARGV[offset+2])
  local old = redis.call('HGET',key,id)
- if op=='renew' and not old then return redis.error_reply('missing rate limit reservation') end
+ if (op=='renew' or op=='retry') and not old then return redis.error_reply('missing rate limit reservation') end
  if op=='reserve' or old then
   local used = tonumber(redis.call('HGET',key,'used') or '0')
   local delta = amount - tonumber(old or '0')
