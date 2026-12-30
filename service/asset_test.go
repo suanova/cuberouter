@@ -147,7 +147,7 @@ func setupAssetServiceTest(t *testing.T) *assetServiceFixture {
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.Asset{}, &model.AssetGroup{}, &model.Channel{}, &model.User{}, &model.Token{}))
+	require.NoError(t, db.AutoMigrate(&model.Asset{}, &model.AssetGroup{}, &model.Channel{}, &model.User{}, &model.Token{}, &model.OrganizationAssetLibrary{}))
 
 	previousDB := model.DB
 	previousMemoryCache := common.MemoryCacheEnabled
@@ -1668,6 +1668,13 @@ func TestAssetProviderConfigWarningsJSON(t *testing.T) {
 	fixture := setupAssetServiceTest(t)
 	valid := fmt.Sprintf(`{"ark":{"channel_id":54,"endpoint":%q,"project_name":"proj","groups":["yiguang"]}}`, fixture.ark.server.URL)
 	assert.Empty(t, AssetProviderConfigWarningsJSON(valid))
+
+	require.NoError(t, fixture.db.Create(&model.OrganizationAssetLibrary{
+		OrganizationId: 1, LibraryId: "yiguang", Provider: model.OrganizationAssetLibraryProviderArk,
+		AccessKey: "AKLTtestaccesskey1234", SecretKey: "secretkeyvalue5678",
+	}).Error)
+	conflict := fmt.Sprintf(`{"yiguang":{"channel_id":54,"endpoint":%q,"project_name":"proj","groups":["yiguang"]}}`, fixture.ark.server.URL)
+	assert.Contains(t, strings.Join(AssetProviderConfigWarningsJSON(conflict), "\n"), "organization asset library")
 
 	invalidJSON := AssetProviderConfigWarningsJSON(`{`)
 	require.Len(t, invalidJSON, 1)
