@@ -35,6 +35,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/sjson"
 )
@@ -109,6 +110,15 @@ func (m ModelLimits) ValidateOutputChannel(c *gin.Context, req dto.Request, chan
 		return errors.New(unsupportedOutputLimit)
 	}
 	switch channelType {
+	case constant.ChannelTypeAws:
+		// The public name can map to Nova after channel selection. Its
+		// converter reads only max_tokens and raw Chat bodies bypass it.
+		if chat, ok := req.(*dto.GeneralOpenAIRequest); ok {
+			settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+			if chat.MaxTokens == nil || settings.PassThroughBodyEnabled || model_setting.GetGlobalSettings().PassThroughRequestEnabled {
+				return errors.New("This AWS Chat route cannot enforce a TPM output limit. Use max_tokens with request conversion enabled.")
+			}
+		}
 	case constant.ChannelTypeCodex, constant.ChannelTypeCoze, constant.ChannelTypeDify,
 		constant.ChannelTypeTencent, constant.ChannelTypeZhipu:
 		// These generation adaptors remove or do not map the output cap.

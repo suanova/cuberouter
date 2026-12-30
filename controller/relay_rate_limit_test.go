@@ -581,6 +581,7 @@ func TestRateLimitHTTPRejectsLostOutputCap(t *testing.T) {
 		{"baidu rounds up", constant.ChannelTypeBaidu, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":1}`},
 		{"ollama zero", constant.ChannelTypeOllama, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":0}`},
 		{"dify strips cap", constant.ChannelTypeDify, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":40}`},
+		{"nova ignores completion cap", constant.ChannelTypeAws, types.RelayFormatOpenAI, `{"model":"nova-lite","messages":[{}],"max_completion_tokens":23}`},
 		{"converted zero", constant.ChannelTypeAnthropic, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_completion_tokens":0}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -649,6 +650,10 @@ func TestRateLimitHTTPDefaultOutputOnConvertedAndReplayBodies(t *testing.T) {
 				if tc.name == "explicit" {
 					require.NoError(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeCohere))
 					require.NoError(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeBaidu))
+					require.NoError(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeAws))
+					common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+					require.ErrorContains(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeAws), "TPM output limit")
+					require.NoError(t, middleware.RequestLimits(c, "other").ValidateOutputChannel(c, request, constant.ChannelTypeAws))
 				}
 				converted, err := common.Marshal(request)
 				require.NoError(t, err)
