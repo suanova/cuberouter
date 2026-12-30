@@ -56,6 +56,10 @@ const (
 	organizationAuditActionMemberModelDiscountsUpdate = "organization.member.model_discounts.update"
 	organizationAuditActionMemberModelAccessUpdate    = "organization.member.model_access.update"
 	organizationAuditActionMemberQuotaUpdate          = "organization.member.quota.update"
+	organizationAuditActionAssetLibraryCreate         = "organization.asset_library.create"
+	organizationAuditActionAssetLibraryUpdate         = "organization.asset_library.update"
+	organizationAuditActionAssetLibraryDelete         = "organization.asset_library.delete"
+	organizationAuditActionMemberAssetLibrariesUpdate = "organization.member.asset_libraries.update"
 	organizationAuditActionExchangeRateUpdate         = "organization.exchange_rate.update"
 	organizationAuditActionOwnerTransfer              = "organization.owner.transfer"
 	organizationAuditActionTokenCreate                = "organization.token.create"
@@ -84,6 +88,12 @@ const (
 	// 配额是成员在组织内的累计实际消费上限，0 表示不限制（共享组织总额度）。
 	// 审计里要把这层语义说清楚。
 	organizationAuditReasonMemberQuotaUpdate = "sets this member's cumulative organization consumption cap; zero means no cap"
+	// 组织素材库凭据明文只存在于 DB 与内存调用链：审计只记录非敏感字段与是否更换凭据。
+	organizationAuditReasonAssetLibraryCreate = "creates an organization asset library; credentials are never recorded"
+	organizationAuditReasonAssetLibraryUpdate = "updates an organization asset library; credentials are never recorded"
+	organizationAuditReasonAssetLibraryDelete = "soft-deletes an organization asset library and clears its member assignments; the library id cannot be reused"
+	// 成员素材库分配决定该成员用组织 Key 能访问哪些库，空列表即取消全部权限。
+	organizationAuditReasonMemberAssetLibrariesUpdate = "sets the organization asset libraries this member can use; an empty list revokes all assignments"
 	// 汇率行按生效时间追加：rate 为 NULL 表示从该时刻起回到站点汇率。审计里要把这层语义说清楚。
 	organizationAuditReasonExchangeRateUpdate = "sets the USD to CNY settlement rate effective from this time; null follows the site rate"
 	organizationAuditOperatorRoleSystem       = "system"
@@ -294,6 +304,8 @@ func buildOrganizationAuditTargetSnapshot(tx *gorm.DB, targetType string, target
 		return auditTargetSnapshotResult(firstAuditString(metadata, "reason"), metadata)
 	case "join_rule":
 		return auditTargetSnapshotResult(firstAuditString(metadata, "pattern_normalized", "pattern"), metadata)
+	case "asset_library":
+		return auditTargetSnapshotResult(firstAuditString(metadata, "library_id"), metadata)
 	}
 	return auditTargetSnapshotResult(firstAuditString(metadata, "name", "target_email", "username", "display_name"), metadata)
 }

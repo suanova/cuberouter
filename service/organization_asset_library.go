@@ -1,0 +1,394 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package service
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting"
+
+	"gorm.io/gorm"
+)
+
+var (
+	ErrOrganizationAssetLibraryNotFound = errors.New("asset library not found")
+	ErrOrganizationAssetLibraryInUse    = errors.New("asset library still has assets")
+)
+
+type OrganizationAssetLibraryView struct {
+	Id              int    `json:"id"`
+	LibraryId       string `json:"library_id"`
+	Provider        string `json:"provider"`
+	AccessKeyMasked string `json:"access_key_masked"`
+	SecretKeyMasked string `json:"secret_key_masked"`
+	ProjectName     string `json:"project_name"`
+	Endpoint        string `json:"endpoint"`
+	Region          string `json:"region"`
+	Qps             int    `json:"qps"`
+	CreatedAt       int64  `json:"created_at"`
+	UpdatedAt       int64  `json:"updated_at"`
+}
+
+type OrganizationAssetLibraryInput struct {
+	LibraryId   string
+	AccessKey   string
+	SecretKey   string
+	ProjectName string
+	Endpoint    string
+	Region      string
+	Qps         int
+}
+
+// MaskAssetCredential hides an AK/SK value while keeping a short prefix and
+// suffix for identification. Short values are fully masked.
+func MaskAssetCredential(value string) string {
+	if len(value) <= 8 {
+		return "****"
+	}
+	return value[:4] + "****" + value[len(value)-4:]
+}
+
+func ListOrganizationAssetLibrariesForActor(operatorUserId, organizationId int, accessMode string) ([]OrganizationAssetLibraryView, error) {
+	if operatorUserId <= 0 || organizationId <= 0 {
+		return nil, errors.New("invalid organization request")
+	}
+	actor, err := GetOrganizationActorContextForAccessMode(operatorUserId, organizationId, accessMode, false)
+	if err != nil {
+		return nil, err
+	}
+	if !actor.Capabilities.CanViewOrganizationWideData {
+		return nil, errors.New("permission denied")
+	}
+	libraries, err := model.ListOrganizationAssetLibraries(organizationId)
+	if err != nil {
+		return nil, err
+	}
+	views := make([]OrganizationAssetLibraryView, 0, len(libraries))
+	for i := range libraries {
+		views = append(views, organizationAssetLibraryView(&libraries[i]))
+	}
+	return views, nil
+}
+
+func CreateOrganizationAssetLibrary(operatorUserId, organizationId int, accessMode string, input OrganizationAssetLibraryInput, auditMetadata ...OrganizationAuditRequestMetadata) (*OrganizationAssetLibraryView, error) {
+	if operatorUserId <= 0 || organizationId <= 0 {
+		return nil, errors.New("invalid organization request")
+	}
+	libraryId := strings.TrimSpace(input.LibraryId)
+	if err := model.ValidateOrganizationAssetLibraryID(libraryId); err != nil {
+		return nil, err
+	}
+	if _, exists := setting.GetAssetProviderChannels()[libraryId]; exists {
+		return nil, fmt.Errorf("asset library id %q conflicts with platform asset provider channels", libraryId)
+	}
+	accessKey := strings.TrimSpace(input.AccessKey)
+	if accessKey == "" {
+		return nil, errors.New("access key is required")
+	}
+	if len(accessKey) > 255 {
+		return nil, errors.New("access key must be at most 255 characters")
+	}
+	secretKey := strings.TrimSpace(input.SecretKey)
+	if secretKey == "" {
+		return nil, errors.New("secret key is required")
+	}
+	if len(secretKey) > 255 {
+		return nil, errors.New("secret key must be at most 255 characters")
+	}
+	projectName, endpoint, region, qps, err := normalizeOrganizationAssetLibraryFields(input.ProjectName, input.Endpoint, input.Region, input.Qps)
+	if err != nil {
+		return nil, err
+	}
+	exists, err := model.ExistsOrganizationAssetLibraryID(libraryId)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		return nil, fmt.Errorf("asset library id %q already exists", libraryId)
+	}
+
+	now := common.GetTimestamp()
+	library := &model.OrganizationAssetLibrary{
+		OrganizationId: organizationId,
+		LibraryId:      libraryId,
+		Provider:       model.OrganizationAssetLibraryProviderArk,
+		AccessKey:      accessKey,
+		SecretKey:      secretKey,
+		ProjectName:    projectName,
+		Endpoint:       endpoint,
+		Region:         region,
+		Qps:            qps,
+		CreatedBy:      operatorUserId,
+		UpdatedBy:      operatorUserId,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		organization, decision, err := lockedOrganizationManagementDecisionWithTx(tx, operatorUserId, organizationId, accessMode, OrganizationCapabilityManageOrganizationAssetLibraries)
+		if err != nil {
+			return err
+		}
+		if err := tx.Create(library).Error; err != nil {
+			if model.IsDuplicateKeyError(tx, err) {
+				return fmt.Errorf("asset library id %q already exists", libraryId)
+			}
+			return err
+		}
+		snapshot := organizationAssetLibraryAuditSnapshot(library)
+		return recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionAssetLibraryCreate, "asset_library", library.Id, nil, snapshot, organizationAuditReasonAssetLibraryCreate, auditMetadata...)
+	})
+	if err != nil {
+		return nil, err
+	}
+	view := organizationAssetLibraryView(library)
+	return &view, nil
+}
+
+func UpdateOrganizationAssetLibrary(operatorUserId, organizationId int, accessMode string, libraryId string, input OrganizationAssetLibraryInput, auditMetadata ...OrganizationAuditRequestMetadata) (*OrganizationAssetLibraryView, error) {
+	if operatorUserId <= 0 || organizationId <= 0 {
+		return nil, errors.New("invalid organization request")
+	}
+	libraryId = strings.TrimSpace(libraryId)
+	if libraryId == "" {
+		return nil, errors.New("invalid asset library id")
+	}
+	if requestedId := strings.TrimSpace(input.LibraryId); requestedId != "" && requestedId != libraryId {
+		return nil, errors.New("asset library id cannot be changed")
+	}
+	projectName, endpoint, region, qps, err := normalizeOrganizationAssetLibraryFields(input.ProjectName, input.Endpoint, input.Region, input.Qps)
+	if err != nil {
+		return nil, err
+	}
+	accessKey := strings.TrimSpace(input.AccessKey)
+	secretKey := strings.TrimSpace(input.SecretKey)
+	if (accessKey == "") != (secretKey == "") {
+		return nil, errors.New("access key and secret key must be provided together")
+	}
+	credentialsChanged := accessKey != ""
+	if credentialsChanged {
+		if len(accessKey) > 255 {
+			return nil, errors.New("access key must be at most 255 characters")
+		}
+		if len(secretKey) > 255 {
+			return nil, errors.New("secret key must be at most 255 characters")
+		}
+	}
+
+	now := common.GetTimestamp()
+	var view OrganizationAssetLibraryView
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		organization, decision, err := lockedOrganizationManagementDecisionWithTx(tx, operatorUserId, organizationId, accessMode, OrganizationCapabilityManageOrganizationAssetLibraries)
+		if err != nil {
+			return err
+		}
+		library, err := getOrganizationAssetLibraryWithTx(tx, organizationId, libraryId)
+		if err != nil {
+			return err
+		}
+		before := organizationAssetLibraryAuditSnapshot(library)
+		before["credentials_changed"] = credentialsChanged
+
+		updates := map[string]any{
+			"project_name": projectName,
+			"endpoint":     endpoint,
+			"region":       region,
+			"qps":          qps,
+			"updated_by":   operatorUserId,
+			"updated_at":   now,
+		}
+		if credentialsChanged {
+			updates["access_key"] = accessKey
+			updates["secret_key"] = secretKey
+		}
+		if err := tx.Model(&model.OrganizationAssetLibrary{}).
+			Where("organization_id = ? AND library_id = ? AND deleted_at = 0", organizationId, libraryId).
+			Updates(updates).Error; err != nil {
+			return err
+		}
+
+		library.ProjectName = projectName
+		library.Endpoint = endpoint
+		library.Region = region
+		library.Qps = qps
+		library.UpdatedBy = operatorUserId
+		library.UpdatedAt = now
+		if credentialsChanged {
+			library.AccessKey = accessKey
+			library.SecretKey = secretKey
+		}
+		after := organizationAssetLibraryAuditSnapshot(library)
+		after["credentials_changed"] = credentialsChanged
+		if err := recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionAssetLibraryUpdate, "asset_library", library.Id, before, after, organizationAuditReasonAssetLibraryUpdate, auditMetadata...); err != nil {
+			return err
+		}
+		view = organizationAssetLibraryView(library)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &view, nil
+}
+
+func DeleteOrganizationAssetLibrary(operatorUserId, organizationId int, accessMode string, libraryId string, force bool, auditMetadata ...OrganizationAuditRequestMetadata) error {
+	if operatorUserId <= 0 || organizationId <= 0 {
+		return errors.New("invalid organization request")
+	}
+	libraryId = strings.TrimSpace(libraryId)
+	if libraryId == "" {
+		return errors.New("invalid asset library id")
+	}
+	now := common.GetTimestamp()
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		organization, decision, err := lockedOrganizationManagementDecisionWithTx(tx, operatorUserId, organizationId, accessMode, OrganizationCapabilityManageOrganizationAssetLibraries)
+		if err != nil {
+			return err
+		}
+		library, err := getOrganizationAssetLibraryWithTx(tx, organizationId, libraryId)
+		if err != nil {
+			return err
+		}
+		var assetCount int64
+		if err := tx.Model(&model.Asset{}).Where("library_id = ? AND deleted_at = 0", libraryId).Count(&assetCount).Error; err != nil {
+			return err
+		}
+		if assetCount > 0 && !force {
+			return ErrOrganizationAssetLibraryInUse
+		}
+		before := organizationAssetLibraryAuditSnapshot(library)
+		before["force"] = force
+		before["asset_count"] = assetCount
+		if err := tx.Model(&model.OrganizationAssetLibrary{}).
+			Where("organization_id = ? AND library_id = ? AND deleted_at = 0", organizationId, libraryId).
+			Updates(map[string]any{
+				"deleted_at": now,
+				"updated_at": now,
+			}).Error; err != nil {
+			return err
+		}
+
+		var members []model.OrganizationMember
+		if err := tx.Select("id", "asset_libraries").Where("organization_id = ?", organizationId).Find(&members).Error; err != nil {
+			return err
+		}
+		for i := range members {
+			assigned := model.ParseMemberAssetLibraries(members[i].AssetLibraries)
+			remaining := make([]string, 0, len(assigned))
+			removed := false
+			for _, id := range assigned {
+				if id == libraryId {
+					removed = true
+					continue
+				}
+				remaining = append(remaining, id)
+			}
+			if !removed {
+				continue
+			}
+			if err := tx.Model(&model.OrganizationMember{}).
+				Where("id = ?", members[i].Id).
+				Update("asset_libraries", model.MarshalMemberAssetLibraries(remaining)).Error; err != nil {
+				return err
+			}
+		}
+
+		return recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionAssetLibraryDelete, "asset_library", library.Id, before, nil, organizationAuditReasonAssetLibraryDelete, auditMetadata...)
+	})
+}
+
+func getOrganizationAssetLibraryWithTx(tx *gorm.DB, organizationId int, libraryId string) (*model.OrganizationAssetLibrary, error) {
+	var library model.OrganizationAssetLibrary
+	if err := tx.Where("organization_id = ? AND library_id = ? AND deleted_at = 0", organizationId, libraryId).First(&library).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrOrganizationAssetLibraryNotFound
+		}
+		return nil, err
+	}
+	return &library, nil
+}
+
+func normalizeOrganizationAssetLibraryFields(projectName, endpoint, region string, qps int) (string, string, string, int, error) {
+	projectName = strings.TrimSpace(projectName)
+	if projectName == "" {
+		projectName = setting.DefaultAssetProjectName
+	}
+	if utf8.RuneCountInString(projectName) > 191 {
+		return "", "", "", 0, errors.New("asset library project name must be at most 191 characters")
+	}
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
+		endpoint = setting.DefaultAssetEndpoint
+	}
+	endpoint = normalizeAssetEndpoint(endpoint)
+	parsedEndpoint, err := url.Parse(endpoint)
+	if err != nil || parsedEndpoint.Scheme != "https" || parsedEndpoint.Host == "" {
+		return "", "", "", 0, errors.New("asset library endpoint must be a valid https URL")
+	}
+	if utf8.RuneCountInString(endpoint) > 255 {
+		return "", "", "", 0, errors.New("asset library endpoint must be at most 255 characters")
+	}
+	region = strings.TrimSpace(region)
+	if region == "" {
+		region = setting.DefaultAssetRegion
+	}
+	if utf8.RuneCountInString(region) > 64 {
+		return "", "", "", 0, errors.New("asset library region must be at most 64 characters")
+	}
+	if qps == 0 {
+		qps = setting.DefaultAssetQPS
+	}
+	if qps < 0 {
+		return "", "", "", 0, errors.New("asset library qps must be positive")
+	}
+	return projectName, endpoint, region, qps, nil
+}
+
+func organizationAssetLibraryView(library *model.OrganizationAssetLibrary) OrganizationAssetLibraryView {
+	return OrganizationAssetLibraryView{
+		Id:              library.Id,
+		LibraryId:       library.LibraryId,
+		Provider:        library.Provider,
+		AccessKeyMasked: MaskAssetCredential(library.AccessKey),
+		SecretKeyMasked: MaskAssetCredential(library.SecretKey),
+		ProjectName:     library.ProjectName,
+		Endpoint:        library.Endpoint,
+		Region:          library.Region,
+		Qps:             library.Qps,
+		CreatedAt:       library.CreatedAt,
+		UpdatedAt:       library.UpdatedAt,
+	}
+}
+
+func organizationAssetLibraryAuditSnapshot(library *model.OrganizationAssetLibrary) map[string]any {
+	return map[string]any{
+		"library_id":   library.LibraryId,
+		"provider":     library.Provider,
+		"project_name": library.ProjectName,
+		"endpoint":     library.Endpoint,
+		"region":       library.Region,
+		"qps":          library.Qps,
+	}
+}
