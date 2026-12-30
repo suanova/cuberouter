@@ -24,6 +24,29 @@ import { describe, it, expect, vi } from 'vitest'
 import { RatePolicyEditor } from '../rate-policy-editor'
 
 describe('RatePolicyEditor', () => {
+  it('submits the legacy form independently of the policy form', async () => {
+    const user = userEvent.setup()
+    const save = vi.fn()
+    const legacy = vi.fn()
+    render(
+      <RatePolicyEditor pending={false} save={save}>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            legacy()
+          }}
+        >
+          <button type='submit'>Save legacy limits</button>
+        </form>
+      </RatePolicyEditor>
+    )
+    const button = screen.getByRole('button', { name: 'Save legacy limits' })
+    expect(button.closest('form')?.parentElement?.closest('form')).toBeNull()
+    await user.click(button)
+    expect(legacy).toHaveBeenCalledOnce()
+    expect(save).not.toHaveBeenCalled()
+  })
+
   it('keeps legacy settings until switching modes and rejects a global rule', async () => {
     const user = userEvent.setup()
     const save = vi.fn().mockResolvedValue(undefined)
