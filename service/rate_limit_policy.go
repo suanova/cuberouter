@@ -31,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/ratelimit"
+	"github.com/go-redis/redis/v8"
 )
 
 const RateLimitOption = "ModelRateLimitPolicy"
@@ -53,7 +54,7 @@ func ParseRateLimitPolicy(raw string) (*RateLimitPolicy, error) {
 		Rules        []json.RawMessage `json:"rules"`
 	}
 	if len(raw) > 60000 || common.UnmarshalJsonStr(raw, &cfg) != nil || cfg.Rules == nil ||
-		(cfg.Mode != "rules" && cfg.Mode != "legacy") || cfg.OutputBudget < 0 || cfg.OutputBudget > 1<<30 {
+		(cfg.Mode != "rules" && cfg.Mode != "legacy") || cfg.OutputBudget < 0 || cfg.OutputBudget > ratelimit.MaxOutputTokens {
 		return nil, errors.New("invalid model rate limit policy")
 	}
 	rules := make([]ratelimit.Rule, 0, len(cfg.Rules))
@@ -132,21 +133,28 @@ func SaveRateLimitPolicy(ctx context.Context, raw string) error {
 
 // RateLimitPolicyValue is also used by the settings endpoint so that an
 // administrator previews the same published version used for admission.
-func RateLimitPolicyValue(ctx context.Context) string {
-	common.OptionMapRWMutex.RLock()
-	raw := common.OptionMap[RateLimitOption]
-	common.OptionMapRWMutex.RUnlock()
-	if common.RedisEnabled && common.RDB != nil {
+func RateLimitPolicyValue(ctx context.Context) (string, error) {
+	if common.RedisEnabled {
+		if common.RDB == nil {
+			return "", errors.New("rate limit Redis client unavailable")
+		}
+		// Only a confirmed cache miss permits reading synchronized options.
+		// On a read failure even an empty local policy may be stale.
 		published, err := common.RDB.Get(ctx, policyKey).Result()
-		if err == nil {
-			raw = published
+		if !errors.Is(err, redis.Nil) {
+			return published, err
 		}
 	}
-	return raw
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	return common.OptionMap[RateLimitOption], nil
 }
 
 func CurrentRateLimits(ctx context.Context) (*RateLimitPolicy, error) {
-	raw := RateLimitPolicyValue(ctx)
+	raw, err := RateLimitPolicyValue(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if raw == "" {
 		return nil, nil
 	}

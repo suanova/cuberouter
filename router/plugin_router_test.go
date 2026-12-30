@@ -722,6 +722,10 @@ func TestProductionPluginRoutePipelineRequiresTokenAuth(t *testing.T) {
 }
 
 func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {
+	// This standalone fixture has no shared Redis client.
+	previousRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previousRedis })
 	previousDB := model.DB
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)

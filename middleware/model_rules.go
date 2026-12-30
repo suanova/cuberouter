@@ -21,6 +21,7 @@ package middleware
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,9 +31,11 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/pkg/ratelimit"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/sjson"
 )
 
 const policyContextKey = "relay.rate.policy"
@@ -68,6 +71,67 @@ func RequestLimits(c *gin.Context, model string) ModelLimits {
 }
 
 func (m ModelLimits) NeedsTokens() bool { return m.output > 0 }
+
+// ApplyDefaultOutputLimit keeps the validated DTO and replayable request in
+// sync before token counting. Retries can switch between conversion and raw
+// forwarding, so both must use the same per-candidate limit.
+func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) error {
+	if !m.NeedsTokens() {
+		return nil
+	}
+	var field **uint
+	var path string
+	switch r := req.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
+			return nil
+		}
+		if r.MaxTokens != nil || r.MaxCompletionTokens != nil {
+			return nil
+		}
+		field, path = &r.MaxTokens, "max_tokens"
+		if dto.IsOpenAIReasoningOModel(r.Model) || dto.IsOpenAIGPT5Model(r.Model) {
+			field, path = &r.MaxCompletionTokens, "max_completion_tokens"
+		}
+	case *dto.OpenAIResponsesRequest:
+		field, path = &r.MaxOutputTokens, "max_output_tokens"
+	case *dto.ClaudeRequest:
+		if r.MaxTokensToSample != nil {
+			return nil
+		}
+		field, path = &r.MaxTokens, "max_tokens"
+	case *dto.GeminiChatRequest:
+		field, path = &r.GenerationConfig.MaxOutputTokens, "generationConfig.maxOutputTokens"
+	default:
+		return nil
+	}
+	if *field != nil {
+		return nil
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return err
+	}
+	raw, err := storage.Bytes()
+	if err != nil {
+		return err
+	}
+	patched, err := sjson.SetBytes(raw, path, m.output)
+	if err != nil {
+		return err
+	}
+	replacement, err := common.CreateBodyStorage(patched)
+	if err != nil {
+		return err
+	}
+	*field = common.GetPointer(uint(m.output))
+	_ = storage.Close()
+	c.Set(common.KeyBodyStorage, replacement)
+	c.Set(common.KeyRequestBody, nil)
+	c.Request.Body = io.NopCloser(replacement)
+	c.Request.ContentLength = int64(len(patched))
+	return nil
+}
 
 func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) bool {
 	if len(m.rules) == 0 {

@@ -133,7 +133,14 @@ func GetOptions(c *gin.Context) {
 		}
 	}
 	common.OptionMapRWMutex.Unlock()
-	if raw := service.RateLimitPolicyValue(c.Request.Context()); raw != "" {
+	raw, err := service.RateLimitPolicyValue(c.Request.Context())
+	if err != nil {
+		// Keep unrelated settings accessible. An absent option would tell
+		// the editor to start from an empty policy and allow overwriting it.
+		common.SysError("cannot load model rate limit policy: " + err.Error())
+		raw = "null"
+	}
+	if raw != "" {
 		options = append(options, &model.Option{Key: service.RateLimitOption, Value: raw})
 	}
 	options = append(options, &model.Option{

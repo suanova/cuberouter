@@ -38,12 +38,15 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -214,11 +217,25 @@ func TestRateLimitHTTPPolicyLookupAndRedisUnavailable(t *testing.T) {
 	var result struct{ Data []model.Option }
 	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
 	assert.Contains(t, result.Data, model.Option{Key: service.RateLimitOption, Value: raw})
+	// A stale local snapshot must not opt a node out of shared accounting.
+	r.clock.SetError("ERR unavailable")
+	assert.Equal(t, 503, limitRequest(r, "stale").Code)
+	rec = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	GetOptions(c)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+	assert.Contains(t, result.Data, model.Option{Key: service.RateLimitOption, Value: "null"})
+	r.clock.SetError("")
+	assert.Equal(t, 200, limitRequest(r, "recovered").Code)
 	common.RDB = nil
 	common.OptionMap[service.RateLimitOption] = raw
 	assert.Equal(t, 503, limitRequest(r, "matched").Code)
 	common.OptionMap[service.RateLimitOption] = `{"mode":"rules","rules":[]}`
-	assert.Equal(t, 200, limitRequest(r, "unlimited").Code)
+	assert.Equal(t, 503, limitRequest(r, "unknown").Code)
+	common.RedisEnabled = false
+	assert.Equal(t, 200, limitRequest(r, "standalone").Code)
 }
 
 func TestRateLimitSharesActorAcrossGroupsAndReleasesUnsentFailures(t *testing.T) {
@@ -338,4 +355,122 @@ func TestRateLimitHTTPReservesAllCandidatesAndGuardsOverflow(t *testing.T) {
 	assert.Equal(t, 400, limitRequest(r, "overflow").Code)
 	assert.Equal(t, 429, limitRequest(r, "over").Code)
 	assert.Equal(t, 200, limitRequest(r, "exact").Code)
+}
+
+func TestRateLimitHTTPUpstreamReceivesDefaultOutput(t *testing.T) {
+	db := setupRelayUsageFailureTestDB(t)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	previous := ratio_setting.ModelRatio2JSONString()
+	quotaSettings := operation_setting.GetQuotaSetting()
+	previousPreconsume := quotaSettings.EnableFreeModelPreConsume
+	quotaSettings.EnableFreeModelPreConsume = false
+	t.Cleanup(func() {
+		service.WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		quotaSettings.EnableFreeModelPreConsume = previousPreconsume
+		require.NoError(t, conn.Close())
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previous))
+	})
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"public":0}`))
+	bodies := make(chan []byte, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, readErr := io.ReadAll(r.Body)
+		assert.NoError(t, readErr)
+		bodies <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"public","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`)
+	}))
+	defer upstream.Close()
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
+		defer common.CleanupBodyStorage(c)
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: c.GetHeader("X-Raw") == "yes"})
+		Relay(c, types.RelayFormatOpenAI)
+	})
+	for _, raw := range []string{"no", "yes"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"public","messages":[{"role":"user","content":"hi"}],"extra":42}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Raw", raw)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Len(t, bodies, 1)
+		body := <-bodies
+		assert.Equal(t, int64(40), gjson.GetBytes(body, "max_tokens").Int())
+		if raw == "yes" {
+			assert.Equal(t, int64(42), gjson.GetBytes(body, "extra").Int())
+		}
+	}
+}
+
+func TestRateLimitHTTPDefaultOutputOnConvertedAndReplayBodies(t *testing.T) {
+	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true},{"id":2,"user_id":7,"metric":"requests","window_seconds":60,"limit":20,"enabled":true}]}`
+	for _, tc := range []struct {
+		name       string
+		format     types.RelayFormat
+		body, path string
+		want       int64
+	}{
+		{"chat", types.RelayFormatOpenAI, `{"model":"public","messages":[{"role":"user","content":"hi"}],"stream":true,"n":2,"extra":42}`, "max_tokens", 40},
+		{"reasoning", types.RelayFormatOpenAI, `{"model":"gpt-5","messages":[{}]}`, "max_completion_tokens", 40},
+		{"responses", types.RelayFormatOpenAIResponses, `{"model":"public","input":"hi"}`, "max_output_tokens", 40},
+		{"claude", types.RelayFormatClaude, `{"model":"public","messages":[{}]}`, "max_tokens", 40},
+		{"gemini", types.RelayFormatGemini, `{"contents":[{}],"generationConfig":{"temperature":0}}`, "generationConfig.maxOutputTokens", 40},
+		{"explicit", types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":73}`, "max_tokens", 73},
+		{"explicit zero", types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_completion_tokens":0}`, "max_completion_tokens", 0},
+		{"RPM only", types.RelayFormatOpenAI, `{"model":"other","messages":[{}]}`, "", 0},
+		{"embedding", types.RelayFormatEmbedding, `{"model":"public","input":"hi"}`, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := rateLimitRouter(t, policy, func(c *gin.Context) {
+				defer common.CleanupBodyStorage(c)
+				request, err := helper.GetAndValidateRequest(c, tc.format)
+				require.NoError(t, err)
+				modelName := "public"
+				if tc.name == "RPM only" {
+					modelName = "other"
+				}
+				limits := middleware.RequestLimits(c, modelName)
+				require.NoError(t, limits.ApplyDefaultOutputLimit(c, request))
+				converted, err := common.Marshal(request)
+				require.NoError(t, err)
+				for attempt := 0; attempt < 2; attempt++ {
+					storage, err := common.GetBodyStorage(c)
+					require.NoError(t, err)
+					raw, err := io.ReadAll(storage)
+					require.NoError(t, err)
+					assert.Equal(t, int64(len(raw)), c.Request.ContentLength)
+					if tc.path == "" {
+						assert.Equal(t, tc.body, string(raw))
+						continue
+					}
+					for _, body := range [][]byte{converted, raw} {
+						value := gjson.GetBytes(body, tc.path)
+						require.True(t, value.Exists(), "%s", body)
+						assert.Equal(t, tc.want, value.Int())
+						if tc.path == "max_completion_tokens" {
+							assert.False(t, gjson.GetBytes(body, "max_tokens").Exists())
+						}
+					}
+					if tc.name == "chat" {
+						assert.Equal(t, int64(42), gjson.GetBytes(raw, "extra").Int())
+					}
+				}
+				if tc.name == "chat" {
+					assert.False(t, limits.Admit(c, request, 21, request.GetTokenCountMeta().MaxTokens))
+				}
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if tc.name == "chat" {
+				assert.Equal(t, 429, rec.Code)
+			} else {
+				assert.Equal(t, 200, rec.Code)
+			}
+		})
+	}
 }

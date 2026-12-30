@@ -147,6 +147,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
+	limits := middleware.RequestLimits(c, relayInfo.OriginModelName)
+	if err := limits.ApplyDefaultOutputLimit(c, request); err != nil {
+		newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		return
+	}
+
 	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
 	needCountToken := constant.CountToken
 	// Avoid building huge CombineText (strings.Join) when token counting and sensitive check are both disabled.
@@ -175,7 +181,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.SetEstimatePromptTokens(tokens)
 
 	if relayFormat != types.RelayFormatOpenAIRealtime {
-		limits := middleware.RequestLimits(c, relayInfo.OriginModelName)
 		input, output := tokens, 0
 		if limits.NeedsTokens() {
 			countMeta := meta

@@ -51,9 +51,15 @@ describe('RatePolicyEditor', () => {
       screen.getByRole('button', { name: 'Save rate limit policy' })
     )
     expect(save).not.toHaveBeenCalled()
-    await user.clear(screen.getByLabelText('Default output tokens for TPM'))
+    await user.clear(
+      screen.getByLabelText(
+        'Default output limit for TPM (tokens per candidate)'
+      )
+    )
     await user.type(
-      screen.getByLabelText('Default output tokens for TPM'),
+      screen.getByLabelText(
+        'Default output limit for TPM (tokens per candidate)'
+      ),
       '100'
     )
     await user.click(

@@ -32,7 +32,7 @@ import { SettingsSection } from '../components/settings-section'
 const schema = z
   .object({
     mode: z.enum(['rules', 'legacy']),
-    output_budget: z.number().int().min(0).max(1073741824).default(0),
+    output_budget: z.number().int().min(0).max(1073741823).default(0),
     rules: z.array(
       z
         .object({
@@ -131,7 +131,7 @@ export function RatePolicyEditor(props: Props) {
             <>
               <div className='grid gap-3 sm:grid-cols-3'>
                 <label>
-                  {t('Default output tokens for TPM')}
+                  {t('Default output limit for TPM (tokens per candidate)')}
                   <Input
                     type='number'
                     min={0}
@@ -155,6 +155,11 @@ export function RatePolicyEditor(props: Props) {
                   />
                 </label>
               </div>
+              <p className='text-muted-foreground text-sm'>
+                {t(
+                  'When a request matches a TPM rule and omits the output limit, the gateway sends this limit upstream. Long replies may be cut short.'
+                )}
+              </p>
               {preview && (
                 <div role='status' className='rounded-md border p-3 text-sm'>
                   <strong>{t('Effective limits after saving')}</strong>
@@ -289,7 +294,7 @@ export function RatePolicyEditor(props: Props) {
           {Object.keys(form.formState.errors).length > 0 && (
             <p role='alert' className='text-destructive text-sm'>
               {t(
-                'Set a user or model, a positive limit and window, and an output budget for TPM.'
+                'Set a user or model, a positive limit and window, and a default output limit for TPM.'
               )}
             </p>
           )}

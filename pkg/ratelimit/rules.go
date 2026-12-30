@@ -23,6 +23,7 @@ package ratelimit
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -32,6 +33,9 @@ type ResourceType string
 type Metric string
 
 const (
+	// Defaulted and client-supplied output limits share the same safe bound.
+	MaxOutputTokens = math.MaxInt32 / 2
+
 	User SubjectType = "user"
 	// Reserved for future scopes. Neither is accepted by Rule.Validate.
 	Organization SubjectType = "organization"

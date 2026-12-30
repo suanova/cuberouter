@@ -104,6 +104,7 @@ func testRatePolicyPersistence(t *testing.T, db *gorm.DB) {
 
 func TestPolicyRejectsAmbiguousOrUnboundedConfiguration(t *testing.T) {
 	for _, invalid := range []string{
+		`{"mode":"rules","output_budget":1073741824,"rules":[]}`,
 		`{"mode":"rules","rules":[{"id":1,"group":"vip","model":"a","limit":5,"window_seconds":1,"metric":"requests","enabled":true}]}`,
 		`{"mode":"rules","rules":[{"id":1,"model":"a","limit":5,"window_seconds":1,"metric":"tokens","enabled":true}]}`,
 		`{"mode":"rules","rules":[{"id":1,"limit":5,"window_seconds":1,"metric":"requests","enabled":true}]}`,
