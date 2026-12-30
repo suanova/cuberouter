@@ -147,6 +147,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
+	// Playground and its plugin rounds enter Relay without the API limiter.
+	// Each round has its own context. Bind the rule policy here without
+	// adding legacy group counters to session-authenticated routes.
+	if relayInfo.IsPlayground {
+		if !middleware.BindRatePolicy(c) {
+			return
+		}
+		defer middleware.CloseRateLease(c)
+	}
 	limits := middleware.RequestLimits(c, relayInfo.OriginModelName)
 	if err := limits.ApplyDefaultOutputLimit(c, request); err != nil {
 		newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())

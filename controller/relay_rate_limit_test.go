@@ -835,6 +835,73 @@ func TestRateLimitHTTPCrossGroupRetry(t *testing.T) {
 	assert.Equal(t, int32(2), sent.Load())
 }
 
+func TestRateLimitHTTPPlaygroundSharesAPIQuota(t *testing.T) {
+	db := setupRelayUsageFailureTestDB(t)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	previous := ratio_setting.ModelRatio2JSONString()
+	quota := operation_setting.GetQuotaSetting()
+	preconsume := quota.EnableFreeModelPreConsume
+	t.Cleanup(func() {
+		service.WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		quota.EnableFreeModelPreConsume = preconsume
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previous))
+		require.NoError(t, conn.Close())
+	})
+	require.NoError(t, db.Create(&model.User{Id: 7, Username: "pg-rate", Group: "default", Status: common.UserStatusEnabled, Quota: 100000}).Error)
+	quota.EnableFreeModelPreConsume = false
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"public":0}`))
+	service.InitHttpClient()
+	var sent atomic.Int32
+	var capSeen atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		sent.Add(1)
+		capSeen.Store(gjson.GetBytes(body, "max_tokens").Int())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"public","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`)
+	}))
+	defer upstream.Close()
+	const policy = `{"mode":"rules","output_budget":40,"rules":[
+		{"id":41,"user_id":7,"model":"public","metric":"requests","window_seconds":60,"limit":1,"enabled":true},
+		{"id":42,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`
+	r := rateLimitRouter(t, policy, func(c *gin.Context) {
+		middleware.RequestLimits(c, "public").Admit(c, nil, 0, 88)
+	})
+	// /pg uses session identity and distribution without the /v1 limiter.
+	r.POST("/pg/chat/completions", func(c *gin.Context) {
+		defer common.CleanupBodyStorage(c)
+		c.Set("id", 7)
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "public")
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		Playground(c)
+	})
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	const chat = `{"model":"public","messages":[{"role":"user","content":"hi"}]}`
+	over := post(`{"model":"public","messages":[{"role":"user","content":"hi"}],"max_tokens":101}`)
+	assert.Equal(t, http.StatusTooManyRequests, over.Code, over.Body.String())
+	assert.Zero(t, sent.Load())
+	first := post(chat)
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	assert.Equal(t, int64(40), capSeen.Load())
+	blocked := limitRequest(r, "probe")
+	assert.Equal(t, http.StatusTooManyRequests, blocked.Code)
+	assert.Contains(t, blocked.Body.String(), "user_model/RPM #41")
+	assert.NotContains(t, blocked.Body.String(), "model/TPM #42", "actual usage should leave 88 tokens")
+	assert.Equal(t, http.StatusTooManyRequests, post(chat).Code)
+	assert.Equal(t, int32(1), sent.Load())
+}
+
 func TestRateLimitHTTPUpstreamReceivesDefaultOutput(t *testing.T) {
 	db := setupRelayUsageFailureTestDB(t)
 	conn, err := db.DB()
