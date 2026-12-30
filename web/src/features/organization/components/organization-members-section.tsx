@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
 import {
+  LibraryBig,
   Pencil,
   Power,
   PowerOff,
@@ -64,6 +65,7 @@ import {
 } from '../lib'
 import { ORGANIZATION_DEFAULT_PAGE_SIZE } from '../lib/organization-pagination'
 import type { OrganizationMemberRow } from '../types'
+import { OrganizationMemberAssetLibrariesDialog } from './organization-member-asset-libraries-dialog'
 import {
   OrganizationAddMemberDialog,
   OrganizationDemoteAdminDialog,
@@ -119,6 +121,15 @@ type OrganizationMembersSectionProps = {
    * being read off `canManageMembers`.
    */
   canManageMemberQuotas: boolean
+  /**
+   * The caller may assign the organization's asset libraries to members.
+   *
+   * Like the other member grants this arrives as its own capability, and it is
+   * deliberately not held to the row-level role hierarchy: assignment is an
+   * authorization action, so owners, admins and the caller's own row can all be
+   * given libraries.
+   */
+  canManageMemberAssetLibraries: boolean
   canAddMembersDirectly: boolean
   canExitOrganization: boolean
   /**
@@ -163,6 +174,8 @@ export function OrganizationMembersSection(
   const [quotaTarget, setQuotaTarget] = useState<OrganizationMemberRow | null>(
     null
   )
+  const [assetLibraryTarget, setAssetLibraryTarget] =
+    useState<OrganizationMemberRow | null>(null)
 
   const { pagination, onPaginationChange, ensurePageInRange } =
     useTableUrlState({
@@ -248,6 +261,7 @@ export function OrganizationMembersSection(
         canManageMemberDiscounts: props.canManageMemberDiscounts,
         canManageMemberModels: props.canManageMemberModels,
         canManageMemberQuotas: props.canManageMemberQuotas,
+        canManageMemberAssetLibraries: props.canManageMemberAssetLibraries,
         readOnly: props.readOnly,
         actorRole: props.actorRole,
         currentUserId: props.currentUserId,
@@ -257,6 +271,7 @@ export function OrganizationMembersSection(
         onEdit: (member) => setEditing(member),
         onModelSettings: (member) => setConfiguring(member),
         onQuotaSettings: (member) => setQuotaTarget(member),
+        onAssetLibraries: (member) => setAssetLibraryTarget(member),
         onRemove: (member) => setRemoving(member),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -266,6 +281,7 @@ export function OrganizationMembersSection(
       props.canManageMemberDiscounts,
       props.canManageMemberModels,
       props.canManageMemberQuotas,
+      props.canManageMemberAssetLibraries,
       props.readOnly,
       props.actorRole,
       props.currentUserId,
@@ -385,6 +401,13 @@ export function OrganizationMembersSection(
         onOpenChange={(open) => !open && setQuotaTarget(null)}
       />
 
+      <OrganizationMemberAssetLibrariesDialog
+        organizationId={props.organizationId}
+        member={assetLibraryTarget}
+        canManage={props.canManageMemberAssetLibraries}
+        onOpenChange={(open) => !open && setAssetLibraryTarget(null)}
+      />
+
       <OrganizationExitDialog
         organizationId={props.organizationId}
         open={isExiting}
@@ -403,6 +426,7 @@ type MemberColumnContext = {
   canManageMemberDiscounts: boolean
   canManageMemberModels: boolean
   canManageMemberQuotas: boolean
+  canManageMemberAssetLibraries: boolean
   readOnly: boolean
   isPlatformAdministrator: boolean
   onChangeRole: (member: OrganizationMemberRow, nextRole: string) => void
@@ -413,6 +437,7 @@ type MemberColumnContext = {
   onEdit: (member: OrganizationMemberRow) => void
   onModelSettings: (member: OrganizationMemberRow) => void
   onQuotaSettings: (member: OrganizationMemberRow) => void
+  onAssetLibraries: (member: OrganizationMemberRow) => void
   onRemove: (member: OrganizationMemberRow) => void
 }
 
@@ -599,7 +624,19 @@ function MemberRowActions(props: {
     )
   }
 
-  if (!flags.canChangeStatus && !flags.canRemove) return null
+  // Asset library assignment is an authorization action rather than a change
+  // to the membership, so it is offered on every active row — the owner's,
+  // the caller's own and other administrators' alike — and does not follow the
+  // row hierarchy the status switch and remove actions are held to. The
+  // platform administrator's menu above still omits it, because that caller
+  // does not hold the member-assignment grant.
+  const canManageAssetLibraries =
+    props.context.canManageMemberAssetLibraries &&
+    props.member.status === 'active'
+
+  if (!flags.canChangeStatus && !flags.canRemove && !canManageAssetLibraries) {
+    return null
+  }
 
   // Model settings and quota settings are their own grants, offered on the rows
   // the other member actions apply to: the backend refuses the owner's row and
@@ -661,6 +698,17 @@ function MemberRowActions(props: {
           {t('Add quota')}
           <DropdownMenuShortcut>
             <Wallet size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+      ) : null}
+
+      {canManageAssetLibraries ? (
+        <DropdownMenuItem
+          onSelect={() => props.context.onAssetLibraries(props.member)}
+        >
+          {t('Asset Libraries')}
+          <DropdownMenuShortcut>
+            <LibraryBig size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
       ) : null}

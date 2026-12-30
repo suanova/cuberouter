@@ -161,6 +161,7 @@ function renderSection(
         canManageMemberDiscounts={canManageMemberDiscounts}
         canManageMemberModels={canManageMemberModels}
         canManageMemberQuotas={canManageMemberQuotas}
+        canManageMemberAssetLibraries={false}
         isPlatformAdministrator={false}
         readOnly={false}
         onForbidden={() => undefined}

@@ -108,6 +108,9 @@ export function OrganizationSections(props: OrganizationSectionsProps) {
           canManageMemberDiscounts={capabilities.can_manage_member_discounts}
           canManageMemberModels={capabilities.can_manage_member_models}
           canManageMemberQuotas={capabilities.can_manage_member_quotas}
+          canManageMemberAssetLibraries={
+            capabilities.can_manage_member_asset_libraries
+          }
           canAddMembersDirectly={capabilities.can_add_members_directly}
           canExitOrganization={capabilities.can_exit_organization}
           isPlatformAdministrator={isPlatformSurface && actor.is_platform_admin}

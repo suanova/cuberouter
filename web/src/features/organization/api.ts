@@ -54,6 +54,7 @@ import type {
   OrganizationLogRow,
   OrganizationLogStats,
   OrganizationManagementView,
+  OrganizationMemberAssetLibraries,
   OrganizationMemberBillingSummary,
   OrganizationMemberRow,
   OrganizationMidjourneyTaskRow,
@@ -413,6 +414,62 @@ export async function deleteOrganizationAssetLibrary(
       skipErrorHandler: true,
       skipBusinessError: true,
     }
+  )
+  return res.data
+}
+
+/**
+ * The asset libraries assigned to one member, with the organization's live
+ * libraries to choose from.
+ *
+ * A refusal (member no longer active, no longer readable) is answered as HTTP
+ * 200 with `success: false`, which must throw: defaulting on that envelope
+ * would present the member as having no assignment, and the full replacement
+ * this dialog saves would then clear the libraries they were never shown.
+ */
+export async function getOrganizationMemberAssetLibraries(
+  surface: OrganizationSurface,
+  organizationId: number,
+  userId: number
+): Promise<OrganizationMemberAssetLibraries> {
+  const res = await api.get(
+    `${organizationResourceBase(surface, organizationId)}/members/${userId}/asset-libraries`
+  )
+  const payload = res.data as
+    | OrganizationApiResponse<OrganizationMemberAssetLibraries>
+    | undefined
+  if (payload?.success === false) {
+    throw new Error(payload.message || 'Request failed')
+  }
+  return {
+    library_ids: Array.isArray(payload?.data?.library_ids)
+      ? payload.data.library_ids
+      : [],
+    available: Array.isArray(payload?.data?.available)
+      ? payload.data.available
+      : [],
+  }
+}
+
+/**
+ * Replaces a member's asset library assignment; an empty list revokes access
+ * to every organization asset library.
+ *
+ * The backend stores what it is given rather than merging, so the caller sends
+ * its complete selection. Refusals are left to the caller (`skipErrorHandler`
+ * and `skipBusinessError`) so the dialog can report them in place and stay
+ * open on the edit instead of toasting and closing as if it had been saved.
+ */
+export async function updateOrganizationMemberAssetLibraries(
+  surface: OrganizationSurface,
+  organizationId: number,
+  userId: number,
+  libraryIds: string[]
+): Promise<ApiEnvelope> {
+  const res = await api.put(
+    `${organizationResourceBase(surface, organizationId)}/members/${userId}/asset-libraries`,
+    { library_ids: libraryIds },
+    { skipErrorHandler: true, skipBusinessError: true }
   )
   return res.data
 }
