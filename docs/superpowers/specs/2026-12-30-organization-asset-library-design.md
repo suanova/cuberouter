@@ -176,7 +176,7 @@ type OrganizationAssetLibrary struct {
 - 组织 scope 分支：先于“平台配置存在性”检查执行（平台 `AssetProviderChannels` 为空不影响组织库）。
   - 显式 `library_id`：不在本组织库表 → 404 `LibraryNotFound`（含属于其他组织/平台配置的同名 ID 场景，不泄露存在性）；在本组织库表但未分配给责任成员 → 403 `AccessDenied`；通过则选中。
   - 未显式指定：可用集 = 分配集 ∩ 现存组织库；0 个 → 403 `AccessDenied`；多个 → 400 `InvalidParameter`（param=`library_id`，要求指定）；恰好 1 个 → 自动选中。
-- 个人 scope 分支：保持现有逻辑与错误契约不变。
+- 个人 scope 分支：保持现有平台配置逻辑与错误契约不变，但必须排除/拒绝组织库 ID（fail-closed）：显式 `library_id` 命中组织库（含已软删记录）一律 404 `LibraryNotFound`（即使平台 `AssetProviderChannels` 为空或未配置）；平台配置中与组织库 ID 冲突的条目按不存在处理，不参与显式查找或自动匹配（排除后无可用平台配置按未配置处理）。
 
 **上游构造与队列**：
 
@@ -185,7 +185,7 @@ type OrganizationAssetLibrary struct {
 - 组织库上游用组织库记录的 `Endpoint/Region/ProjectName/AK/SK` 构造 `arkasset.Client`；`provider=ark`。
 - `resolveAssetUpstreamForGroup(ctx, group)`：按 scope 命名空间解析。
   - 组织 scope：按 `(organizationID, group.LibraryId)` 查组织库取凭据/provider/qps，`project_name`/`endpoint`/`region` 沿用 `group` 创建时快照（缺失回退库当前值），队列 key 用组织库。
-  - 个人 scope：保持现有平台配置 + 渠道逻辑。
+  - 个人 scope：保持现有平台配置 + 渠道逻辑，但排除与组织库 ID 冲突的平台配置项。
 - `CreateAssetGroup` / `SubmitAsset` / `ensureDefaultAssetGroup`：沿用现有 `libraryID + channelID(0) + project + endpoint + region` 匹配口径，无额外结构变化；AK/SK 轮换后既有素材组直接使用新凭据解析。
 
 **鉴权与列举**：
@@ -211,7 +211,7 @@ type OrganizationAssetLibrary struct {
 
 - `web/src/lib/account-context.ts`：能力 schema 增加 `can_manage_organization_asset_libraries`、`can_manage_member_asset_libraries`。
 - 组织详情新增 tab `asset-libraries`（`ORGANIZATION_DETAIL_TAB_KEYS`、标签 `Asset Libraries`）：`getOrganizationTabs` 可见性 = `can_view_organization_wide_data`；`readOnly` 由既有页面状态传递。
-- 平台管理员组织详情页（`web/src/features/organization-admin/lib/organization-platform-detail.ts` 与 `platform-organization-detail.tsx`）：`PLATFORM_ORGANIZATION_TAB_KEYS` / 标签表 / `getPlatformOrganizationTabs` 同步增加 `asset-libraries` tab（可见性 = `can_manage_organization_asset_libraries`），走现有 `OrganizationSections` 共享渲染（`showsOrganizationSections` 已覆盖非 join-rules/owner-repair 的 tab），复用同一 section 组件并以 `surface='admin'` 调管理面 API。
+- 平台管理员组织详情页（`web/src/features/organization-admin/lib/organization-platform-detail.ts` 与 `platform-organization-detail.tsx`）：`PLATFORM_ORGANIZATION_TAB_KEYS` / 标签表 / `getPlatformOrganizationTabs` 同步增加 `asset-libraries` tab（可见性 = `can_view_organization_wide_data`，与成员面一致，使平台管理员在已解散组织上也能只读查看），走现有 `OrganizationSections` 共享渲染（`showsOrganizationSections` 已覆盖非 join-rules/owner-repair 的 tab），复用同一 section 组件并以 `surface='admin'` 调管理面 API。
 - 新组件 `organization-asset-libraries-section.tsx`：
   - 列表：库 ID、Project、Endpoint、Region、QPS、脱敏 AK/SK、更新时间；操作按钮受 `can_manage_organization_asset_libraries` 与 `readOnly` 门控。
   - 新建/编辑对话框：library_id（编辑时只读）、AK/SK（编辑时留空不修改）、project_name、endpoint、region、qps；提交调用 API，成功后刷新与 toast；409/400 错误就地展示。

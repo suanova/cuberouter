@@ -221,7 +221,7 @@
 
 - **组织管理员**：组织详情页的「素材库」tab 中新建、编辑、删除本组织素材库；在「成员」页的成员行操作菜单中打开「素材库」，为该成员勾选可用素材库（多选，清空 = 撤销全部权限）。
 - **平台管理员**：管理面组织详情页也有「素材库」tab，可查看/管理组织素材库；成员素材库分配仅在成员面提供（平台管理员不持有 `manage_member_asset_libraries`）。
-- 组织库管理写能力对应 `manage_organization_asset_libraries`（owner / admin / 平台管理员），成员分配写能力对应 `manage_member_asset_libraries`（owner / admin，平台管理员不可用）；读取库列表与成员分配需要 `view_members_full`（普通成员不可读）。组织禁用或解散时管理写能力失效；组织解散后管理接口拒绝访问，运行时组织 Key 被拒绝，组织素材库不可用。
+- 组织库管理写能力对应 `manage_organization_asset_libraries`（owner / admin / 平台管理员），成员分配写能力对应 `manage_member_asset_libraries`（owner / admin，平台管理员不可用）；读取库列表与成员分配需要 `view_members_full`（普通成员不可读）。组织禁用时，组织管理面（owner / admin）的管理写能力被过滤（仅保留只读与启用相关能力），平台管理员管理面仍保留管理能力；组织解散后所有管理写能力失效，平台管理面只读（GET 仍可查看），成员管理面拒绝访问，运行时组织 Key 被拒绝，组织素材库不可用。
 
 ### 组织配置前提
 
@@ -266,7 +266,7 @@
   "library_id": "wumi-ark",
   "provider": "ark",
   "access_key_masked": "AKLT****9f2c",
-  "secret_key_masked": "****",
+  "secret_key_masked": "abcd****wxyz",
   "project_name": "default",
   "endpoint": "https://ark.cn-beijing.volcengineapi.com",
   "region": "cn-beijing",
@@ -290,7 +290,7 @@
 规则：
 
 - **库 ID**：`^[a-z0-9][a-z0-9_-]{0,63}$`（trim 后校验），保留字 `ark`；站点内全局唯一（跨组织），且不得与平台全局素材库 ID 冲突（含已删除库）。编辑时库 ID 不可更改（请求体传不同值返回 400）；删除为软删，唯一索引包含已删记录，**库 ID 删除后永久不可复用**。
-- **字段默认值**：`project_name` 缺省 `default`（≤191 字符）、`endpoint` 缺省 `https://ark.cn-beijing.volcengineapi.com`（必须为合法 https URL，≤255 字符）、`region` 缺省 `cn-beijing`（≤64 字符）、`qps` 缺省 `8`（须为正整数）。AK/SK 创建时必填（≤255 字符，trim）；更新时同时省略/为空表示保留原值，同时非空表示替换，只提供其中一个返回 400。
+- **字段默认值**：`project_name` 缺省 `default`（≤191 字符）、`endpoint` 缺省 `https://ark.cn-beijing.volcengineapi.com`（必须为合法 https URL，≤255 字符）、`region` 缺省 `cn-beijing`（≤64 字符）、`qps` 缺省 `8`（`0` 或缺省按默认 `8`，负数返回 400）。PUT 更新为非凭据字段全量替换：省略或空的 `project_name` / `endpoint` / `region` / `qps` 分别重置为默认值。AK/SK 创建时必填（≤255 字符，trim）；更新时同时省略/为空表示保留原值，同时非空表示替换，只提供其中一个返回 400。
 - **凭据**：按现有渠道先例明文落库；接口响应与组织审计快照只输出掩码/非敏感字段，不输出 AK/SK 明文（审计仅记录 `library_id`、`provider`、`project_name`、`endpoint`、`region`、`qps` 与是否更换凭据）。
 - **删除与强制删除**：默认当库下仍有未删除素材（`assets.library_id` 且未删除）时返回 409 `asset library still has assets`，需先删除素材；`force=true` 允许在仍有素材时软删库记录，清空本组织成员分配中的该库 ID，本地素材/素材组行保留但不可再访问（上游火山素材不自动删除，需组织自行在火山控制台处理），审计记录 `force` 与素材数。无存量素材时直接软删并清理成员分配；已有素材组行保持原状（库 ID 不可复用，不会与新库串用）。
 - **成员分配**：未分配 = 不能使用任何组织素材库（默认无权限）；分配变更立即生效，无需重新登录；成员退出、被移除或被禁用后分配数据保留但不生效，恢复/重新加入 active 后恢复生效。
@@ -303,9 +303,9 @@
   - 显式 `library_id`：不属于本组织（不存在、平台库、他组织库、已删除）→ 404 `AssetLibraryNotFound`；属于本组织但未分配给责任成员 → 403 `AccessDenied`；通过则选中。
   - 未显式指定：可用库 0 个 → 403 `AccessDenied`（`asset library is not available for this member`）；恰好 1 个 → 自动选中；多于 1 个 → 400 `InvalidParameter`（`param=library_id`，`multiple asset libraries match this group; specify library_id`，需显式指定）。
 - 列表/查询/删除：列表只返回责任成员本人且所属库在分配集内的素材（分配集为空时返回 403 `AccessDenied`，未分配或已删除库的素材不出现）；查询/删除他人素材按不存在处理返回 404 `AssetNotFound`，本人的素材若所属库不在责任成员分配集内（含库已删除）返回 403 `AccessDenied`。显式 `library_id` 按上述 404/403 规则校验。
-- 共享组织 Key：创建的素材组与素材归责任成员（`assets.user_id = responsible_user_id`），其他成员用自己的 Key 看不到、不可引用、不可删除；共享 Key 与责任成员个人视角一致。
+- 共享组织 Key：创建的素材组与素材归责任成员（`assets.user_id = responsible_user_id`），其他成员用自己的 Key 看不到、不可引用、不可删除；共享 Key 与责任成员的组织 Key 视角一致。
 - 组织素材库按库独立限流与排队（队列 key 为 `org_library:<libraryID>`，QPS 取该库配置），与平台渠道限流互不影响。
 
 ### 组织侧错误
 
-组织管理接口走组织统一响应 `{"success": false, "message": "..."}`（非下方 OpenAI 风格）：校验失败 400（非法库 ID、保留字、与平台库或已有库冲突、AK/SK 不完整、endpoint 非 https、qps 非正、修改库 ID、未知成员库 ID、目标非 active 成员等）；权限不足或组织禁用 403；组织素材库不存在 404；库下仍有素材且未带 `force=true` 409。运行时素材接口仍使用下方 OpenAI 风格错误契约。
+组织管理接口走组织统一响应 `{"success": false, "message": "..."}`（非下方 OpenAI 风格）：校验失败 400（非法库 ID、保留字、与平台库或已有库冲突、AK/SK 不完整、endpoint 非 https、qps 非正、修改库 ID、未知成员库 ID、目标非 active 成员等）；权限不足或组织禁用 403；组织解散 410 Gone（`code=organization_dissolved`；仅平台管理面 GET 仍可只读查看）；组织素材库不存在 404；库下仍有素材且未带 `force=true` 409。运行时素材接口仍使用下方 OpenAI 风格错误契约。
