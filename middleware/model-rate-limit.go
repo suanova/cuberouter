@@ -182,22 +182,38 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 	}
 }
 
+// BindRatePolicy takes one snapshot, including an explicitly absent or
+// legacy policy. Native task routes can reach the controller without this
+// middleware, and should only opt into the new policy, not legacy groups.
+func BindRatePolicy(c *gin.Context) bool {
+	if _, bound := c.Get(policyContextKey); bound {
+		return true
+	}
+	policy, err := service.CurrentRateLimits(c.Request.Context())
+	if !RateLimitResult(c, nil, err) {
+		return false
+	}
+	c.Set(policyContextKey, policy)
+	return true
+}
+
+func CloseRateLease(c *gin.Context) {
+	if lease := service.RateLease(c); lease != nil {
+		if err := lease.Close(); err != nil {
+			logger.LogWarn(c, "rate limit settlement failed: "+err.Error())
+		}
+	}
+}
+
 // ModelRequestRateLimit 模型请求限流中间件
 func ModelRequestRateLimit() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		policy, err := service.CurrentRateLimits(c.Request.Context())
-		if !RateLimitResult(c, nil, err) {
+		if !BindRatePolicy(c) {
 			return
 		}
+		policy, _ := c.MustGet(policyContextKey).(*service.RateLimitPolicy)
 		if policy != nil && policy.Rules != nil {
-			c.Set(policyContextKey, policy)
-			defer func() {
-				if lease := service.RateLease(c); lease != nil {
-					if err := lease.Close(); err != nil {
-						logger.LogWarn(c, "rate limit settlement failed: "+err.Error())
-					}
-				}
-			}()
+			defer CloseRateLease(c)
 			c.Next()
 			return
 		}

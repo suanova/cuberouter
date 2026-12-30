@@ -1051,9 +1051,10 @@ func RelayTask(c *gin.Context) {
 		return
 	}
 
-	if !middleware.RequestLimits(c, relayInfo.OriginModelName).Admit(c, nil, 0, 0) {
+	if !middleware.BindRatePolicy(c) || !middleware.RequestLimits(c, relayInfo.OriginModelName).Admit(c, nil, 0, 0) {
 		return
 	}
+	defer middleware.CloseRateLease(c)
 	outcome, taskErr := executeTaskSubmission(c, relayInfo)
 	if taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)

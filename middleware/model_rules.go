@@ -52,7 +52,7 @@ type ModelLimits struct {
 func RequestLimits(c *gin.Context, model string) ModelLimits {
 	v, _ := c.Get(policyContextKey)
 	policy, ok := v.(*service.RateLimitPolicy)
-	if !ok {
+	if !ok || policy == nil || policy.Rules == nil {
 		return ModelLimits{}
 	}
 	actor := common.GetContextKeyInt(c, constant.ContextKeyActorUserId)
@@ -80,6 +80,7 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 		return nil
 	}
 	var field **uint
+	var audio *dto.AudioRequest
 	var path string
 	switch r := req.(type) {
 	case *dto.GeneralOpenAIRequest:
@@ -95,6 +96,14 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 		}
 	case *dto.OpenAIResponsesRequest:
 		field, path = &r.MaxOutputTokens, "max_output_tokens"
+	case *dto.AudioRequest:
+		if relayconstant.Path2RelayMode(c.Request.URL.Path) != relayconstant.RelayModeAudioSpeech {
+			return nil
+		}
+		if len(r.MaxNewTokens) > 0 && string(r.MaxNewTokens) != "null" {
+			return nil // Admit validates and accounts for the explicit cap.
+		}
+		audio, path = r, "max_new_tokens"
 	case *dto.ClaudeRequest:
 		if r.MaxTokensToSample != nil {
 			return nil
@@ -109,7 +118,7 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 	default:
 		return nil
 	}
-	if *field != nil {
+	if field != nil && *field != nil {
 		return nil
 	}
 	storage, err := common.GetBodyStorage(c)
@@ -128,7 +137,11 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 	if err != nil {
 		return err
 	}
-	*field = common.GetPointer(uint(m.output))
+	if audio != nil {
+		audio.MaxNewTokens = []byte(strconv.FormatInt(m.output, 10))
+	} else {
+		*field = common.GetPointer(uint(m.output))
+	}
 	_ = storage.Close()
 	c.Set(common.KeyBodyStorage, replacement)
 	c.Set(common.KeyRequestBody, nil)
@@ -168,6 +181,15 @@ func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) b
 		case *dto.ClaudeRequest:
 			if r.MaxTokensToSample != nil && *r.MaxTokensToSample > uint(output) {
 				output = int(*r.MaxTokensToSample)
+			}
+		case *dto.AudioRequest:
+			if len(r.MaxNewTokens) != 0 {
+				var cap uint
+				if common.Unmarshal(r.MaxNewTokens, &cap) != nil || cap > ratelimit.MaxOutputTokens {
+					abortWithOpenAiMessage(c, http.StatusBadRequest, "max_new_tokens is invalid")
+					return false
+				}
+				output = int(cap)
 			}
 		}
 		budget := int64(output)
