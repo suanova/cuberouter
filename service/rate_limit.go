@@ -387,22 +387,39 @@ func ObserveRateUsage(c *gin.Context, usage *dto.Usage, final bool) {
 	if l == nil {
 		return
 	}
-	if common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens) || c.GetBool("relay.rate.estimated") {
+	if common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens) || c.GetBool("relay.rate.estimated") ||
+		(usage.BillingUsage != nil && usage.BillingUsage.Estimated) {
 		final = false
 	}
-	input, output := usage.PromptTokens, usage.CompletionTokens
+	input, output := int64(usage.PromptTokens), int64(usage.CompletionTokens)
 	if input == 0 {
-		input = usage.InputTokens
+		input = int64(usage.InputTokens)
 	}
 	if output == 0 {
-		output = usage.OutputTokens
+		output = int64(usage.OutputTokens)
 	}
 	if input < 0 || output < 0 || usage.TotalTokens < 0 {
 		return
 	}
+	// Anthropic reports uncached prompt, cache reads and cache writes separately.
+	// OpenAI already includes cache hits in prompt_tokens. InputTokens may
+	// also be an inclusive normalized total, never add caches to it twice.
+	if usage.UsageSemantic == dto.BillingUsageSemanticAnthropic || usage.UsageSource == dto.BillingUsageSourceClaudeMessages {
+		read, written := usage.PromptTokensDetails.CachedTokens, usage.PromptTokensDetails.CachedCreationTokens
+		short, long := usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens
+		if min(usage.PromptTokens, read, written, short, long) < 0 {
+			return
+		}
+		cache := min(int64(written), ratelimit.MaxCount)
+		if cache == 0 {
+			cache = min(int64(short), ratelimit.MaxCount) + min(int64(long), ratelimit.MaxCount)
+		}
+		inclusive := min(int64(usage.PromptTokens), ratelimit.MaxCount) + min(int64(read), ratelimit.MaxCount) + cache
+		input = max(input, int64(usage.InputTokens), inclusive)
+	}
 	// An empty normalized DTO cannot distinguish missing usage from zero.
 	// Only a reported total or both components can justify a refund.
-	tokens := min(int64(input), ratelimit.MaxCount) + min(int64(output), ratelimit.MaxCount)
+	tokens := min(input, ratelimit.MaxCount) + min(output, ratelimit.MaxCount)
 	if (input == 0 || output == 0) && usage.TotalTokens == 0 {
 		final = false
 	}
@@ -427,14 +444,33 @@ func ObserveStreamRateUsage(c *gin.Context, data string) {
 		usage = root.Get("message.usage")
 	}
 	if usage.Exists() {
+		event := root.Get("type").String()
+		if event == "message_start" || event == "message_delta" {
+			var update dto.ClaudeUsage
+			if common.UnmarshalJsonStr(usage.Raw, &update) != nil {
+				return
+			}
+			var previous *dto.ClaudeUsage
+			if event == "message_delta" {
+				value, _ := c.Get("relay.rate.claude")
+				previous, _ = value.(*dto.ClaudeUsage)
+			}
+			merged := dto.MergeClaudeUsageNonZero(previous, &update)
+			c.Set("relay.rate.claude", merged)
+			u := dto.Usage{
+				UsageSemantic: dto.BillingUsageSemanticAnthropic,
+				PromptTokens:  merged.InputTokens, CompletionTokens: merged.OutputTokens,
+				ClaudeCacheCreation5mTokens: merged.ClaudeCacheCreation5mTokens,
+				ClaudeCacheCreation1hTokens: merged.ClaudeCacheCreation1hTokens,
+			}
+			u.PromptTokensDetails.CachedTokens = merged.CacheReadInputTokens
+			u.PromptTokensDetails.CachedCreationTokens = merged.CacheCreationInputTokens
+			ObserveRateUsage(c, &u, false)
+			return
+		}
 		var u dto.Usage
 		if common.UnmarshalJsonStr(usage.Raw, &u) != nil {
 			return
-		}
-		if root.Get("type").String() == "message_start" {
-			c.Set("relay.rate.stream_input", u.InputTokens)
-		} else if root.Get("type").String() == "message_delta" && u.InputTokens == 0 {
-			u.InputTokens = c.GetInt("relay.rate.stream_input")
 		}
 		ObserveRateUsage(c, &u, false)
 		return

@@ -4,7 +4,7 @@
 
 ## 配置与回退
 
-管理员在系统设置的限流页面启用「用户和模型限流」，填写用户 ID、对外模型名或两者，选择请求数或 token 数、窗口秒数和上限。输入用户和模型可预览保存后全部生效的限制，预览不消耗额度，也不显示实时余额。只授予原有 `/api/option/` 的 RootAuth 权限。GET 返回选项列表，PUT 写入 `key=ModelRateLimitPolicy`，其 `value` 为整份 JSON 的字符串。以下示例为解码后的值。
+管理界面由配套的前端 PR 提供。先升级后端，再升级前端。两者就绪后，管理员在系统设置的限流页面启用「用户和模型限流」，填写用户 ID、对外模型名或两者，选择请求数或 token 数、窗口秒数和上限。输入用户和模型可预览保存后全部生效的限制，预览不消耗额度，也不显示实时余额。只授予原有 `/api/option/` 的 RootAuth 权限。GET 返回选项列表，PUT 写入 `key=ModelRateLimitPolicy`，其 `value` 为整份 JSON 的字符串。以下示例为解码后的值。
 
 ```json
 {
@@ -70,7 +70,7 @@ go vet ./...
 | HTTP、重试 | 发送前取消全退，502 中的实际 23、显式零、超额 75、部分、异常和估算值分别验证。重试两次实际 12 和 25 共占 37 与一次 RPM。两个候选输出的边界及整数溢出拒绝均通过。 |
 | 旧版与回退 | 基线 overlay 上 vip=[0,1]，模拟失败后再次请求，旧内存返回 502、429，旧 miniredis 返回 502、200。新旧模式反复切换验证旧组名额和新用户桶独立保留。 |
 | 管理员配置 | SQLite 3.50.4 上调用 PUT、GET 处理器验证保存与跨节点读取。另在 SQLite 3.50.4、MySQL 8.0.36、PostgreSQL 16.4 复用同一持久化用例，保存、重载、非法更新拒绝和回退后旧配置保留均通过。 |
-| 前端 | 在 web 执行 bun run typecheck、bun run test src/features/system-settings/request-limits、变更 TSX 的 oxfmt 和 oxlint、bun run build 均通过。2 个测试文件共 6 项，覆盖新增、校验、匹配预览、停用、删除和损坏配置。 |
+| 前端（拆分前的历史结果） | 在 web 执行 bun run typecheck、bun run test src/features/system-settings/request-limits、变更 TSX 的 oxfmt 和 oxlint、bun run build 均通过。2 个测试文件共 6 项，覆盖新增、校验、匹配预览、停用、删除和损坏配置。 |
 
 三库命令为 `go test -count=1 -v -overlay=.tmp-361/overlay.json -run '^Test(Issue361LocalEngines|SaveAndReloadRateLimitPolicy|PolicyRejectsAmbiguousOrUnboundedConfiguration)$' ./service`。临时 overlay 仅增加测试入口，分别在新建的 MySQL 库和隔离 PostgreSQL 实例用 GORM 打开连接、读取 version() 并调用 `testRatePolicyPersistence`。SQLite 使用内存库并读取 sqlite_version()。测试初始化现有 Option 表，预置旧 vip 配置。仓库保留 SQLite 用例和共享断言，临时实例和 overlay 在验证后清理。
 
@@ -79,6 +79,13 @@ go vet ./...
 在 RPM 为 1 时，本机回环服务读完 Dify 附件后断开连接，或接收 Replicate 附件后返回 502。两种情况下都在生成前结束请求，修复前下一次请求返回 200，修复后返回 429。写出前取消则退回名额。内存、miniredis 和 Redis 5.0.14.1 均验证仅上传后重试仍可复用预留，结束后全部 TPM 可用，RPM 已使用。Bedrock SDK 使用测试凭据调用回环 HTTP 服务，普通和流式请求收到 400 时都保留 RPM 和 TPM，额外一次 60 的预留不能通过总额为 100 的窗口。
 
 使用上文选择器，普通及竞态各 44 项通过，无跳过。主项目构建、vet 和 relaykit 独立构建通过。下方九包命令追加 `./relay/channel/dify ./relay/channel/replicate ./relay/channel/aws ./relay/channel/volcengine ./relay/channel/xunfei`，本轮 3551 通过、34 失败、35 跳过。用 Go overlay 还原修复前的 `80ea1ea8b`，3545 通过、34 失败、35 跳过。失败清单完全相同，含 31 项 Windows 临时文件占用、HTTP/2 重试、传输错误分类和渠道亲和性各一项。此次未调用真实供应商。新增独立传输仍须在发送处提供写入或响应证据，否则失败时可能漏计。
+
+### 重试、候选数量和用量证据
+
+- 跨组重试会重置组内计数。网关独立记录本次请求是否发起过尝试，并在后续尝试前重新校验渠道和预算。命中 TPM 时，Bedrock 的普通和流式调用均由网关负责重试，关闭 SDK 内部重试。
+- Gemini 和 Vertex 实时查询任务时，插件向供应商发出请求就保留一次 RPM。纯本地查询退回名额。后台轮询不使用用户请求的名额。
+- 命中 TPM 时，拒绝重复或大小写不一致的输出上限和候选数量字段。Completions 按提示词数乘以 n 和 best_of 中较大者预留，避免转为透传时漏算。单个 token ID 数组属于一个提示词。
+- Claude 分开报告未缓存输入、缓存读取和写入。按总输入校正，已包含缓存的输入不重复累加。Responses 流缺少用量时，本地补算只能增加已用量，不能据此提前退回预留。
 
 ### 回归基线和未覆盖项
 

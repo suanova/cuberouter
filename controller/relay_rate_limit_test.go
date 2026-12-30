@@ -26,7 +26,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,9 +36,12 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	awsrelay "github.com/QuantumNous/new-api/relay/channel/aws"
 	"github.com/QuantumNous/new-api/relay/channel/dify"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	"github.com/QuantumNous/new-api/relay/channel/replicate"
+	"github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -47,7 +52,6 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/gin-gonic/gin"
@@ -366,6 +370,43 @@ func TestRateLimitHTTPNativeTaskPolicy(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "output limit")
 }
 
+func TestRateLimitHTTPProviderTaskLookup(t *testing.T) {
+	service.InitHttpClient()
+	plugin, err := pluginruntime.NewRegistry().Register(`
+export const meta = {apiVersion:1,key:"query-rpm",name:"Query RPM",version:"1.0.0",author:{name:"Test"},models:["public"],fetchMode:"per_task"};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/submit"}}
+export function parseSubmitResponse(){return {taskId:"1"}}
+export function buildQueryRequest(ctx){return {url:ctx.baseUrl+"/tasks/"+ctx.taskId,method:"GET"}}
+export function parseTaskResult(){return {status:"SUCCESS"}}
+`, pluginruntime.Options{})
+	require.NoError(t, err)
+	adaptor := jsplugin.New(plugin)
+	received := make(chan string, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.URL.Path
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+	r := rateLimitRouter(t, `{"mode":"rules","rules":[{"id":42,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`, func(c *gin.Context) {
+		if !middleware.RequestLimits(c, "public").AdmitCountOnly(c) {
+			return
+		}
+		if c.GetHeader("X-Scenario") == "local" {
+			return
+		}
+		task := &model.Task{PrivateData: model.TaskPrivateData{UpstreamTaskID: "job"}}
+		resp, err := adaptor.FetchTaskForRequest(c, upstream.URL, "test", task, "")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		c.Status(resp.StatusCode)
+	})
+	require.Equal(t, 200, limitRequest(r, "local").Code)
+	require.Equal(t, 502, limitRequest(r, "live").Code)
+	assert.Equal(t, 429, limitRequest(r, "live").Code)
+	require.Len(t, received, 1)
+	assert.Equal(t, "/tasks/job", <-received)
+}
+
 func TestRateLimitHTTPTaskFetchChecksExistingUserBucket(t *testing.T) {
 	r := rateLimitRouter(t, `{"mode":"rules","rules":[{"id":42,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`, func(c *gin.Context) {
 		if middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0) {
@@ -391,20 +432,20 @@ func TestRateLimitHTTPPrivateBedrockFailure(t *testing.T) {
 			mode = "invoke-with-response-stream"
 		}
 		t.Run(mode, func(t *testing.T) {
-			received := make(chan string, 1)
+			received := make(chan string, 3)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				received <- r.URL.Path
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, `{"message":"invalid request"}`)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"message":"temporarily unavailable"}`)
 			}))
 			defer server.Close()
 			client := bedrockruntime.New(bedrockruntime.Options{
-				BaseEndpoint: &server.URL,
-				HTTPClient:   server.Client(),
-				Region:       "us-east-1",
-				Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
-				Retryer:      aws.NopRetryer{},
+				BaseEndpoint:     &server.URL,
+				HTTPClient:       server.Client(),
+				Region:           "us-east-1",
+				Credentials:      credentials.NewStaticCredentialsProvider("test", "test", ""),
+				RetryMaxAttempts: 2,
 			})
 			r := rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[{"id":1,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true},{"id":2,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
 				if !middleware.RequestLimits(c, "public").Admit(c, nil, 20, 0) {
@@ -419,13 +460,13 @@ func TestRateLimitHTTPPrivateBedrockFailure(t *testing.T) {
 				}
 				_, apiErr := adaptor.DoResponse(c, nil, &relaycommon.RelayInfo{IsStream: stream})
 				require.NotNil(t, apiErr)
-				require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				require.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
 				deny, err := service.RateLease(c).Retry(c.Request.Context())
 				require.NoError(t, err)
 				require.NotNil(t, deny, "a second 60-token attempt must not fit")
 				c.Status(apiErr.StatusCode)
 			})
-			require.Equal(t, 400, limitRequest(r, "invoke").Code)
+			require.Equal(t, 503, limitRequest(r, "invoke").Code)
 			require.Len(t, received, 1)
 			assert.Equal(t, "/model/test-model/"+mode, <-received)
 			blocked := limitRequest(r, "probe")
@@ -615,6 +656,101 @@ func TestRateLimitHTTPCountOnlyDoesNotReserveOutput(t *testing.T) {
 	assert.Equal(t, http.StatusOK, limitRequest(r, "").Code, "local counting never dispatches an upstream request")
 }
 
+func TestRateLimitHTTPCompletionCandidates(t *testing.T) {
+	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`
+	r := rateLimitRouter(t, policy, func(c *gin.Context) {
+		defer common.CleanupBodyStorage(c)
+		c.Request.URL.Path = "/v1/completions"
+		limits := middleware.RequestLimits(c, "public")
+		var req dto.GeneralOpenAIRequest
+		require.NoError(t, common.UnmarshalBodyReusable(c, &req))
+		if err := limits.ApplyDefaultOutputLimit(c, &req); err != nil {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		limits.Admit(c, &req, 20, req.GetTokenCountMeta().MaxTokens)
+	})
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"prompt":["one","two"],"max_tokens":40}`, 200},
+		{`{"prompt":["a","b"],"max_tokens":41}`, 429},
+		{`{"prompt":[[1],[2]],"n":2}`, 429},
+		{`{"prompt":[1,2,3],"n":2}`, 200},
+		{`{"prompt":"text","n":1,"best_of":10}`, 429},
+		{`{"prompt":["a","b"],"best_of":2,"max_tokens":20}`, 200},
+		{`{"prompt":["a","b"],"best_of":2,"max_tokens":21}`, 429},
+		{`{"prompt":["a","b"],"n":2147483647,"max_tokens":1073741823}`, 400},
+		{`{"prompt":"a","best_of":1.1}`, 400},
+		{`{"prompt":"a","max_tokens":null,"MAX_TOKENS":10}`, 400},
+		{`{"prompt":"a","max_tokens":1000,"max_tokens":10}`, 400},
+		{`{"prompt":"a","max_completion_tokens":30,"MAX_COMPLETION_TOKENS":10}`, 400},
+		{`{"prompt":"a","N":2}`, 400},
+	} {
+		rec := httptest.NewRecorder()
+		request := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(tc.body))
+		request.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(rec, request)
+		assert.Equal(t, tc.want, rec.Code, tc.body)
+	}
+}
+
+func TestRateLimitHTTPFinalUsageEvidence(t *testing.T) {
+	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":120,"enabled":true}]}`
+	for _, tc := range []struct {
+		name      string
+		remaining int
+	}{
+		{"claude", 5}, {"claude normalized", 5}, {"claude stream", 5}, {"openai", 105}, {"responses estimate", 60}, {"responses reported", 105},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := rateLimitRouter(t, policy, func(c *gin.Context) {
+				limits := middleware.RequestLimits(c, "public")
+				switch c.GetHeader("X-Scenario") {
+				case "exact":
+					limits.Admit(c, nil, 0, tc.remaining)
+					return
+				case "over":
+					limits.Admit(c, nil, 0, tc.remaining+1)
+					return
+				}
+				require.True(t, limits.Admit(c, nil, 20, 40))
+				service.MarkRateLimitSent(c)
+				usage := &dto.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 80, CachedCreationTokens: 20}}
+				switch tc.name {
+				case "claude", "claude normalized":
+					usage.UsageSemantic = dto.BillingUsageSemanticAnthropic
+					if tc.name == "claude normalized" {
+						usage.InputTokens = 110
+					}
+				case "claude stream":
+					service.ObserveStreamRateUsage(c, `{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":80,"cache_creation_input_tokens":20}}}`)
+					service.ObserveStreamRateUsage(c, `{"type":"message_delta","usage":{"output_tokens":5}}`)
+					return
+				case "responses estimate", "responses reported":
+					done := `{"type":"response.completed","response":{}}`
+					if tc.name == "responses reported" {
+						done = `{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}`
+					}
+					body := "data: " + `{"type":"response.output_text.delta","delta":"hello"}` + "\n\ndata: " + done + "\n\ndata: [DONE]\n\n"
+					info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"}, DisablePing: true}
+					info.SetEstimatePromptTokens(10)
+					resp := &http.Response{Body: io.NopCloser(strings.NewReader(body))}
+					var apiErr *types.NewAPIError
+					usage, apiErr = openai.OaiResponsesStreamHandler(c, info, resp)
+					require.Nil(t, apiErr)
+					require.Positive(t, usage.TotalTokens)
+				}
+				service.ObserveRateUsage(c, usage, true)
+			})
+			require.Equal(t, 200, limitRequest(r, "send").Code)
+			assert.Equal(t, 429, limitRequest(r, "over").Code)
+			assert.Equal(t, 200, limitRequest(r, "exact").Code)
+		})
+	}
+}
+
 func TestRateLimitHTTPReservesAllCandidatesAndGuardsOverflow(t *testing.T) {
 	r := rateLimitRouter(t, `{"mode":"rules","output_budget":10,"rules":[{"id":5,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
 		n, input := 2, 20
@@ -632,6 +768,71 @@ func TestRateLimitHTTPReservesAllCandidatesAndGuardsOverflow(t *testing.T) {
 	assert.Equal(t, 400, limitRequest(r, "overflow").Code)
 	assert.Equal(t, 429, limitRequest(r, "over").Code)
 	assert.Equal(t, 200, limitRequest(r, "exact").Code)
+}
+
+func TestRateLimitHTTPCrossGroupRetry(t *testing.T) {
+	t.Cleanup(func() {
+		if common.MemoryCacheEnabled && model.DB != nil && model.DB.Migrator().HasTable(&model.Channel{}) && model.DB.Migrator().HasTable(&model.Ability{}) {
+			model.InitChannelCache()
+		}
+	})
+	db := setupRelayUsageFailureTestDB(t)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	prevModel, prevGroups := ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupRatio2JSONString()
+	prevUsable, prevMax := setting.UserUsableGroups2JSONString(), setting.GetMaxTokenAutoGroups()
+	prevRetry, prevCache := common.RetryTimes, common.MemoryCacheEnabled
+	quota := operation_setting.GetQuotaSetting()
+	prevPreconsume := quota.EnableFreeModelPreConsume
+	t.Cleanup(func() {
+		service.WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		common.RetryTimes, common.MemoryCacheEnabled = prevRetry, prevCache
+		quota.EnableFreeModelPreConsume = prevPreconsume
+		require.NoError(t, conn.Close())
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(prevModel))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(prevGroups))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(prevUsable))
+		require.NoError(t, setting.UpdateMaxTokenAutoGroups(strconv.Itoa(prevMax)))
+	})
+	quota.EnableFreeModelPreConsume = false
+	common.RetryTimes, common.MemoryCacheEnabled = 1, true
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"public":0}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1}`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP"}`))
+	require.NoError(t, setting.UpdateMaxTokenAutoGroups("2"))
+	require.NoError(t, db.AutoMigrate(&model.Ability{}))
+	var sent atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `{"error":{"message":"unavailable"}}`)
+	}))
+	defer server.Close()
+	for i, group := range []string{"vip", "default"} {
+		id := 2101 + i
+		channel := model.Channel{Id: id, Type: constant.ChannelTypeOpenAI, BaseURL: &server.URL, Key: "test", Status: common.ChannelStatusEnabled, Name: group, Models: "public", Group: group, Weight: common.GetPointer(uint(100)), Priority: common.GetPointer(int64(0))}
+		require.NoError(t, db.Create(&channel).Error)
+		require.NoError(t, db.Create(&model.Ability{Group: group, Model: "public", ChannelId: id, Enabled: true, Priority: channel.Priority, Weight: 100}).Error)
+	}
+	model.InitChannelCache()
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":100,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":250,"enabled":true}]}`, func(c *gin.Context) {
+		defer common.CleanupBodyStorage(c)
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, "auto")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+		common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, true)
+		Relay(c, types.RelayFormatOpenAI)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"public","messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	assert.Equal(t, 429, rec.Code, rec.Body.String())
+	assert.Equal(t, int32(2), sent.Load())
 }
 
 func TestRateLimitHTTPUpstreamReceivesDefaultOutput(t *testing.T) {

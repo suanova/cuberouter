@@ -215,6 +215,16 @@ func (e *Engine) Reserve(ctx context.Context, rules []Rule, tokens int64) (*Leas
 	return l, nil, nil
 }
 
+// HasTokenLimit reports whether each upstream generation needs its own reservation.
+func (l *Lease) HasTokenLimit() bool {
+	for _, item := range l.items {
+		if item.rule.Metric == Tokens {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *Lease) Sent() {
 	l.mu.Lock()
 	defer l.mu.Unlock()

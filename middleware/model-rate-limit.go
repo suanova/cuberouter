@@ -25,6 +25,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
@@ -381,6 +382,30 @@ func (m ModelLimits) AdmitUncappedGeneration(c *gin.Context) bool {
 	return m.Admit(c, nil, 0, 0)
 }
 
+// A retry can forward the original JSON even when the first channel converts it.
+// Go matches fields case-insensitively and accepts duplicates. Providers may
+// read a different value, so reject ambiguous cap and multiplicity fields.
+func validateGenerationFields(obj gjson.Result, fields ...string) error {
+	seen := make(map[string]bool)
+	var err error
+	obj.ForEach(func(key, _ gjson.Result) bool {
+		name := key.String()
+		for _, field := range fields {
+			if !strings.EqualFold(name, field) {
+				continue
+			}
+			if name != field || seen[field] {
+				err = fmt.Errorf("ambiguous %s field under TPM output limit", field)
+				return false
+			}
+			seen[field] = true
+			break
+		}
+		return true
+	})
+	return err
+}
+
 // ApplyDefaultOutputLimit keeps the validated DTO and replayable request in
 // sync before token counting. Retries can switch between conversion and raw
 // forwarding, so both must use the same per-candidate limit.
@@ -389,6 +414,7 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 		return nil
 	}
 	var field **uint
+	var fields []string
 	var path string
 	limit := m.output
 	switch r := req.(type) {
@@ -396,16 +422,16 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 		if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
 			return nil
 		}
-		if r.MaxTokens != nil || r.MaxCompletionTokens != nil {
-			return nil
-		}
+		fields = []string{"max_tokens", "max_completion_tokens", "n", "prompt", "best_of"}
 		field, path = &r.MaxTokens, "max_tokens"
 		if dto.IsOpenAIReasoningOModel(r.Model) || dto.IsOpenAIGPT5Model(r.Model) {
 			field, path = &r.MaxCompletionTokens, "max_completion_tokens"
 		}
 	case *dto.OpenAIResponsesRequest:
+		fields = []string{"max_output_tokens"}
 		field, path = &r.MaxOutputTokens, "max_output_tokens"
 	case *dto.ClaudeRequest:
+		fields = []string{"max_tokens", "max_tokens_to_sample"}
 		if r.MaxTokens == nil && r.MaxTokensToSample != nil {
 			// Otherwise the Messages adaptor inserts its own model default.
 			limit = int64(*r.MaxTokensToSample)
@@ -416,14 +442,12 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 			// The token estimator only understands top-level Contents.
 			return fmt.Errorf("Gemini batch generation is unsupported under a token limit")
 		}
+		fields = []string{"generationConfig"}
 		field, path = &r.GenerationConfig.MaxOutputTokens, "generationConfig.maxOutputTokens"
 	case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest, *dto.AlphaSearchRequest:
 		return nil
 	default:
 		return errors.New(unsupportedOutputLimit)
-	}
-	if *field != nil {
-		return nil
 	}
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
@@ -432,6 +456,33 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 	raw, err := storage.Bytes()
 	if err != nil {
 		return err
+	}
+	root := gjson.ParseBytes(raw)
+	if err := validateGenerationFields(root, fields...); err != nil {
+		return err
+	}
+	switch r := req.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeCompletions {
+			// best_of is only present on the raw wire, not in the converted DTO.
+			if value := root.Get("best_of"); value.Exists() && value.Type != gjson.Null {
+				best, err := strconv.Atoi(value.Raw)
+				if err != nil || best < 1 {
+					return errors.New("invalid best_of under TPM output limit")
+				}
+				c.Set("relay.rate.best_of", best)
+			}
+		}
+		if r.MaxTokens != nil || r.MaxCompletionTokens != nil {
+			return nil
+		}
+	case *dto.GeminiChatRequest:
+		if err := validateGenerationFields(root.Get("generationConfig"), "maxOutputTokens", "candidateCount"); err != nil {
+			return err
+		}
+	}
+	if *field != nil {
+		return nil
 	}
 	patched, err := sjson.SetBytes(raw, path, limit)
 	if err != nil {
@@ -468,11 +519,23 @@ func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) b
 	}
 	var tokens int64
 	if m.NeedsTokens() {
-		candidates := 1
+		candidates, prompts := 1, 1
 		switch r := req.(type) {
 		case *dto.GeneralOpenAIRequest:
 			if r.N != nil {
 				candidates = *r.N
+			}
+			if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeCompletions {
+				if candidates > 0 {
+					candidates = max(candidates, c.GetInt("relay.rate.best_of"))
+				}
+				// A flat array of token IDs represents a single prompt.
+				if list, ok := r.Prompt.([]any); ok && len(list) > 0 {
+					switch list[0].(type) {
+					case string, []any:
+						prompts = len(list)
+					}
+				}
 			}
 		case *dto.GeminiChatRequest:
 			if r.GenerationConfig.CandidateCount != nil {
@@ -492,11 +555,11 @@ func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) b
 			budget = 0
 		}
 		if input < 0 || int64(input) > ratelimit.MaxCount || budget < 0 || candidates < 1 ||
-			budget > (ratelimit.MaxCount-int64(input))/int64(candidates) {
+			budget > (ratelimit.MaxCount-int64(input))/int64(candidates)/int64(prompts) {
 			abortWithOpenAiMessage(c, http.StatusBadRequest, "invalid token reservation")
 			return false
 		}
-		tokens = int64(input) + budget*int64(candidates)
+		tokens = int64(input) + budget*int64(candidates)*int64(prompts)
 	}
 	engine := localLimits
 	if common.RedisEnabled {

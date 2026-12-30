@@ -252,6 +252,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 
+	// Selection can reset the per-group retry index when switching groups.
+	attempted := false
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
@@ -278,7 +280,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
 
-		if lease := service.RateLease(c); lease != nil && relayInfo.RetryIndex > 0 {
+		if lease := service.RateLease(c); lease != nil && attempted {
 			if err := limits.ValidateOutputChannel(c, request, channel.Type); err != nil {
 				newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 				return
@@ -289,8 +291,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				return
 			}
 		}
+		attempted = true
 		// Bedrock constructs its own HTTP request from the inbound context.
-		// Scope the write trace to that attempt, including SDK retries.
 		inbound := c.Request
 		traceSDK := channel.Type == constant.ChannelTypeAws && service.RateLease(c) != nil
 		if traceSDK {
@@ -1127,6 +1129,8 @@ func executeTaskSubmissionWith(
 		Retry:       common.GetPointer(0),
 	}
 
+	// Selection can reset the per-group retry index when switching groups.
+	attempted := false
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		stage = "select_channel"
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
@@ -1169,7 +1173,7 @@ func executeTaskSubmissionWith(
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		stage = "submit"
-		if lease := service.RateLease(c); lease != nil && retryParam.GetRetry() > 0 {
+		if lease := service.RateLease(c); lease != nil && attempted {
 			deny, retryErr := lease.Retry(c.Request.Context())
 			if retryErr != nil {
 				logger.LogWarn(c, "rate limit check failed: "+retryErr.Error())
@@ -1180,6 +1184,7 @@ func executeTaskSubmissionWith(
 				return nil, service.TaskErrorWrapperLocal(errors.New(message), "rate_limit_exceeded", http.StatusTooManyRequests)
 			}
 		}
+		attempted = true
 		result, taskErr = submit(c, relayInfo)
 		if taskErr == nil && result != nil {
 			service.MarkRateLimitSent(c)
