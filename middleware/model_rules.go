@@ -101,6 +101,10 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 		}
 		field, path = &r.MaxTokens, "max_tokens"
 	case *dto.GeminiChatRequest:
+		if len(r.Requests) != 0 {
+			// The token estimator only understands top-level Contents.
+			return fmt.Errorf("Gemini batch generation is unsupported under a token limit")
+		}
 		field, path = &r.GenerationConfig.MaxOutputTokens, "generationConfig.maxOutputTokens"
 	default:
 		return nil

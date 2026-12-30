@@ -344,6 +344,16 @@ func TestRateLimitHTTPRealtimeRejectsBeforeWebSocketUpgrade(t *testing.T) {
 }
 
 func TestRateLimitHTTPRealtimeEndsAtTurnBoundary(t *testing.T) {
+	t.Run("insufficient for another turn", func(t *testing.T) {
+		testRealtimeTurnBoundary(t, []int{30, 35}, 65)
+	})
+	t.Run("no reliable usage", func(t *testing.T) {
+		testRealtimeTurnBoundary(t, []int{0}, 0)
+	})
+}
+
+func testRealtimeTurnBoundary(t *testing.T, turns []int, expected int) {
+	t.Helper()
 	accepted := make(chan *websocket.Conn, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -383,8 +393,9 @@ func TestRateLimitHTTPRealtimeEndsAtTurnBoundary(t *testing.T) {
 		done <- usage
 	}()
 	require.NoError(t, clients[0].SetReadDeadline(time.Now().Add(5*time.Second)))
-	for _, total := range []int{30, 35} {
-		data, err := common.Marshal(dto.RealtimeEvent{Type: dto.RealtimeEventTypeResponseDone, Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{TotalTokens: total, InputTokens: 10, OutputTokens: total - 10}}})
+	for _, total := range turns {
+		input := min(10, total)
+		data, err := common.Marshal(dto.RealtimeEvent{Type: dto.RealtimeEventTypeResponseDone, Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{TotalTokens: total, InputTokens: input, OutputTokens: total - input}}})
 		require.NoError(t, err)
 		require.NoError(t, clients[1].WriteMessage(websocket.TextMessage, data))
 		_, forwarded, err := clients[0].ReadMessage()
@@ -396,11 +407,27 @@ func TestRateLimitHTTPRealtimeEndsAtTurnBoundary(t *testing.T) {
 	select {
 	case usage := <-done:
 		require.NotNil(t, usage)
-		assert.Equal(t, 65, usage.TotalTokens)
+		assert.Equal(t, expected, usage.TotalTokens)
 	case <-time.After(5 * time.Second):
 		t.Fatal("realtime session did not end after the denied renewal")
 	}
 	require.NoError(t, lease.Close())
+}
+
+func TestRateLimitHTTPGeminiBatchRequiresPerItemAccounting(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":20,"rules":[{"id":8,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true},{"id":9,"user_id":7,"metric":"requests","window_seconds":60,"limit":10,"enabled":true}]}`, func(c *gin.Context) {
+		defer common.CleanupBodyStorage(c)
+		request, err := helper.GetAndValidateGeminiRequest(c)
+		require.NoError(t, err)
+		require.NoError(t, middleware.RequestLimits(c, "other").ApplyDefaultOutputLimit(c, request))
+		Relay(c, types.RelayFormatGemini)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"requests":[{"contents":[{}]},{"contents":[{}]}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "Gemini batch generation")
 }
 
 func TestRateLimitHTTPCountOnlyDoesNotReserveOutput(t *testing.T) {

@@ -93,16 +93,25 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					localUsage.InputTokens += textToken + audioToken
 					localUsage.InputTokenDetails.TextTokens += textToken
 					localUsage.InputTokenDetails.AudioTokens += audioToken
+					// The write and the stopped check must be ordered against
+					// response.done. Bound blocked writes during shutdown.
+					if lease != nil {
+						_ = targetConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+						if err := helper.WssString(c, targetConn, string(message)); err != nil {
+							errChan <- fmt.Errorf("error writing to target: %v", err)
+							return false
+						}
+					}
 					return true
 				}()
 				if !ok {
 					return
 				}
-
-				err = helper.WssString(c, targetConn, string(message))
-				if err != nil {
-					errChan <- fmt.Errorf("error writing to target: %v", err)
-					return
+				if lease == nil {
+					if err := helper.WssString(c, targetConn, string(message)); err != nil {
+						errChan <- fmt.Errorf("error writing to target: %v", err)
+						return
+					}
 				}
 
 				select {
@@ -220,7 +229,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					if lease != nil && realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
 						total := max(sumUsage.TotalTokens, sumUsage.InputTokens+sumUsage.OutputTokens)
 						u := realtimeEvent.Response.Usage
-						if u == nil || (u.TotalTokens <= 0 && u.InputTokens+u.OutputTokens <= 0) || c.GetBool("relay.rate.estimated") {
+						if u == nil || (u.TotalTokens <= 0 && u.InputTokens+u.OutputTokens <= 0) {
 							total = 0 // no reliable basis for another TPM reservation
 						}
 						ok, err := lease.ReserveRealtimeTurn(c.Request.Context(), int64(total))
