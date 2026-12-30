@@ -262,6 +262,25 @@ func TestRuleAdmission(t *testing.T) {
 			_, deny, err = a.Reserve(ctx, []Rule{turn}, 100)
 			require.NoError(t, err)
 			require.Nil(t, deny)
+
+			retryRule := model
+			retryRule.ID = 8
+			attempts, deny, err := a.Reserve(ctx, []Rule{retryRule}, 50)
+			require.NoError(t, err)
+			require.Nil(t, deny)
+			require.NoError(t, attempts.Observe(12, true))
+			deny, err = attempts.Retry(ctx)
+			require.NoError(t, err)
+			require.Nil(t, deny)
+			require.NoError(t, attempts.Observe(55, false))
+			require.NoError(t, attempts.Observe(28, true))
+			require.NoError(t, attempts.Close())
+			_, deny, err = b.Reserve(ctx, []Rule{retryRule}, 61)
+			require.NoError(t, err)
+			require.NotNil(t, deny, "settlement must retain both attempts, 12+28")
+			_, deny, err = b.Reserve(ctx, []Rule{retryRule}, 60)
+			require.NoError(t, err)
+			require.Nil(t, deny)
 		})
 	}
 }

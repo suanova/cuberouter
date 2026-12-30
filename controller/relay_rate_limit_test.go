@@ -301,7 +301,7 @@ func TestStreamCumulativeUsageAndFinalCorrection(t *testing.T) {
 				return
 			}
 			service.MarkRateLimitSent(c)
-			resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":45}}\n\ndata: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":45}}\n\ndata: [DONE]\n"))}
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":41}}\n\ndata: {\ndata: \"usage\":{\ndata: \"prompt_tokens\":20,\"completion_tokens\":45}}\n\ndata: [DONE]\n"))}
 			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}, DisablePing: true}
 			helper.StreamScannerHandler(c, resp, info, func(_ string, _ *helper.StreamResult) {})
 			probe, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -617,6 +617,7 @@ func TestRateLimitHTTPDefaultOutputOnConvertedAndReplayBodies(t *testing.T) {
 		{"reasoning", types.RelayFormatOpenAI, `{"model":"gpt-5","messages":[{}]}`, "max_completion_tokens", 40},
 		{"responses", types.RelayFormatOpenAIResponses, `{"model":"public","input":"hi"}`, "max_output_tokens", 40},
 		{"claude", types.RelayFormatClaude, `{"model":"public","messages":[{}]}`, "max_tokens", 40},
+		{"claude alias", types.RelayFormatClaude, `{"model":"public","messages":[{}],"max_tokens_to_sample":23}`, "max_tokens", 23},
 		{"gemini", types.RelayFormatGemini, `{"contents":[{}],"generationConfig":{"temperature":0}}`, "generationConfig.maxOutputTokens", 40},
 		{"explicit", types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":73}`, "max_tokens", 73},
 		{"explicit zero", types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_completion_tokens":0}`, "max_completion_tokens", 0},

@@ -82,6 +82,7 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 	var field **uint
 	var audio *dto.AudioRequest
 	var path string
+	limit := m.output
 	switch r := req.(type) {
 	case *dto.GeneralOpenAIRequest:
 		if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
@@ -105,8 +106,9 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 		}
 		audio, path = r, "max_new_tokens"
 	case *dto.ClaudeRequest:
-		if r.MaxTokensToSample != nil {
-			return nil
+		if r.MaxTokens == nil && r.MaxTokensToSample != nil {
+			// Otherwise the Messages adaptor inserts its own model default.
+			limit = int64(*r.MaxTokensToSample)
 		}
 		field, path = &r.MaxTokens, "max_tokens"
 	case *dto.GeminiChatRequest:
@@ -129,7 +131,7 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 	if err != nil {
 		return err
 	}
-	patched, err := sjson.SetBytes(raw, path, m.output)
+	patched, err := sjson.SetBytes(raw, path, limit)
 	if err != nil {
 		return err
 	}
@@ -140,7 +142,7 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 	if audio != nil {
 		audio.MaxNewTokens = []byte(strconv.FormatInt(m.output, 10))
 	} else {
-		*field = common.GetPointer(uint(m.output))
+		*field = common.GetPointer(uint(limit))
 	}
 	_ = storage.Close()
 	c.Set(common.KeyBodyStorage, replacement)

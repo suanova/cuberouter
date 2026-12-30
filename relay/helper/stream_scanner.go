@@ -20,6 +20,7 @@ import (
 	"github.com/bytedance/gopkg/util/gopool"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -197,6 +198,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	dataChan := make(chan string, 10)
+	observeUsage := service.RateLease(c) != nil
 
 	wg.Add(1)
 	gopool.Go(func() {
@@ -209,13 +211,35 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 		sr := newStreamResult(info.StreamStatus)
+		var partial strings.Builder
+		oversized := false
 		for data := range dataChan {
+			// Preserve the adaptor's line callbacks. A blank SSE line ends
+			// the event, including JSON split across multiple data fields.
+			if data == "" {
+				if !oversized && partial.Len() > 0 && gjson.Valid(partial.String()) {
+					service.ObserveStreamRateUsage(c, partial.String())
+				}
+				partial.Reset()
+				oversized = false
+				continue
+			}
+			if observeUsage && !oversized {
+				if partial.Len() == 0 && gjson.Valid(data) {
+					service.ObserveStreamRateUsage(c, data)
+				} else if partial.Len()+len(data)+1 <= getScannerBufferSize() {
+					partial.WriteString(data)
+					partial.WriteByte('\n')
+				} else {
+					partial.Reset()
+					oversized = true
+				}
+			}
 			sr.reset()
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
 				ExtendWriteDeadline(c)
-				service.ObserveStreamRateUsage(c, data)
 				dataHandler(data, sr)
 			}()
 			if sr.IsStopped() {
@@ -252,6 +276,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			data := scanner.Text()
 			logger.LogDebug(c, "stream scanner data: %s", data)
 
+			if observeUsage && data == "" {
+				select {
+				case dataChan <- "":
+				case <-ctx.Done():
+					return
+				case <-stopChan:
+					return
+				}
+				continue
+			}
 			if len(data) < 6 {
 				continue
 			}
