@@ -302,7 +302,7 @@
 - 创建素材组 / 提交素材：
   - 显式 `library_id`：不属于本组织（不存在、平台库、他组织库、已删除）→ 404 `AssetLibraryNotFound`；属于本组织但未分配给责任成员 → 403 `AccessDenied`；通过则选中。
   - 未显式指定：可用库 0 个 → 403 `AccessDenied`（`asset library is not available for this member`）；恰好 1 个 → 自动选中；多于 1 个 → 400 `InvalidParameter`（`param=library_id`，`multiple asset libraries match this group; specify library_id`，需显式指定）。
-- 列表/查询/删除：只返回/允许责任成员本人、且所属库在责任成员分配集内的素材；显式 `library_id` 按上述 404/403 规则校验；未分配库的素材在查询/删除时按不存在处理（404 `AssetNotFound`）。
+- 列表/查询/删除：列表只返回责任成员本人且所属库在分配集内的素材（分配集为空时返回 403 `AccessDenied`，未分配或已删除库的素材不出现）；查询/删除他人素材按不存在处理返回 404 `AssetNotFound`，本人的素材若所属库不在责任成员分配集内（含库已删除）返回 403 `AccessDenied`。显式 `library_id` 按上述 404/403 规则校验。
 - 共享组织 Key：创建的素材组与素材归责任成员（`assets.user_id = responsible_user_id`），其他成员用自己的 Key 看不到、不可引用、不可删除；共享 Key 与责任成员个人视角一致。
 - 组织素材库按库独立限流与排队（队列 key 为 `org_library:<libraryID>`，QPS 取该库配置），与平台渠道限流互不影响。
 
