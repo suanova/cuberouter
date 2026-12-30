@@ -341,7 +341,7 @@ export function OrganizationAssetLibrariesSection(
           </AlertTitle>
           <AlertDescription>
             {t(
-              'Access Key and Secret Key must belong to the same Volcengine account that organization members use for video generation, and Project Name must match a project the inference key can access. A mismatch still allows uploads, but video generation reports that the asset does not exist. This is not verified automatically.'
+              'Access Key and Secret Key must belong to the same Volcengine account used for video generation by organization members, and Project Name must match a project the upstream API key can access. A mismatch still allows uploads, but video generation reports that the asset does not exist. This is not verified automatically.'
             )}
           </AlertDescription>
         </Alert>
@@ -634,7 +634,7 @@ function AssetLibraryEditorDialog(props: AssetLibraryEditorDialogProps) {
                     />
                   </FormControl>
                   <FormDescription>
-                    {t('Must match a project the inference key can access.')}
+                    {t('Must match a project the upstream API key can access.')}
                   </FormDescription>
                   <FormMessage />
                 </FormItem>

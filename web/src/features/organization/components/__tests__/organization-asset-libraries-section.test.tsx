@@ -156,7 +156,7 @@ test('explains the credential and project requirements up front', async () => {
   renderSection()
 
   expect(await screen.findByText(/same Volcengine account/)).toBeInTheDocument()
-  expect(screen.getByText(/inference key/)).toBeInTheDocument()
+  expect(screen.getByText(/upstream API key/)).toBeInTheDocument()
   expect(screen.getByText(/not verified automatically/)).toBeInTheDocument()
 })
 
