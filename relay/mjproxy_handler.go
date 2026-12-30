@@ -270,6 +270,13 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			Description: "quota_not_enough",
 		}
 	}
+	if common.RedisEnabled && !preConsumedOrganization && priceData.Quota > 0 {
+		info.TaskRetries = relaycommon.ReserveTaskRetries(relaycommon.MidjourneyRetrySlots)
+		if info.TaskRetries == nil {
+			return &dto.MidjourneyResponse{Code: 4, Description: "task_billing_busy"}
+		}
+		defer info.TaskRetries.Release()
+	}
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	baseURL := c.GetString("base_url")
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
@@ -614,6 +621,13 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
+	if common.RedisEnabled && consumeQuota && !preConsumedOrganization && priceData.Quota > 0 {
+		relayInfo.TaskRetries = relaycommon.ReserveTaskRetries(relaycommon.MidjourneyRetrySlots)
+		if relayInfo.TaskRetries == nil {
+			return &dto.MidjourneyResponse{Code: 4, Description: "task_billing_busy"}
+		}
+		defer relayInfo.TaskRetries.Release()
+	}
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
 		if preConsumedOrganization && relayInfo.Billing != nil {

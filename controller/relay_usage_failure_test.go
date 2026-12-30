@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,8 +43,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -645,6 +648,87 @@ func newMJMockUpstream(t *testing.T, responseBody string) *httptest.Server {
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+func TestAsyncChargeCapacityRejectsBeforeSubmission(t *testing.T) {
+	db := setupMJRelayTestEnv(t)
+	server := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	old := common.RDB
+	common.RedisEnabled, common.RDB = true, rdb
+	t.Cleanup(func() {
+		service.WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		common.RedisEnabled, common.RDB = false, old
+		require.NoError(t, rdb.Close())
+	})
+
+	full := relaycommon.ReserveTaskRetries(relaycommon.TaskRetryCapacity)
+	require.NotNil(t, full)
+	defer full.Release()
+	var calls atomic.Int32
+	info := taskSubmissionRelayInfo(nil)
+	outcome, taskErr := executeTaskSubmissionWith(taskSubmissionTestContext(), info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+		calls.Add(1)
+		return nil, nil
+	})
+	require.Nil(t, outcome)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, http.StatusServiceUnavailable, taskErr.StatusCode)
+	assert.Equal(t, "task_billing_busy", taskErr.Code)
+	assert.True(t, taskErr.LocalError)
+	assert.Nil(t, info.Billing)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer upstream.Close()
+	for _, tc := range []struct {
+		path, body, name string
+		mode             int
+	}{
+		{"/mj/submit/imagine", `{"prompt":"a cat"}`, "mj_imagine", relayconstant.RelayModeMidjourneyImagine},
+		{"/mj/insight-face/swap", `{"sourceBase64":"c291cmNl","targetBase64":"dGFyZ2V0"}`, "swap_face", relayconstant.RelayModeSwapFace},
+	} {
+		c, recorder := newMJRelayTestContext(t, http.MethodPost, tc.path, tc.body, upstream.URL, tc.name, tc.mode, 0, "busy-"+tc.name)
+		RelayMidjourney(c)
+		assert.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), "task_billing_busy")
+	}
+	assert.Zero(t, calls.Load())
+	var user model.User
+	var token model.Token
+	require.NoError(t, db.First(&user, 501).Error)
+	require.NoError(t, db.First(&token, 601).Error)
+	assert.Equal(t, 100_000_000, user.Quota)
+	assert.Equal(t, 100_000_000, token.RemainQuota)
+	assert.Zero(t, token.UsedQuota)
+	var tasks int64
+	require.NoError(t, db.Model(&model.Midjourney{}).Count(&tasks).Error)
+	assert.Zero(t, tasks)
+}
+
+func TestAsyncChargeRetryRequiresRoomForRollback(t *testing.T) {
+	setupMJRelayTestEnv(t)
+	oldRetries := common.RetryTimes
+	common.RetryTimes = 1
+	t.Cleanup(func() { common.RetryTimes = oldRetries })
+	other := relaycommon.ReserveTaskRetries(relaycommon.TaskRetryCapacity - relaycommon.TaskRetrySlots)
+	require.NotNil(t, other)
+	defer other.Release()
+	calls := 0
+	_, taskErr := executeTaskSubmissionWith(taskSubmissionTestContext(), taskSubmissionRelayInfo(nil), func(_ *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+		calls++
+		// An unsuccessful precharge left a cache correction in flight.
+		correction := info.TaskRetries.Take().Queue()
+		t.Cleanup(correction.Release)
+		return nil, service.TaskErrorWrapperLocal(errors.New("precharge failed"), "precharge_failed", http.StatusInternalServerError)
+	})
+	require.NotNil(t, taskErr)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, http.StatusServiceUnavailable, taskErr.StatusCode)
+	assert.Equal(t, "task_billing_busy", taskErr.Code)
 }
 
 func TestRelayMidjourneyUsageFailureAndDiscountRatio(t *testing.T) {

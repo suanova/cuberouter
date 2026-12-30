@@ -146,7 +146,8 @@ type RelayInfo struct {
 	ForcePreConsume bool
 	// Billing 是计费会话，封装了预扣费/结算/退款的统一生命周期。
 	// 初始免费组可为 nil；若 auto 重试切换到付费组，会在发送前创建。
-	Billing BillingSettler
+	Billing     BillingSettler
+	TaskRetries *TaskRetryBudget `json:"-"`
 	// ScopeType / ScopeId 是请求所属的「账号作用域」：个人令牌落 personal/userId，
 	// 组织令牌落 organization/organizationId。它表达的是资源归属（这笔日志、这个任务算谁的）。
 	ScopeType string

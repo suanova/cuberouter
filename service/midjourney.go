@@ -115,6 +115,21 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 	cacheCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var walletCache, tokenCache model.QuotaCacheChange
+	var walletSlot, tokenSlot *relaycommon.TaskRetryBudget
+	if !organization && row.Quota > 0 && common.RedisEnabled {
+		walletSlot = info.TaskRetries.Take()
+		if walletSlot == nil {
+			return false, nil, relaycommon.ErrTaskBillingBusy
+		}
+		defer walletSlot.Release()
+		if !info.IsPlayground && info.TokenId > 0 {
+			tokenSlot = info.TaskRetries.Take()
+			if tokenSlot == nil {
+				return false, nil, relaycommon.ErrTaskBillingBusy
+			}
+			defer tokenSlot.Release()
+		}
+	}
 	committingCharge := false
 	insertErr = model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&row).Error; err != nil {
@@ -171,8 +186,8 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 	if committingCharge {
 		// Publish possible debits once, even if the COMMIT reply was
 		// lost. A failed token savepoint has no marker to publish.
-		walletCache.Apply(-row.Quota)
-		tokenCache.Apply(-row.Quota)
+		walletCache.Apply(-row.Quota, walletSlot)
+		tokenCache.Apply(-row.Quota, tokenSlot)
 		if insertErr != nil {
 			return false, nil, fmt.Errorf("%w: insert Midjourney %s: %w", errTaskQuotaCommitUnknown, row.MjId, insertErr)
 		}

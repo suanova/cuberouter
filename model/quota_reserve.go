@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
@@ -141,6 +142,7 @@ type quotaReservation struct {
 	key              string
 	cached           bool // admission and debit already happened in Redis
 	hold             QuotaCacheChange
+	slot             *relaycommon.TaskRetryBudget
 }
 
 func (r quotaReservation) debit(tx *gorm.DB) (bool, error) {
@@ -213,13 +215,13 @@ func (r quotaReservation) persist(immediate bool) (bool, error) {
 	if !committing {
 		// Only a confirmed rollback may return a Redis-first debit.
 		// Apply consumes the original marker even if its reply is lost.
-		r.hold.Apply(r.quota)
+		r.hold.Apply(r.quota, r.slot)
 		return false, err
 	}
 	r.hold.Discard()
 	// Keep the debit even if the commit reply was lost. A Redis-first
 	// reservation already has it and therefore has no change to publish.
-	cache.Apply(-r.quota)
+	cache.Apply(-r.quota, r.slot)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrQuotaReservationUnknown, err)
 	}
@@ -338,7 +340,7 @@ func renewQuotaCacheFence(ctx context.Context, key string) {
 
 // Apply publishes a committed change or holds a possible debit for reconciliation.
 // It preserves unrelated Redis reservations on a tracked hash.
-func (c QuotaCacheChange) Apply(delta int) {
+func (c QuotaCacheChange) Apply(delta int, slot *relaycommon.TaskRetryBudget) {
 	if delta == 0 || c.marker == "" {
 		return
 	}
@@ -359,9 +361,13 @@ func (c QuotaCacheChange) Apply(delta int) {
 	// reservations on other nodes which have not yet reached SQL.
 	// Share a timer across failed publications. A Redis outage must not
 	// occupy a gopool worker per committed change during backoff.
+	queued := slot.Queue()
+	if queued == nil {
+		return // This reservation already handed its marker to the worker.
+	}
 	quotaCacheRetries.Lock()
 	defer quotaCacheRetries.Unlock()
-	quotaCacheRetries.pending = append(quotaCacheRetries.pending, publish)
+	quotaCacheRetries.pending = append(quotaCacheRetries.pending, quotaCacheRetry{publish, queued})
 	if !quotaCacheRetries.running {
 		quotaCacheRetries.running = true
 		quotaCacheRetries.delay = 100 * time.Millisecond
@@ -370,11 +376,16 @@ func (c QuotaCacheChange) Apply(delta int) {
 	}
 }
 
+type quotaCacheRetry struct {
+	publish func() error
+	slot    *relaycommon.TaskRetryBudget
+}
+
 var quotaCacheRetries struct {
 	sync.Mutex
 	running bool
 	delay   time.Duration
-	pending []func() error
+	pending []quotaCacheRetry
 }
 
 func retryQuotaCacheChanges() {
@@ -385,11 +396,14 @@ func retryQuotaCacheChanges() {
 
 	// Keep each marker independent. Combining deltas would lose the
 	// distinction between an applied change and one still awaiting Redis.
-	var failed []func() error
-	for _, publish := range pending {
-		if err := publish(); err != nil && !errors.Is(err, redis.ErrClosed) {
-			failed = append(failed, publish)
+	var failed []quotaCacheRetry
+	for i, item := range pending {
+		if err := item.publish(); err != nil && !errors.Is(err, redis.ErrClosed) {
+			failed = append(failed, item)
+		} else {
+			item.slot.Release()
 		}
+		pending[i] = quotaCacheRetry{}
 	}
 
 	quotaCacheRetries.Lock()
@@ -412,12 +426,12 @@ func retryQuotaCacheChanges() {
 // 缓存命中时以缓存余额为准（避免批量模式下过期的数据库余额放大并发超扣）；
 // Redis 异常或水合失败时降级为数据库条件更新，保证服务可用。
 func TryReserveUserQuota(id int, quota int) (bool, error) {
-	return ReserveUserQuota(id, quota, false)
+	return ReserveUserQuota(id, quota, false, nil)
 }
 
 // ReserveUserQuota keeps Redis admission authoritative, but an async caller
 // must persist the debit before a different process can refund the task.
-func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
+func ReserveUserQuota(id, quota int, immediate bool, budget *relaycommon.TaskRetryBudget) (bool, error) {
 	if quota < 0 {
 		return false, errors.New("quota 不能为负数！")
 	}
@@ -427,6 +441,13 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 	reservation := quotaReservation{id: id, quota: quota}
 	if !common.RedisEnabled {
 		return reservation.persist(immediate)
+	}
+	if immediate {
+		reservation.slot = budget.Take()
+		if reservation.slot == nil {
+			return false, relaycommon.ErrTaskBillingBusy
+		}
+		defer reservation.slot.Release()
 	}
 
 	result, err := reservation.reserveCache(immediate)
@@ -465,11 +486,11 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 // TryReserveTokenQuota atomically checks and deducts a token quota. Unlimited
 // tokens skip the balance check but still update remain/used accounting.
 func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, error) {
-	return ReserveTokenQuota(id, key, quota, unlimited, false)
+	return ReserveTokenQuota(id, key, quota, unlimited, false, nil)
 }
 
 // ReserveTokenQuota uses the same persistence policy as the funding source.
-func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool) (bool, error) {
+func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool, budget *relaycommon.TaskRetryBudget) (bool, error) {
 	if quota < 0 {
 		return false, errors.New("quota 不能为负数！")
 	}
@@ -480,6 +501,13 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 		return true, DecreaseTokenQuota(id, key, quota)
 	}
 	reservation := quotaReservation{id: id, token: true, key: key, quota: quota, unlimited: unlimited}
+	if immediate && common.RedisEnabled {
+		reservation.slot = budget.Take()
+		if reservation.slot == nil {
+			return false, relaycommon.ErrTaskBillingBusy
+		}
+		defer reservation.slot.Release()
+	}
 	if unlimited || !common.RedisEnabled {
 		return reservation.persist(immediate)
 	}

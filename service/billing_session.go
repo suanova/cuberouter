@@ -93,7 +93,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	var tokenErr error
 	if !s.relayInfo.IsPlayground {
 		if s.relayInfo.ForcePreConsume {
-			tokenErr = taskQuotaAdjustment{tokenID: s.relayInfo.TokenId, tokenKey: s.relayInfo.TokenKey, delta: -delta}.post()
+			tokenErr = taskQuotaAdjustment{tokenID: s.relayInfo.TokenId, tokenKey: s.relayInfo.TokenKey, delta: -delta}.post(s.relayInfo.TaskRetries)
 		} else if delta > 0 {
 			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
 		} else {
@@ -144,6 +144,7 @@ func (s *BillingSession) Refund(c *gin.Context) error {
 	isPlayground := s.relayInfo.IsPlayground
 	tokenUnlimited := s.relayInfo.TokenUnlimited
 	immediate := s.relayInfo.ForcePreConsume
+	retries := s.relayInfo.TaskRetries
 	tokenConsumed := s.tokenConsumed
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
@@ -165,7 +166,7 @@ func (s *BillingSession) Refund(c *gin.Context) error {
 		// Immediate personal reservations record usage even on unlimited
 		// tokens. Organization funding restores its own token atomically.
 		if tokenConsumed > 0 && !isPlayground && !isOrganizationFunding && (immediate || !tokenUnlimited) {
-			tokenErr = refundReservedToken(tokenId, tokenKey, tokenConsumed, immediate)
+			tokenErr = refundReservedToken(tokenId, tokenKey, tokenConsumed, immediate, retries)
 			if tokenErr != nil {
 				common.SysLog("error refunding token quota: " + tokenErr.Error())
 			}
@@ -186,9 +187,9 @@ func (s *BillingSession) Refund(c *gin.Context) error {
 	return s.reconciliationErr
 }
 
-func refundReservedToken(id int, key string, quota int, immediate bool) error {
+func refundReservedToken(id int, key string, quota int, immediate bool, retries *relaycommon.TaskRetryBudget) error {
 	if immediate {
-		return taskQuotaAdjustment{tokenID: id, tokenKey: key, delta: quota}.post()
+		return taskQuotaAdjustment{tokenID: id, tokenKey: key, delta: quota}.post(retries)
 	}
 	return model.IncreaseTokenQuota(id, key, quota)
 }
@@ -326,7 +327,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
 		// 预扣费失败，回滚令牌额度
 		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
-			if rollbackErr := refundReservedToken(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed, s.relayInfo.ForcePreConsume); rollbackErr != nil {
+			if rollbackErr := refundReservedToken(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed, s.relayInfo.ForcePreConsume, s.relayInfo.TaskRetries); rollbackErr != nil {
 				common.SysLog(fmt.Sprintf("error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
 					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
 				if s.relayInfo.ForcePreConsume {
@@ -567,7 +568,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 		session := &BillingSession{
 			relayInfo: relayInfo,
-			funding:   &WalletFunding{userId: relayInfo.UserId, immediate: relayInfo.ForcePreConsume},
+			funding:   &WalletFunding{userId: relayInfo.UserId, immediate: relayInfo.ForcePreConsume, retries: relayInfo.TaskRetries},
 		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
 			return nil, apiErr

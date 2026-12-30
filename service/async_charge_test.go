@@ -251,9 +251,11 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 		})
 		switch kind {
 		case "wallet-debit":
-			assert.Error(t, (taskQuotaAdjustment{userID: u.Id, delta: -charge}).post())
+			assert.Error(t, (taskQuotaAdjustment{userID: u.Id, delta: -charge}).post(nil))
 		case "token-credit":
-			retry, err := (taskQuotaAdjustment{tokenID: tok.Id, tokenKey: tok.Key, delta: charge}).apply()
+			slot := relaycommon.ReserveTaskRetries(1)
+			defer slot.Release()
+			retry, err := (taskQuotaAdjustment{tokenID: tok.Id, tokenKey: tok.Key, delta: charge, slot: slot}).apply()
 			assert.Error(t, err)
 			assert.True(t, retry)
 		case "initial-wallet", "initial-token":
@@ -261,7 +263,7 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 			require.NotNil(t, PreConsumeBilling(c, charge, info))
 			assert.Nil(t, info.Billing)
 		case "unlimited":
-			ok, err := model.ReserveTokenQuota(tok.Id, tok.Key, charge, true, true)
+			ok, err := model.ReserveTokenQuota(tok.Id, tok.Key, charge, true, true, nil)
 			assert.Error(t, err)
 			assert.False(t, ok)
 		case "mj-token":
@@ -500,6 +502,25 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string, pending bool) {
 	cache.HSet("token:"+common.GenerateHMAC(token.Key), "Id", strconv.Itoa(token.Id), "RemainQuota", "600", "UsedQuota", "0")
 	info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ForcePreConsume: true}
 	info.UserSetting.BillingPreference = "wallet_only"
+	info.TaskRetries = relaycommon.ReserveTaskRetries(relaycommon.TaskRetrySlots)
+	require.NotNil(t, info.TaskRetries)
+	defer info.TaskRetries.Release()
+	// Even when every other slot belongs to new work, a previously
+	// admitted task must finish its refunds and any subsequent publication.
+	full := relaycommon.ReserveTaskRetries(relaycommon.TaskRetryCapacity - relaycommon.TaskRetrySlots)
+	require.NotNil(t, full)
+	defer full.Release()
+	var publicationFailed atomic.Bool
+	if scenario == "wallet-refund" && pending {
+		key := fmt.Sprintf("user:%d", user.Id)
+		cache.Server().SetPreHook(func(peer *redisserver.Peer, cmd string, args ...string) bool {
+			if cmd == "EVAL" && len(args) > 3 && args[2] == key && args[3] == "100" && strings.Contains(args[0], "HDEL") && publicationFailed.CompareAndSwap(false, true) {
+				peer.WriteError("ERR publication unavailable")
+				return true
+			}
+			return false
+		})
+	}
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
 	callback := "test:retry-" + suffix
@@ -637,6 +658,9 @@ func runAsyncChargeWriteFailure(t *testing.T, scenario string, pending bool) {
 	}
 	WaitForBackgroundWork()
 	model.WaitForQuotaCacheWorkers()
+	if scenario == "wallet-refund" && pending {
+		assert.True(t, publicationFailed.Load())
+	}
 	assert.Equal(t, 1000-charged, getUserQuota(t, user.Id))
 	assert.Equal(t, 600-charged, getTokenRemainQuota(t, token.Id))
 	assert.Equal(t, charged, getTokenUsedQuota(t, token.Id))

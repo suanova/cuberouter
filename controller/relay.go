@@ -888,6 +888,9 @@ func RelayMidjourney(c *gin.Context) {
 		if !mjErr.FromUpstream && mjErr.Description == "task_billing_reconciliation_required" {
 			statusCode = http.StatusInternalServerError
 		}
+		if !mjErr.FromUpstream && mjErr.Description == "task_billing_busy" {
+			statusCode = http.StatusServiceUnavailable
+		}
 		if mjErr.Code == 30 {
 			mjErr.Result = "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
 			statusCode = http.StatusTooManyRequests
@@ -1026,6 +1029,14 @@ func executeTaskSubmissionWith(
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
 ) (outcome *taskSubmissionOutcome, taskErr *taskdto.TaskError) {
+	// Keep the session's reservation through the deferred refund below.
+	personal := !service.IsOrganizationBilling(relayInfo)
+	if personal {
+		defer func() {
+			relayInfo.TaskRetries.Release()
+			relayInfo.TaskRetries = nil
+		}()
+	}
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
 	var result *relay.TaskSubmitResult
@@ -1067,6 +1078,15 @@ func executeTaskSubmissionWith(
 			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 			break
+		}
+		// A failed precharge may have queued rollback work without
+		// creating a session. A new attempt needs its own full budget.
+		if personal && (relayInfo.TaskRetries == nil || relayInfo.Billing == nil) {
+			relayInfo.TaskRetries.Release()
+			relayInfo.TaskRetries = relaycommon.ReserveTaskRetries(relaycommon.TaskRetrySlots)
+			if relayInfo.TaskRetries == nil {
+				return nil, service.TaskErrorWrapperLocal(relaycommon.ErrTaskBillingBusy, "task_billing_busy", http.StatusServiceUnavailable)
+			}
 		}
 		var channel *model.Channel
 

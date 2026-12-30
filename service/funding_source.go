@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"gorm.io/gorm"
 )
 
@@ -38,6 +39,7 @@ type FundingSource interface {
 var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
 
 type WalletFunding struct {
+	retries   *relaycommon.TaskRetryBudget
 	immediate bool
 	userId    int
 	consumed  int // 实际预扣的用户额度
@@ -49,7 +51,7 @@ func (w *WalletFunding) PreConsume(amount int) error {
 	if amount <= 0 {
 		return nil
 	}
-	reserved, err := model.ReserveUserQuota(w.userId, amount, w.immediate)
+	reserved, err := model.ReserveUserQuota(w.userId, amount, w.immediate, w.retries)
 	if err != nil {
 		return err
 	}
@@ -65,7 +67,7 @@ func (w *WalletFunding) Settle(delta int) error {
 		return nil
 	}
 	if w.immediate {
-		return taskQuotaAdjustment{userID: w.userId, delta: -delta}.post()
+		return taskQuotaAdjustment{userID: w.userId, delta: -delta}.post(w.retries)
 	}
 	return model.DeltaUpdateUserQuota(w.userId, -delta)
 }
@@ -90,6 +92,7 @@ var (
 // A failed submission has no task row to drive refund recovery. Keep each
 // unapplied credit separately so a retry never repeats its successful peer.
 type taskQuotaAdjustment struct {
+	slot            *relaycommon.TaskRetryBudget
 	userID, tokenID int
 	tokenKey        string
 	delta           int
@@ -129,7 +132,7 @@ func (a taskQuotaAdjustment) apply() (retry bool, err error) {
 			// Keep a possible debit, but never make an unconfirmed
 			// credit spendable. Neither outcome permits a SQL replay.
 			if a.delta < 0 {
-				cache.Apply(a.delta)
+				cache.Apply(a.delta, a.slot)
 			} else {
 				cache.Discard()
 			}
@@ -137,7 +140,7 @@ func (a taskQuotaAdjustment) apply() (retry bool, err error) {
 		}
 		return !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, model.ErrWalletQuotaLimitExceeded), err
 	}
-	cache.Apply(a.delta)
+	cache.Apply(a.delta, a.slot)
 	return false, nil
 }
 
@@ -147,7 +150,12 @@ var taskCreditRetries struct {
 	running bool
 }
 
-func (a taskQuotaAdjustment) post() error {
+func (a taskQuotaAdjustment) post(budget *relaycommon.TaskRetryBudget) error {
+	a.slot = budget.Take()
+	if a.slot == nil {
+		return relaycommon.ErrTaskBillingBusy
+	}
+	defer a.slot.Release()
 	retry, err := a.apply()
 	// Never publish a task against a queued debit. Only rolled-back
 	// compensations may transfer ownership to this process's retry worker.
@@ -161,6 +169,7 @@ func (a taskQuotaAdjustment) post() error {
 	}
 	pending := fmt.Errorf("%w (user=%d token=%d delta=%d): %w", errTaskCreditPending, a.userID, a.tokenID, a.delta, err)
 	common.SysError(pending.Error())
+	a.slot = a.slot.Queue()
 	taskCreditRetries.Lock()
 	defer taskCreditRetries.Unlock()
 	taskCreditRetries.pending = append(taskCreditRetries.pending, a)
@@ -179,8 +188,12 @@ func retryTaskCredits() {
 	taskCreditRetries.pending = nil
 	taskCreditRetries.Unlock()
 	var failed []taskQuotaAdjustment
-	for _, credit := range pending {
+	for i, credit := range pending {
+		pending[i] = taskQuotaAdjustment{}
 		retry, err := credit.apply()
+		if !retry {
+			credit.slot.Release()
+		}
 		if err == nil {
 			continue
 		}
