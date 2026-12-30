@@ -448,7 +448,8 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 		return false, nil
 	}
 	reservation.cached = true
-	if _, err = reservation.persist(immediate); err != nil {
+	reserved, err := reservation.persist(immediate)
+	if err != nil || !reserved {
 		if errors.Is(err, ErrQuotaReservationUnknown) {
 			return false, err
 		}
@@ -502,7 +503,8 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 		return false, nil
 	}
 	reservation.cached = true
-	if _, err = reservation.persist(immediate); err != nil {
+	reserved, err := reservation.persist(immediate)
+	if err != nil || !reserved {
 		if errors.Is(err, ErrQuotaReservationUnknown) {
 			return false, err
 		}
