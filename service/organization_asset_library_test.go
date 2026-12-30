@@ -512,3 +512,257 @@ func TestOrganizationAssetLibraryMask(t *testing.T) {
 		})
 	}
 }
+
+func createMemberAssetLibraryForTest(t *testing.T, ownerId, organizationId int, libraryId, projectName string) {
+	t.Helper()
+	input := organizationAssetLibraryTestInput(libraryId)
+	input.ProjectName = projectName
+	_, err := CreateOrganizationAssetLibrary(ownerId, organizationId, OrganizationAccessModeManagement, input)
+	require.NoError(t, err)
+}
+
+func setStoredMemberAssetLibraries(t *testing.T, organizationId, userId int, raw string) {
+	t.Helper()
+	require.NoError(t, model.DB.Model(&model.OrganizationMember{}).
+		Where("organization_id = ? AND user_id = ?", organizationId, userId).
+		Update("asset_libraries", raw).Error)
+}
+
+func TestOrganizationMemberAssetLibraries(t *testing.T) {
+	t.Run("get returns filtered assignments and available libraries", func(t *testing.T) {
+		owner, _, member, organization := setupOrganizationAssetLibraryTest(t)
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "zeta-lib", "zeta-project")
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "alpha-lib", "alpha-project")
+		otherOwner := createServiceTestUser(t, "member-asset-lib-other-owner", common.RoleCommonUser)
+		otherOrganization, err := CreateOrganization(otherOwner.Id, CreateOrganizationRequest{Name: "Member Asset Library Other Org"})
+		require.NoError(t, err)
+		createMemberAssetLibraryForTest(t, otherOwner.Id, otherOrganization.Id, "foreign-lib", "foreign-project")
+		setStoredMemberAssetLibraries(t, organization.Id, member.Id, `["missing-lib","zeta-lib","zeta-lib"]`)
+
+		view, err := GetOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, member.Id)
+		require.NoError(t, err)
+		require.NotNil(t, view)
+		assert.Equal(t, []string{"zeta-lib"}, view.LibraryIds)
+		assert.Equal(t, []OrganizationAssetLibrarySummary{
+			{LibraryId: "alpha-lib", ProjectName: "alpha-project"},
+			{LibraryId: "zeta-lib", ProjectName: "zeta-project"},
+		}, view.Available)
+	})
+
+	t.Run("get tolerates null stored column", func(t *testing.T) {
+		owner, _, member, organization := setupOrganizationAssetLibraryTest(t)
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "alpha-lib", "alpha-project")
+		require.NoError(t, model.DB.Exec("UPDATE organization_members SET asset_libraries = NULL WHERE organization_id = ? AND user_id = ?", organization.Id, member.Id).Error)
+
+		view, err := GetOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, member.Id)
+		require.NoError(t, err)
+		require.NotNil(t, view)
+		require.NotNil(t, view.LibraryIds)
+		assert.Empty(t, view.LibraryIds)
+		assert.Equal(t, []OrganizationAssetLibrarySummary{{LibraryId: "alpha-lib", ProjectName: "alpha-project"}}, view.Available)
+	})
+
+	t.Run("update rejects invalid and unknown library ids", func(t *testing.T) {
+		owner, _, member, organization := setupOrganizationAssetLibraryTest(t)
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "alpha-lib", "alpha-project")
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "gone-lib", "gone-project")
+		require.NoError(t, DeleteOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, "gone-lib", false))
+		otherOwner := createServiceTestUser(t, "member-asset-lib-validation-other-owner", common.RoleCommonUser)
+		otherOrganization, err := CreateOrganization(otherOwner.Id, CreateOrganizationRequest{Name: "Member Asset Library Validation Other Org"})
+		require.NoError(t, err)
+		createMemberAssetLibraryForTest(t, otherOwner.Id, otherOrganization.Id, "foreign-lib", "foreign-project")
+		setStoredMemberAssetLibraries(t, organization.Id, member.Id, `["alpha-lib"]`)
+
+		cases := []struct {
+			name string
+			ids  []string
+			want string
+		}{
+			{name: "unknown id", ids: []string{"alpha-lib", "missing-lib"}, want: "unknown asset library: missing-lib"},
+			{name: "foreign organization library", ids: []string{"foreign-lib"}, want: "unknown asset library: foreign-lib"},
+			{name: "soft deleted library", ids: []string{"gone-lib"}, want: "unknown asset library: gone-lib"},
+			{name: "blank entry", ids: []string{" "}, want: "member asset library entry 0: library id must not be empty"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := UpdateOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, member.Id, tc.ids)
+				require.ErrorContains(t, err, tc.want)
+				assert.Equal(t, `["alpha-lib"]`, storedOrganizationMemberAssetLibraries(t, organization.Id, member.Id))
+				assert.Zero(t, countOrganizationAssetLibraryAudits(t, organization.Id, organizationAuditActionMemberAssetLibrariesUpdate))
+			})
+		}
+	})
+
+	t.Run("update writes sorted assignments and audits before and after", func(t *testing.T) {
+		owner, admin, member, organization := setupOrganizationAssetLibraryTest(t)
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "alpha-lib", "alpha-project")
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "zeta-lib", "zeta-project")
+		memberRow := memberRowId(t, organization.Id, member.Id)
+
+		require.NoError(t, UpdateOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, member.Id, []string{" zeta-lib ", "alpha-lib", "alpha-lib"}))
+		assert.Equal(t, `["alpha-lib","zeta-lib"]`, storedOrganizationMemberAssetLibraries(t, organization.Id, member.Id))
+
+		var audit model.OrganizationAuditLog
+		require.NoError(t, model.DB.Where("organization_id = ? AND target_id = ? AND action_type = ?", organization.Id, memberRow, organizationAuditActionMemberAssetLibrariesUpdate).First(&audit).Error)
+		assert.Equal(t, "member", audit.TargetType)
+		assert.Equal(t, member.Username, audit.TargetName)
+		assert.Equal(t, owner.Id, audit.OperatorUserId)
+		assert.Equal(t, model.OrganizationRoleOwner, audit.OperatorRole)
+		assert.Equal(t, "null", audit.BeforeData)
+		assert.Equal(t, `["alpha-lib","zeta-lib"]`, audit.AfterData)
+		assert.Contains(t, audit.Reason, "organization asset libraries")
+
+		// 清空即取消全部权限，审计保留旧值，after 为空。
+		require.NoError(t, UpdateOrganizationMemberAssetLibraries(admin.Id, organization.Id, OrganizationAccessModeManagement, member.Id, []string{}))
+		assert.Empty(t, storedOrganizationMemberAssetLibraries(t, organization.Id, member.Id))
+		var cleared model.OrganizationAuditLog
+		require.NoError(t, model.DB.Where("organization_id = ? AND target_id = ? AND action_type = ?", organization.Id, memberRow, organizationAuditActionMemberAssetLibrariesUpdate).Order("id desc").First(&cleared).Error)
+		assert.Equal(t, model.OrganizationRoleAdmin, cleared.OperatorRole)
+		assert.Equal(t, `["alpha-lib","zeta-lib"]`, cleared.BeforeData)
+		assert.Equal(t, "null", cleared.AfterData)
+
+		// 存量值乱序时 before 同样按库 ID 排序，before/after 都是排序后的数组。
+		setStoredMemberAssetLibraries(t, organization.Id, member.Id, `["zeta-lib","alpha-lib"]`)
+		require.NoError(t, UpdateOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, member.Id, []string{"alpha-lib"}))
+		var orderedAudit model.OrganizationAuditLog
+		require.NoError(t, model.DB.Where("organization_id = ? AND target_id = ? AND action_type = ?", organization.Id, memberRow, organizationAuditActionMemberAssetLibrariesUpdate).Order("id desc").First(&orderedAudit).Error)
+		assert.Equal(t, `["alpha-lib","zeta-lib"]`, orderedAudit.BeforeData)
+		assert.Equal(t, `["alpha-lib"]`, orderedAudit.AfterData)
+
+		view, err := GetOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, member.Id)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha-lib"}, view.LibraryIds)
+	})
+
+	t.Run("allows assigning any active member including owner and admins", func(t *testing.T) {
+		owner, admin, _, organization := setupOrganizationAssetLibraryTest(t)
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "alpha-lib", "alpha-project")
+		ownerRow := memberRowId(t, organization.Id, owner.Id)
+		adminRow := memberRowId(t, organization.Id, admin.Id)
+
+		require.NoError(t, UpdateOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, owner.Id, []string{"alpha-lib"}))
+		assert.Equal(t, `["alpha-lib"]`, storedOrganizationMemberAssetLibraries(t, organization.Id, owner.Id))
+		require.NoError(t, UpdateOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, admin.Id, []string{"alpha-lib"}))
+		assert.Equal(t, `["alpha-lib"]`, storedOrganizationMemberAssetLibraries(t, organization.Id, admin.Id))
+		require.NoError(t, UpdateOrganizationMemberAssetLibraries(admin.Id, organization.Id, OrganizationAccessModeManagement, owner.Id, []string{"alpha-lib"}))
+		assert.Equal(t, `["alpha-lib"]`, storedOrganizationMemberAssetLibraries(t, organization.Id, owner.Id))
+		require.NoError(t, UpdateOrganizationMemberAssetLibraries(admin.Id, organization.Id, OrganizationAccessModeManagement, admin.Id, []string{"alpha-lib"}))
+		assert.Equal(t, `["alpha-lib"]`, storedOrganizationMemberAssetLibraries(t, organization.Id, admin.Id))
+
+		var ownerAudit model.OrganizationAuditLog
+		require.NoError(t, model.DB.Where("organization_id = ? AND target_id = ? AND action_type = ?", organization.Id, ownerRow, organizationAuditActionMemberAssetLibrariesUpdate).Order("id desc").First(&ownerAudit).Error)
+		assert.Equal(t, model.OrganizationRoleAdmin, ownerAudit.OperatorRole)
+		assert.Equal(t, owner.Username, ownerAudit.TargetName)
+		var adminAudit model.OrganizationAuditLog
+		require.NoError(t, model.DB.Where("organization_id = ? AND target_id = ? AND action_type = ?", organization.Id, adminRow, organizationAuditActionMemberAssetLibrariesUpdate).Order("id desc").First(&adminAudit).Error)
+		assert.Equal(t, model.OrganizationRoleAdmin, adminAudit.OperatorRole)
+		assert.Equal(t, admin.Username, adminAudit.TargetName)
+	})
+
+	t.Run("requires active target member", func(t *testing.T) {
+		owner, _, _, organization := setupOrganizationAssetLibraryTest(t)
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "alpha-lib", "alpha-project")
+		outsider := createServiceTestUser(t, "member-asset-lib-outsider-target", common.RoleCommonUser)
+		crossOwner := createServiceTestUser(t, "member-asset-lib-cross-owner-target", common.RoleCommonUser)
+		crossOrganization, err := CreateOrganization(crossOwner.Id, CreateOrganizationRequest{Name: "Member Asset Library Cross Target Org"})
+		require.NoError(t, err)
+		crossMember := createServiceTestUser(t, "member-asset-lib-cross-member-target", common.RoleCommonUser)
+		require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: crossOrganization.Id, UserId: crossMember.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+		disabled := createServiceTestUser(t, "member-asset-lib-disabled-target", common.RoleCommonUser)
+		require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: disabled.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusDisabled}).Error)
+		exited := createServiceTestUser(t, "member-asset-lib-exited-target", common.RoleCommonUser)
+		require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: exited.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusExited}).Error)
+
+		cases := []struct {
+			name         string
+			targetUserId int
+		}{
+			{name: "outsider", targetUserId: outsider.Id},
+			{name: "cross organization member", targetUserId: crossMember.Id},
+			{name: "disabled member", targetUserId: disabled.Id},
+			{name: "exited member", targetUserId: exited.Id},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := GetOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, tc.targetUserId)
+				require.ErrorContains(t, err, "active organization member required")
+				err = UpdateOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, tc.targetUserId, []string{"alpha-lib"})
+				require.ErrorContains(t, err, "active organization member required")
+			})
+		}
+		assert.Zero(t, countOrganizationAssetLibraryAudits(t, organization.Id, organizationAuditActionMemberAssetLibrariesUpdate))
+	})
+
+	t.Run("permission matrix", func(t *testing.T) {
+		owner, admin, member, organization := setupOrganizationAssetLibraryTest(t)
+		outsider := createServiceTestUser(t, "member-asset-lib-perm-outsider", common.RoleCommonUser)
+		crossOwner := createServiceTestUser(t, "member-asset-lib-perm-cross-owner", common.RoleCommonUser)
+		_, err := CreateOrganization(crossOwner.Id, CreateOrganizationRequest{Name: "Member Asset Library Perm Cross Org"})
+		require.NoError(t, err)
+		platformAdmin := createServiceTestUser(t, "member-asset-lib-perm-platform-admin", common.RoleAdminUser)
+		createMemberAssetLibraryForTest(t, owner.Id, organization.Id, "alpha-lib", "alpha-project")
+		require.NoError(t, UpdateOrganizationMemberAssetLibraries(owner.Id, organization.Id, OrganizationAccessModeManagement, member.Id, []string{"alpha-lib"}))
+
+		allowedReads := []struct {
+			name       string
+			operator   model.User
+			accessMode string
+		}{
+			{name: "owner workspace", operator: owner, accessMode: OrganizationAccessModeWorkspace},
+			{name: "owner management", operator: owner, accessMode: OrganizationAccessModeManagement},
+			{name: "admin workspace", operator: admin, accessMode: OrganizationAccessModeWorkspace},
+			{name: "admin management", operator: admin, accessMode: OrganizationAccessModeManagement},
+			{name: "platform admin admin mode", operator: platformAdmin, accessMode: OrganizationAccessModeAdmin},
+		}
+		for _, tc := range allowedReads {
+			t.Run("read "+tc.name, func(t *testing.T) {
+				view, err := GetOrganizationMemberAssetLibraries(tc.operator.Id, organization.Id, tc.accessMode, member.Id)
+				require.NoError(t, err)
+				require.NotNil(t, view)
+				assert.Equal(t, []string{"alpha-lib"}, view.LibraryIds)
+				assert.Equal(t, []OrganizationAssetLibrarySummary{{LibraryId: "alpha-lib", ProjectName: "alpha-project"}}, view.Available)
+			})
+		}
+
+		deniedReads := []struct {
+			name       string
+			operator   model.User
+			accessMode string
+			wantErr    string
+		}{
+			{name: "member workspace", operator: member, accessMode: OrganizationAccessModeWorkspace, wantErr: "permission denied"},
+			{name: "member management", operator: member, accessMode: OrganizationAccessModeManagement, wantErr: "organization access denied"},
+			{name: "outsider workspace", operator: outsider, accessMode: OrganizationAccessModeWorkspace, wantErr: "organization access denied"},
+			{name: "cross organization owner", operator: crossOwner, accessMode: OrganizationAccessModeWorkspace, wantErr: "organization access denied"},
+			{name: "platform admin workspace", operator: platformAdmin, accessMode: OrganizationAccessModeWorkspace, wantErr: "organization access denied"},
+		}
+		for _, tc := range deniedReads {
+			t.Run("read denied "+tc.name, func(t *testing.T) {
+				view, err := GetOrganizationMemberAssetLibraries(tc.operator.Id, organization.Id, tc.accessMode, member.Id)
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, view)
+			})
+		}
+
+		auditsBefore := countOrganizationAssetLibraryAudits(t, organization.Id, organizationAuditActionMemberAssetLibrariesUpdate)
+		deniedWrites := []struct {
+			name       string
+			operator   model.User
+			accessMode string
+			wantErr    string
+		}{
+			{name: "member management", operator: member, accessMode: OrganizationAccessModeManagement, wantErr: "permission denied"},
+			{name: "outsider management", operator: outsider, accessMode: OrganizationAccessModeManagement, wantErr: "permission denied"},
+			{name: "cross organization owner", operator: crossOwner, accessMode: OrganizationAccessModeManagement, wantErr: "permission denied"},
+			{name: "platform admin admin mode", operator: platformAdmin, accessMode: OrganizationAccessModeAdmin, wantErr: "permission denied"},
+		}
+		for _, tc := range deniedWrites {
+			t.Run("write denied "+tc.name, func(t *testing.T) {
+				err := UpdateOrganizationMemberAssetLibraries(tc.operator.Id, organization.Id, tc.accessMode, member.Id, []string{"alpha-lib"})
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, `["alpha-lib"]`, storedOrganizationMemberAssetLibraries(t, organization.Id, member.Id))
+				assert.Equal(t, auditsBefore, countOrganizationAssetLibraryAudits(t, organization.Id, organizationAuditActionMemberAssetLibrariesUpdate))
+			})
+		}
+	})
+}

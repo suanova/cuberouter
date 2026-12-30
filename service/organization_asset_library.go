@@ -20,9 +20,11 @@ For commercial licensing, please contact support@quantumnous.com
 package service
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -60,6 +62,16 @@ type OrganizationAssetLibraryInput struct {
 	Endpoint    string
 	Region      string
 	Qps         int
+}
+
+type OrganizationAssetLibrarySummary struct {
+	LibraryId   string `json:"library_id"`
+	ProjectName string `json:"project_name"`
+}
+
+type OrganizationMemberAssetLibrariesView struct {
+	LibraryIds []string                          `json:"library_ids"`
+	Available  []OrganizationAssetLibrarySummary `json:"available"`
 }
 
 // MaskAssetCredential hides an AK/SK value while keeping a short prefix and
@@ -316,6 +328,122 @@ func DeleteOrganizationAssetLibrary(operatorUserId, organizationId int, accessMo
 		}
 
 		return recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionAssetLibraryDelete, "asset_library", library.Id, before, nil, organizationAuditReasonAssetLibraryDelete, auditMetadata...)
+	})
+}
+
+// GetOrganizationMemberAssetLibraries 读取成员已分配的组织素材库与本组织现存库摘要。
+// 与成员名单同权限：只有能看到全组织数据的人读得到。library_ids 是存储分配与现存组织库
+// 的交集（排序去重，已删除的库自动忽略）；available 是本组织全部现存库（按 library_id 排序）。
+func GetOrganizationMemberAssetLibraries(operatorUserId, organizationId int, accessMode string, targetUserId int) (*OrganizationMemberAssetLibrariesView, error) {
+	if operatorUserId <= 0 || organizationId <= 0 || targetUserId <= 0 {
+		return nil, errors.New("invalid organization member request")
+	}
+	actor, err := GetOrganizationActorContextForAccessMode(operatorUserId, organizationId, accessMode, true)
+	if err != nil {
+		return nil, err
+	}
+	if !actor.Capabilities.CanViewOrganizationWideData {
+		return nil, errors.New("permission denied")
+	}
+	var member struct {
+		AssetLibraries sql.NullString
+	}
+	if err := model.DB.Model(&model.OrganizationMember{}).
+		Select("asset_libraries").
+		Where("organization_id = ? AND user_id = ? AND status = ?", organizationId, targetUserId, model.OrganizationMemberStatusActive).
+		First(&member).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errors.New("active organization member required")
+		}
+		return nil, err
+	}
+	libraries, err := model.ListOrganizationAssetLibraries(organizationId)
+	if err != nil {
+		return nil, err
+	}
+	available := make([]OrganizationAssetLibrarySummary, 0, len(libraries))
+	existing := make(map[string]struct{}, len(libraries))
+	for i := range libraries {
+		available = append(available, OrganizationAssetLibrarySummary{
+			LibraryId:   libraries[i].LibraryId,
+			ProjectName: libraries[i].ProjectName,
+		})
+		existing[libraries[i].LibraryId] = struct{}{}
+	}
+	sort.Slice(available, func(i, j int) bool { return available[i].LibraryId < available[j].LibraryId })
+	libraryIds := make([]string, 0, len(available))
+	for _, id := range model.ParseMemberAssetLibraries(member.AssetLibraries.String) {
+		if _, ok := existing[id]; ok {
+			libraryIds = append(libraryIds, id)
+		}
+	}
+	sort.Strings(libraryIds)
+	return &OrganizationMemberAssetLibrariesView{LibraryIds: libraryIds, Available: available}, nil
+}
+
+// UpdateOrganizationMemberAssetLibraries 全量替换成员的组织素材库分配（空列表即取消全部权限）。
+// 每个库 ID 必须是本组织现存素材库。素材库分配是授权动作，允许分配给本组织任意 active
+// 成员（含 owner/admin/自己），不复用降权类动作的 ensureOrganizationMemberTargetAllowed。
+func UpdateOrganizationMemberAssetLibraries(operatorUserId, organizationId int, accessMode string, targetUserId int, libraryIds []string, auditMetadata ...OrganizationAuditRequestMetadata) error {
+	if operatorUserId <= 0 || organizationId <= 0 || targetUserId <= 0 {
+		return errors.New("invalid organization member request")
+	}
+	if err := model.ValidateMemberAssetLibraries(libraryIds); err != nil {
+		return err
+	}
+	requested := make([]string, 0, len(libraryIds))
+	seen := make(map[string]struct{}, len(libraryIds))
+	for _, id := range libraryIds {
+		trimmed := strings.TrimSpace(id)
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		requested = append(requested, trimmed)
+	}
+	sort.Strings(requested)
+	var after []string
+	if len(requested) > 0 {
+		after = requested
+	}
+	raw := model.MarshalMemberAssetLibraries(requested)
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		organization, decision, err := lockedOrganizationManagementDecisionWithTx(tx, operatorUserId, organizationId, accessMode, OrganizationCapabilityManageMemberAssetLibraries)
+		if err != nil {
+			return err
+		}
+		var target struct {
+			Id             int
+			AssetLibraries sql.NullString
+		}
+		if err := model.LockForUpdate(tx).Model(&model.OrganizationMember{}).
+			Select("id", "asset_libraries").
+			Where("organization_id = ? AND user_id = ? AND status = ?", organizationId, targetUserId, model.OrganizationMemberStatusActive).
+			First(&target).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errors.New("active organization member required")
+			}
+			return err
+		}
+		var libraries []model.OrganizationAssetLibrary
+		if err := tx.Where("organization_id = ? AND deleted_at = 0", organizationId).Find(&libraries).Error; err != nil {
+			return err
+		}
+		live := make(map[string]struct{}, len(libraries))
+		for i := range libraries {
+			live[libraries[i].LibraryId] = struct{}{}
+		}
+		for _, id := range requested {
+			if _, ok := live[id]; !ok {
+				return fmt.Errorf("unknown asset library: %s", id)
+			}
+		}
+		before := model.ParseMemberAssetLibraries(target.AssetLibraries.String)
+		sort.Strings(before)
+		if err := tx.Model(&model.OrganizationMember{}).Where("id = ?", target.Id).Update("asset_libraries", raw).Error; err != nil {
+			return err
+		}
+		return recordOrganizationAudit(tx, organization, operatorUserId, decision.Role, organizationAuditActionMemberAssetLibrariesUpdate, "member", target.Id, before, after, organizationAuditReasonMemberAssetLibrariesUpdate, auditMetadata...)
 	})
 }
 

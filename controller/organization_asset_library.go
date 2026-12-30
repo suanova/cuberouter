@@ -41,6 +41,10 @@ type organizationAssetLibraryRequest struct {
 	Qps         int    `json:"qps"`
 }
 
+type organizationMemberAssetLibrariesRequest struct {
+	LibraryIds []string `json:"library_ids"`
+}
+
 // ListOrganizationAssetLibraries 列出组织配置的素材库（凭据只返回掩码）
 func ListOrganizationAssetLibraries(c *gin.Context) {
 	organizationId, ok := parseOrganizationId(c)
@@ -112,6 +116,46 @@ func DeleteOrganizationAssetLibrary(c *gin.Context) {
 	force, _ := strconv.ParseBool(c.Query("force"))
 	if err := service.DeleteOrganizationAssetLibrary(c.GetInt("id"), organizationId, organizationAccessMode(c), libraryId, force, organizationAuditRequestMetadata(c)); err != nil {
 		writeOrganizationAssetLibraryError(c, err)
+		return
+	}
+	common.ApiSuccess(c, nil)
+}
+
+// GetOrganizationMemberAssetLibraries 读取成员已分配的组织素材库与本组织可用库摘要
+func GetOrganizationMemberAssetLibraries(c *gin.Context) {
+	organizationId, ok := parseOrganizationId(c)
+	if !ok {
+		return
+	}
+	targetUserId, ok := parseOrganizationUserId(c)
+	if !ok {
+		return
+	}
+	view, err := service.GetOrganizationMemberAssetLibraries(c.GetInt("id"), organizationId, organizationAccessMode(c), targetUserId)
+	if err != nil {
+		writeOrganizationError(c, err)
+		return
+	}
+	common.ApiSuccess(c, view)
+}
+
+// UpdateOrganizationMemberAssetLibraries 全量替换成员的组织素材库分配（空数组即取消全部权限）
+func UpdateOrganizationMemberAssetLibraries(c *gin.Context) {
+	organizationId, ok := parseOrganizationId(c)
+	if !ok {
+		return
+	}
+	targetUserId, ok := parseOrganizationUserId(c)
+	if !ok {
+		return
+	}
+	var req organizationMemberAssetLibrariesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	if err := service.UpdateOrganizationMemberAssetLibraries(c.GetInt("id"), organizationId, organizationAccessMode(c), targetUserId, req.LibraryIds, organizationAuditRequestMetadata(c)); err != nil {
+		writeOrganizationError(c, err)
 		return
 	}
 	common.ApiSuccess(c, nil)

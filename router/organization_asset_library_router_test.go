@@ -259,3 +259,129 @@ func TestOrganizationAssetLibraryRouter(t *testing.T) {
 		})
 	}
 }
+
+func TestOrganizationMemberAssetLibrariesRouter(t *testing.T) {
+	router := setupOrganizationAssetLibraryRouterTest(t)
+	platformAdmin := createOrganizationPolicyRouterUser(t, "router-member-asset-platform-admin", common.RoleAdminUser)
+	owner := createOrganizationPolicyRouterUser(t, "router-member-asset-owner", common.RoleCommonUser)
+	admin := createOrganizationPolicyRouterUser(t, "router-member-asset-admin", common.RoleCommonUser)
+	member := createOrganizationPolicyRouterUser(t, "router-member-asset-member", common.RoleCommonUser)
+	organization, err := service.CreateOrganization(owner.Id, service.CreateOrganizationRequest{Name: "Router Member Asset Libraries Org"})
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: admin.Id, Role: model.OrganizationRoleAdmin, Status: model.OrganizationMemberStatusActive}).Error)
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: organization.Id, UserId: member.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+
+	orgBase := "/api/organizations/" + strconv.Itoa(organization.Id)
+	adminBase := "/api/admin/organizations/" + strconv.Itoa(organization.Id)
+	memberPath := orgBase + "/members/" + strconv.Itoa(member.Id) + "/asset-libraries"
+	ownerPath := orgBase + "/members/" + strconv.Itoa(owner.Id) + "/asset-libraries"
+	rawAccessKey := "AKLTmemberassetkey1234"
+	rawSecretKey := "membersecretkeyvalue5678"
+	for _, body := range []string{
+		`{"library_id":"zeta-ark","access_key":"` + rawAccessKey + `","secret_key":"` + rawSecretKey + `","project_name":"zeta-project"}`,
+		`{"library_id":"alpha-ark","access_key":"` + rawAccessKey + `","secret_key":"` + rawSecretKey + `","project_name":"alpha-project"}`,
+	} {
+		recorder := organizationAssetLibraryRouterRequest(router, http.MethodPost, orgBase+"/asset-libraries", owner, organization.Id, body)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	}
+
+	// 成员分配只在成员面：管理面没有对应路由。
+	routes := registeredRouteSet(router)
+	require.Contains(t, routes, "GET /api/organizations/:id/members/:userId/asset-libraries")
+	require.Contains(t, routes, "PUT /api/organizations/:id/members/:userId/asset-libraries")
+	require.NotContains(t, routes, "GET /api/admin/organizations/:id/members/:userId/asset-libraries")
+	require.NotContains(t, routes, "PUT /api/admin/organizations/:id/members/:userId/asset-libraries")
+
+	// owner 读取未分配成员：library_ids 为空数组，available 按 library_id 排序。
+	recorder := organizationAssetLibraryRouterRequest(router, http.MethodGet, memberPath, owner, organization.Id, "")
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	body := recorder.Body.String()
+	assert.Contains(t, body, `"success":true`)
+	assert.Contains(t, body, `"library_ids":[]`)
+	assert.Contains(t, body, `"available":[{"library_id":"alpha-ark","project_name":"alpha-project"},{"library_id":"zeta-ark","project_name":"zeta-project"}]`)
+
+	// owner / admin 全量替换分配。
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, memberPath, owner, organization.Id, `{"library_ids":["zeta-ark"]}`)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodGet, memberPath, owner, organization.Id, "")
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"library_ids":["zeta-ark"]`)
+
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, memberPath, admin, organization.Id, `{"library_ids":["zeta-ark","alpha-ark"]}`)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodGet, memberPath, admin, organization.Id, "")
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"library_ids":["alpha-ark","zeta-ark"]`)
+
+	// 成员分配不受 owner/平级限制：admin 可以给 owner 分配，owner 也可以分配给自己。
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, ownerPath, admin, organization.Id, `{"library_ids":["alpha-ark"]}`)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var ownerStored model.OrganizationMember
+	require.NoError(t, model.DB.Where("organization_id = ? AND user_id = ?", organization.Id, owner.Id).First(&ownerStored).Error)
+	assert.Equal(t, `["alpha-ark"]`, ownerStored.AssetLibraries)
+
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, ownerPath, owner, organization.Id, `{"library_ids":["alpha-ark","zeta-ark"]}`)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.NoError(t, model.DB.Where("organization_id = ? AND user_id = ?", organization.Id, owner.Id).First(&ownerStored).Error)
+	assert.Equal(t, `["alpha-ark","zeta-ark"]`, ownerStored.AssetLibraries)
+
+	// 空数组取消全部权限。
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, memberPath, owner, organization.Id, `{"library_ids":[]}`)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodGet, memberPath, owner, organization.Id, "")
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"library_ids":[]`)
+
+	// 未知库 400，分配保持不变。
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, memberPath, owner, organization.Id, `{"library_ids":["missing-ark"]}`)
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	assert.Contains(t, recorder.Body.String(), `"unknown asset library: missing-ark"`)
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodGet, memberPath, owner, organization.Id, "")
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"library_ids":[]`)
+
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, memberPath, owner, organization.Id, `not-json`)
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+
+	// 普通成员 403。
+	for _, tc := range []struct {
+		name   string
+		method string
+		body   string
+	}{
+		{name: "get", method: http.MethodGet},
+		{name: "put", method: http.MethodPut, body: `{"library_ids":["alpha-ark"]}`},
+	} {
+		t.Run("member "+tc.name, func(t *testing.T) {
+			recorder := organizationAssetLibraryRouterRequest(router, tc.method, memberPath, member, organization.Id, tc.body)
+			require.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
+			assert.Contains(t, recorder.Body.String(), `"success":false`)
+		})
+	}
+
+	// 平台管理员：成员面拒绝（非本组织成员），管理面无成员分配路由。
+	for _, tc := range []struct {
+		name   string
+		method string
+		body   string
+	}{
+		{name: "get", method: http.MethodGet},
+		{name: "put", method: http.MethodPut, body: `{"library_ids":["alpha-ark"]}`},
+	} {
+		t.Run("platform admin member surface "+tc.name, func(t *testing.T) {
+			recorder := organizationAssetLibraryRouterRequest(router, tc.method, memberPath, platformAdmin, organization.Id, tc.body)
+			require.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
+			assert.Contains(t, recorder.Body.String(), `"success":false`)
+		})
+		t.Run("platform admin admin surface "+tc.name, func(t *testing.T) {
+			path := adminBase + "/members/" + strconv.Itoa(member.Id) + "/asset-libraries"
+			recorder := organizationAssetLibraryRouterRequest(router, tc.method, path, platformAdmin, 0, tc.body)
+			require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
+		})
+	}
+}

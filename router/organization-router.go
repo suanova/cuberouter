@@ -85,6 +85,10 @@ func setOrganizationApiRoutes(apiRouter *gin.RouterGroup) {
 		organizationRoute.POST("/:id/asset-libraries", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.CreateOrganizationAssetLibrary)
 		organizationRoute.PUT("/:id/asset-libraries/:libraryId", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.UpdateOrganizationAssetLibrary)
 		organizationRoute.DELETE("/:id/asset-libraries/:libraryId", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.DeleteOrganizationAssetLibrary)
+		// 成员素材库分配只在成员面，与成员模型白名单一致：读与成员名单同级（view_members_full），
+		// 写是独立能力 manage_member_asset_libraries（owner/admin，平台管理员不持有）。
+		organizationRoute.GET("/:id/members/:userId/asset-libraries", middleware.OrganizationReadAccessAuth(service.OrganizationCapabilityViewMembersFull), controller.GetOrganizationMemberAssetLibraries)
+		organizationRoute.PUT("/:id/members/:userId/asset-libraries", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageMemberAssetLibraries), controller.UpdateOrganizationMemberAssetLibraries)
 	}
 
 	// 创建组织是平台管理动作，不是成员自助动作：只有 admin/root 能建，创建者即该组织的 owner。
