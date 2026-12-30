@@ -33,7 +33,7 @@
 3. 单次尝试内按累计 usage 补记，只对超过预留或先前累计值的增量增加占用。结束时按可信实际值校正。重复帧、倒退帧和本地估算不能提前释放预留。实际量超限影响后续请求。跨窗口只更新尚有效的原始桶，不复活过期桶。
 4. 未发出请求释放本次预留。共享 HTTP 链路用写入请求头或收到响应作为发送证据，发送后保留一次 RPM。错误响应的完整 usage 可以校正 TPM，显式双零释放 TPM。只有部分或无可信数据时保留预留和已观察的更高用量。重试沿用原 RPM 和窗口，为已发送的每次尝试分别留出 TPM。任一原始 TPM 窗口已过期或 Redis 丢失仍应有效的预留时，返回 503 并停止重试，不在新窗口补扣。限流结算独立于计费退款。
 5. 对没有可靠输出上限的生成路径，命中 TPM 时直接返回 400 并提示改用可设置上限的接口。包括 Realtime（在 WebSocket 升级前拒绝）、Responses 压缩、音频、图片生成及异步生成任务。单个供应商可能接受私有参数，但这些接口无法统一执行输出上限。仅 RPM、未匹配及旧模式不受此限制。向量、重排及独立搜索不需要生成上限。
-6. Claude 本地计数和视频任务查询只检查请求数，不占输出预算。已用完的用户次数会拦截查询，未向上游发送时退回本次名额。计费尝试标记不作为发送证据。Bedrock 调用沿请求上下文跟踪写入，共享 WebSocket、讯飞和火山 TTS 跟踪握手请求写入和响应，私有传输成功返回也视为已发出。没有写入、响应或用量证据的私有传输失败仍可能漏计。未安装模型限流中间件的原生视频与插件任务提交入口也读取一次新策略，沿用已绑定快照，不新增旧分组检查。异步生成任务只在提交时检查，未接入终态回调。
+6. Claude 本地计数和视频任务查询只检查请求数，不占输出预算。已用完的用户次数会拦截查询，未向上游发送时退回本次名额。计费尝试标记不作为发送证据。Bedrock 调用沿请求上下文跟踪写入，共享 WebSocket、讯飞和火山 TTS 跟踪握手请求写入和响应。Dify、Replicate 附件上传写出请求头或收到响应后，即使上传失败也保留一次 RPM。多次上传、生成和重试共用该名额。仅上传附件不会消耗生成预算。未安装模型限流中间件的原生视频与插件任务提交入口也读取一次新策略，沿用已绑定快照，不新增旧分组检查。异步生成任务只在提交时检查，未接入终态回调。
 
 渠道也会影响上限。首次调用在计价前检查，重试改选渠道后再次检查。命中 TPM 时，Codex、Coze、Dify、腾讯旧版和智谱旧版生成适配器会移除或无法映射上限，返回 400。旧版百度把 1 提高到 2，所以上限小于 2 时也拒绝。Cohere 会将零替换为 4000，Claude、Ollama 等也可能忽略零。网关在转换前统一拒绝零上限。考虑到公开模型名可被映射到 Nova，命中 TPM 的 AWS Chat 需要 max_tokens 且开启请求转换。仅提供 max_completion_tokens 或透传 Chat 原始请求体会返回 400，可能同时限制非 Nova 的 AWS Chat。仅 RPM 不受影响。
 
@@ -73,6 +73,12 @@ go vet ./...
 | 前端 | 在 web 执行 bun run typecheck、bun run test src/features/system-settings/request-limits、变更 TSX 的 oxfmt 和 oxlint、bun run build 均通过。2 个测试文件共 6 项，覆盖新增、校验、匹配预览、停用、删除和损坏配置。 |
 
 三库命令为 `go test -count=1 -v -overlay=.tmp-361/overlay.json -run '^Test(Issue361LocalEngines|SaveAndReloadRateLimitPolicy|PolicyRejectsAmbiguousOrUnboundedConfiguration)$' ./service`。临时 overlay 仅增加测试入口，分别在新建的 MySQL 库和隔离 PostgreSQL 实例用 GORM 打开连接、读取 version() 并调用 `testRatePolicyPersistence`。SQLite 使用内存库并读取 sqlite_version()。测试初始化现有 Option 表，预置旧 vip 配置。仓库保留 SQLite 用例和共享断言，临时实例和 overlay 在验证后清理。
+
+### 私有渠道发送失败复测
+
+在 RPM 为 1 时，本机回环服务读完 Dify 附件后断开连接，或接收 Replicate 附件后返回 502。两种情况下都在生成前结束请求，修复前下一次请求返回 200，修复后返回 429。写出前取消则退回名额。内存、miniredis 和 Redis 5.0.14.1 均验证仅上传后重试仍可复用预留，结束后全部 TPM 可用，RPM 已使用。Bedrock SDK 使用测试凭据调用回环 HTTP 服务，普通和流式请求收到 400 时都保留 RPM 和 TPM，额外一次 60 的预留不能通过总额为 100 的窗口。
+
+使用上文选择器，普通及竞态各 44 项通过，无跳过。主项目构建、vet 和 relaykit 独立构建通过。下方九包命令追加 `./relay/channel/dify ./relay/channel/replicate ./relay/channel/aws ./relay/channel/volcengine ./relay/channel/xunfei`，本轮 3551 通过、34 失败、35 跳过。用 Go overlay 还原修复前的 `80ea1ea8b`，3545 通过、34 失败、35 跳过。失败清单完全相同，含 31 项 Windows 临时文件占用、HTTP/2 重试、传输错误分类和渠道亲和性各一项。此次未调用真实供应商。新增独立传输仍须在发送处提供写入或响应证据，否则失败时可能漏计。
 
 ### 回归基线和未覆盖项
 

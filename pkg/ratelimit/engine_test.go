@@ -260,6 +260,29 @@ func TestRuleAdmission(t *testing.T) {
 			_, deny, err = b.Reserve(ctx, []Rule{retryRule}, 60)
 			require.NoError(t, err)
 			require.Nil(t, deny)
+
+			// An attachment may leave the gateway before conversion fails.
+			// A retry must still fit, and closing must return the entire TPM.
+			uploads, generation := user, model
+			uploads.ID, generation.ID = 9, 10
+			uploads.Resource = model.Resource
+			uploads.Limit = 1
+			lease, deny, err := a.Reserve(ctx, []Rule{uploads, generation}, 100)
+			require.NoError(t, err)
+			require.Nil(t, deny)
+			lease.AttachmentSent()
+			deny, err = lease.Retry(ctx)
+			require.NoError(t, err)
+			require.Nil(t, deny)
+			lease.AttachmentSent()
+			require.NoError(t, lease.Close())
+			_, deny, err = b.Reserve(ctx, []Rule{uploads, generation}, 100)
+			require.NoError(t, err)
+			require.NotNil(t, deny)
+			assert.Equal(t, []Rule{uploads}, deny.Rules)
+			_, deny, err = b.Reserve(ctx, []Rule{generation}, 100)
+			require.NoError(t, err)
+			require.Nil(t, deny)
 		})
 	}
 }

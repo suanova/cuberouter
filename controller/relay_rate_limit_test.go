@@ -20,8 +20,10 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,7 +34,11 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	awsrelay "github.com/QuantumNous/new-api/relay/channel/aws"
+	"github.com/QuantumNous/new-api/relay/channel/dify"
+	"github.com/QuantumNous/new-api/relay/channel/replicate"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -41,6 +47,9 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/go-redis/redis/v8"
@@ -373,6 +382,125 @@ func TestRateLimitHTTPTaskFetchChecksExistingUserBucket(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "user/RPM #42")
 	assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+}
+
+func TestRateLimitHTTPPrivateBedrockFailure(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		mode := "invoke"
+		if stream {
+			mode = "invoke-with-response-stream"
+		}
+		t.Run(mode, func(t *testing.T) {
+			received := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received <- r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"message":"invalid request"}`)
+			}))
+			defer server.Close()
+			client := bedrockruntime.New(bedrockruntime.Options{
+				BaseEndpoint: &server.URL,
+				HTTPClient:   server.Client(),
+				Region:       "us-east-1",
+				Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
+				Retryer:      aws.NopRetryer{},
+			})
+			r := rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[{"id":1,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true},{"id":2,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
+				if !middleware.RequestLimits(c, "public").Admit(c, nil, 20, 0) {
+					return
+				}
+				c.Request = service.TraceRateLimitSend(c, c.Request)
+				adaptor := &awsrelay.Adaptor{ClientMode: awsrelay.ClientModeAKSK, AwsClient: client}
+				modelID := "test-model"
+				adaptor.AwsReq = &bedrockruntime.InvokeModelInput{ModelId: &modelID, Body: []byte("{}")}
+				if stream {
+					adaptor.AwsReq = &bedrockruntime.InvokeModelWithResponseStreamInput{ModelId: &modelID, Body: []byte("{}")}
+				}
+				_, apiErr := adaptor.DoResponse(c, nil, &relaycommon.RelayInfo{IsStream: stream})
+				require.NotNil(t, apiErr)
+				require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				deny, err := service.RateLease(c).Retry(c.Request.Context())
+				require.NoError(t, err)
+				require.NotNil(t, deny, "a second 60-token attempt must not fit")
+				c.Status(apiErr.StatusCode)
+			})
+			require.Equal(t, 400, limitRequest(r, "invoke").Code)
+			require.Len(t, received, 1)
+			assert.Equal(t, "/model/test-model/"+mode, <-received)
+			blocked := limitRequest(r, "probe")
+			require.Equal(t, 429, blocked.Code)
+			assert.Contains(t, blocked.Body.String(), "user/RPM #1")
+			assert.Contains(t, blocked.Body.String(), "model/TPM #2")
+		})
+	}
+}
+
+func TestRateLimitHTTPPrivateUploadFailure(t *testing.T) {
+	if service.GetHttpClient() == nil {
+		service.InitHttpClient()
+	}
+	for _, provider := range []string{"dify", "replicate"} {
+		t.Run(provider, func(t *testing.T) {
+			received := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received <- r.URL.Path
+				_, _ = io.Copy(io.Discard, r.Body)
+				if provider == "dify" {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if assert.NoError(t, err) {
+						conn.Close()
+					}
+					return
+				}
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			defer server.Close()
+			r := rateLimitRouter(t, `{"mode":"rules","rules":[{"id":1,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`, func(c *gin.Context) {
+				if !middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0) || c.GetHeader("X-Scenario") == "probe" {
+					return
+				}
+				if c.GetHeader("X-Scenario") == "cancel" {
+					ctx, cancel := context.WithCancel(c.Request.Context())
+					cancel()
+					req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, nil)
+					require.NoError(t, err)
+					_, err = service.DoRelayAttachmentUpload(c, req)
+					require.ErrorIs(t, err, context.Canceled)
+					c.Status(http.StatusRequestTimeout)
+					return
+				}
+				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL}}
+				if provider == "dify" {
+					var chat dto.GeneralOpenAIRequest
+					require.NoError(t, common.UnmarshalJsonStr(`{"user":"test","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}}]}]}`, &chat))
+					_, err := (&dify.Adaptor{}).ConvertOpenAIRequest(c, info, &chat)
+					require.NoError(t, err) // Dify skips failed attachments.
+				} else {
+					info.RelayMode = relayconstant.RelayModeImagesEdits
+					var body bytes.Buffer
+					form := multipart.NewWriter(&body)
+					file, err := form.CreateFormFile("image", "sample.png")
+					require.NoError(t, err)
+					_, err = file.Write([]byte("image"))
+					require.NoError(t, err)
+					require.NoError(t, form.Close())
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
+					c.Request.Header.Set("Content-Type", form.FormDataContentType())
+					_, err = (&replicate.Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{Prompt: "edit"})
+					require.ErrorContains(t, err, "502")
+				}
+				// Stop before generation. The upload itself already reached the provider.
+				c.Status(http.StatusBadGateway)
+			})
+			require.Equal(t, 408, limitRequest(r, "cancel").Code)
+			require.Empty(t, received)
+			require.Equal(t, 502, limitRequest(r, "upload").Code)
+			require.Len(t, received, 1)
+			assert.Equal(t, map[string]string{"dify": "/v1/files/upload", "replicate": "/v1/files"}[provider], <-received)
+			assert.Equal(t, 429, limitRequest(r, "probe").Code)
+		})
+	}
 }
 
 func TestRateLimitHTTPWebsocketWriteWithoutResponse(t *testing.T) {

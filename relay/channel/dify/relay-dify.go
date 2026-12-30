@@ -98,9 +98,7 @@ func uploadDifyFile(c *gin.Context, info *relaycommon.RelayInfo, user string, me
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", info.ApiKey))
 
 		// Send request
-		service.MarkUpstreamAttempted(c)
-		client := service.GetHttpClient()
-		resp, err := client.Do(req)
+		resp, err := service.DoRelayAttachmentUpload(c, req)
 		if err != nil {
 			common.SysLog("failed to send request: " + err.Error())
 			return nil

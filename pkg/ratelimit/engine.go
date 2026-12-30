@@ -221,6 +221,14 @@ func (l *Lease) Sent() {
 	l.sent, l.everSent = true, true
 }
 
+// AttachmentSent commits the request slot without consuming a generation
+// budget. Retries still reuse that budget until inference is dispatched.
+func (l *Lease) AttachmentSent() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.everSent = true
+}
+
 // Observe receives cumulative usage for one attempt. A partial snapshot
 // never releases capacity. Only a definitive final total can do that.
 func (l *Lease) Observe(tokens int64, final bool) error {
