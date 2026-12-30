@@ -21,6 +21,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -70,6 +71,15 @@ func testRatePolicyPersistence(t *testing.T, db *gorm.DB) {
 	legacy := `{"vip":[60,30]}`
 	require.NoError(t, db.Create(&model.Option{Key: "ModelRequestRateLimitGroup", Value: legacy}).Error)
 	require.NoError(t, SaveRateLimitPolicy(ctx, testRatePolicy))
+	srv.SetError("ERR shared policy unavailable")
+	require.Error(t, SaveRateLimitPolicy(ctx, `{"mode":"legacy","rules":[]}`))
+	srv.SetError("")
+	assert.Equal(t, testRatePolicy, common.OptionMap[RateLimitOption])
+	require.NoError(t, srv.Set(policyKey, publishingPrefix+"another-writer"))
+	_, err = CurrentRateLimits(ctx)
+	require.Error(t, err)
+	require.Error(t, SaveRateLimitPolicy(ctx, `{"mode":"legacy","rules":[]}`))
+	require.NoError(t, srv.Set(policyKey, testRatePolicy))
 	// Simulate a second instance whose standard option sync has not run yet.
 	common.OptionMap = map[string]string{}
 	cachedPolicy.Store(nil)
@@ -100,6 +110,34 @@ func testRatePolicyPersistence(t *testing.T, db *gorm.DB) {
 	var existing model.Option
 	require.NoError(t, db.First(&existing, &model.Option{Key: "ModelRequestRateLimitGroup"}).Error)
 	assert.Equal(t, legacy, existing.Value)
+
+	common.RedisEnabled = true
+	const oldPolicy = `{"mode":"legacy","rules":[]}`
+	require.NoError(t, SaveRateLimitPolicy(ctx, oldPolicy))
+	// Simulate a database failure, then an outage after the database
+	// has accepted the write but before publication.
+	dbFailure := errors.New("policy write rejected")
+	reject := true
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:policy-publish", func(tx *gorm.DB) {
+		if reject {
+			tx.AddError(dbFailure)
+			return
+		}
+		srv.SetError("ERR publication unavailable")
+	}))
+	require.ErrorIs(t, SaveRateLimitPolicy(ctx, testRatePolicy), dbFailure)
+	published, err := RateLimitPolicyValue(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, oldPolicy, published)
+	reject = false
+	require.ErrorContains(t, SaveRateLimitPolicy(ctx, testRatePolicy), "policy saved")
+	srv.SetError("")
+	_, err = RateLimitPolicyValue(ctx)
+	require.Error(t, err, "must not fall back to the previous shared policy")
+	srv.FastForward(time.Duration(max(60, common.SyncFrequency)*3+1) * time.Second)
+	published, err = RateLimitPolicyValue(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, testRatePolicy, published)
 }
 
 func TestPolicyRejectsAmbiguousOrUnboundedConfiguration(t *testing.T) {

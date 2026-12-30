@@ -32,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/ratelimit"
 	"github.com/go-redis/redis/v8"
+	"github.com/google/uuid"
 )
 
 const RateLimitOption = "ModelRateLimitPolicy"
@@ -109,26 +110,67 @@ func ParseRateLimitPolicy(raw string) (*RateLimitPolicy, error) {
 	return &RateLimitPolicy{raw: raw, Rules: set, OutputBudget: cfg.OutputBudget}, nil
 }
 
+// Fence concurrent saves before committing the durable option. Until the
+// save is published, no node should enforce a possibly stale policy.
+const publishingPrefix = "publishing:"
+
+var beginPolicySave = redis.NewScript(`
+local old = redis.call('GET', KEYS[1]) or ''
+if string.sub(old, 1, #ARGV[1]) == ARGV[1] then
+  return redis.error_reply('rate limit policy update in progress')
+end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return old
+`)
+
+var finishPolicySave = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if ARGV[2] == '' then
+  redis.call('DEL', KEYS[1])
+else
+  redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+end
+return 1
+`)
+
 func SaveRateLimitPolicy(ctx context.Context, raw string) error {
 	policy, err := ParseRateLimitPolicy(raw)
 	if err != nil {
 		return err
 	}
-	if common.RedisEnabled && common.RDB == nil {
-		return errors.New("rate limit Redis client unavailable")
-	}
-	if err = model.UpdateOptionsBulk(map[string]string{RateLimitOption: raw}); err != nil {
-		return err
-	}
-	cachedPolicy.Store(policy)
+	var previous, marker string
+	ttl := max(60, common.SyncFrequency) * 3
 	if common.RedisEnabled {
-		// Bridge the interval before other nodes reload their persisted options.
-		ttl := time.Duration(max(60, common.SyncFrequency)) * 3 * time.Second
-		if err = common.RDB.Set(ctx, policyKey, raw, ttl).Err(); err != nil {
-			return errors.New("policy saved, Redis publication failed; check node synchronization")
+		if common.RDB == nil {
+			return errors.New("rate limit Redis client unavailable")
+		}
+		marker = publishingPrefix + uuid.NewString()
+		previous, err = beginPolicySave.Run(ctx, common.RDB, []string{policyKey}, publishingPrefix, marker, ttl).Text()
+		if err != nil {
+			return fmt.Errorf("cannot start rate limit policy update: %w", err)
 		}
 	}
-	return nil
+	saveErr := model.UpdateOptionsBulk(map[string]string{RateLimitOption: raw})
+	if saveErr == nil {
+		cachedPolicy.Store(policy)
+	}
+	if marker == "" {
+		return saveErr
+	}
+	// Finish even if the administrator disconnected during the database write.
+	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if saveErr != nil {
+		raw = previous
+	}
+	ok, err := finishPolicySave.Run(publishCtx, common.RDB, []string{policyKey}, marker, raw, ttl).Int()
+	if err != nil || ok != 1 {
+		if saveErr != nil {
+			return fmt.Errorf("Redis policy restoration unconfirmed after save failure: %w", saveErr)
+		}
+		return errors.New("policy saved, Redis publication unconfirmed, check node synchronization")
+	}
+	return saveErr
 }
 
 // RateLimitPolicyValue is also used by the settings endpoint so that an
@@ -141,6 +183,9 @@ func RateLimitPolicyValue(ctx context.Context) (string, error) {
 		// Only a confirmed cache miss permits reading synchronized options.
 		// On a read failure even an empty local policy may be stale.
 		published, err := common.RDB.Get(ctx, policyKey).Result()
+		if err == nil && strings.HasPrefix(published, publishingPrefix) {
+			return "", errors.New("rate limit policy update in progress")
+		}
 		if !errors.Is(err, redis.Nil) {
 			return published, err
 		}
