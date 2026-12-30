@@ -126,6 +126,13 @@ func (a taskQuotaAdjustment) apply() (retry bool, err error) {
 	})
 	if err != nil {
 		if committing {
+			// Keep a possible debit, but never make an unconfirmed
+			// credit spendable. Neither outcome permits a SQL replay.
+			if a.delta < 0 {
+				cache.Apply(a.delta)
+			} else {
+				cache.Discard()
+			}
 			return false, fmt.Errorf("%w (user=%d token=%d delta=%d): %w", errTaskQuotaCommitUnknown, a.userID, a.tokenID, a.delta, err)
 		}
 		return !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, model.ErrWalletQuotaLimitExceeded), err

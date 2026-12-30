@@ -124,21 +124,98 @@ func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResul
 	return quotaResultFromLua(result, err)
 }
 
-// persistUserQuotaDelta 把已在缓存侧预扣成功的增量落库；批量模式下入队，
-// 直写模式下要求行存在（用户已删除时报错，交由调用方补偿缓存）。
-func persistUserQuotaDelta(id int, delta int, immediate bool) error {
-	if !immediate && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, delta)
-		return nil
+// ErrQuotaReservationCommitUnknown means SQL may already have debited the
+// account. Returning the Redis reservation or replaying the debit is unsafe.
+var ErrQuotaReservationCommitUnknown = errors.New("quota reservation commit outcome unknown")
+
+type quotaReservation struct {
+	id, quota        int
+	token, unlimited bool
+	key              string
+	cached           bool // admission and debit already happened in Redis
+}
+
+func (r quotaReservation) debit(tx *gorm.DB) (bool, error) {
+	if r.token && (r.cached || r.unlimited) {
+		err := ApplyTokenQuotaDeltaTx(tx, r.id, -r.quota)
+		return err == nil, err
 	}
-	result := DB.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota + ?", delta))
+	var result *gorm.DB
+	if r.token {
+		result = tx.Model(&Token{}).Where("id = ? AND remain_quota >= ?", r.id, r.quota).Updates(map[string]interface{}{
+			"remain_quota":  gorm.Expr("remain_quota - ?", r.quota),
+			"used_quota":    gorm.Expr("used_quota + ?", r.quota),
+			"accessed_time": common.GetTimestamp(),
+		})
+	} else {
+		query := tx.Model(&User{}).Where("id = ?", r.id)
+		if !r.cached {
+			query = query.Where("quota >= ?", r.quota)
+		}
+		result = query.Update("quota", gorm.Expr("quota - ?", r.quota))
+	}
 	if result.Error != nil {
-		return result.Error
+		return false, result.Error
 	}
-	if result.RowsAffected != 1 {
-		return gorm.ErrRecordNotFound
+	if r.cached && result.RowsAffected != 1 {
+		return false, gorm.ErrRecordNotFound
 	}
-	return nil
+	return result.RowsAffected == 1, nil
+}
+
+func (r quotaReservation) persist(immediate bool) (bool, error) {
+	if !immediate {
+		if r.cached && common.BatchUpdateEnabled {
+			kind := BatchUpdateTypeUserQuota
+			if r.token {
+				kind = BatchUpdateTypeTokenQuota
+			}
+			addNewRecord(kind, r.id, -r.quota)
+			return true, nil
+		}
+		return r.debit(DB)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if r.cached {
+		key := getUserCacheKey(r.id)
+		if r.token {
+			key = getTokenCacheKey(r.key)
+		}
+		renewQuotaCacheFence(ctx, key)
+	}
+	var cache QuotaCacheChange
+	committing := false
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		ok, err := r.debit(tx)
+		if err != nil || !ok {
+			return err
+		}
+		// For a SQL-only reservation a hash may have been filled while
+		// waiting on a row lock. Track it before allowing the commit.
+		if !r.cached {
+			if r.token {
+				cache, err = TrackTokenQuotaCache(ctx, r.id, r.key)
+			} else {
+				cache, err = TrackUserQuotaCache(ctx, r.id)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		committing = true
+		return nil
+	})
+	if !committing {
+		return false, err
+	}
+	// Keep the debit even if the commit reply was lost. A Redis-first
+	// reservation already has it and therefore has no change to publish.
+	cache.Apply(-r.quota)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", ErrQuotaReservationCommitUnknown, err)
+	}
+	return true, nil
 }
 
 // ApplyTokenQuotaDeltaTx preserves personal token accounting, including the
@@ -253,7 +330,8 @@ func renewQuotaCacheFence(ctx context.Context, key string) {
 	context.AfterFunc(ctx, func() { timer.Stop() })
 }
 
-// Apply publishes a committed change, preserving unrelated Redis reservations.
+// Apply publishes a committed change or holds a possible debit for reconciliation.
+// It preserves unrelated Redis reservations on a tracked hash.
 func (c QuotaCacheChange) Apply(delta int) {
 	if delta == 0 || (c.marker == "" && !c.trackingFailed) {
 		return
@@ -296,24 +374,6 @@ return redis.call('DEL', KEYS[1])`
 	})
 }
 
-func reserveUserQuotaDB(id int, quota int) (bool, error) {
-	result := DB.Model(&User{}).
-		Where("id = ? AND quota >= ?", id, quota).
-		Update("quota", gorm.Expr("quota - ?", quota))
-	return result.RowsAffected == 1, result.Error
-}
-
-func reserveTokenQuotaDB(id int, quota int) (bool, error) {
-	result := DB.Model(&Token{}).
-		Where("id = ? AND remain_quota >= ?", id, quota).
-		Updates(map[string]interface{}{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		})
-	return result.RowsAffected == 1, result.Error
-}
-
 // TryReserveUserQuota atomically checks and deducts a user's wallet quota.
 // 缓存命中时以缓存余额为准（避免批量模式下过期的数据库余额放大并发超扣）；
 // Redis 异常或水合失败时降级为数据库条件更新，保证服务可用。
@@ -330,8 +390,9 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 	if quota == 0 {
 		return true, nil
 	}
+	reservation := quotaReservation{id: id, quota: quota}
 	if !common.RedisEnabled {
-		return reserveUserQuotaDB(id, quota)
+		return reservation.persist(immediate)
 	}
 
 	result, err := cacheTryReserveUserQuota(id, int64(quota), immediate)
@@ -342,19 +403,21 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 	}
 	if err != nil || result == cacheQuotaMiss {
 		if err != nil {
+			if immediate && common.BatchUpdateEnabled {
+				return false, errors.New("cannot verify batched user quota reservations")
+			}
 			common.SysLog("user quota cache reserve unavailable, falling back to database: " + err.Error())
 		}
-		return reserveUserQuotaDB(id, quota)
+		return reservation.persist(immediate)
 	}
 	if result == cacheQuotaInsufficient {
 		return false, nil
 	}
-	if immediate {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		renewQuotaCacheFence(ctx, getUserCacheKey(id))
-	}
-	if err = persistUserQuotaDelta(id, -quota, immediate); err != nil {
+	reservation.cached = true
+	if _, err = reservation.persist(immediate); err != nil {
+		if errors.Is(err, ErrQuotaReservationCommitUnknown) {
+			return false, err
+		}
 		compensated, compensateErr := cacheApplyUserQuotaDelta(id, int64(quota))
 		if compensateErr != nil || compensated != cacheQuotaOK {
 			common.SysError(fmt.Sprintf("failed to compensate reserved user quota: result=%d error=%v", compensated, compensateErr))
@@ -378,25 +441,12 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 	if quota == 0 {
 		return true, nil
 	}
-	if unlimited {
-		if immediate {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			cache, err := TrackTokenQuotaCache(ctx, id, key)
-			if err != nil {
-				return false, err
-			}
-			if err := ApplyTokenQuotaDeltaTx(DB, id, -quota); err != nil {
-				cache.Discard()
-				return false, err
-			}
-			cache.Apply(-quota)
-			return true, nil
-		}
+	if unlimited && !immediate {
 		return true, DecreaseTokenQuota(id, key, quota)
 	}
-	if !common.RedisEnabled {
-		return reserveTokenQuotaDB(id, quota)
+	reservation := quotaReservation{id: id, token: true, key: key, quota: quota, unlimited: unlimited}
+	if unlimited || !common.RedisEnabled {
+		return reservation.persist(immediate)
 	}
 
 	result, err := cacheTryReserveTokenQuota(id, key, int64(quota), immediate)
@@ -407,23 +457,21 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 	}
 	if err != nil || result == cacheQuotaMiss {
 		if err != nil {
+			if immediate && common.BatchUpdateEnabled {
+				return false, errors.New("cannot verify batched token quota reservations")
+			}
 			common.SysLog("token quota cache reserve unavailable, falling back to database: " + err.Error())
 		}
-		return reserveTokenQuotaDB(id, quota)
+		return reservation.persist(immediate)
 	}
 	if result == cacheQuotaInsufficient {
 		return false, nil
 	}
-	if !immediate && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
-		return true, nil
-	}
-	if immediate {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		renewQuotaCacheFence(ctx, getTokenCacheKey(key))
-	}
-	if err = ApplyTokenQuotaDeltaTx(DB, id, -quota); err != nil {
+	reservation.cached = true
+	if _, err = reservation.persist(immediate); err != nil {
+		if errors.Is(err, ErrQuotaReservationCommitUnknown) {
+			return false, err
+		}
 		compensated, compensateErr := cacheApplyTokenQuotaDelta(id, key, int64(quota))
 		if compensateErr != nil || compensated != cacheQuotaOK {
 			common.SysError(fmt.Sprintf("failed to compensate reserved token quota: result=%d error=%v", compensated, compensateErr))

@@ -259,6 +259,10 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	}
 	if err := s.reserveToken(delta); err != nil {
 		s.rollbackFundingReserve(delta)
+		if errors.Is(err, model.ErrQuotaReservationCommitUnknown) {
+			s.recordReconciliation(errTaskQuotaCommitUnknown)
+			s.refundPrincipal = false
+		}
 		if s.reconciliationErr != nil {
 			return s.reconciliationErr
 		}
@@ -306,6 +310,10 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 
 	if effectiveQuota > 0 {
 		if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
+			if errors.Is(err, model.ErrQuotaReservationCommitUnknown) {
+				common.SysError(fmt.Sprintf("task token reservation requires reconciliation (user=%d token=%d quota=%d)", s.relayInfo.UserId, s.relayInfo.TokenId, effectiveQuota))
+				return types.NewError(ErrTaskBillingReconciliation, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+			}
 			if errors.Is(err, ErrInsufficientTokenQuota) {
 				return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 			}
@@ -328,6 +336,10 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 				}
 			}
 			s.tokenConsumed = 0
+		}
+		if errors.Is(err, model.ErrQuotaReservationCommitUnknown) {
+			common.SysError(fmt.Sprintf("task wallet reservation requires reconciliation (user=%d token=%d quota=%d)", s.relayInfo.UserId, s.relayInfo.TokenId, effectiveQuota))
+			return types.NewError(ErrTaskBillingReconciliation, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		// TODO: model 层应定义哨兵错误（如 ErrNoActiveSubscription），用 errors.Is 替代字符串匹配
 		if errors.Is(err, ErrInsufficientWalletQuota) {
@@ -411,6 +423,10 @@ func (s *BillingSession) reserveToken(delta int) error {
 		return nil
 	}
 	if err := PreConsumeTokenQuota(s.relayInfo, delta); err != nil {
+		if errors.Is(err, model.ErrQuotaReservationCommitUnknown) {
+			common.SysError(fmt.Sprintf("additional task token reservation requires reconciliation (user=%d token=%d delta=%d)", s.relayInfo.UserId, s.relayInfo.TokenId, delta))
+			return err
+		}
 		if errors.Is(err, ErrInsufficientTokenQuota) {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}

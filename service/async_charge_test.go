@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func runAsyncChargeLossCases(t *testing.T) {
 	t.Log(model.DB.Dialector.Name(), version)
 	t.Run("refill-before-write", runAsyncChargeCacheRefillDuringSlowWrite)
 	t.Run("commit-response-lost", runAsyncChargeCommitResponseLost)
-	for _, kind := range []string{"wallet-debit", "token-credit", "mj-token", "unlimited"} {
+	for _, kind := range []string{"wallet-debit", "token-credit", "mj-token", "unlimited", "initial-wallet", "initial-token"} {
 		t.Run("tracking/"+kind, func(t *testing.T) { runAsyncChargeLossCase(t, kind, true) })
 	}
 	for _, scenario := range []string{"reserve", "rollback", "wallet-refund", "token-refund", "settle", "token-credit-rejected", "token-debit-failed"} {
@@ -129,7 +130,7 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 		require.True(t, ok)
 		userKey := fmt.Sprintf("user:%d", u.Id)
 		target := tokenKey
-		if kind == "wallet-debit" {
+		if kind == "wallet-debit" || kind == "initial-wallet" {
 			target = userKey
 		}
 		cache.Server().SetPreHook(func(peer *redisserver.Peer, cmd string, args ...string) bool {
@@ -146,6 +147,10 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 			retry, err := (taskQuotaAdjustment{tokenID: tok.Id, tokenKey: tok.Key, delta: charge}).apply()
 			assert.Error(t, err)
 			assert.True(t, retry)
+		case "initial-wallet", "initial-token":
+			info.ForcePreConsume = true
+			require.NotNil(t, PreConsumeBilling(c, charge, info))
+			assert.Nil(t, info.Billing)
 		case "unlimited":
 			ok, err := model.ReserveTokenQuota(tok.Id, tok.Key, charge, true, true)
 			assert.Error(t, err)
@@ -663,13 +668,17 @@ func (tx lostTaskCommit) Commit() error {
 func runAsyncChargeCommitResponseLost(t *testing.T) {
 	t.Helper()
 	for _, tc := range []struct {
-		name                                              string
-		lost, precharge, initialToken, wallet, tokenQuota int
+		name                                                                         string
+		lost, precharge, initialToken, wallet, tokenQuota, cachedWallet, cachedToken int
 	}{
-		{"wallet", 1, 100, 600, 940, 500},
-		{"token", 2, 100, 600, 940, 540},
-		{"reserve", 1, 80, 600, 900, 520},
-		{"reserve-rollback", 2, 80, 80, 920, 0},
+		{"initial-wallet", 2, 100, 600, 900, 600, 900, 600},
+		{"initial-token", 1, 100, 600, 1000, 500, 1000, 500},
+		{"initial-unlimited", 1, 100, 600, 1000, 500, 1000, 500},
+		{"reserve-token", 2, 80, 600, 920, 500, 920, 500},
+		{"wallet", 1, 100, 600, 940, 500, 900, 500},
+		{"token", 2, 100, 600, 940, 540, 940, 500},
+		{"reserve", 1, 80, 600, 900, 520, 900, 520},
+		{"reserve-rollback", 2, 80, 80, 920, 0, 900, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			oldBatch := common.BatchUpdateEnabled
@@ -680,18 +689,20 @@ func runAsyncChargeCommitResponseLost(t *testing.T) {
 			require.NoError(t, model.DB.Model(&u).Update("quota", 1000).Error)
 			token := model.Token{UserId: u.Id, Key: "ack-" + name, RemainQuota: tc.initialToken, Status: common.TokenStatusEnabled}
 			require.NoError(t, token.Insert())
-			if tc.name == "reserve-rollback" {
-				// Exhaust the token in Redis so its next reservation fails
-				// before SQL. The second commit is the wallet rollback.
-				cache := useMemberModelAccessMiniRedis(t)
-				cache.HSet("token:"+common.GenerateHMAC(token.Key), "Id", strconv.Itoa(token.Id), "RemainQuota", strconv.Itoa(tc.initialToken), "UsedQuota", "0")
-			}
+			cache := useMemberModelAccessMiniRedis(t)
+			userKey, tokenKey := fmt.Sprintf("user:%d", u.Id), "token:"+common.GenerateHMAC(token.Key)
+			cache.HSet(tokenKey, "Id", strconv.Itoa(token.Id), "RemainQuota", strconv.Itoa(tc.initialToken), "UsedQuota", "0")
+			_, err := model.GetUserCache(u.Id)
+			require.NoError(t, err)
+			require.Equal(t, "1000", cache.HGet(userKey, "Quota"))
 			info := &relaycommon.RelayInfo{UserId: u.Id, TokenId: token.Id, TokenKey: token.Key, ForcePreConsume: true}
 			info.UserSetting.BillingPreference = "wallet_only"
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/videos", nil)
-			session, apiErr := NewBillingSession(ctx, info, tc.precharge)
-			require.Nil(t, apiErr)
+			initial := strings.HasPrefix(tc.name, "initial-")
+			if !initial {
+				require.Nil(t, PreConsumeBilling(ctx, tc.precharge, info))
+			}
 			model.WaitForQuotaCacheWorkers()
 			db := model.DB
 			sqlDB, err := db.DB()
@@ -705,6 +716,21 @@ func runAsyncChargeCommitResponseLost(t *testing.T) {
 				assert.NoError(t, db.Unscoped().Delete(&token).Error)
 				assert.NoError(t, db.Unscoped().Delete(&u).Error)
 			})
+			if initial {
+				info.TokenUnlimited = tc.name == "initial-unlimited"
+				apiErr := PreConsumeBilling(ctx, tc.precharge, info)
+				require.NotNil(t, apiErr)
+				assert.ErrorIs(t, apiErr, ErrTaskBillingReconciliation)
+				assert.Nil(t, info.Billing)
+				assert.Equal(t, tc.wallet, getUserQuota(t, u.Id))
+				assert.Equal(t, tc.tokenQuota, getTokenRemainQuota(t, token.Id))
+				assert.Equal(t, tc.initialToken-tc.tokenQuota, getTokenUsedQuota(t, token.Id))
+				assert.Equal(t, strconv.Itoa(tc.wallet), cache.HGet(userKey, "Quota"))
+				assert.Equal(t, strconv.Itoa(tc.tokenQuota), cache.HGet(tokenKey, "RemainQuota"))
+				assert.Equal(t, strconv.Itoa(tc.initialToken-tc.tokenQuota), cache.HGet(tokenKey, "UsedQuota"))
+				return
+			}
+			session := info.Billing
 			if tc.precharge < 100 {
 				require.Error(t, session.Reserve(100))
 			} else {
@@ -712,6 +738,11 @@ func runAsyncChargeCommitResponseLost(t *testing.T) {
 			}
 			assert.Equal(t, tc.wallet, getUserQuota(t, u.Id))
 			assert.Equal(t, tc.tokenQuota, getTokenRemainQuota(t, token.Id))
+			// Never publish an unconfirmed credit or release an uncertain
+			// debit. A confirmed rollback of the other leg remains visible.
+			assert.Equal(t, strconv.Itoa(tc.cachedWallet), cache.HGet(userKey, "Quota"))
+			assert.Equal(t, strconv.Itoa(tc.cachedToken), cache.HGet(tokenKey, "RemainQuota"))
+			assert.Equal(t, strconv.Itoa(tc.initialToken-tc.cachedToken), cache.HGet(tokenKey, "UsedQuota"))
 			assert.False(t, session.NeedsRefund())
 			session.Refund(ctx)
 			WaitForBackgroundWork()
