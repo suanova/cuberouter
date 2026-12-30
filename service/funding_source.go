@@ -181,12 +181,17 @@ func retryTaskCredits() {
 	var failed []taskQuotaAdjustment
 	for _, credit := range pending {
 		retry, err := credit.apply()
-		if err != nil {
-			common.SysError(fmt.Sprintf("task credit failed (user=%d token=%d quota=%d retry=%t): %v", credit.userID, credit.tokenID, credit.delta, retry, err))
+		if err == nil {
+			continue
 		}
-		if retry {
-			failed = append(failed, credit)
+		if !retry {
+			// An unknown COMMIT, missing row or wallet cap needs an
+			// operator decision. Never replay or bypass the quota limit.
+			common.SysError(fmt.Sprintf("task credit requires manual reconciliation (user=%d token=%d quota=%d): %v", credit.userID, credit.tokenID, credit.delta, err))
+			continue
 		}
+		common.SysError(fmt.Sprintf("retrying task credit (user=%d token=%d quota=%d): %v", credit.userID, credit.tokenID, credit.delta, err))
+		failed = append(failed, credit)
 	}
 	taskCreditRetries.Lock()
 	defer taskCreditRetries.Unlock()
