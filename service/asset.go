@@ -190,6 +190,8 @@ func normalizeAssetEndpoint(endpoint string) string {
 type assetRequestScope struct {
 	explicitLibraryID string
 	groups            []string
+	organizationID    int
+	responsibleUserID int
 }
 
 type assetRequestScopeKey struct{}
@@ -206,12 +208,101 @@ func WithAssetRequestScope(ctx context.Context, explicitLibraryID string, caller
 	})
 }
 
+// WithOrganizationAssetRequestScope attaches organization API key caller
+// inputs to ctx. Assigned libraries are resolved for the responsible member.
+func WithOrganizationAssetRequestScope(ctx context.Context, explicitLibraryID string, organizationID, responsibleUserID int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, assetRequestScopeKey{}, assetRequestScope{
+		explicitLibraryID: strings.TrimSpace(explicitLibraryID),
+		organizationID:    organizationID,
+		responsibleUserID: responsibleUserID,
+	})
+}
+
 func assetRequestScopeFromContext(ctx context.Context) (assetRequestScope, bool) {
 	if ctx == nil {
 		return assetRequestScope{}, false
 	}
 	scope, ok := ctx.Value(assetRequestScopeKey{}).(assetRequestScope)
 	return scope, ok
+}
+
+// AssetCallerIsOrganizationToken reports whether the gin request is
+// authenticated by an organization-scoped API key. Playground organization
+// contexts use a temporary token with id 0 and stay on the personal path.
+func AssetCallerIsOrganizationToken(c *gin.Context) bool {
+	return c.GetInt("token_id") > 0 &&
+		common.GetContextKeyString(c, constant.ContextKeyScopeType) == model.AccountContextTypeOrganization
+}
+
+func organizationAssetCallerIdentity(c *gin.Context) (organizationID, responsibleUserID int) {
+	organizationID = common.GetContextKeyInt(c, constant.ContextKeyOrganizationId)
+	responsibleUserID = common.GetContextKeyInt(c, constant.ContextKeyResponsibleUserId)
+	if responsibleUserID <= 0 {
+		responsibleUserID = c.GetInt("id")
+	}
+	return organizationID, responsibleUserID
+}
+
+// AssetCallerContextFromGin builds the asset request scope from the gin caller.
+// Organization API keys resolve against the responsible member's assigned
+// organization libraries; all other callers keep the group path.
+func AssetCallerContextFromGin(c *gin.Context, explicitLibraryID string) context.Context {
+	if AssetCallerIsOrganizationToken(c) {
+		organizationID, responsibleUserID := organizationAssetCallerIdentity(c)
+		return WithOrganizationAssetRequestScope(c.Request.Context(), explicitLibraryID, organizationID, responsibleUserID)
+	}
+	return WithAssetRequestScope(c.Request.Context(), explicitLibraryID, AssetCallerGroups(c))
+}
+
+// loadOrganizationCallerAssetLibraries returns the live organization asset
+// libraries assigned to an active member of an active organization. Deleted
+// libraries and stale assignment ids are ignored.
+func loadOrganizationCallerAssetLibraries(organizationID, responsibleUserID int) (map[string]model.OrganizationAssetLibrary, error) {
+	libraries := make(map[string]model.OrganizationAssetLibrary)
+	if organizationID <= 0 || responsibleUserID <= 0 {
+		return libraries, nil
+	}
+	var organization model.Organization
+	if err := model.DB.Select("id", "status").Where("id = ?", organizationID).First(&organization).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return libraries, nil
+		}
+		return nil, err
+	}
+	if organization.Status != model.OrganizationStatusActive {
+		return libraries, nil
+	}
+	var member model.OrganizationMember
+	if err := model.DB.Select("id", "asset_libraries").
+		Where("organization_id = ? AND user_id = ? AND status = ?", organizationID, responsibleUserID, model.OrganizationMemberStatusActive).
+		First(&member).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return libraries, nil
+		}
+		return nil, err
+	}
+	assignedIDs := model.ParseMemberAssetLibraries(member.AssetLibraries)
+	if len(assignedIDs) == 0 {
+		return libraries, nil
+	}
+	assigned := make(map[string]struct{}, len(assignedIDs))
+	for _, libraryID := range assignedIDs {
+		assigned[libraryID] = struct{}{}
+	}
+	organizationLibraries, err := model.ListOrganizationAssetLibraries(organizationID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range organizationLibraries {
+		library := organizationLibraries[i]
+		if _, ok := assigned[library.LibraryId]; ok {
+			libraries[library.LibraryId] = library
+		}
+	}
+	return libraries, nil
 }
 
 // AssetCallerGroups resolves the caller groups used to select and authorize
@@ -289,7 +380,26 @@ func assetLibraryAllowsGroups(channelConfig setting.AssetProviderChannel, caller
 // AssetLibraryCallerAccess reports whether the caller's groups may access the
 // given library. resolved is false when the library config or its inherited
 // channel groups cannot be resolved (callers keep legacy fail-open behavior).
+// Organization tokens and organization library ids are fail-closed.
 func AssetLibraryCallerAccess(c *gin.Context, libraryID string) (allowed bool, resolved bool) {
+	if AssetCallerIsOrganizationToken(c) {
+		organizationID, responsibleUserID := organizationAssetCallerIdentity(c)
+		libraries, err := loadOrganizationCallerAssetLibraries(organizationID, responsibleUserID)
+		if err != nil {
+			logger.LogError(c.Request.Context(), "load organization asset libraries failed: "+err.Error())
+			return false, true
+		}
+		_, ok := libraries[strings.TrimSpace(libraryID)]
+		return ok, true
+	}
+	exists, err := model.ExistsOrganizationAssetLibraryID(effectiveAssetLibraryKey(libraryID))
+	if err != nil {
+		logger.LogError(c.Request.Context(), "check organization asset library id failed: "+err.Error())
+		return false, true
+	}
+	if exists {
+		return false, true
+	}
 	channelConfig, ok := setting.GetAssetProviderChannel(effectiveAssetLibraryKey(libraryID))
 	if !ok {
 		return true, false
@@ -300,7 +410,17 @@ func AssetLibraryCallerAccess(c *gin.Context, libraryID string) (allowed bool, r
 // AssetCallerHasAnyLibrary reports whether any configured library is
 // accessible to the caller. It returns true when no library is configured so
 // handlers can surface the existing "not configured" error themselves.
+// Organization tokens require at least one assigned live organization library.
 func AssetCallerHasAnyLibrary(c *gin.Context) bool {
+	if AssetCallerIsOrganizationToken(c) {
+		organizationID, responsibleUserID := organizationAssetCallerIdentity(c)
+		libraries, err := loadOrganizationCallerAssetLibraries(organizationID, responsibleUserID)
+		if err != nil {
+			logger.LogError(c.Request.Context(), "load organization asset libraries failed: "+err.Error())
+			return false
+		}
+		return len(libraries) > 0
+	}
 	configs := setting.GetAssetProviderChannels()
 	if len(configs) == 0 {
 		return true
@@ -323,12 +443,21 @@ func AssetLibraryAllowedGroups(libraryID string) ([]string, bool) {
 	return assetLibraryAllowedGroups(channelConfig)
 }
 
-func selectedAssetLibrary(ctx context.Context) (string, setting.AssetProviderChannel, *AssetAPIError) {
+type assetLibrarySelection struct {
+	libraryID           string
+	channelConfig       setting.AssetProviderChannel
+	organizationLibrary *model.OrganizationAssetLibrary
+}
+
+func selectedAssetLibrary(ctx context.Context) (*assetLibrarySelection, *AssetAPIError) {
+	scope, hasScope := assetRequestScopeFromContext(ctx)
+	if hasScope && scope.organizationID > 0 {
+		return selectedOrganizationAssetLibrary(ctx, scope)
+	}
 	configs := setting.GetAssetProviderChannels()
 	if len(configs) == 0 {
-		return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
+		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
 	}
-	scope, hasScope := assetRequestScopeFromContext(ctx)
 	explicitLibraryID := scope.explicitLibraryID
 	checkProvider := func(libraryID string, channelConfig setting.AssetProviderChannel) *AssetAPIError {
 		if channelConfig.Provider != "" && channelConfig.Provider != setting.AssetProviderArk {
@@ -345,12 +474,12 @@ func selectedAssetLibrary(ctx context.Context) (string, setting.AssetProviderCha
 	if explicitLibraryID != "" {
 		channelConfig, ok := configs[explicitLibraryID]
 		if !ok {
-			return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusNotFound, AssetCodeLibraryNotFound, "library_id", "asset library not found")
+			return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeLibraryNotFound, "library_id", "asset library not found")
 		}
 		if apiErr := checkProvider(explicitLibraryID, channelConfig); apiErr != nil {
-			return "", setting.AssetProviderChannel{}, apiErr
+			return nil, apiErr
 		}
-		return explicitLibraryID, channelConfig, nil
+		return &assetLibrarySelection{libraryID: explicitLibraryID, channelConfig: channelConfig}, nil
 	}
 	if hasScope {
 		matches := make([]string, 0, len(configs))
@@ -361,32 +490,91 @@ func selectedAssetLibrary(ctx context.Context) (string, setting.AssetProviderCha
 		}
 		sort.Strings(matches)
 		if len(matches) == 0 {
-			return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this group")
+			return nil, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this group")
 		}
 		if len(matches) > 1 {
-			return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "library_id", "multiple asset libraries match this group; specify library_id")
+			return nil, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "library_id", "multiple asset libraries match this group; specify library_id")
 		}
 		channelConfig := configs[matches[0]]
 		if apiErr := checkProvider(matches[0], channelConfig); apiErr != nil {
-			return "", setting.AssetProviderChannel{}, apiErr
+			return nil, apiErr
 		}
-		return matches[0], channelConfig, nil
+		return &assetLibrarySelection{libraryID: matches[0], channelConfig: channelConfig}, nil
 	}
 	if channelConfig, ok := configs[setting.AssetProviderArk]; ok {
-		return setting.AssetProviderArk, channelConfig, nil
+		return &assetLibrarySelection{libraryID: setting.AssetProviderArk, channelConfig: channelConfig}, nil
 	}
 	if len(configs) == 1 {
 		for libraryID, channelConfig := range configs {
-			return libraryID, channelConfig, nil
+			return &assetLibrarySelection{libraryID: libraryID, channelConfig: channelConfig}, nil
 		}
 	}
-	return "", setting.AssetProviderChannel{}, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "library_id", "library_id is required")
+	return nil, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "library_id", "library_id is required")
+}
+
+func selectedOrganizationAssetLibrary(ctx context.Context, scope assetRequestScope) (*assetLibrarySelection, *AssetAPIError) {
+	if scope.explicitLibraryID != "" {
+		library, err := model.GetOrganizationAssetLibrary(scope.organizationID, scope.explicitLibraryID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeLibraryNotFound, "library_id", "asset library not found")
+			}
+			logger.LogError(ctx, "load organization asset library failed: "+err.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		libraries, err := loadOrganizationCallerAssetLibraries(scope.organizationID, scope.responsibleUserID)
+		if err != nil {
+			logger.LogError(ctx, "load organization asset libraries failed: "+err.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		if _, assigned := libraries[scope.explicitLibraryID]; !assigned {
+			return nil, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this member")
+		}
+		return &assetLibrarySelection{libraryID: scope.explicitLibraryID, organizationLibrary: library}, nil
+	}
+	libraries, err := loadOrganizationCallerAssetLibraries(scope.organizationID, scope.responsibleUserID)
+	if err != nil {
+		logger.LogError(ctx, "load organization asset libraries failed: "+err.Error())
+		return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	if len(libraries) == 0 {
+		return nil, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this member")
+	}
+	if len(libraries) > 1 {
+		return nil, NewAssetAPIError(http.StatusBadRequest, AssetCodeInvalidParameter, "library_id", "multiple asset libraries match this group; specify library_id")
+	}
+	var libraryID string
+	for id := range libraries {
+		libraryID = id
+		break
+	}
+	library := libraries[libraryID]
+	return &assetLibrarySelection{libraryID: libraryID, organizationLibrary: &library}, nil
 }
 
 func authorizeAssetLibraryAccess(ctx context.Context, libraryID string) *AssetAPIError {
 	scope, hasScope := assetRequestScopeFromContext(ctx)
 	if !hasScope {
 		return nil
+	}
+	if scope.organizationID > 0 {
+		libraries, err := loadOrganizationCallerAssetLibraries(scope.organizationID, scope.responsibleUserID)
+		if err != nil {
+			logger.LogError(ctx, "load organization asset libraries failed: "+err.Error())
+			return NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		if _, ok := libraries[strings.TrimSpace(libraryID)]; !ok {
+			return NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this member")
+		}
+		return nil
+	}
+	exists, err := model.ExistsOrganizationAssetLibraryID(effectiveAssetLibraryKey(libraryID))
+	if err != nil {
+		logger.LogError(ctx, "check organization asset library id failed: "+err.Error())
+		return NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+	}
+	if exists {
+		return NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this key")
 	}
 	channelConfig, ok := setting.GetAssetProviderChannel(effectiveAssetLibraryKey(libraryID))
 	if !ok {
@@ -403,21 +591,36 @@ func authorizeAssetLibraryAccess(ctx context.Context, libraryID string) *AssetAP
 }
 
 func resolveSelectedAssetUpstream(ctx context.Context) (*assetUpstream, *AssetAPIError) {
-	libraryID, channelConfig, apiErr := selectedAssetLibrary(ctx)
+	selection, apiErr := selectedAssetLibrary(ctx)
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	if channelConfig.ChannelId <= 0 {
+	if selection.organizationLibrary != nil {
+		library := selection.organizationLibrary
+		return buildOrganizationAssetUpstream(library, library.ProjectName, library.Endpoint, library.Region)
+	}
+	if selection.channelConfig.ChannelId <= 0 {
 		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
 	}
-	return resolveAssetUpstreamForTarget(libraryID, channelConfig, channelConfig.ChannelId, channelConfig.ProjectName, channelConfig.Endpoint, channelConfig.Region)
+	return resolveAssetUpstreamForTarget(selection.libraryID, selection.channelConfig, selection.channelConfig.ChannelId, selection.channelConfig.ProjectName, selection.channelConfig.Endpoint, selection.channelConfig.Region)
 }
 
 func resolveAssetUpstream() (*assetUpstream, *AssetAPIError) {
 	return resolveSelectedAssetUpstream(context.Background())
 }
 
-func resolveAssetUpstreamForGroup(group *model.AssetGroup) (*assetUpstream, *AssetAPIError) {
+func resolveAssetUpstreamForGroup(ctx context.Context, group *model.AssetGroup) (*assetUpstream, *AssetAPIError) {
+	if scope, hasScope := assetRequestScopeFromContext(ctx); hasScope && scope.organizationID > 0 {
+		library, err := model.GetOrganizationAssetLibrary(scope.organizationID, strings.TrimSpace(group.LibraryId))
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "organization asset library is unavailable")
+			}
+			logger.LogError(ctx, "load organization asset library failed: "+err.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		return buildOrganizationAssetUpstream(library, group.ProjectName, group.Endpoint, group.Region)
+	}
 	libraryID := effectiveAssetLibraryKey(group.LibraryId)
 	channelConfig, ok := setting.GetAssetProviderChannel(libraryID)
 	if !ok || channelConfig.ChannelId <= 0 {
@@ -1272,6 +1475,47 @@ func accessibleAssetLibraryIDs(ctx context.Context) ([]string, map[string]struct
 	if !hasScope {
 		return nil, nil, nil
 	}
+	if scope.organizationID > 0 {
+		libraries, err := loadOrganizationCallerAssetLibraries(scope.organizationID, scope.responsibleUserID)
+		if err != nil {
+			logger.LogError(ctx, "load organization asset libraries failed: "+err.Error())
+			return nil, nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		if scope.explicitLibraryID != "" {
+			if _, assigned := libraries[scope.explicitLibraryID]; assigned {
+				return []string{scope.explicitLibraryID}, map[string]struct{}{scope.explicitLibraryID: {}}, nil
+			}
+			if _, err := model.GetOrganizationAssetLibrary(scope.organizationID, scope.explicitLibraryID); err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil, nil, NewAssetAPIError(http.StatusNotFound, AssetCodeLibraryNotFound, "library_id", "asset library not found")
+				}
+				logger.LogError(ctx, "load organization asset library failed: "+err.Error())
+				return nil, nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+			}
+			return nil, nil, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this member")
+		}
+		if len(libraries) == 0 {
+			return nil, nil, NewAssetAPIError(http.StatusForbidden, AssetCodeAccessDenied, "", "asset library is not available for this member")
+		}
+		ids := make([]string, 0, len(libraries))
+		set := make(map[string]struct{}, len(libraries))
+		for libraryID := range libraries {
+			ids = append(ids, libraryID)
+			set[libraryID] = struct{}{}
+		}
+		sort.Strings(ids)
+		return ids, set, nil
+	}
+	if scope.explicitLibraryID != "" {
+		exists, err := model.ExistsOrganizationAssetLibraryID(scope.explicitLibraryID)
+		if err != nil {
+			logger.LogError(ctx, "check organization asset library id failed: "+err.Error())
+			return nil, nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		if exists {
+			return nil, nil, NewAssetAPIError(http.StatusNotFound, AssetCodeLibraryNotFound, "library_id", "asset library not found")
+		}
+	}
 	configs := setting.GetAssetProviderChannels()
 	if len(configs) == 0 {
 		return nil, nil, nil
@@ -1356,7 +1600,7 @@ func GetAsset(ctx context.Context, userID int, providerAssetId string) (*AssetVi
 	now := time.Now().Unix()
 	terminal := asset.Status == assetStatusActive || asset.Status == assetStatusFailed
 	if !terminal && (asset.LastSyncedAt == 0 || now-asset.LastSyncedAt >= 2) {
-		up, apiErr := resolveAssetUpstreamForGroup(group)
+		up, apiErr := resolveAssetUpstreamForGroup(ctx, group)
 		if apiErr != nil {
 			return nil, apiErr
 		}
@@ -1434,6 +1678,15 @@ func ListAssets(ctx context.Context, userID int, query ListAssetsQuery) (*AssetL
 	if accessErr != nil {
 		return nil, accessErr
 	}
+	var excludeLibraryIDs []string
+	if scope, hasScope := assetRequestScopeFromContext(ctx); !hasScope || scope.organizationID <= 0 {
+		orgLibraryIDs, excludeErr := model.ListOrganizationAssetLibraryIDsAnyState()
+		if excludeErr != nil {
+			logger.LogError(ctx, "list organization asset library ids failed: "+excludeErr.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		excludeLibraryIDs = orgLibraryIDs
+	}
 
 	var groupID int64
 	if query.GroupID != "" {
@@ -1475,13 +1728,14 @@ func ListAssets(ctx context.Context, userID int, query ListAssetsQuery) (*AssetL
 	}
 
 	rows, total, err := model.ListAssetsByUser(userID, model.AssetListFilter{
-		Provider:   provider,
-		Status:     query.Status,
-		AssetType:  query.AssetType,
-		GroupId:    groupID,
-		LibraryIds: accessibleLibraryIDs,
-		CursorId:   cursorID,
-		Limit:      maxResults + 1,
+		Provider:          provider,
+		Status:            query.Status,
+		AssetType:         query.AssetType,
+		GroupId:           groupID,
+		LibraryIds:        accessibleLibraryIDs,
+		ExcludeLibraryIds: excludeLibraryIDs,
+		CursorId:          cursorID,
+		Limit:             maxResults + 1,
 	})
 	if err != nil {
 		logger.LogError(ctx, "list assets failed: "+err.Error())
@@ -1539,7 +1793,7 @@ func DeleteAsset(ctx context.Context, userID int, providerAssetId string) *Asset
 	if apiErr := authorizeAssetLibraryAccess(ctx, assetResourceLibraryID(asset, group)); apiErr != nil {
 		return apiErr
 	}
-	up, apiErr := resolveAssetUpstreamForGroup(group)
+	up, apiErr := resolveAssetUpstreamForGroup(ctx, group)
 	if apiErr != nil {
 		return apiErr
 	}

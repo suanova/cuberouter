@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package service
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -139,7 +140,7 @@ func TestResolveAssetUpstreamUsesChannelQueueKey(t *testing.T) {
 	assert.Equal(t, 54, up.channelID)
 	assert.Equal(t, "channel:54", up.queueKey)
 
-	groupUp, apiErr := resolveAssetUpstreamForGroup(group)
+	groupUp, apiErr := resolveAssetUpstreamForGroup(context.Background(), group)
 	require.Nil(t, apiErr)
 	require.NotNil(t, groupUp)
 	assert.Equal(t, 54, groupUp.channelID)

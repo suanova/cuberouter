@@ -44,7 +44,7 @@ type submitAssetRequest struct {
 }
 
 func assetScopedContext(c *gin.Context, explicitLibraryID string) context.Context {
-	return service.WithAssetRequestScope(c.Request.Context(), explicitLibraryID, service.AssetCallerGroups(c))
+	return service.AssetCallerContextFromGin(c, explicitLibraryID)
 }
 
 func CreateAssetGroup(c *gin.Context) {
