@@ -31,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/ratelimit"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
 )
 
@@ -63,6 +64,25 @@ func TraceRateLimitSend(c *gin.Context, req *http.Request) *http.Request {
 	trace := &httptrace.ClientTrace{WroteHeaders: l.Sent}
 	ctx := context.WithValue(req.Context(), rateLeaseContextKey{}, l)
 	return req.WithContext(httptrace.WithClientTrace(ctx, trace))
+}
+
+// Gorilla writes the upgrade request with http.Request.Write. A successful
+// write is dispatch evidence even when the peer closes without responding.
+func DialRateLimitedWebsocket(c *gin.Context, dialer *websocket.Dialer, url string, header http.Header) (*websocket.Conn, *http.Response, error) {
+	lease := RateLease(c)
+	if lease == nil {
+		return dialer.Dial(url, header)
+	}
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			lease.Sent()
+		}
+	}}
+	conn, resp, err := dialer.DialContext(httptrace.WithClientTrace(c.Request.Context(), trace), url, header)
+	if resp != nil || err == nil {
+		lease.Sent()
+	}
+	return conn, resp, err
 }
 
 // Failed HTTP attempts can still carry authoritative usage. A partial

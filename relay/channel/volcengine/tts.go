@@ -1,7 +1,6 @@
 package volcengine
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -211,10 +210,7 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 	header.Set("Authorization", fmt.Sprintf("Bearer;%s", token))
 
 	service.MarkUpstreamAttempted(c)
-	conn, resp, dialErr := websocket.DefaultDialer.DialContext(context.Background(), requestURL, header)
-	if resp != nil || dialErr == nil {
-		service.MarkRateLimitSent(c)
-	}
+	conn, resp, dialErr := service.DialRateLimitedWebsocket(c, websocket.DefaultDialer, requestURL, header)
 	if dialErr != nil {
 		if resp != nil {
 			apiErr := types.NewErrorWithStatusCode(

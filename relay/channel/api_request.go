@@ -394,10 +394,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	}
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
 	service.MarkUpstreamAttempted(c)
-	targetConn, response, err := websocket.DefaultDialer.Dial(fullRequestURL, targetHeader)
-	if response != nil || err == nil {
-		service.MarkRateLimitSent(c)
-	}
+	targetConn, _, err := service.DialRateLimitedWebsocket(c, websocket.DefaultDialer, fullRequestURL, targetHeader)
 	if err != nil {
 		return nil, fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err)
 	}
