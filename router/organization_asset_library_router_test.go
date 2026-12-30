@@ -385,3 +385,35 @@ func TestOrganizationMemberAssetLibrariesRouter(t *testing.T) {
 		})
 	}
 }
+
+func TestOrganizationAssetLibraryAdminReadAllowsDissolvedOrganization(t *testing.T) {
+	router := setupOrganizationAssetLibraryRouterTest(t)
+	platformAdmin := createOrganizationPolicyRouterUser(t, "router-asset-lib-dissolved-platform-admin", common.RoleAdminUser)
+	owner := createOrganizationPolicyRouterUser(t, "router-asset-lib-dissolved-owner", common.RoleCommonUser)
+	organization, err := service.CreateOrganization(owner.Id, service.CreateOrganizationRequest{Name: "Router Dissolved Asset Library Org"})
+	require.NoError(t, err)
+	orgBase := "/api/organizations/" + strconv.Itoa(organization.Id)
+	adminBase := "/api/admin/organizations/" + strconv.Itoa(organization.Id)
+
+	recorder := organizationAssetLibraryRouterRequest(router, http.MethodPost, orgBase+"/asset-libraries", owner, organization.Id,
+		`{"library_id":"dissolved-ark","access_key":"AKLTdissolvedaccesskey1234","secret_key":"dissolvedsecretkey5678"}`)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+	require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", organization.Id).
+		Update("status", model.OrganizationStatusDissolved).Error)
+
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodGet, adminBase+"/asset-libraries", platformAdmin, 0, "")
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Contains(t, recorder.Body.String(), `"library_id":"dissolved-ark"`)
+
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPost, adminBase+"/asset-libraries", platformAdmin, 0,
+		`{"library_id":"dissolved-write","access_key":"AKLTdissolvedaccesskey1234","secret_key":"dissolvedsecretkey5678"}`)
+	require.Equal(t, http.StatusGone, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	assert.Contains(t, recorder.Body.String(), `"code":"organization_dissolved"`)
+
+	recorder = organizationAssetLibraryRouterRequest(router, http.MethodGet, orgBase+"/asset-libraries", owner, organization.Id, "")
+	require.Equal(t, http.StatusGone, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+}

@@ -493,6 +493,25 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 	})
 }
 
+func TestListOrganizationAssetLibrariesForActorAllowsPlatformAdminDissolvedRead(t *testing.T) {
+	owner, _, _, organization := setupOrganizationAssetLibraryTest(t)
+	_, err := CreateOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, organizationAssetLibraryTestInput("wumi-ark"))
+	require.NoError(t, err)
+	platformAdmin := createServiceTestUser(t, "asset-library-dissolved-platform-admin", common.RoleAdminUser)
+	require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", organization.Id).
+		Update("status", model.OrganizationStatusDissolved).Error)
+
+	listed, err := ListOrganizationAssetLibrariesForActor(platformAdmin.Id, organization.Id, OrganizationAccessModeAdmin)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, "wumi-ark", listed[0].LibraryId)
+
+	_, err = ListOrganizationAssetLibrariesForActor(owner.Id, organization.Id, OrganizationAccessModeManagement)
+	require.ErrorContains(t, err, "organization dissolved")
+	_, err = ListOrganizationAssetLibrariesForActor(platformAdmin.Id, organization.Id, OrganizationAccessModeReadOnly)
+	require.ErrorContains(t, err, "organization dissolved")
+}
+
 func TestOrganizationAssetLibraryMask(t *testing.T) {
 	cases := []struct {
 		name  string

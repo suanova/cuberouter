@@ -87,7 +87,7 @@ func ListOrganizationAssetLibrariesForActor(operatorUserId, organizationId int, 
 	if operatorUserId <= 0 || organizationId <= 0 {
 		return nil, errors.New("invalid organization request")
 	}
-	actor, err := GetOrganizationActorContextForAccessMode(operatorUserId, organizationId, accessMode, false)
+	actor, err := GetOrganizationActorContextForAccessMode(operatorUserId, organizationId, accessMode, accessMode == OrganizationAccessModeAdmin)
 	if err != nil {
 		return nil, err
 	}
