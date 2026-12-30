@@ -63,11 +63,75 @@ func seedGuardAsset(t *testing.T, db *gorm.DB, userID int, suffix, status string
 	return id
 }
 
+func seedGuardOrganization(t *testing.T, db *gorm.DB, ownerID int) *model.Organization {
+	t.Helper()
+	now := time.Now().Unix()
+	organization := &model.Organization{
+		Name:        "guard-org",
+		Slug:        fmt.Sprintf("guard-org-%d", guardAssetSeq.Add(1)),
+		Status:      model.OrganizationStatusActive,
+		OwnerUserId: ownerID,
+		CreatedBy:   ownerID,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	require.NoError(t, db.Create(organization).Error)
+	return organization
+}
+
+func seedGuardOrganizationLibrary(t *testing.T, db *gorm.DB, organizationID int, libraryID string) {
+	t.Helper()
+	now := time.Now().Unix()
+	suffix := strings.ToUpper(strings.ReplaceAll(libraryID, "-", ""))
+	require.NoError(t, db.Create(&model.OrganizationAssetLibrary{
+		OrganizationId: organizationID,
+		LibraryId:      libraryID,
+		Provider:       model.OrganizationAssetLibraryProviderArk,
+		AccessKey:      "AK" + suffix,
+		SecretKey:      "SK" + suffix,
+		ProjectName:    "proj",
+		Endpoint:       "https://ark.cn-beijing.volcengineapi.com",
+		Region:         "cn-beijing",
+		Qps:            8,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}).Error)
+}
+
+func seedGuardOrganizationMember(t *testing.T, db *gorm.DB, organizationID, userID int, role string, libraryIDs ...string) {
+	t.Helper()
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&model.OrganizationMember{
+		OrganizationId: organizationID,
+		UserId:         userID,
+		Role:           role,
+		Status:         model.OrganizationMemberStatusActive,
+		AssetLibraries: model.MarshalMemberAssetLibraries(libraryIDs),
+		JoinedAt:       now,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}).Error)
+}
+
+func guardOrganizationTokenContext(organizationID, responsibleUserID int) func(*gin.Context) {
+	return func(c *gin.Context) {
+		c.Set("token_id", 1)
+		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypeOrganization)
+		common.SetContextKey(c, constant.ContextKeyOrganizationId, organizationID)
+		common.SetContextKey(c, constant.ContextKeyResponsibleUserId, responsibleUserID)
+	}
+}
+
 func setupAssetGuardDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/asset-guard.db"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.Asset{}))
+	require.NoError(t, db.AutoMigrate(
+		&model.Asset{},
+		&model.Organization{},
+		&model.OrganizationMember{},
+		&model.OrganizationAssetLibrary{},
+	))
 	previousDB := model.DB
 	model.DB = db
 	t.Cleanup(func() { model.DB = previousDB })
@@ -429,54 +493,100 @@ func TestAssetReferenceGuardSkipsEmptyBody(t *testing.T) {
 	assert.True(t, result.reached)
 }
 
-func TestAssetReferenceGuardRejectsOrganizationTokenReferences(t *testing.T) {
+func TestAssetReferenceGuardAllowsOrganizationTokenAssignedLibrary(t *testing.T) {
 	db := setupAssetGuardDB(t)
-	assetID := seedGuardAsset(t, db, guardOwnerUser, "active", "active", 0)
+	organization := seedGuardOrganization(t, db, guardOwnerUser)
+	seedGuardOrganizationLibrary(t, db, organization.Id, "org-lib-a")
+	seedGuardOrganizationMember(t, db, organization.Id, guardOwnerUser, model.OrganizationRoleOwner, "org-lib-a")
+	assetID := seedGuardAsset(t, db, guardOwnerUser, "org-assigned", "active", 0)
+	require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", assetID).Update("library_id", "org-lib-a").Error)
+
 	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
-
-	orgResult := probeAssetGuard(t, guardOwnerUser, "application/json", body, func(c *gin.Context) {
-		c.Set("token_id", 1)
-		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypeOrganization)
-	})
-	assertGuardError(t, orgResult, http.StatusForbidden, "AccessDenied")
-
-	personalResult := probeAssetGuard(t, guardOwnerUser, "application/json", body, func(c *gin.Context) {
-		c.Set("token_id", 2)
-		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypePersonal)
-	})
-	assert.Equal(t, http.StatusOK, personalResult.recorder.Code)
-	assert.True(t, personalResult.reached)
+	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, guardOrganizationTokenContext(organization.Id, guardOwnerUser))
+	assert.Equal(t, http.StatusOK, result.recorder.Code)
+	assert.True(t, result.reached)
+	assert.Equal(t, body, string(result.body))
 }
 
-func TestAssetPersonalScopeOnly(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	run := func(scope string, tokenID int) *httptest.ResponseRecorder {
-		router := gin.New()
-		router.POST("/asset", func(c *gin.Context) {
-			if scope != "" {
-				common.SetContextKey(c, constant.ContextKeyScopeType, scope)
-			}
-			if tokenID > 0 {
-				c.Set("token_id", tokenID)
-			}
-			c.Next()
-		}, AssetPersonalScopeOnly(), func(c *gin.Context) {
-			c.Status(http.StatusOK)
-		})
-		recorder := httptest.NewRecorder()
-		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/asset", nil))
-		return recorder
+func TestAssetReferenceGuardRejectsOrganizationTokenUnassignedLibrary(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	organization := seedGuardOrganization(t, db, guardOwnerUser)
+	seedGuardOrganizationLibrary(t, db, organization.Id, "org-lib-a")
+	seedGuardOrganizationLibrary(t, db, organization.Id, "org-lib-b")
+	seedGuardOrganizationMember(t, db, organization.Id, guardOwnerUser, model.OrganizationRoleOwner, "org-lib-a")
+	assetID := seedGuardAsset(t, db, guardOwnerUser, "org-unassigned", "active", 0)
+	require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", assetID).Update("library_id", "org-lib-b").Error)
+
+	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
+	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, guardOrganizationTokenContext(organization.Id, guardOwnerUser))
+	assertGuardError(t, result, http.StatusForbidden, "AccessDenied")
+}
+
+func TestAssetReferenceGuardHidesOtherMemberOrganizationAsset(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	organization := seedGuardOrganization(t, db, guardOwnerUser)
+	seedGuardOrganizationLibrary(t, db, organization.Id, "org-lib-a")
+	seedGuardOrganizationMember(t, db, organization.Id, guardOwnerUser, model.OrganizationRoleOwner, "org-lib-a")
+	seedGuardOrganizationMember(t, db, organization.Id, guardForeignUser, model.OrganizationRoleMember, "org-lib-a")
+	assetID := seedGuardAsset(t, db, guardForeignUser, "org-foreign", "active", 0)
+	require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", assetID).Update("library_id", "org-lib-a").Error)
+
+	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
+	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, guardOrganizationTokenContext(organization.Id, guardOwnerUser))
+	assertGuardError(t, result, http.StatusNotFound, "AssetNotFound")
+}
+
+func TestAssetReferenceGuardRejectsPersonalCallerForOrganizationLibraryAsset(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	organization := seedGuardOrganization(t, db, guardOwnerUser)
+	seedGuardOrganizationLibrary(t, db, organization.Id, "org-lib-a")
+	assetID := seedGuardAsset(t, db, guardOwnerUser, "org-personal", "active", 0)
+	require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", assetID).Update("library_id", "org-lib-a").Error)
+
+	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
+	personalContext := func(c *gin.Context) {
+		c.Set("token_id", 2)
+		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypePersonal)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
 	}
+	cases := []struct {
+		name      string
+		optionRaw string
+	}{
+		{name: "platform config empty", optionRaw: `{}`},
+		{name: "platform config collides", optionRaw: `{"org-lib-a":{"channel_id":54,"groups":["default"]}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setAssetGuardProviderOption(t, tc.optionRaw)
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", body, personalContext)
+			assertGuardError(t, result, http.StatusForbidden, "AccessDenied")
+		})
+	}
+}
 
-	rejected := run(model.AccountContextTypeOrganization, 1)
-	var payload map[string]map[string]any
-	require.NoError(t, common.Unmarshal(rejected.Body.Bytes(), &payload))
-	assert.Equal(t, http.StatusForbidden, rejected.Code)
-	assert.Equal(t, "AccessDenied", payload["error"]["code"])
-	assert.Equal(t, "permission_error", payload["error"]["type"])
+func TestAssetReferenceGuardKeepsPlaygroundOrganizationContextPath(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	organization := seedGuardOrganization(t, db, guardOwnerUser)
+	seedGuardOrganizationLibrary(t, db, organization.Id, "org-lib-a")
+	seedGuardOrganizationMember(t, db, organization.Id, guardOwnerUser, model.OrganizationRoleOwner, "org-lib-a")
+	assetID := seedGuardAsset(t, db, guardOwnerUser, "playground", "active", 0)
+	require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", assetID).Update("library_id", "yiguang").Error)
+	setAssetGuardProviderOption(t, `{"yiguang":{"channel_id":54,"groups":["yiguang"]}}`)
 
-	assert.Equal(t, http.StatusOK, run(model.AccountContextTypePersonal, 1).Code)
-	assert.Equal(t, http.StatusOK, run(model.AccountContextTypeOrganization, 0).Code)
+	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
+	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, func(c *gin.Context) {
+		c.Set("token_id", 0)
+		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypeOrganization)
+		common.SetContextKey(c, constant.ContextKeyOrganizationId, organization.Id)
+		common.SetContextKey(c, constant.ContextKeyResponsibleUserId, guardOwnerUser)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "yiguang")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	})
+	assert.Equal(t, http.StatusOK, result.recorder.Code)
+	assert.True(t, result.reached)
+	assert.Equal(t, body, string(result.body))
 }
 
 func setAssetGuardProviderOption(t *testing.T, raw string) {

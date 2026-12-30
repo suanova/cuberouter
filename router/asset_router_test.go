@@ -129,6 +129,8 @@ func setupRouterAssetTest(t *testing.T) *routerAssetFixture {
 	database := model.DB
 	require.NoError(t, database.AutoMigrate(
 		&model.User{}, &model.Token{}, &model.Channel{}, &model.Asset{}, &model.AssetGroup{}, &model.Task{},
+		&model.Organization{}, &model.OrganizationMember{}, &model.OrganizationTokenSystemBlocker{},
+		&model.OrganizationAssetLibrary{},
 	))
 	fileServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -521,38 +523,262 @@ func TestProductionPluginRouteGuardMounted(t *testing.T) {
 	decodeRouterAssetError(t, recorder, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
 }
 
-func TestAssetRouterRejectsOrganizationToken(t *testing.T) {
+func TestAssetRouterOrganizationKeyFlow(t *testing.T) {
 	fixture := setupRouterAssetTest(t)
-	require.NoError(t, fixture.db.AutoMigrate(&model.Organization{}, &model.OrganizationMember{}, &model.OrganizationTokenSystemBlocker{}))
+	ownerID := routerAssetUserA
+	adminID := routerAssetUserB
+	const (
+		memberUserID     = 103
+		unassignedUserID = 104
+	)
+	require.NoError(t, fixture.db.Create(&model.User{
+		Id: memberUserID, Username: "router-org-member", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Quota: 1000, Group: "default", AffCode: "router-org-aff-member", AuthVersion: 1,
+	}).Error)
+	require.NoError(t, fixture.db.Create(&model.User{
+		Id: unassignedUserID, Username: "router-org-unassigned", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Quota: 1000, Group: "default", AffCode: "router-org-aff-unassigned", AuthVersion: 1,
+	}).Error)
+
 	org := &model.Organization{
 		Name: "asset-org", Slug: "asset-org-" + fixture.suffix, Group: "default",
+		Status: model.OrganizationStatusActive, Quota: 1000,
+		OwnerUserId: ownerID, CreatedBy: ownerID,
+	}
+	require.NoError(t, fixture.db.Create(org).Error)
+	now := time.Now().Unix()
+	for _, library := range []model.OrganizationAssetLibrary{
+		{LibraryId: "org-lib-a", ProjectName: "proj-a", AccessKey: "AKORGLIBA", SecretKey: "SKORGLIBA"},
+		{LibraryId: "org-lib-b", ProjectName: "proj-b", AccessKey: "AKORGLIBB", SecretKey: "SKORGLIBB"},
+	} {
+		library.OrganizationId = org.Id
+		library.Provider = model.OrganizationAssetLibraryProviderArk
+		library.Endpoint = fixture.ark.server.URL
+		library.Region = "cn-beijing"
+		library.Qps = 10000
+		library.CreatedAt = now
+		library.UpdatedAt = now
+		require.NoError(t, fixture.db.Create(&library).Error)
+	}
+	for _, member := range []model.OrganizationMember{
+		{UserId: ownerID, Role: model.OrganizationRoleOwner, AssetLibraries: model.MarshalMemberAssetLibraries([]string{"org-lib-a"})},
+		{UserId: adminID, Role: model.OrganizationRoleAdmin, AssetLibraries: model.MarshalMemberAssetLibraries([]string{"org-lib-b"})},
+		{UserId: memberUserID, Role: model.OrganizationRoleMember, AssetLibraries: model.MarshalMemberAssetLibraries([]string{"org-lib-a", "org-lib-b"})},
+		{UserId: unassignedUserID, Role: model.OrganizationRoleMember},
+	} {
+		member.OrganizationId = org.Id
+		member.Status = model.OrganizationMemberStatusActive
+		member.JoinedAt = now
+		member.CreatedAt = now
+		member.UpdatedAt = now
+		require.NoError(t, fixture.db.Create(&member).Error)
+	}
+	for _, token := range []model.Token{
+		{Id: 4, UserId: ownerID, Key: "assetorgowner", Name: "org-owner", Visibility: model.TokenVisibilityPrivate, ResponsibleUserId: ownerID, CreatorUserId: ownerID},
+		{Id: 5, UserId: adminID, Key: "assetorgadmin", Name: "org-admin", Visibility: model.TokenVisibilityPublic, ResponsibleUserId: adminID, CreatorUserId: ownerID},
+		{Id: 6, UserId: memberUserID, Key: "assetorgmember", Name: "org-member", Visibility: model.TokenVisibilityPrivate, ResponsibleUserId: memberUserID, CreatorUserId: ownerID},
+		{Id: 7, UserId: unassignedUserID, Key: "assetorgunassigned", Name: "org-unassigned", Visibility: model.TokenVisibilityPrivate, ResponsibleUserId: unassignedUserID, CreatorUserId: ownerID},
+	} {
+		token.Status = common.TokenStatusEnabled
+		token.ExpiredTime = -1
+		token.UnlimitedQuota = true
+		token.ScopeType = model.TokenScopeOrganization
+		token.ScopeId = org.Id
+		token.OrganizationId = org.Id
+		require.NoError(t, fixture.db.Create(&token).Error)
+	}
+
+	ownerGroupID := fixture.groupID + "-owner"
+	ownerAssetID := fixture.assetID + "-owner"
+	adminGroupID := fixture.groupID + "-admin"
+	adminAssetID := fixture.assetID + "-admin"
+	fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+		if body["ProjectName"] == "proj-b" {
+			return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q}}`, adminGroupID)
+		}
+		return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q}}`, ownerGroupID)
+	})
+	fixture.ark.on("CreateAsset", func(body map[string]any) (int, string) {
+		if body["ProjectName"] == "proj-b" {
+			return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q}}`, adminAssetID)
+		}
+		return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q}}`, ownerAssetID)
+	})
+	fixture.ark.on("GetAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, fmt.Sprintf(`{"ResponseMetadata":{},"Result":{"Id":%q,"Status":"Processing"}}`, body["Id"])
+	})
+	fixture.ark.on("DeleteAsset", func(body map[string]any) (int, string) {
+		return http.StatusOK, `{"ResponseMetadata":{},"Result":{}}`
+	})
+
+	// 未分配任何组织库的成员直接 403。
+	unassignedGroup := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgunassigned", `{"name":"unassigned_group"}`)
+	decodeRouterAssetError(t, unassignedGroup, http.StatusForbidden, "AccessDenied", "permission_error", "")
+	unassignedList := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", "assetorgunassigned", "")
+	decodeRouterAssetError(t, unassignedList, http.StatusForbidden, "AccessDenied", "permission_error", "")
+
+	// 显式 library_id：本组织存在但未分配 -> 403；不存在/属于其他组织 -> 404。
+	unassignedLibrary := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgowner",
+		`{"name":"owner_bad_library","library_id":"org-lib-b"}`)
+	decodeRouterAssetError(t, unassignedLibrary, http.StatusForbidden, "AccessDenied", "permission_error", "")
+	missingLibrary := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgowner",
+		`{"name":"owner_missing_library","library_id":"ghost-lib"}`)
+	decodeRouterAssetError(t, missingLibrary, http.StatusNotFound, "AssetLibraryNotFound", "not_found_error", "library_id")
+	assert.Equal(t, 0, fixture.ark.callCount("CreateAssetGroup"))
+
+	// owner 私有 Key：单库自动选中，建组/提交/查询/列表/删除。
+	ownerGroup := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgowner", `{"name":"owner_group"}`)
+	require.Equal(t, http.StatusOK, ownerGroup.Code, ownerGroup.Body.String())
+	var groupResponse struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, common.Unmarshal(ownerGroup.Body.Bytes(), &groupResponse))
+	assert.Equal(t, ownerGroupID, groupResponse.ID)
+	var ownerGroupRow model.AssetGroup
+	require.NoError(t, fixture.db.Where("provider_group_id = ?", ownerGroupID).First(&ownerGroupRow).Error)
+	assert.Equal(t, ownerID, ownerGroupRow.UserId)
+	assert.Equal(t, "org-lib-a", ownerGroupRow.LibraryId)
+	assert.Equal(t, 0, ownerGroupRow.ChannelId)
+
+	ownerSubmit := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets", "assetorgowner",
+		fmt.Sprintf(`{"group_id":%q,"url":%q,"asset_type":"image","name":"owner_pic"}`, ownerGroupID, fixture.fileServer.URL+"/owner.png"))
+	require.Equal(t, http.StatusOK, ownerSubmit.Code, ownerSubmit.Body.String())
+	var submitResponse map[string]any
+	require.NoError(t, common.Unmarshal(ownerSubmit.Body.Bytes(), &submitResponse))
+	assert.Equal(t, ownerAssetID, submitResponse["id"])
+	var ownerAssetRow model.Asset
+	require.NoError(t, fixture.db.Where("provider_asset_id = ?", ownerAssetID).First(&ownerAssetRow).Error)
+	assert.Equal(t, ownerID, ownerAssetRow.UserId)
+	assert.Equal(t, "org-lib-a", ownerAssetRow.LibraryId)
+
+	ownerGet := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets/"+ownerAssetID, "assetorgowner", "")
+	require.Equal(t, http.StatusOK, ownerGet.Code, ownerGet.Body.String())
+	ownerList := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", "assetorgowner", "")
+	require.Equal(t, http.StatusOK, ownerList.Code, ownerList.Body.String())
+	var listResponse struct {
+		Total int64            `json:"total"`
+		Items []map[string]any `json:"items"`
+	}
+	require.NoError(t, common.Unmarshal(ownerList.Body.Bytes(), &listResponse))
+	assert.Equal(t, int64(1), listResponse.Total)
+	require.Len(t, listResponse.Items, 1)
+	assert.Equal(t, ownerAssetID, listResponse.Items[0]["id"])
+	explicitList := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets?library_id=org-lib-a", "assetorgowner", "")
+	require.Equal(t, http.StatusOK, explicitList.Code, explicitList.Body.String())
+	require.NoError(t, common.Unmarshal(explicitList.Body.Bytes(), &listResponse))
+	assert.Equal(t, int64(1), listResponse.Total)
+
+	ownerDelete := fixture.request(t, http.MethodDelete, "/doubao/api/v3/assets/"+ownerAssetID, "assetorgowner", "")
+	require.Equal(t, http.StatusOK, ownerDelete.Code, ownerDelete.Body.String())
+	afterDelete := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets/"+ownerAssetID, "assetorgowner", "")
+	decodeRouterAssetError(t, afterDelete, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
+
+	// 共享 public Key：按责任成员 admin 的分配判定（admin 只分配 org-lib-b，创建者 owner 只分配 org-lib-a）。
+	adminGroup := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgadmin", `{"name":"admin_group"}`)
+	require.Equal(t, http.StatusOK, adminGroup.Code, adminGroup.Body.String())
+	require.NoError(t, common.Unmarshal(adminGroup.Body.Bytes(), &groupResponse))
+	assert.Equal(t, adminGroupID, groupResponse.ID)
+	var adminGroupRow model.AssetGroup
+	require.NoError(t, fixture.db.Where("provider_group_id = ?", adminGroupID).First(&adminGroupRow).Error)
+	assert.Equal(t, adminID, adminGroupRow.UserId)
+	assert.Equal(t, "org-lib-b", adminGroupRow.LibraryId)
+
+	adminSubmit := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets", "assetorgadmin",
+		fmt.Sprintf(`{"group_id":%q,"url":%q,"asset_type":"image","name":"admin_pic"}`, adminGroupID, fixture.fileServer.URL+"/admin.png"))
+	require.Equal(t, http.StatusOK, adminSubmit.Code, adminSubmit.Body.String())
+	require.NoError(t, common.Unmarshal(adminSubmit.Body.Bytes(), &submitResponse))
+	assert.Equal(t, adminAssetID, submitResponse["id"])
+	var adminAssetRow model.Asset
+	require.NoError(t, fixture.db.Where("provider_asset_id = ?", adminAssetID).First(&adminAssetRow).Error)
+	assert.Equal(t, adminID, adminAssetRow.UserId)
+	assert.Equal(t, "org-lib-b", adminAssetRow.LibraryId)
+
+	adminList := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", "assetorgadmin", "")
+	require.Equal(t, http.StatusOK, adminList.Code, adminList.Body.String())
+	require.NoError(t, common.Unmarshal(adminList.Body.Bytes(), &listResponse))
+	assert.Equal(t, int64(1), listResponse.Total)
+	require.Len(t, listResponse.Items, 1)
+	assert.Equal(t, adminAssetID, listResponse.Items[0]["id"])
+
+	// 已分配同一库的另一成员私有 Key 看不到 admin 的素材。
+	memberList := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets?library_id=org-lib-b", "assetorgmember", "")
+	require.Equal(t, http.StatusOK, memberList.Code, memberList.Body.String())
+	require.NoError(t, common.Unmarshal(memberList.Body.Bytes(), &listResponse))
+	assert.Equal(t, int64(0), listResponse.Total)
+	assert.Empty(t, listResponse.Items)
+	memberGet := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets/"+adminAssetID, "assetorgmember", "")
+	decodeRouterAssetError(t, memberGet, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
+	memberDelete := fixture.request(t, http.MethodDelete, "/doubao/api/v3/assets/"+adminAssetID, "assetorgmember", "")
+	decodeRouterAssetError(t, memberDelete, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
+}
+
+func TestAssetRouterPersonalKeyExcludesOrganizationLibraries(t *testing.T) {
+	fixture := setupRouterAssetTest(t)
+	now := time.Now().Unix()
+	org := &model.Organization{
+		Name: "personal-exclusion-org", Slug: "personal-exclusion-org-" + fixture.suffix, Group: "default",
 		Status: model.OrganizationStatusActive, Quota: 1000,
 		OwnerUserId: routerAssetUserA, CreatedBy: routerAssetUserA,
 	}
 	require.NoError(t, fixture.db.Create(org).Error)
-	require.NoError(t, fixture.db.Create(&model.OrganizationMember{
-		OrganizationId: org.Id, UserId: routerAssetUserB, Role: model.OrganizationRoleMember,
-		Status: model.OrganizationMemberStatusActive,
+	require.NoError(t, fixture.db.Create(&model.OrganizationAssetLibrary{
+		OrganizationId: org.Id, LibraryId: "org-lib-a",
+		Provider: model.OrganizationAssetLibraryProviderArk, AccessKey: "AKORGLIBA", SecretKey: "SKORGLIBA",
+		ProjectName: "proj-a", Endpoint: fixture.ark.server.URL, Region: "cn-beijing", Qps: 10000,
+		CreatedAt: now, UpdatedAt: now,
 	}).Error)
-	require.NoError(t, fixture.db.Create(&model.Token{
-		Id: 4, UserId: routerAssetUserB, Key: "assetorgtoken", Status: common.TokenStatusEnabled,
-		Name: "asset-org-token", ExpiredTime: -1, UnlimitedQuota: true,
-		ScopeType: model.TokenScopeOrganization, ScopeId: org.Id, OrganizationId: org.Id,
-		Visibility: model.TokenVisibilityPrivate, ResponsibleUserId: routerAssetUserB,
-		CreatorUserId: routerAssetUserA,
-	}).Error)
-	now := time.Now().Unix()
+
+	orgGroup := &model.AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: routerAssetUserA, Provider: "ark", LibraryId: "org-lib-a",
+		ProviderGroupId: "org-group-" + fixture.suffix, Name: "org-group", GroupType: "AIGC",
+		ProjectName: "proj-a", Endpoint: fixture.ark.server.URL, Region: "cn-beijing",
+	}
+	require.NoError(t, fixture.db.Create(orgGroup).Error)
+	legacyGroup := &model.AssetGroup{
+		CreatedAt: now, UpdatedAt: now, UserId: routerAssetUserA, Provider: "ark",
+		ProviderGroupId: "legacy-group-" + fixture.suffix, Name: "legacy-group", GroupType: "AIGC",
+		ProjectName: "default", Endpoint: "https://ark.cn-beijing.volcengineapi.com", Region: "cn-beijing",
+	}
+	require.NoError(t, fixture.db.Create(legacyGroup).Error)
+	orgAssetID := fixture.assetID + "-org"
+	legacyAssetID := fixture.assetID + "-legacy"
 	require.NoError(t, fixture.db.Create(&model.Asset{
-		CreatedAt: now, UpdatedAt: now, UserId: routerAssetUserB, Provider: "ark",
-		ProviderAssetId: fixture.assetID, AssetType: "image", Status: "active",
+		CreatedAt: now, UpdatedAt: now, UserId: routerAssetUserA, Provider: "ark", LibraryId: "org-lib-a",
+		ProviderAssetId: orgAssetID, GroupId: orgGroup.ID, AssetType: "image", Status: "active",
+	}).Error)
+	require.NoError(t, fixture.db.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: routerAssetUserA, Provider: "ark",
+		ProviderAssetId: legacyAssetID, GroupId: legacyGroup.ID, AssetType: "image", Status: "active",
 	}).Error)
 
-	groupResp := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgtoken", `{"name":"org_group"}`)
-	decodeRouterAssetError(t, groupResp, http.StatusForbidden, "AccessDenied", "permission_error", "")
+	cases := []struct {
+		name    string
+		options map[string]string
+	}{
+		{name: "provider option unset", options: map[string]string{}},
+		{name: "provider option empty", options: map[string]string{setting.AssetProviderChannelsKey: "{}"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			common.OptionMapRWMutex.Lock()
+			common.OptionMap = tc.options
+			common.OptionMapRWMutex.Unlock()
 
-	listResp := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", "assetorgtoken", "")
-	decodeRouterAssetError(t, listResp, http.StatusForbidden, "AccessDenied", "permission_error", "")
-	assert.Equal(t, 0, fixture.ark.callCount("CreateAssetGroup"))
+			listResp := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", routerAssetTokenA, "")
+			require.Equal(t, http.StatusOK, listResp.Code, listResp.Body.String())
+			var listResponse struct {
+				Total int64            `json:"total"`
+				Items []map[string]any `json:"items"`
+			}
+			require.NoError(t, common.Unmarshal(listResp.Body.Bytes(), &listResponse))
+			assert.Equal(t, int64(1), listResponse.Total)
+			require.Len(t, listResponse.Items, 1)
+			assert.Equal(t, legacyAssetID, listResponse.Items[0]["id"])
+
+			explicitResp := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets?library_id=org-lib-a", routerAssetTokenA, "")
+			decodeRouterAssetError(t, explicitResp, http.StatusNotFound, "AssetLibraryNotFound", "not_found_error", "library_id")
+		})
+	}
 }
 
 func configureRouterAssetProvider(t *testing.T, fixture *routerAssetFixture, groups []string) {
