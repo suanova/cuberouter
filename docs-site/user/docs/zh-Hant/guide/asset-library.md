@@ -2,17 +2,34 @@
 
 > 上傳並管理用於影片生成的私域素材（圖像、影片、音頻），在生成請求中透過 `asset://<id>` 引用，由 CubeRouter 完成跨賬號隔離與引用校驗。
 
-素材庫是 CubeRouter 為私域虛擬人像等素材提供的統一入口：使用個人 API 金鑰上傳一次素材，入庫審核通過後即可在支援的影片生成接口中透過 `asset://` 引用，無需自行對接上游控制台，也無需長期維護素材 URL。
+素材庫是 CubeRouter 為私域虛擬人像等素材提供的統一入口：使用個人 API 金鑰（或組織管理員已分配組織素材庫的組織 API 金鑰）上傳一次素材，入庫審核通過後即可在支援的影片生成接口中透過 `asset://` 引用，無需自行對接上游控制台，也無需長期維護素材 URL。
 
 - 地址前綴：`https://<base_url>/doubao/api/v3/assets`
-- 鑑權方式：`Authorization: Bearer sk-xxxxxxxx`（與其它接口相同的**個人 API 金鑰**）
+- 鑑權方式：`Authorization: Bearer sk-xxxxxxxx`（與其它接口相同的**個人 API 金鑰**；組織 API 金鑰在分配組織素材庫後也可使用，見下方「組織素材庫」）
 - 計費：創建素材組、提交/查詢/刪除素材均**不收費**，不生成任務，也不寫消費日誌；後續影片生成請求按所選模型正常計費。
 - 歸屬：素材歸屬於**賬號（用戶）**，同一賬號下的多個個人 API 金鑰共享素材與素材組；不同賬號之間互相不可見、不可引用、不可刪除。
-- 組織金鑰：**不支援**。使用組織 API 金鑰調用素材庫或引用素材均返回 403 `AccessDenied`。
+- 組織金鑰：可使用組織管理員分配的組織素材庫（私有與共享組織金鑰均按責任成員判定）；未分配任何組織素材庫時調用返回 403 `AccessDenied`。組織金鑰不使用平台全域素材庫，個人金鑰也看不到組織素材庫中的素材。
 
 ::: tip 開通條件
-素材庫按 API 金鑰所屬分組開通。如果金鑰分組未開通該功能，調用時會返回 403 `AccessDenied`（`asset library is not available for this group`）。請確認金鑰所屬分組，或聯繫管理員開通。
+個人 API 金鑰按金鑰所屬分組開通素材庫。如果金鑰分組未開通該功能，調用時會返回 403 `AccessDenied`（`asset library is not available for this group`）。請確認金鑰所屬分組，或聯繫管理員開通。組織 API 金鑰不受分組白名單限制，以組織管理員分配為準。
 :::
+
+## 組織素材庫
+
+組織可以配置自己的火山方舟素材庫，由組織管理員分配給成員，成員透過**組織 API 金鑰**（私有或共享）使用；個人 API 金鑰仍使用平台全域素材庫，兩類素材互不可見。
+
+**使用前提**
+
+- 組織素材庫的 AK/SK 必須與組織成員影片生成所用的火山方舟賬號一致；`ProjectName` 必須與推理 API 金鑰可存取的專案一致。
+- 不匹配時表現為**素材上傳成功，但影片生成時回報素材不存在**。系統不做自動校驗，請配置前自行核對。
+
+**組織管理員配置與分配**
+
+1. 進入組織詳情頁的「素材庫」tab，點擊「新增素材庫」，填寫庫 ID、AK/SK、ProjectName、Endpoint、Region、QPS（Endpoint、Region、QPS 有預設值）並儲存。庫 ID 建立後不可修改，刪除後不可重複使用。
+2. 在「成員」頁的成員行操作選單中開啟「素材庫」，勾選該成員可用的素材庫（可多選）；不分配或清空即無權限，變更立即生效。
+3. 成員使用組織 API 金鑰時，可用庫即責任成員被分配的素材庫：未分配返回 403 `AccessDenied`；分配 1 個庫時可省略 `library_id`；分配多個庫時須在創建素材組或提交素材時顯式傳入 `library_id`（否則 400 `InvalidParameter`）；傳入未分配的庫返回 403 `AccessDenied`，不存在或不屬於本組織的庫返回 404 `AssetLibraryNotFound`。
+4. 共享組織 API 金鑰創建的素材組與素材歸責任成員（`responsible_user_id`），其他成員用自己的金鑰不可見、不可引用、不可刪除；成員之間素材仍相互隔離。
+5. 組織素材庫下仍有素材時預設不能刪除（409 `asset library still has assets`）；確認後可使用「強制刪除」，庫下素材將無法再存取且無法復原，庫 ID 也無法重複使用。
 
 ## 使用流程
 
@@ -39,7 +56,7 @@ Authorization: Bearer sk-xxxxxxxx
 Content-Type: application/json
 ```
 
-> **多素材庫說明**：站點可能為你開通了多個素材庫。通常無需傳入 `library_id`，系統會按調用者分組自動匹配；如果返回 400 `InvalidParameter` 且提示 `multiple asset libraries match this group; specify library_id`，請向管理員確認素材庫 ID 後在創建素材組或提交素材時傳入 `library_id`。
+> **多素材庫說明**：站點可能為你開通了多個素材庫。通常無需傳入 `library_id`，系統會按調用者分組（個人金鑰）或責任成員分配（組織金鑰）自動匹配；如果返回 400 `InvalidParameter` 且提示 `multiple asset libraries match this group; specify library_id`，請向管理員（或組織管理員）確認素材庫 ID 後在創建素材組或提交素材時傳入 `library_id`。
 
 ### 1. 創建素材組
 
@@ -267,9 +284,9 @@ curl -X DELETE https://<base_url>/doubao/api/v3/assets/asset-20261221000000-xxxx
 
 引用規則：
 
-- 只能引用**自己的**素材（同一賬號下任意個人 API 金鑰均可）；引用他人素材與引用不存在素材一樣返回 404 `AssetNotFound`。
+- 只能引用**自己的**素材（同一賬號下任意個人 API 金鑰均可；組織 API 金鑰為責任成員本人且所屬庫在分配範圍內的素材）；引用他人素材與引用不存在素材一樣返回 404 `AssetNotFound`。
 - 素材必須已處於 `active`，否則返回 400 `AssetNotReady`。
-- 調用金鑰的分組必須可以使用該素材所屬素材庫，否則返回 403 `AccessDenied`。
+- 調用金鑰必須可以使用該素材所屬素材庫（個人金鑰按分組白名單，組織金鑰按責任成員分配），否則返回 403 `AccessDenied`。
 - `asset://` 只能放在媒體 URL 字段；寫在 `prompt` 或文本內容中會返回 400 `AssetReferenceInPrompt`。描述素材時請使用「圖片1」「參考圖」等指代。
 - 通過校驗的請求中 `asset://` 會原樣傳給上游，網關不會改寫請求體。
 
@@ -307,15 +324,15 @@ curl https://<base_url>/v1/video/generations \
 
 | HTTP | `code` | 場景 |
 | --- | --- | --- |
-| 400 | `InvalidParameter` | 參數不合法：`url` 非 http(s)、`asset_type` 非法、`group_id` 格式錯誤、多個素材庫命中且未指定 `library_id`、`name` 超長、`max_results` 非法、請求體不是合法 JSON 等 |
+| 400 | `InvalidParameter` | 參數不合法：`url` 非 http(s)、`asset_type` 非法、`group_id` 格式錯誤、可用素材庫多於一個且未指定 `library_id`、`name` 超長、`max_results` 非法、請求體不是合法 JSON 等 |
 | 400 | `AssetNotReady` | 生成請求引用了尚未 `active` 的素材 |
 | 400 | `AssetReferenceInPrompt` | `prompt` 或文本字段中出現 `asset://` |
 | 400 | `UnsupportedMedia` | `HEAD` 預檢發現 `Content-Type` 或 `Content-Length` 不符合要求 |
 | 401 | `Unauthorized` | 缺少或無效的 API 金鑰 |
-| 403 | `AccessDenied` | API 金鑰分組未開通素材庫、金鑰受限（IP/分組）、使用組織金鑰調用或引用素材、用戶被封禁 |
+| 403 | `AccessDenied` | 個人金鑰分組未開通素材庫、組織金鑰未被分配組織素材庫、個人金鑰存取組織素材庫素材、金鑰受限（IP/分組）或賬號被封禁 |
 | 404 | `AssetNotFound` | 素材不存在、非本人或已刪除（三者返回相同響應） |
 | 404 | `AssetGroupNotFound` | 素材組不存在或非本人 |
-| 404 | `AssetLibraryNotFound` | 顯式指定的 `library_id` 不存在 |
+| 404 | `AssetLibraryNotFound` | 顯式指定的 `library_id` 不存在（組織金鑰場景還包含平台庫或其他組織的庫） |
 | 409 | `InvalidAction.RunningTaskDeletion` | 素材正被運行中的生成任務引用，無法刪除 |
 | 429 | `RateLimitExceeded` | 素材管控面排隊超時，請稍後重試 |
 | 500 | `InternalError` | 網關內部錯誤 |
@@ -351,8 +368,8 @@ curl https://<base_url>/v1/video/generations \
 
 常見原因：
 
-1. 使用的是**組織金鑰**。素材庫僅支援個人 API 金鑰，請在「API 金鑰」頁面創建個人金鑰。
-2. 當前金鑰的分組未開通素材庫。請確認分組或聯繫管理員。
+1. 使用的是**組織金鑰**，但責任成員未被組織管理員分配組織素材庫，或組織已停用/成員非 active。請聯繫組織管理員在組織詳情頁「素材庫」配置並分配。
+2. 個人金鑰的分組未開通素材庫。請確認分組或聯繫管理員。
 3. 金鑰設置了 IP 白名單等限制，或賬號被禁用。
 
 ### Q2: 查詢或引用素材返回 404 `AssetNotFound`？
