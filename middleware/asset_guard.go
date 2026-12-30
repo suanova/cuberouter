@@ -36,11 +36,15 @@ import (
 func AssetGroupAccess() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !service.AssetCallerHasAnyLibrary(c) {
+			message := "asset library is not available for this group"
+			if service.AssetCallerIsOrganizationToken(c) {
+				message = "asset library is not available for this member"
+			}
 			service.WriteAssetError(c, service.NewAssetAPIError(
 				http.StatusForbidden,
 				service.AssetCodeAccessDenied,
 				"",
-				"asset library is not available for this group",
+				message,
 			))
 			return
 		}

@@ -149,6 +149,7 @@ func TestOrganizationAssetLibrarySelection(t *testing.T) {
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusForbidden, apiErr.Status)
 		assert.Equal(t, AssetCodeAccessDenied, apiErr.Code)
+		assert.Equal(t, "asset library is not available for this member", apiErr.Message)
 		assert.Empty(t, fixture.ark.callsFor("CreateAssetGroup"))
 	})
 
@@ -286,6 +287,33 @@ func TestOrganizationAssetLibrarySelection(t *testing.T) {
 		explicitGroup, err := model.GetAssetGroupByProviderId(testAssetUserA, "ark", "group-empty-2")
 		require.NoError(t, err)
 		assert.Equal(t, "org-lib-b", explicitGroup.LibraryId)
+	})
+
+	t.Run("stale assigned library ids resolve to live libraries only", func(t *testing.T) {
+		fixture, org := setupOrganizationAssetServiceTest(t)
+		seedOrgAssetLibrary(t, fixture.db, org.Id, "org-lib-a", "proj-a", fixture.ark.server.URL, "cn-beijing")
+		retired := seedOrgAssetLibrary(t, fixture.db, org.Id, "retired-lib", "proj-r", fixture.ark.server.URL, "cn-beijing")
+		require.NoError(t, fixture.db.Model(&model.OrganizationAssetLibrary{}).Where("id = ?", retired.Id).
+			Update("deleted_at", time.Now().Unix()).Error)
+		fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+			return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-live"}}`
+		})
+
+		setOrgMemberAssetLibraries(t, fixture.db, org.Id, testAssetUserA, "retired-lib", "ghost-lib", "org-lib-a")
+		view, apiErr := CreateAssetGroup(orgAssetRequestContext("", org.Id, testAssetUserA), testAssetUserA, "g-stale-plus-live")
+		require.Nil(t, apiErr)
+		require.NotNil(t, view)
+		assert.Equal(t, "group-live", view.ID)
+		calls := fixture.ark.callsFor("CreateAssetGroup")
+		require.Len(t, calls, 1)
+		assert.Contains(t, calls[0].Authorization, "Credential=AKORGLIBA/")
+
+		setOrgMemberAssetLibraries(t, fixture.db, org.Id, testAssetUserA, "retired-lib", "ghost-lib")
+		_, apiErr = CreateAssetGroup(orgAssetRequestContext("", org.Id, testAssetUserA), testAssetUserA, "g-only-stale")
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.Status)
+		assert.Equal(t, AssetCodeAccessDenied, apiErr.Code)
+		assert.Len(t, fixture.ark.callsFor("CreateAssetGroup"), 1)
 	})
 }
 
@@ -764,6 +792,99 @@ func TestPersonalCallerCannotAccessOrganizationLibraryAssets(t *testing.T) {
 		assert.True(t, allowed)
 		assert.True(t, resolved)
 		assert.Empty(t, fixture.ark.callsFor("DeleteAsset"))
+	})
+}
+
+func TestPersonalCallerCannotCreateAssetsUnderOrganizationLibrary(t *testing.T) {
+	setupFixture := func(t *testing.T) *assetServiceFixture {
+		t.Helper()
+		fixture, org := setupOrganizationAssetServiceTest(t)
+		seedOrgAssetLibrary(t, fixture.db, org.Id, "org-lib-a", "proj-a", fixture.ark.server.URL, "cn-beijing")
+		retired := seedOrgAssetLibrary(t, fixture.db, org.Id, "retired-lib", "proj-r", fixture.ark.server.URL, "cn-beijing")
+		require.NoError(t, fixture.db.Model(&model.OrganizationAssetLibrary{}).Where("id = ?", retired.Id).
+			Update("deleted_at", time.Now().Unix()).Error)
+		return fixture
+	}
+	configureColliding := func(t *testing.T, fixture *assetServiceFixture) {
+		t.Helper()
+		configureAssetLibrariesRaw(t, fmt.Sprintf(
+			`{"ark":{"channel_id":54,"project_name":"proj","endpoint":%q,"region":"cn-beijing","qps":10000,"groups":["default"]},"org-lib-a":{"channel_id":54,"project_name":"proj-a","endpoint":%q,"region":"cn-beijing","qps":10000,"groups":["default"]}}`,
+			fixture.ark.server.URL, fixture.ark.server.URL,
+		))
+	}
+	configs := []struct {
+		name  string
+		setup func(t *testing.T, fixture *assetServiceFixture)
+	}{
+		{
+			name: "empty platform config",
+			setup: func(t *testing.T, _ *assetServiceFixture) {
+				clearAssetProviderChannelsOption(t)
+			},
+		},
+		{
+			name:  "colliding platform config",
+			setup: configureColliding,
+		},
+	}
+	for _, config := range configs {
+		t.Run(config.name, func(t *testing.T) {
+			fixture := setupFixture(t)
+			config.setup(t, fixture)
+			for _, libraryID := range []string{"org-lib-a", "retired-lib"} {
+				t.Run("create group with explicit "+libraryID, func(t *testing.T) {
+					_, apiErr := CreateAssetGroup(WithAssetRequestScope(context.Background(), libraryID, []string{"default"}), testAssetUserA, "g")
+					require.NotNil(t, apiErr)
+					assert.Equal(t, http.StatusNotFound, apiErr.Status)
+					assert.Equal(t, AssetCodeLibraryNotFound, apiErr.Code)
+					assert.Equal(t, "library_id", apiErr.Param)
+				})
+				t.Run("submit asset with explicit "+libraryID, func(t *testing.T) {
+					_, apiErr := SubmitAsset(WithAssetRequestScope(context.Background(), libraryID, []string{"default"}), testAssetUserA, testAssetTokenA, SubmitAssetInput{
+						URL: "https://files.example/a.png", AssetType: "image", Name: "a",
+					})
+					require.NotNil(t, apiErr)
+					assert.Equal(t, http.StatusNotFound, apiErr.Status)
+					assert.Equal(t, AssetCodeLibraryNotFound, apiErr.Code)
+					assert.Equal(t, "library_id", apiErr.Param)
+				})
+			}
+			assert.Empty(t, fixture.ark.callsFor("CreateAssetGroup"))
+			assert.Empty(t, fixture.ark.callsFor("CreateAsset"))
+		})
+	}
+
+	t.Run("colliding platform config auto-match skips organization library ids", func(t *testing.T) {
+		fixture := setupFixture(t)
+		configureColliding(t, fixture)
+		fixture.ark.on("CreateAssetGroup", func(body map[string]any) (int, string) {
+			return http.StatusOK, `{"ResponseMetadata":{},"Result":{"Id":"group-platform"}}`
+		})
+
+		view, apiErr := CreateAssetGroup(WithAssetRequestScope(context.Background(), "", []string{"default"}), testAssetUserA, "g-auto")
+		require.Nil(t, apiErr)
+		require.NotNil(t, view)
+		assert.Equal(t, "group-platform", view.ID)
+		group, err := model.GetAssetGroupByProviderId(testAssetUserA, "ark", "group-platform")
+		require.NoError(t, err)
+		assert.Equal(t, "ark", group.LibraryId)
+		calls := fixture.ark.callsFor("CreateAssetGroup")
+		require.Len(t, calls, 1)
+		assert.Contains(t, calls[0].Authorization, "Credential=AKTEST/")
+	})
+
+	t.Run("colliding platform config with no remaining platform library fails closed", func(t *testing.T) {
+		fixture := setupFixture(t)
+		configureAssetLibrariesRaw(t, fmt.Sprintf(
+			`{"org-lib-a":{"channel_id":54,"project_name":"proj-a","endpoint":%q,"region":"cn-beijing","qps":10000,"groups":["default"]}}`,
+			fixture.ark.server.URL,
+		))
+
+		_, apiErr := CreateAssetGroup(WithAssetRequestScope(context.Background(), "", []string{"default"}), testAssetUserA, "g-collision")
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusBadGateway, apiErr.Status)
+		assert.Equal(t, AssetCodeUpstreamUnavailable, apiErr.Code)
+		assert.Empty(t, fixture.ark.callsFor("CreateAssetGroup"))
 	})
 }
 

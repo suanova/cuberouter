@@ -614,8 +614,10 @@ func TestAssetRouterOrganizationKeyFlow(t *testing.T) {
 	// 未分配任何组织库的成员直接 403。
 	unassignedGroup := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgunassigned", `{"name":"unassigned_group"}`)
 	decodeRouterAssetError(t, unassignedGroup, http.StatusForbidden, "AccessDenied", "permission_error", "")
+	assert.Contains(t, unassignedGroup.Body.String(), "asset library is not available for this member")
 	unassignedList := fixture.request(t, http.MethodGet, "/doubao/api/v3/assets", "assetorgunassigned", "")
 	decodeRouterAssetError(t, unassignedList, http.StatusForbidden, "AccessDenied", "permission_error", "")
+	assert.Contains(t, unassignedList.Body.String(), "asset library is not available for this member")
 
 	// 显式 library_id：本组织存在但未分配 -> 403；不存在/属于其他组织 -> 404。
 	unassignedLibrary := fixture.request(t, http.MethodPost, "/doubao/api/v3/assets/groups", "assetorgowner",
@@ -710,6 +712,22 @@ func TestAssetRouterOrganizationKeyFlow(t *testing.T) {
 	decodeRouterAssetError(t, memberGet, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
 	memberDelete := fixture.request(t, http.MethodDelete, "/doubao/api/v3/assets/"+adminAssetID, "assetorgmember", "")
 	decodeRouterAssetError(t, memberDelete, http.StatusNotFound, "AssetNotFound", "not_found_error", "")
+
+	// 组织 Key 引用责任成员用个人路径建在平台库的素材：归属通过但库鉴权拒绝。
+	platformOwnedAssetID := fixture.assetID + "-platform-owned"
+	require.NoError(t, fixture.db.Create(&model.Asset{
+		CreatedAt: now, UpdatedAt: now, UserId: ownerID, Provider: "ark", LibraryId: "yiguang",
+		ProviderAssetId: platformOwnedAssetID, AssetType: "image", Status: "active",
+	}).Error)
+	videoEngine := gin.New()
+	SetVideoRouter(videoEngine)
+	videoBody := fmt.Sprintf(`{"model":"doubao-seedance-2-5-260628","content":[{"type":"image_url","image_url":{"url":"asset://%s"}}]}`, platformOwnedAssetID)
+	videoRequest := httptest.NewRequest(http.MethodPost, "/v1/videos/generations/tasks", strings.NewReader(videoBody))
+	videoRequest.Header.Set("Authorization", "Bearer sk-assetorgowner")
+	videoRequest.Header.Set("Content-Type", "application/json")
+	videoRecorder := httptest.NewRecorder()
+	videoEngine.ServeHTTP(videoRecorder, videoRequest)
+	decodeRouterAssetError(t, videoRecorder, http.StatusForbidden, "AccessDenied", "permission_error", "")
 }
 
 func TestAssetRouterPersonalKeyExcludesOrganizationLibraries(t *testing.T) {

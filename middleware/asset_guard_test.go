@@ -169,6 +169,24 @@ func probeAssetGuard(t *testing.T, userID int, contentType, body string, context
 	return result
 }
 
+func probeAssetGroupAccess(t *testing.T, userID int, contextSetup func(*gin.Context)) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/probe", func(c *gin.Context) {
+		c.Set("id", userID)
+		if contextSetup != nil {
+			contextSetup(c)
+		}
+		c.Next()
+	}, AssetGroupAccess(), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/probe", nil))
+	return recorder
+}
+
 func assertGuardError(t *testing.T, result guardProbeResult, wantStatus int, wantCode string) {
 	t.Helper()
 	assert.Equal(t, wantStatus, result.recorder.Code)
@@ -493,6 +511,38 @@ func TestAssetReferenceGuardSkipsEmptyBody(t *testing.T) {
 	assert.True(t, result.reached)
 }
 
+func TestAssetGroupAccessUsesMemberMessageForOrganizationToken(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	organization := seedGuardOrganization(t, db, guardOwnerUser)
+	seedGuardOrganizationMember(t, db, organization.Id, guardOwnerUser, model.OrganizationRoleOwner)
+
+	t.Run("organization token with zero assigned libraries", func(t *testing.T) {
+		result := probeAssetGroupAccess(t, guardOwnerUser, guardOrganizationTokenContext(organization.Id, guardOwnerUser))
+		assert.Equal(t, http.StatusForbidden, result.Code)
+		var payload map[string]map[string]any
+		require.NoError(t, common.Unmarshal(result.Body.Bytes(), &payload))
+		require.Len(t, payload, 1)
+		assert.Equal(t, "AccessDenied", payload["error"]["code"])
+		assert.Equal(t, "permission_error", payload["error"]["type"])
+		assert.Equal(t, "asset library is not available for this member", payload["error"]["message"])
+	})
+
+	t.Run("personal token with unmatched group keeps group message", func(t *testing.T) {
+		setAssetGuardProviderOption(t, `{"ark":{"channel_id":54,"groups":["other"]}}`)
+		result := probeAssetGroupAccess(t, guardOwnerUser, func(c *gin.Context) {
+			c.Set("token_id", 2)
+			common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypePersonal)
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		})
+		assert.Equal(t, http.StatusForbidden, result.Code)
+		var payload map[string]map[string]any
+		require.NoError(t, common.Unmarshal(result.Body.Bytes(), &payload))
+		require.Len(t, payload, 1)
+		assert.Equal(t, "AccessDenied", payload["error"]["code"])
+		assert.Equal(t, "asset library is not available for this group", payload["error"]["message"])
+	})
+}
+
 func TestAssetReferenceGuardAllowsOrganizationTokenAssignedLibrary(t *testing.T) {
 	db := setupAssetGuardDB(t)
 	organization := seedGuardOrganization(t, db, guardOwnerUser)
@@ -520,6 +570,28 @@ func TestAssetReferenceGuardRejectsOrganizationTokenUnassignedLibrary(t *testing
 	body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
 	result := probeAssetGuard(t, guardOwnerUser, "application/json", body, guardOrganizationTokenContext(organization.Id, guardOwnerUser))
 	assertGuardError(t, result, http.StatusForbidden, "AccessDenied")
+}
+
+func TestAssetReferenceGuardRejectsOrganizationTokenForPlatformLibraryAsset(t *testing.T) {
+	db := setupAssetGuardDB(t)
+	organization := seedGuardOrganization(t, db, guardOwnerUser)
+	seedGuardOrganizationLibrary(t, db, organization.Id, "org-lib-a")
+	seedGuardOrganizationMember(t, db, organization.Id, guardOwnerUser, model.OrganizationRoleOwner, "org-lib-a")
+	setAssetGuardProviderOption(t, `{"yiguang":{"channel_id":54,"groups":["default"]}}`)
+
+	cases := map[string]string{
+		"explicit platform library": "yiguang",
+		"default platform library":  "ark",
+	}
+	for name, libraryID := range cases {
+		t.Run(name, func(t *testing.T) {
+			assetID := seedGuardAsset(t, db, guardOwnerUser, "platform-owned", "active", 0)
+			require.NoError(t, db.Model(&model.Asset{}).Where("provider_asset_id = ?", assetID).Update("library_id", libraryID).Error)
+			body := fmt.Sprintf(`{"model":"m","image":"asset://%s"}`, assetID)
+			result := probeAssetGuard(t, guardOwnerUser, "application/json", body, guardOrganizationTokenContext(organization.Id, guardOwnerUser))
+			assertGuardError(t, result, http.StatusForbidden, "AccessDenied")
+		})
+	}
 }
 
 func TestAssetReferenceGuardHidesOtherMemberOrganizationAsset(t *testing.T) {

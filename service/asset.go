@@ -454,11 +454,31 @@ func selectedAssetLibrary(ctx context.Context) (*assetLibrarySelection, *AssetAP
 	if hasScope && scope.organizationID > 0 {
 		return selectedOrganizationAssetLibrary(ctx, scope)
 	}
+	explicitLibraryID := scope.explicitLibraryID
+	if explicitLibraryID != "" {
+		exists, err := model.ExistsOrganizationAssetLibraryID(explicitLibraryID)
+		if err != nil {
+			logger.LogError(ctx, "check organization asset library id failed: "+err.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		if exists {
+			return nil, NewAssetAPIError(http.StatusNotFound, AssetCodeLibraryNotFound, "library_id", "asset library not found")
+		}
+	}
 	configs := setting.GetAssetProviderChannels()
+	if len(configs) > 0 {
+		organizationLibraryIDs, err := model.ListOrganizationAssetLibraryIDsAnyState()
+		if err != nil {
+			logger.LogError(ctx, "list organization asset library ids failed: "+err.Error())
+			return nil, NewAssetAPIError(http.StatusInternalServerError, AssetCodeInternalError, "", "internal server error")
+		}
+		for _, libraryID := range organizationLibraryIDs {
+			delete(configs, libraryID)
+		}
+	}
 	if len(configs) == 0 {
 		return nil, NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "asset provider is not configured")
 	}
-	explicitLibraryID := scope.explicitLibraryID
 	checkProvider := func(libraryID string, channelConfig setting.AssetProviderChannel) *AssetAPIError {
 		if channelConfig.Provider != "" && channelConfig.Provider != setting.AssetProviderArk {
 			return NewAssetAPIError(http.StatusBadGateway, AssetCodeUpstreamUnavailable, "", "unsupported asset provider")
