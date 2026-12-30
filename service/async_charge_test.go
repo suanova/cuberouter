@@ -103,7 +103,7 @@ func runAsyncChargeLossCases(t *testing.T) {
 		t.Run("pending-"+scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario, true) })
 	}
 	for _, batch := range []bool{false, true} {
-		for _, kind := range []string{"redis-ack-wallet", "redis-ack-token", "task", "midjourney"} {
+		for _, kind := range []string{"redis-ack-wallet", "redis-ack-token", "unlimited-refund", "task", "midjourney"} {
 			t.Run(fmt.Sprintf("%s/batch=%t", kind, batch), func(t *testing.T) {
 				runAsyncChargeLossCase(t, kind, batch)
 			})
@@ -170,6 +170,21 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 		assert.Equal(t, wantUsed, cache.HGet(tokenKey, "UsedQuota"))
 		require.NotNil(t, apiErr)
 		assert.ErrorIs(t, apiErr, ErrTaskBillingReconciliation)
+		return
+	}
+	if kind == "unlimited-refund" {
+		require.NoError(t, model.DB.Model(&tok).Update("unlimited_quota", true).Error)
+		info.ForcePreConsume, info.TokenUnlimited = true, true
+		require.Nil(t, PreConsumeBilling(c, charge, info))
+		assert.Equal(t, 500, getTokenRemainQuota(t, tok.Id))
+		assert.Equal(t, 117, getTokenUsedQuota(t, tok.Id))
+		require.NoError(t, info.Billing.Refund(c))
+		require.NoError(t, info.Billing.Refund(c))
+		assert.Equal(t, 1000, getUserQuota(t, u.Id))
+		assert.Equal(t, 600, getTokenRemainQuota(t, tok.Id))
+		assert.Equal(t, 17, getTokenUsedQuota(t, tok.Id))
+		assert.Equal(t, "600", cache.HGet(tokenKey, "RemainQuota"))
+		assert.Equal(t, "17", cache.HGet(tokenKey, "UsedQuota"))
 		return
 	}
 	if kind != "task" && kind != "midjourney" {

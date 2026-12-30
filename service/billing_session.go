@@ -162,9 +162,9 @@ func (s *BillingSession) Refund(c *gin.Context) error {
 				common.SysLog("error refunding subscription extra reserved quota: " + extraErr.Error())
 			}
 		}
-		// Keep the existing pre-submission refund eligibility. Organization
-		// funding restores its token in its own transaction.
-		if tokenConsumed > 0 && !isPlayground && !tokenUnlimited && !isOrganizationFunding {
+		// Immediate personal reservations record usage even on unlimited
+		// tokens. Organization funding restores its own token atomically.
+		if tokenConsumed > 0 && !isPlayground && !isOrganizationFunding && (immediate || !tokenUnlimited) {
 			tokenErr = refundReservedToken(tokenId, tokenKey, tokenConsumed, immediate)
 			if tokenErr != nil {
 				common.SysLog("error refunding token quota: " + tokenErr.Error())
