@@ -556,6 +556,49 @@ func TestRateLimitHTTPUpstreamReceivesDefaultOutput(t *testing.T) {
 	}
 }
 
+func TestRateLimitHTTPRejectsLostOutputCap(t *testing.T) {
+	db := setupRelayUsageFailureTestDB(t)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		service.WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		require.NoError(t, conn.Close())
+	})
+	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true},{"id":2,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`
+	for _, tc := range []struct {
+		name    string
+		channel int
+		format  types.RelayFormat
+		body    string
+	}{
+		{"responses default", constant.ChannelTypeCodex, types.RelayFormatOpenAIResponses, `{"model":"public","input":"hi"}`},
+		{"responses explicit", constant.ChannelTypeCodex, types.RelayFormatOpenAIResponses, `{"model":"public","input":"hi","max_output_tokens":15}`},
+		{"claude zero", constant.ChannelTypeAnthropic, types.RelayFormatClaude, `{"model":"public","messages":[{}],"max_tokens":0}`},
+		{"claude legacy zero", constant.ChannelTypeAnthropic, types.RelayFormatClaude, `{"model":"public","messages":[{}],"max_tokens_to_sample":0}`},
+		{"converted zero", constant.ChannelTypeAnthropic, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_completion_tokens":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := rateLimitRouter(t, policy, func(c *gin.Context) {
+				defer common.CleanupBodyStorage(c)
+				if c.GetHeader("X-Scenario") == "probe" {
+					middleware.RequestLimits(c, "public").Admit(c, nil, 0, 100)
+					return
+				}
+				common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
+				Relay(c, tc.format)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "TPM output limit")
+			assert.Equal(t, http.StatusOK, limitRequest(r, "probe").Code)
+		})
+	}
+}
+
 func TestRateLimitHTTPDefaultOutputOnConvertedAndReplayBodies(t *testing.T) {
 	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true},{"id":2,"user_id":7,"metric":"requests","window_seconds":60,"limit":20,"enabled":true}]}`
 	for _, tc := range []struct {
@@ -586,6 +629,14 @@ func TestRateLimitHTTPDefaultOutputOnConvertedAndReplayBodies(t *testing.T) {
 				}
 				limits := middleware.RequestLimits(c, modelName)
 				require.NoError(t, limits.ApplyDefaultOutputLimit(c, request))
+				if tc.name == "responses" {
+					require.NoError(t, limits.ValidateOutputChannel(request, constant.ChannelTypeOpenAI))
+					require.ErrorContains(t, limits.ValidateOutputChannel(request, constant.ChannelTypeCodex), "TPM output limit")
+					require.NoError(t, middleware.RequestLimits(c, "other").ValidateOutputChannel(request, constant.ChannelTypeCodex))
+				}
+				if tc.name == "claude" || tc.name == "claude alias" {
+					require.NoError(t, limits.ValidateOutputChannel(request, constant.ChannelTypeAnthropic))
+				}
 				converted, err := common.Marshal(request)
 				require.NoError(t, err)
 				for attempt := 0; attempt < 2; attempt++ {

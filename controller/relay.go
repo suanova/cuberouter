@@ -152,6 +152,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		return
 	}
+	if err := limits.ValidateOutputChannel(request, common.GetContextKeyInt(c, constant.ContextKeyChannelType)); err != nil {
+		newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		return
+	}
 
 	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
 	needCountToken := constant.CountToken
@@ -275,6 +279,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		if lease := service.RateLease(c); lease != nil && relayInfo.RetryIndex > 0 {
+			if err := limits.ValidateOutputChannel(request, channel.Type); err != nil {
+				newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+				return
+			}
 			deny, retryErr := lease.Retry(c.Request.Context())
 			if !middleware.RateLimitResult(c, deny, retryErr) {
 				rateLimitResponded = true

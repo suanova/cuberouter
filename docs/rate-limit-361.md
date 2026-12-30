@@ -35,6 +35,8 @@
 5. 对没有可靠输出上限的生成路径，命中 TPM 时直接返回 400 并提示改用可设置上限的接口。包括 Realtime（在 WebSocket 升级前拒绝）、Responses 压缩、音频、图片生成及异步生成任务。单个供应商可能接受私有参数，但这些接口无法统一执行输出上限。仅 RPM、未匹配及旧模式不受此限制。向量、重排及独立搜索不需要生成上限。
 6. Claude 本地计数和视频任务查询只检查请求数，不占输出预算。已用完的用户次数会拦截查询，未向上游发送时退回本次名额。计费尝试标记不作为发送证据。Bedrock 调用沿请求上下文跟踪写入，共享 WebSocket、讯飞和火山 TTS 跟踪握手请求写入和响应，私有传输成功返回也视为已发出。没有写入、响应或用量证据的私有传输失败仍可能漏计。未安装模型限流中间件的原生视频与插件任务提交入口也读取一次新策略，沿用已绑定快照，不新增旧分组检查。异步生成任务只在提交时检查，未接入终态回调。
 
+渠道也会影响上限。首次调用在计价前检查，重试改选渠道后再次检查。命中 TPM 时，Codex 适配器会移除上限，生成请求直接返回 400。Anthropic、AWS 和 Vertex AI 转换可能把零值当作缺省值，因此遇到显式零上限时拒绝，不改写成更大的默认值。仅 RPM 不受影响。
+
 ## 验证记录
 
 Windows 11、Git Bash、Go 1.27.3 windows/amd64、Bun 1.5.0。测试使用临时本地缓存、隔离数据库、回环 HTTP 服务和独立 Redis 进程。以下命令中的外部 Redis 变量只可指向专用空实例。
@@ -53,9 +55,9 @@ go vet ./...
 
 ### 默认输出上限与 Redis 故障复测
 
-增加默认输出上限与共享 Redis 故障保护后，使用上面的命令复测。普通模式与竞态检测（GCC 16.2.0）各通过 41 个顶层测试，无跳过。重新执行构建、vet 和 relaykit 独立构建通过。
+增加默认输出上限与共享 Redis 故障保护后，使用上面的命令复测。普通模式与竞态检测（GCC 16.2.0）各通过 42 个顶层测试，无跳过。重新执行构建、vet 和 relaykit 独立构建通过。
 
-- 回环 HTTP 上游分别在常规转换和原始请求转发模式收到 `max_tokens=40`。验证 Chat、推理模型、Responses、Claude、Gemini 的字段选择、重放、显式值及零值、两个候选、仅 RPM 和向量请求。未请求真实供应商。
+- 回环 HTTP 上游分别在常规转换和原始请求转发模式收到 `max_tokens=40`。验证 Chat、推理模型、Responses、Claude、Gemini 的字段选择、重放、显式值及零值、两个候选、仅 RPM 和向量请求。另验 Responses 默认与显式上限、Claude 两种零值和 Chat 转 Claude 零值均在不支持这些参数的渠道被拒，拒绝后仍有完整的 RPM 和 TPM。验证了重选渠道时对同一请求的判断，未做跨供应商切换实测。未请求真实供应商。
 - 模拟 Redis 读取错误及本地策略缺失，确认返回 503，恢复读取后放行。单机未启用 Redis 时继续使用本地规则。策略读取故障期间，管理接口保留其他选项，限流编辑器将不可读的策略锁定。
 - 在 web 下执行 `bun run typecheck`、`bun run test src/features/system-settings --maxWorkers=4`（28 个文件、205 项通过）、变更组件和测试的 oxfmt、oxlint、`bun run build`。三库持久化记录为原方案验证，本轮未改表结构或读写选项的数据库操作，新增测试使用 SQLite。
 
@@ -74,7 +76,7 @@ go vet ./...
 
 ### 回归基线和未覆盖项
 
-`go test -count=1 -json ./pkg/ratelimit ./controller ./middleware ./service ./relay ./relay/helper ./relay/channel ./relay/channel/openai ./router` 在未设置外部服务测试变量时，含子测试 3530 通过、34 失败、35 跳过。原版用 git show 和 Go overlay 还原同一基线、去掉新增包，3458 通过、35 失败、34 跳过。当前失败均在基线复现，31 项为 Windows 临时数据库文件占用，另有传输错误分类及两项渠道亲和性断言。基线多一项 HTTP/2 重试失败。新增的外部 Redis 跳过项已在专用实例测试中执行。
+`go test -count=1 -json ./pkg/ratelimit ./controller ./middleware ./service ./relay ./relay/helper ./relay/channel ./relay/channel/openai ./router` 在未设置外部服务测试变量时，含子测试 3535 通过、35 失败、35 跳过。原版用 git show 和 Go overlay 还原同一基线、去掉新增包，3458 通过、35 失败、34 跳过。其中 34 项与基线相同，31 项为 Windows 临时数据库文件占用，另有传输错误分类及两项渠道亲和性断言。另各有一项不同的 HTTP/2 回环重试失败，均在基线多次运行时复现，本轮失败的 CannotRetryWithoutGetBody 单独重跑通过。新增的外部 Redis 跳过项已在专用实例测试中执行。
 
 中间回归曾出现两个额外的 HTTP/2 回环连接中断。用 `go test -count=25 -run '^TestUpstreamGetBody_HTTP2(CannotRetryWithoutGetBody|RetryAfterGracefulGoAway_PassThrough)$' ./relay/channel` 分别复测，原版两项各失败 1、2 次，当前代码各失败 2、3 次。两项都直接使用测试客户端，不经过限流器。保留原有断言。
 

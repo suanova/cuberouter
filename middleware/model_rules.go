@@ -74,6 +74,43 @@ func RequestLimits(c *gin.Context, model string) ModelLimits {
 
 func (m ModelLimits) NeedsTokens() bool { return m.output > 0 }
 
+// ValidateOutputChannel runs after defaults are applied and again when a
+// retry changes adaptors. A zero is explicit and must not be silently
+// rewritten to a provider default that can exceed the reservation.
+func (m ModelLimits) ValidateOutputChannel(req dto.Request, channelType int) error {
+	if !m.NeedsTokens() {
+		return nil
+	}
+	var zero bool
+	switch r := req.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if r.MaxTokens == nil && r.MaxCompletionTokens == nil {
+			return nil // Moderation has no generation budget.
+		}
+		zero = r.GetMaxTokens() == 0
+	case *dto.OpenAIResponsesRequest:
+		zero = r.MaxOutputTokens != nil && *r.MaxOutputTokens == 0
+	case *dto.ClaudeRequest:
+		zero = r.MaxTokens != nil && *r.MaxTokens == 0
+	case *dto.GeminiChatRequest:
+		zero = r.GenerationConfig.MaxOutputTokens != nil && *r.GenerationConfig.MaxOutputTokens == 0
+	default:
+		return nil
+	}
+	// Codex strips max_output_tokens even on converted requests. Claude
+	// and its cloud adaptors can replace a zero with their own default.
+	if channelType == constant.ChannelTypeCodex {
+		return errors.New(unsupportedOutputLimit)
+	}
+	if zero {
+		switch channelType {
+		case constant.ChannelTypeAnthropic, constant.ChannelTypeAws, constant.ChannelTypeVertexAi:
+			return errors.New(unsupportedOutputLimit)
+		}
+	}
+	return nil
+}
+
 // Requests without a per-generation cap must not start billable work
 // against a token reservation that the protocol cannot enforce.
 func (m ModelLimits) AdmitUncappedGeneration(c *gin.Context) bool {
