@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+// Package ratelimit selects and atomically accounts for relay request limits.
 package ratelimit
 
 import (
@@ -24,12 +25,115 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
 	"github.com/google/uuid"
 )
+
+type SubjectType string
+type ResourceType string
+type Metric string
+
+const (
+	// Defaulted and client-supplied output limits share the same safe bound.
+	MaxOutputTokens = math.MaxInt32 / 2
+
+	User SubjectType = "user"
+	// Reserved for future scopes. Neither is accepted by Rule.Validate.
+	Organization SubjectType = "organization"
+	Project      SubjectType = "project"
+
+	Model ResourceType = "model"
+
+	Requests Metric = "requests"
+	Tokens   Metric = "tokens"
+)
+
+type Subject struct {
+	Type SubjectType
+	ID   int
+}
+
+type Resource struct {
+	Type ResourceType
+	ID   string
+}
+
+// A zero Subject or Resource leaves that dimension unconstrained.
+type Rule struct {
+	ID       int
+	Subject  Subject
+	Resource Resource
+	Metric   Metric
+	Window   time.Duration
+	Limit    int64
+	Enabled  bool
+}
+
+// Validate checks a rule before it has been assigned a persistent ID.
+func (r Rule) Validate() error {
+	if r.Subject == (Subject{}) && r.Resource == (Resource{}) {
+		return errors.New("a rate limit requires a user or a model")
+	}
+	if r.Subject != (Subject{}) && (r.Subject.Type != User || r.Subject.ID <= 0) {
+		return errors.New("expected a user with a positive ID")
+	}
+	if r.Resource != (Resource{}) && (r.Resource.Type != Model || strings.TrimSpace(r.Resource.ID) == "") {
+		return errors.New("expected a model with a nonblank name")
+	}
+	if r.Metric != Requests && r.Metric != Tokens {
+		return errors.New("expected requests or tokens")
+	}
+	if r.Window <= 0 || r.Limit <= 0 {
+		return errors.New("rate limit window and limit must be positive")
+	}
+	return nil
+}
+
+type scope struct {
+	subject  Subject
+	resource Resource
+}
+
+// RuleSet is a read-only snapshot shared by admission and rule previews.
+type RuleSet struct {
+	byScope map[scope][]Rule
+}
+
+func NewRuleSet(rules []Rule) (*RuleSet, error) {
+	set := &RuleSet{byScope: make(map[scope][]Rule)}
+	seen := make(map[int]bool, len(rules))
+	for _, rule := range rules {
+		if rule.ID <= 0 || seen[rule.ID] {
+			return nil, fmt.Errorf("invalid or duplicate rate limit ID %d", rule.ID)
+		}
+		seen[rule.ID] = true
+		if err := rule.Validate(); err != nil {
+			return nil, fmt.Errorf("rate limit %d: %w", rule.ID, err)
+		}
+		if !rule.Enabled {
+			continue
+		}
+		key := scope{rule.Subject, rule.Resource}
+		set.byScope[key] = append(set.byScope[key], rule)
+	}
+	return set, nil
+}
+
+// Match returns every applicable rule for the authenticated actor and the
+// public model name, before upstream remapping. All must pass independently.
+func (s *RuleSet) Match(actorUserID int, publicModel string) []Rule {
+	user := Subject{Type: User, ID: actorUserID}
+	model := Resource{Type: Model, ID: publicModel}
+	var matches []Rule
+	matches = append(matches, s.byScope[scope{subject: user}]...)
+	matches = append(matches, s.byScope[scope{resource: model}]...)
+	return append(matches, s.byScope[scope{subject: user, resource: model}]...)
+}
 
 // Leave room for overages while keeping Redis Lua integer arithmetic exact.
 const MaxCount int64 = 1 << 40
@@ -288,4 +392,77 @@ func (l *Lease) apply(ctx context.Context, now int64, op string, old, tokens, rp
 		b.used = min(maxTotal, b.used+delta)
 	}
 	return nil, nil
+}
+
+// Each in-flight lease owns one hash field. Write absolute amounts so a
+// transport replay cannot apply the same delta twice. Close drops the field
+// but keeps the settled total until the original window expires.
+var applyScript = redis.NewScript(`
+local op, id = ARGV[1], ARGV[2]
+local denied, totals, amounts = {}, {}, {}
+for i,key in ipairs(KEYS) do
+ local offset = 3*(i-1)+2
+ local amount = tonumber(ARGV[offset+1])
+ local limit = tonumber(ARGV[offset+2])
+ local old = redis.call('HGET',key,id)
+ if op=='renew' and not old then return redis.error_reply('missing rate limit reservation') end
+ if op=='reserve' or old then
+  local used = tonumber(redis.call('HGET',key,'used') or '0')
+  local delta = amount - tonumber(old or '0')
+  if (op=='reserve' or op=='retry' or op=='renew') and delta>0 and used+delta>limit then
+   table.insert(denied,i)
+  end
+  totals[i]=math.min(4503599627370496,used+delta)
+  amounts[i]=amount
+ end
+end
+if #denied>0 then return denied end
+for i,key in ipairs(KEYS) do
+ if totals[i] then
+  redis.call('HSET',key,'used',string.format('%.0f',totals[i]))
+  if op=='close' then
+   redis.call('HDEL',key,id)
+  else
+   redis.call('HSET',key,id,string.format('%.0f',amounts[i]))
+  end
+  if op=='reserve' then redis.call('EXPIREAT',key,ARGV[3*i+2]) end
+ end
+end
+return denied
+`)
+
+func (l *Lease) redisApply(ctx context.Context, now int64, op string, tokens, rpm int64) (*Denial, error) {
+	var keys []string
+	var items []allocation
+	args := []any{op, l.id}
+	for _, item := range l.items {
+		if item.end <= now {
+			continue
+		}
+		amount := tokens
+		if item.rule.Metric == Requests {
+			amount = rpm
+		}
+		keys = append(keys, item.key)
+		items = append(items, item)
+		args = append(args, amount, item.rule.Limit, item.end)
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	result, err := applyScript.Run(ctx, l.engine.client, keys, args...).Slice()
+	if err != nil || len(result) == 0 {
+		return nil, err
+	}
+	deny := &Denial{}
+	for _, v := range result {
+		index, ok := v.(int64)
+		if !ok || index < 1 || index > int64(len(items)) {
+			return nil, errors.New("invalid rate limit reply")
+		}
+		item := items[index-1]
+		deny.Rules = append(deny.Rules, item.rule)
+		deny.RetryAfter = max(deny.RetryAfter, item.end-now)
+	}
+	return deny, nil
 }
