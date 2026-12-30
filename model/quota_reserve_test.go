@@ -298,8 +298,10 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				TrackUserQuotaCache(ctx, user.Id)
-				TrackTokenQuotaCache(ctx, token.Id, token.Key)
+				_, err := TrackUserQuotaCache(ctx, user.Id)
+				require.NoError(t, err)
+				_, err = TrackTokenQuotaCache(ctx, token.Id, token.Key)
+				require.NoError(t, err)
 				server.Del(getUserCacheKey(user.Id))
 				server.Del(getTokenCacheKey(token.Key))
 				for range 3 {
@@ -308,7 +310,7 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 					synctest.Wait()
 				}
 				require.NoError(t, populateUserCache(user))
-				_, err := cacheInitToken(token)
+				_, err = cacheInitToken(token)
 				require.NoError(t, err)
 				assert.False(t, server.Exists(getUserCacheKey(user.Id)))
 				assert.False(t, server.Exists(getTokenCacheKey(token.Key)))
@@ -361,9 +363,12 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 					server.SetError("ERR tracking unavailable")
 					defer server.SetError("")
 				}
-				walletChange = TrackUserQuotaCache(ctx, user.Id)
-				tokenChange = TrackTokenQuotaCache(ctx, token.Id, token.Key)
-				return nil
+				walletChange, err = TrackUserQuotaCache(ctx, user.Id)
+				if err != nil {
+					return err
+				}
+				tokenChange, err = TrackTokenQuotaCache(ctx, token.Id, token.Key)
+				return err
 			}))
 			// Even after renewal stops, a delayed publication must skip a
 			// replacement hash populated from an already committed balance.

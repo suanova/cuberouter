@@ -172,20 +172,20 @@ type QuotaCacheChange struct {
 	trackingFailed bool
 }
 
-func TrackUserQuotaCache(ctx context.Context, id int) QuotaCacheChange {
+func TrackUserQuotaCache(ctx context.Context, id int) (QuotaCacheChange, error) {
 	return trackQuotaCache(ctx, getUserCacheKey(id), id, false)
 }
 
-func TrackTokenQuotaCache(ctx context.Context, id int, key string) QuotaCacheChange {
+func TrackTokenQuotaCache(ctx context.Context, id int, key string) (QuotaCacheChange, error) {
 	if key == "" || !common.RedisEnabled {
-		return QuotaCacheChange{}
+		return QuotaCacheChange{}, nil
 	}
 	return trackQuotaCache(ctx, getTokenCacheKey(key), id, true)
 }
 
-func trackQuotaCache(ctx context.Context, key string, id int, token bool) QuotaCacheChange {
+func trackQuotaCache(ctx context.Context, key string, id int, token bool) (QuotaCacheChange, error) {
 	if !common.RedisEnabled || id <= 0 {
-		return QuotaCacheChange{}
+		return QuotaCacheChange{}, nil
 	}
 	// Each writer gets a single-use field in the live hash. A successful
 	// delta consumes its field atomically. A cold fill after eviction has
@@ -210,13 +210,24 @@ return ARGV[3]`
 		marker, err = track()
 	}
 	if err != nil {
-		// We cannot tell a live stale hash from a cold miss. Only invalidate
-		// after the caller confirms SQL committed, never on rollback.
 		common.SysError("failed to track quota cache: " + err.Error())
-		return QuotaCacheChange{key: key, id: id, token: token, trackingFailed: true}
+		if common.BatchUpdateEnabled {
+			// Invalidating a live hash would discard other nodes' pending
+			// debits. Abort before COMMIT and remove only our own marker.
+			common.RDB.HDel(context.Background(), key, pending)
+			return QuotaCacheChange{}, errors.New("cannot track batched quota reservations")
+		}
+		return QuotaCacheChange{key: key, id: id, token: token, trackingFailed: true}, nil
 	}
 	renewQuotaCacheFence(ctx, key)
-	return QuotaCacheChange{key: key, marker: marker, id: id, token: token}
+	return QuotaCacheChange{key: key, marker: marker, id: id, token: token}, nil
+}
+
+// Discard releases only this transaction's marker on rollback.
+func (c QuotaCacheChange) Discard() {
+	if c.marker != "" {
+		common.RDB.HDel(context.Background(), c.key, c.marker)
+	}
 }
 
 func renewQuotaCacheFence(ctx context.Context, key string) {
@@ -371,8 +382,12 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 		if immediate {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			cache := TrackTokenQuotaCache(ctx, id, key)
+			cache, err := TrackTokenQuotaCache(ctx, id, key)
+			if err != nil {
+				return false, err
+			}
 			if err := ApplyTokenQuotaDeltaTx(DB, id, -quota); err != nil {
+				cache.Discard()
 				return false, err
 			}
 			cache.Apply(-quota)

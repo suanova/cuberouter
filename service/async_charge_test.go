@@ -33,6 +33,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	redisserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,6 +63,9 @@ func runAsyncChargeLossCases(t *testing.T) {
 	t.Log(model.DB.Dialector.Name(), version)
 	t.Run("refill-before-write", runAsyncChargeCacheRefillDuringSlowWrite)
 	t.Run("commit-response-lost", runAsyncChargeCommitResponseLost)
+	for _, kind := range []string{"wallet-debit", "token-credit", "mj-token", "unlimited"} {
+		t.Run("tracking/"+kind, func(t *testing.T) { runAsyncChargeLossCase(t, kind, true) })
+	}
 	for _, scenario := range []string{"reserve", "rollback", "wallet-refund", "token-refund", "settle", "token-credit-rejected", "token-debit-failed"} {
 		t.Run(scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario, false) })
 	}
@@ -114,6 +118,66 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 	info.PriceData.Quota = charge
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+	if kind != "task" && kind != "midjourney" {
+		// Another node has reserved 30 in Redis, still absent from SQL.
+		ok, err := model.TryReserveUserQuota(u.Id, 30)
+		require.NoError(t, err)
+		require.True(t, ok)
+		t.Cleanup(func() { _, err := model.TakeRefundBatchDeltas(ctx, u.Id, tok.Id, 0); assert.NoError(t, err) })
+		ok, err = model.TryReserveTokenQuota(tok.Id, tok.Key, 30, false)
+		require.NoError(t, err)
+		require.True(t, ok)
+		userKey := fmt.Sprintf("user:%d", u.Id)
+		target := tokenKey
+		if kind == "wallet-debit" {
+			target = userKey
+		}
+		cache.Server().SetPreHook(func(peer *redisserver.Peer, cmd string, args ...string) bool {
+			if cmd == "EVAL" && len(args) >= 3 && args[2] == target {
+				peer.WriteError("ERR tracking unavailable")
+				return true
+			}
+			return false
+		})
+		switch kind {
+		case "wallet-debit":
+			assert.Error(t, (taskQuotaAdjustment{userID: u.Id, delta: -charge}).post())
+		case "token-credit":
+			retry, err := (taskQuotaAdjustment{tokenID: tok.Id, tokenKey: tok.Key, delta: charge}).apply()
+			assert.Error(t, err)
+			assert.True(t, retry)
+		case "unlimited":
+			ok, err := model.ReserveTokenQuota(tok.Id, tok.Key, charge, true, true)
+			assert.Error(t, err)
+			assert.False(t, ok)
+		case "mj-token":
+			mj := &model.Midjourney{UserId: u.Id, ChannelId: ch.Id, MjId: "track" + suffix, Action: "IMAGINE"}
+			model.ApplyMidjourneyBillingScope(mj, info)
+			prepared, err := PrepareMidjourneyTaskBilling(info, mj, charge, true)
+			require.NoError(t, err)
+			billed, _, insertErr := InsertMidjourneyTask(info, mj, prepared)
+			assert.Error(t, insertErr)
+			assert.False(t, billed)
+			var visible int64
+			require.NoError(t, model.DB.Model(&model.Midjourney{}).Where("mj_id = ?", mj.MjId).Count(&visible).Error)
+			assert.Zero(t, visible)
+		}
+		cache.Server().SetPreHook(nil)
+		model.WaitForQuotaCacheWorkers()
+		assert.Equal(t, 1000, getUserQuota(t, u.Id))
+		assert.Equal(t, 600, getTokenRemainQuota(t, tok.Id))
+		assert.Equal(t, 17, getTokenUsedQuota(t, tok.Id))
+		assert.Equal(t, "970", cache.HGet(userKey, "Quota"))
+		assert.Equal(t, "570", cache.HGet(tokenKey, "RemainQuota"))
+		assert.Equal(t, "47", cache.HGet(tokenKey, "UsedQuota"))
+		ok, err = model.TryReserveUserQuota(u.Id, 971)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		ok, err = model.TryReserveTokenQuota(tok.Id, tok.Key, 571, false)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		return
+	}
 	var task *model.Task
 	var mj *model.Midjourney
 	if kind == "task" {

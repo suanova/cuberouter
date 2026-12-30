@@ -133,29 +133,37 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 			return err
 		}
 		billed = true
-		if !organization && row.Quota > 0 {
-			// Take the cache generation after the last SQL write, including
-			// any token lock wait. Rollbacks never publish these handles.
-			defer func() {
-				walletCache = model.TrackUserQuotaCache(cacheCtx, row.UserId)
-				if row.TokenId > 0 {
-					tokenCache = model.TrackTokenQuotaCache(cacheCtx, row.TokenId, info.TokenKey)
+		if !info.IsPlayground && info.TokenId > 0 && !(organization && info.TokenUnlimited) {
+			if !organization {
+				billingErr = tx.Transaction(func(tx *gorm.DB) error {
+					return model.ApplyTokenQuotaDeltaTx(tx, info.TokenId, -row.Quota)
+				})
+			}
+			if billingErr == nil {
+				row.TokenId = info.TokenId
+				if err := tx.Model(&row).Update("token_id", row.TokenId).Error; err != nil {
+					return err
 				}
-			}()
-		}
-		if info.IsPlayground || info.TokenId <= 0 || (organization && info.TokenUnlimited) {
-			return nil
-		}
-		if !organization {
-			billingErr = tx.Transaction(func(tx *gorm.DB) error {
-				return model.ApplyTokenQuotaDeltaTx(tx, info.TokenId, -row.Quota)
-			})
-			if billingErr != nil {
-				return nil
 			}
 		}
-		row.TokenId = info.TokenId
-		return tx.Model(&row).Update("token_id", row.TokenId).Error
+		if organization || row.Quota == 0 {
+			return nil
+		}
+		// Observe both hashes after the last SQL lock wait. If tracking
+		// fails, roll back the job and its charges together.
+		var err error
+		walletCache, err = model.TrackUserQuotaCache(cacheCtx, row.UserId)
+		if err != nil {
+			return err
+		}
+		if row.TokenId > 0 {
+			tokenCache, err = model.TrackTokenQuotaCache(cacheCtx, row.TokenId, info.TokenKey)
+			if err != nil {
+				walletCache.Discard()
+				return err
+			}
+		}
+		return nil
 	})
 	if insertErr != nil {
 		return false, nil, insertErr

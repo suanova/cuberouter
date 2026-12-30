@@ -116,9 +116,9 @@ func (a taskQuotaAdjustment) apply() (retry bool, err error) {
 		// previous balance. Observe it after the write, just before commit.
 		if writeErr == nil {
 			if a.userID > 0 {
-				cache = model.TrackUserQuotaCache(ctx, a.userID)
+				cache, writeErr = model.TrackUserQuotaCache(ctx, a.userID)
 			} else {
-				cache = model.TrackTokenQuotaCache(ctx, a.tokenID, a.tokenKey)
+				cache, writeErr = model.TrackTokenQuotaCache(ctx, a.tokenID, a.tokenKey)
 			}
 		}
 		committing = writeErr == nil
