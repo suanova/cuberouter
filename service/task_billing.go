@@ -46,7 +46,15 @@ func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
 	if task.OrganizationBillingSessionId == 0 {
 		// Personal precharges bypass the batch. Publish the matching usage
 		// in the same commit as the refundable task, even on another node.
-		return model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Statements honor request cancellation up to the commit decision.
+		// After that point database/sql must not race COMMIT with an
+		// automatic rollback on disconnect.
+		committing := false
+		err := model.DB.WithContext(context.WithoutCancel(ctx)).Transaction(func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
 			if err := tx.Create(task).Error; err != nil {
 				return err
 			}
@@ -55,8 +63,19 @@ func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
 					return err
 				}
 			}
-			return recordSubmittedChannelUsageTx(tx, task.ChannelId, task.Quota)
+			if err := recordSubmittedChannelUsageTx(tx, task.ChannelId, task.Quota); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			committing = true
+			return nil
 		})
+		if err != nil && committing && task.BillingAccountType != model.AccountContextTypeOrganization {
+			return fmt.Errorf("%w: insert task %s: %w", errTaskQuotaCommitUnknown, task.TaskID, err)
+		}
+		return err
 	}
 	var inserted model.Task
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {

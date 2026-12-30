@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -313,6 +314,10 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	}
 	billingApplied, billingErr, err := service.InsertMidjourneyTask(info, midjourneyTask, billingPrepared)
 	if err != nil {
+		if errors.Is(err, service.ErrTaskBillingReconciliation) {
+			common.SysError(err.Error())
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_billing_reconciliation_required")
+		}
 		if preConsumedOrganization && info.Billing != nil {
 			info.Billing.Refund(c)
 		}
@@ -701,6 +706,10 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	}
 	billingApplied, billingErr, err := service.InsertMidjourneyTask(relayInfo, midjourneyTask, billingPrepared)
 	if err != nil {
+		if errors.Is(err, service.ErrTaskBillingReconciliation) {
+			common.SysError(err.Error())
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_billing_reconciliation_required")
+		}
 		if preConsumedOrganization && relayInfo.Billing != nil {
 			relayInfo.Billing.Refund(c)
 		}

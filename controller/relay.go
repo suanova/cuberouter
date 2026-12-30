@@ -533,7 +533,7 @@ func attributionForMidjourneyError(mjErr *taskdto.MidjourneyResponse) errattribu
 		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "quota", Code: code}
 	case "get_channel_info_failed", "该任务所属渠道已被禁用":
 		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "channel", Code: code}
-	case "insert_midjourney_task_failed", "update_midjourney_task_failed",
+	case "insert_midjourney_task_failed", "update_midjourney_task_failed", "task_billing_reconciliation_required",
 		"copy_response_body_failed", "close_response_body_failed",
 		"marshal_request_body_failed", "create_request_failed", "model_price_error":
 		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}
@@ -572,7 +572,7 @@ func isKnownMidjourneyErrorDescription(description string) bool {
 	switch description {
 	case "quota_not_enough",
 		"get_channel_info_failed", "该任务所属渠道已被禁用",
-		"insert_midjourney_task_failed", "update_midjourney_task_failed",
+		"insert_midjourney_task_failed", "update_midjourney_task_failed", "task_billing_reconciliation_required",
 		"copy_response_body_failed", "close_response_body_failed",
 		"close_request_body_failed", "marshal_request_body_failed",
 		"create_request_failed", "model_price_error",
@@ -885,6 +885,9 @@ func RelayMidjourney(c *gin.Context) {
 	if mjErr != nil {
 		recordMidjourneyUsageFailure(c, relayInfo, mjErr)
 		statusCode := http.StatusBadRequest
+		if !mjErr.FromUpstream && mjErr.Description == "task_billing_reconciliation_required" {
+			statusCode = http.StatusInternalServerError
+		}
 		if mjErr.Code == 30 {
 			mjErr.Result = "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
 			statusCode = http.StatusTooManyRequests
@@ -1236,9 +1239,16 @@ func executeTaskSubmissionWith(
 	}
 	diagnostics.insertStart(task)
 	if insertErr := service.InsertSubmittedTask(c.Request.Context(), task); insertErr != nil {
-		// A replay cannot refund the original task's precharge.
-		durable = errors.Is(insertErr, service.ErrTaskSessionInUse)
 		common.SysError("insert task error: " + insertErr.Error())
+		// A replay or an unacknowledged COMMIT may already have a
+		// refundable task. Do not also refund from this request.
+		if errors.Is(insertErr, service.ErrTaskBillingReconciliation) {
+			durable = true
+			taskErr = taskBillingReconciliationError()
+			diagnostics.failed("insert", "billing_error", taskErr, false)
+			return nil, taskErr
+		}
+		durable = errors.Is(insertErr, service.ErrTaskSessionInUse)
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
 		diagnostics.failed("insert", "database_error", taskErr, false)
 		return nil, taskErr

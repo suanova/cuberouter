@@ -110,9 +110,12 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 		})
 		return err == nil, err, nil
 	}
+	// The provider has accepted this job. A client disconnect must not
+	// stop the cache fence while the transaction can still commit.
 	cacheCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var walletCache, tokenCache model.QuotaCacheChange
+	committingCharge := false
 	insertErr = model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&row).Error; err != nil {
 			return err
@@ -159,13 +162,24 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 		if row.TokenId > 0 {
 			tokenCache, err = model.TrackTokenQuotaCache(cacheCtx, row.TokenId, info.TokenKey)
 			if err != nil {
-				walletCache.Discard()
 				return err
 			}
 		}
+		committingCharge = true
 		return nil
 	})
+	if committingCharge {
+		// Publish possible debits once, even if the COMMIT reply was
+		// lost. A failed token savepoint has no marker to publish.
+		walletCache.Apply(-row.Quota)
+		tokenCache.Apply(-row.Quota)
+		if insertErr != nil {
+			return false, nil, fmt.Errorf("%w: insert Midjourney %s: %w", errTaskQuotaCommitUnknown, row.MjId, insertErr)
+		}
+	}
 	if insertErr != nil {
+		walletCache.Discard()
+		tokenCache.Discard()
 		return false, nil, insertErr
 	}
 	*task = row
@@ -175,10 +189,6 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 	if organization {
 		invalidateOrganizationTokenCaches(info.TokenKey)
 		return true, nil, nil
-	}
-	walletCache.Apply(-row.Quota)
-	if row.TokenId > 0 {
-		tokenCache.Apply(-row.Quota)
 	}
 	if billingErr == nil && row.Quota > 0 {
 		checkAndSendQuotaNotify(info, row.Quota, 0)

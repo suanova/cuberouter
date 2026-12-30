@@ -103,7 +103,7 @@ func runAsyncChargeLossCases(t *testing.T) {
 		t.Run("pending-"+scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario, true) })
 	}
 	for _, batch := range []bool{false, true} {
-		for _, kind := range []string{"redis-ack-wallet", "redis-ack-token", "unlimited-refund", "task", "midjourney"} {
+		for _, kind := range []string{"redis-ack-wallet", "redis-ack-token", "unlimited-refund", "task", "midjourney", "task-lost-ack", "midjourney-lost-ack"} {
 			t.Run(fmt.Sprintf("%s/batch=%t", kind, batch), func(t *testing.T) {
 				runAsyncChargeLossCase(t, kind, batch)
 			})
@@ -187,6 +187,8 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 		assert.Equal(t, "17", cache.HGet(tokenKey, "UsedQuota"))
 		return
 	}
+	lostInsert := strings.HasSuffix(kind, "-lost-ack")
+	kind = strings.TrimSuffix(kind, "-lost-ack")
 	if kind != "task" && kind != "midjourney" {
 		// Another node has reserved 30 in Redis, still absent from SQL.
 		ok, err := model.TryReserveUserQuota(u.Id, 30)
@@ -262,12 +264,22 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 		task.TaskID = "loss" + suffix
 		task.TokenKey = tok.Key
 		task.TokenId = tok.Id
-		require.NoError(t, InsertSubmittedTask(ctx, task))
+		if lostInsert {
+			loseNextTaskCommitReply(t)
+		}
+		insertErr := InsertSubmittedTask(ctx, task)
+		if lostInsert {
+			assert.ErrorIs(t, insertErr, ErrTaskBillingReconciliation)
+		} else {
+			require.NoError(t, insertErr)
+		}
 		assert.Equal(t, 900, getUserQuota(t, u.Id))
 		assert.Equal(t, 500, getTokenRemainQuota(t, tok.Id))
 		assert.Equal(t, 117, getTokenUsedQuota(t, tok.Id))
-		require.NoError(t, SettleSubmittedTask(c, info, task))
-		LogTaskConsumption(c, info, task)
+		if !lostInsert {
+			require.NoError(t, SettleSubmittedTask(c, info, task))
+			LogTaskConsumption(c, info, task)
+		}
 	} else {
 		mj = &model.Midjourney{UserId: u.Id, ChannelId: ch.Id, MjId: "loss" + suffix, Action: "IMAGINE"}
 		model.ApplyMidjourneyBillingScope(mj, info)
@@ -290,13 +302,22 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 			}))
 			t.Cleanup(func() { assert.NoError(t, model.DB.Callback().Update().Remove(callback)) })
 		}
+		if lostInsert {
+			loseNextTaskCommitReply(t)
+		}
 		billed, err, insertErr := InsertMidjourneyTask(info, mj, prepared)
 		if checkVisibility {
 			require.True(t, observed)
 		}
-		require.NoError(t, insertErr)
-		require.NoError(t, err)
-		require.True(t, billed)
+		if lostInsert {
+			assert.ErrorIs(t, insertErr, ErrTaskBillingReconciliation)
+			assert.False(t, billed)
+			require.NoError(t, model.DB.Where("mj_id = ?", mj.MjId).First(mj).Error)
+		} else {
+			require.NoError(t, insertErr)
+			require.NoError(t, err)
+			require.True(t, billed)
+		}
 	}
 	WaitForBackgroundWork()
 	model.WaitForQuotaCacheWorkers()
@@ -706,6 +727,17 @@ func runAsyncChargeCacheRefillDuringSlowWrite(t *testing.T) {
 }
 
 // Lose one acknowledgement only after the real database confirms the write.
+func loseNextTaskCommitReply(t *testing.T) {
+	t.Helper()
+	model.WaitForQuotaCacheWorkers()
+	db := model.DB
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	model.DB = db.Session(&gorm.Session{Context: context.Background()})
+	model.DB.Statement.ConnPool = &lostTaskCommitPool{ConnPool: db.Statement.ConnPool, db: sqlDB, remaining: 1}
+	t.Cleanup(func() { WaitForBackgroundWork(); model.WaitForQuotaCacheWorkers(); model.DB = db })
+}
+
 type lostTaskCommitPool struct {
 	gorm.ConnPool
 	db        *sql.DB

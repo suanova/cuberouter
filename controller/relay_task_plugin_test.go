@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -127,6 +128,68 @@ func TestPresentTaskSubmissionUsesHostOpenAIVideoCreateReceipt(t *testing.T) {
 
 	assert.JSONEq(t, `{"id":"task_public","object":"video","model":"video-model","status":"queued","progress":0,"created_at":456}`, recorder.Body.String())
 	assert.NotContains(t, recorder.Body.String(), "task_id")
+}
+
+type taskInsertAckPool struct {
+	*sql.DB
+}
+
+func (p taskInsertAckPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &taskInsertAckTx{tx}, nil
+}
+
+type taskInsertAckTx struct{ *sql.Tx }
+
+func (tx taskInsertAckTx) Commit() error {
+	if err := tx.Tx.Commit(); err != nil {
+		return err
+	}
+	return errors.New("lost task insert acknowledgement")
+}
+
+func TestExecuteTaskSubmissionInsertCommitBoundary(t *testing.T) {
+	for _, scenario := range []string{"lost-ack", "cancel-before-commit"} {
+		t.Run(scenario, func(t *testing.T) {
+			var events []string
+			db := setupTaskSubmissionDatabase(t, true, &events)
+			billing := &taskSubmissionTestBilling{events: &events}
+			c := taskSubmissionTestContext()
+			if scenario == "lost-ack" {
+				pool, err := db.DB()
+				require.NoError(t, err)
+				model.DB = db.Session(&gorm.Session{Context: context.Background()})
+				model.DB.Statement.ConnPool = &taskInsertAckPool{pool}
+			} else {
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				defer cancel()
+				c.Request = c.Request.WithContext(ctx)
+				require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:cancel-channel", func(tx *gorm.DB) {
+					if tx.Statement.Table == "channels" {
+						cancel()
+					}
+				}))
+			}
+			outcome, taskErr := executeTaskSubmissionWith(c, taskSubmissionRelayInfo(billing), func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: constant.TaskPlatform("plugin"), Quota: 100}, nil
+			})
+			require.Nil(t, outcome)
+			require.NotNil(t, taskErr)
+			var count int64
+			require.NoError(t, db.Model(&model.Task{}).Where("task_id = ? AND quota = ?", "task_public", 100).Count(&count).Error)
+			if scenario == "lost-ack" {
+				assert.Equal(t, "task_billing_reconciliation_required", taskErr.Code)
+				assert.Equal(t, int64(1), count)
+				assert.Zero(t, billing.refunds)
+			} else {
+				assert.Zero(t, count)
+				assert.Equal(t, 1, billing.refunds)
+			}
+		})
+	}
 }
 
 func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
