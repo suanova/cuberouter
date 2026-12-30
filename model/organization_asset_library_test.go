@@ -45,6 +45,7 @@ func openOrganizationAssetLibraryTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { DB = previousDB })
 
 	require.NoError(t, db.AutoMigrate(&OrganizationAssetLibrary{}, &Asset{}))
+	require.NoError(t, ensureOrganizationAssetLibraryIndexes(db))
 	return db
 }
 

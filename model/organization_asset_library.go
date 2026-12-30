@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"gorm.io/gorm"
 )
 
 const (
@@ -40,10 +42,19 @@ var organizationAssetLibraryIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{
 // OrganizationAssetLibrary is an asset library configured by an organization
 // with its own Ark credentials. A library id is unique across the whole site,
 // including soft-deleted rows, so a deleted id is never reused.
+//
+// The unique index on library_id is declared with an expression spelling: GORM's
+// MySQL migrator drops single-column unique indexes that are not declared on the
+// model, while glebarez/sqlite treats any visible single-column unique index as
+// a column UNIQUE constraint and rebuilds the table on every AutoMigrate. The
+// expression below is valid SQL on SQLite, MySQL and PostgreSQL, but its leading
+// space keeps it invisible to the SQLite schema parser. The explicit
+// ensureOrganizationAssetLibraryIndexes call still creates the index for
+// databases that already have the table without it.
 type OrganizationAssetLibrary struct {
 	Id             int    `json:"id" gorm:"primary_key"`
 	OrganizationId int    `json:"organization_id" gorm:"index;not null"`
-	LibraryId      string `json:"library_id" gorm:"type:varchar(64);not null;uniqueIndex:uni_org_asset_library_id"`
+	LibraryId      string `json:"library_id" gorm:"type:varchar(64);not null;index:uni_org_asset_library_id,unique,expression: library_id"`
 	Provider       string `json:"provider" gorm:"type:varchar(32);not null"`
 	AccessKey      string `json:"-" gorm:"type:varchar(255);not null"`
 	SecretKey      string `json:"-" gorm:"type:varchar(255);not null"`
@@ -56,6 +67,12 @@ type OrganizationAssetLibrary struct {
 	CreatedAt      int64  `json:"created_at"`
 	UpdatedAt      int64  `json:"updated_at"`
 	DeletedAt      int64  `json:"deleted_at" gorm:"index"`
+}
+
+// ensureOrganizationAssetLibraryIndexes idempotently creates the site-wide
+// unique index on organization_asset_libraries.library_id.
+func ensureOrganizationAssetLibraryIndexes(db *gorm.DB) error {
+	return ensureModelUniqueIndex(db, "organization_asset_libraries", "library_id", "uni_org_asset_library_id")
 }
 
 // ValidateOrganizationAssetLibraryID validates a library id after trimming it.

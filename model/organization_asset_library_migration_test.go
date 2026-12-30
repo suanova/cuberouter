@@ -27,18 +27,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// organizationAssetLibrarySchemaDDL returns the statements that create or alter
-// the organization_asset_libraries table itself. SQLite rebuilds a table through
-// a __temp copy whenever a uniqueIndex-tagged column needs reconciliation, so
-// those rebuild statements are not schema changes to the real table.
-func organizationAssetLibrarySchemaDDL(statements []string) []string {
+// organizationAssetLibraryDDL returns the CREATE/ALTER/DROP statements that
+// touch the organization_asset_libraries table. A restart must leave this
+// table completely untouched.
+func organizationAssetLibraryDDL(statements []string) []string {
 	var matches []string
 	for _, statement := range statements {
-		if strings.Contains(statement, "__temp") {
-			continue
-		}
 		upper := strings.ToUpper(strings.TrimSpace(statement))
-		if !strings.HasPrefix(upper, "CREATE TABLE") && !strings.HasPrefix(upper, "ALTER TABLE") {
+		if !strings.HasPrefix(upper, "CREATE") && !strings.HasPrefix(upper, "ALTER") && !strings.HasPrefix(upper, "DROP") {
 			continue
 		}
 		if strings.Contains(statement, "organization_asset_libraries") {
@@ -48,23 +44,57 @@ func organizationAssetLibrarySchemaDDL(statements []string) []string {
 	return matches
 }
 
-// memberAssetLibrariesColumnDDL returns the ALTER TABLE statements that touch
-// the asset_libraries column. SQLite table rebuilds copy the column while
-// operating on a __temp table, so only direct ALTER TABLE statements count.
+// memberAssetLibrariesColumnDDL returns the ALTER TABLE statements for
+// organization_members that touch the asset_libraries column.
 func memberAssetLibrariesColumnDDL(statements []string) []string {
 	var matches []string
 	for _, statement := range statements {
-		if strings.Contains(statement, "__temp") {
-			continue
-		}
 		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(statement)), "ALTER TABLE") {
 			continue
 		}
-		if strings.Contains(strings.ToLower(statement), "asset_libraries") {
+		lower := strings.ToLower(statement)
+		if strings.Contains(lower, "organization_members") && strings.Contains(lower, "asset_libraries") {
 			matches = append(matches, statement)
 		}
 	}
 	return matches
+}
+
+// A database that already has organization_asset_libraries without the unique
+// index must gain it through ensureOrganizationAssetLibraryIndexes, and
+// repeating the call must stay idempotent.
+func TestOrganizationAssetLibraryEnsureUniqueIndex(t *testing.T) {
+	recorder := &migrationSQLRecorder{}
+	db := openAssetMigrationTestDB(t, "sqlite")
+	db.Logger = recorder
+	require.NoError(t, db.AutoMigrate(&OrganizationAssetLibrary{}))
+	require.True(t, db.Migrator().HasIndex(&OrganizationAssetLibrary{}, "uni_org_asset_library_id"))
+
+	require.NoError(t, db.Migrator().DropIndex(&OrganizationAssetLibrary{}, "uni_org_asset_library_id"))
+	require.False(t, db.Migrator().HasIndex(&OrganizationAssetLibrary{}, "uni_org_asset_library_id"))
+
+	require.NoError(t, ensureOrganizationAssetLibraryIndexes(db))
+	require.NoError(t, ensureOrganizationAssetLibraryIndexes(db), "repeating the explicit index creation must be idempotent")
+	require.True(t, db.Migrator().HasIndex(&OrganizationAssetLibrary{}, "uni_org_asset_library_id"))
+
+	// An index created by the helper must not trigger a SQLite table rebuild on
+	// the next startup either.
+	recorder.reset()
+	require.NoError(t, db.AutoMigrate(&OrganizationAssetLibrary{}))
+	assert.Empty(t, organizationAssetLibraryDDL(recorder.snapshot()),
+		"AutoMigrate after the explicit index must not create, alter or drop organization_asset_libraries")
+
+	now := int64(1767000000)
+	require.NoError(t, db.Create(&OrganizationAssetLibrary{
+		OrganizationId: 11, LibraryId: "wumi-ark", Provider: OrganizationAssetLibraryProviderArk,
+		AccessKey: "AK-test", SecretKey: "SK-test", CreatedAt: now, UpdatedAt: now,
+	}).Error)
+	err := db.Create(&OrganizationAssetLibrary{
+		OrganizationId: 12, LibraryId: "wumi-ark", Provider: OrganizationAssetLibraryProviderArk,
+		AccessKey: "a", SecretKey: "s", CreatedAt: now, UpdatedAt: now,
+	}).Error
+	require.Error(t, err)
+	assert.True(t, IsDuplicateKeyError(db, err), "explicit unique index must reject duplicate library ids: %v", err)
 }
 
 func TestOrganizationAssetLibraryMigration(t *testing.T) {
@@ -87,7 +117,8 @@ func testOrganizationAssetLibraryMigration(t *testing.T, dialect string) {
 
 		recorder.reset()
 		require.NoError(t, db.AutoMigrate(&OrganizationAssetLibrary{}, &OrganizationMember{}))
-		assert.NotEmpty(t, organizationAssetLibrarySchemaDDL(recorder.snapshot()),
+		require.NoError(t, ensureOrganizationAssetLibraryIndexes(db))
+		assert.NotEmpty(t, organizationAssetLibraryDDL(recorder.snapshot()),
 			"a fresh database must create the organization_asset_libraries table")
 		require.True(t, db.Migrator().HasTable(&OrganizationAssetLibrary{}))
 		require.True(t, db.Migrator().HasTable(&OrganizationMember{}))
@@ -123,8 +154,9 @@ func testOrganizationAssetLibraryMigration(t *testing.T, dialect string) {
 
 		recorder.reset()
 		require.NoError(t, db.AutoMigrate(&OrganizationAssetLibrary{}, &OrganizationMember{}))
-		assert.Empty(t, organizationAssetLibrarySchemaDDL(recorder.snapshot()),
-			"a second startup must not create or alter organization_asset_libraries")
+		require.NoError(t, ensureOrganizationAssetLibraryIndexes(db))
+		assert.Empty(t, organizationAssetLibraryDDL(recorder.snapshot()),
+			"a second startup must not create, alter or drop organization_asset_libraries")
 		assert.Empty(t, memberAssetLibrariesColumnDDL(recorder.snapshot()),
 			"a second startup must not repeat the member asset_libraries column DDL")
 		require.True(t, db.Migrator().HasColumn(&OrganizationMember{}, "asset_libraries"))
@@ -172,6 +204,9 @@ func testOrganizationAssetLibraryMigration(t *testing.T, dialect string) {
 
 		recorder.reset()
 		require.NoError(t, db.AutoMigrate(&OrganizationAssetLibrary{}, &OrganizationMember{}))
+		require.NoError(t, ensureOrganizationAssetLibraryIndexes(db))
+		assert.NotEmpty(t, organizationAssetLibraryDDL(recorder.snapshot()),
+			"the upgrade must create the organization_asset_libraries table")
 		assert.NotEmpty(t, memberAssetLibrariesColumnDDL(recorder.snapshot()),
 			"the upgrade must add the member asset_libraries column")
 		require.True(t, db.Migrator().HasTable(&OrganizationAssetLibrary{}))
@@ -212,11 +247,13 @@ func testOrganizationAssetLibraryMigration(t *testing.T, dialect string) {
 
 		recorder.reset()
 		require.NoError(t, db.AutoMigrate(&OrganizationAssetLibrary{}, &OrganizationMember{}))
-		assert.Empty(t, organizationAssetLibrarySchemaDDL(recorder.snapshot()),
-			"a restart after the upgrade must not create or alter organization_asset_libraries")
+		require.NoError(t, ensureOrganizationAssetLibraryIndexes(db))
+		assert.Empty(t, organizationAssetLibraryDDL(recorder.snapshot()),
+			"a restart after the upgrade must not create, alter or drop organization_asset_libraries")
 		assert.Empty(t, memberAssetLibrariesColumnDDL(recorder.snapshot()),
 			"a restart after the upgrade must not repeat the member asset_libraries column DDL")
 		require.True(t, db.Migrator().HasColumn(&OrganizationMember{}, "asset_libraries"))
+		require.True(t, db.Migrator().HasIndex(&OrganizationAssetLibrary{}, "uni_org_asset_library_id"))
 
 		var preserved OrganizationMember
 		require.NoError(t, db.Select("asset_libraries").Where("id = ?", legacyId).First(&preserved).Error)

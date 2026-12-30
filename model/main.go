@@ -457,6 +457,9 @@ func migrateDB() error {
 	if err := ensureOrganizationExchangeRateIndexes(DB); err != nil {
 		return err
 	}
+	if err := ensureOrganizationAssetLibraryIndexes(DB); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -596,6 +599,9 @@ func migrateDBFast() error {
 		return err
 	}
 	if err := ensureOrganizationExchangeRateIndexes(DB); err != nil {
+		return err
+	}
+	if err := ensureOrganizationAssetLibraryIndexes(DB); err != nil {
 		return err
 	}
 	common.SysLog("database migrated")
@@ -758,6 +764,16 @@ func ensureModelUniqueIndex(db *gorm.DB, table string, column string, index stri
 	}
 	if db.Migrator().HasIndex(table, index) {
 		return nil
+	}
+	if db.Dialector.Name() == "sqlite" {
+		// glebarez/sqlite 把 sqlite_master 里任何单列唯一索引都解析成该列的
+		// UNIQUE 约束，导致 GORM 在 AutoMigrate 时误判并重建整张表。SQLite
+		// 接受方括号标识符，这个写法对上述解析器不可见，索引语义不变。
+		return db.Exec("CREATE UNIQUE INDEX ? ON ? (?)",
+			clause.Column{Name: index},
+			clause.Table{Name: table},
+			clause.Expr{SQL: "[" + column + "]"},
+		).Error
 	}
 	return db.Exec("CREATE UNIQUE INDEX ? ON ? (?)",
 		clause.Column{Name: index},
