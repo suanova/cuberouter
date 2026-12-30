@@ -77,34 +77,44 @@ func (m ModelLimits) NeedsTokens() bool { return m.output > 0 }
 // ValidateOutputChannel runs after defaults are applied and again when a
 // retry changes adaptors. A zero is explicit and must not be silently
 // rewritten to a provider default that can exceed the reservation.
-func (m ModelLimits) ValidateOutputChannel(req dto.Request, channelType int) error {
+func (m ModelLimits) ValidateOutputChannel(c *gin.Context, req dto.Request, channelType int) error {
 	if !m.NeedsTokens() {
 		return nil
 	}
-	var zero bool
+	var limit *uint
 	switch r := req.(type) {
 	case *dto.GeneralOpenAIRequest:
-		if r.MaxTokens == nil && r.MaxCompletionTokens == nil {
-			return nil // Moderation has no generation budget.
+		if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
+			return nil
 		}
-		zero = r.GetMaxTokens() == 0
+		limit = r.MaxTokens
+		if r.MaxCompletionTokens != nil {
+			limit = r.MaxCompletionTokens
+			if r.MaxTokens != nil && *r.MaxTokens < *limit {
+				limit = r.MaxTokens
+			}
+		}
 	case *dto.OpenAIResponsesRequest:
-		zero = r.MaxOutputTokens != nil && *r.MaxOutputTokens == 0
+		limit = r.MaxOutputTokens
 	case *dto.ClaudeRequest:
-		zero = r.MaxTokens != nil && *r.MaxTokens == 0
+		limit = r.MaxTokens
 	case *dto.GeminiChatRequest:
-		zero = r.GenerationConfig.MaxOutputTokens != nil && *r.GenerationConfig.MaxOutputTokens == 0
+		limit = r.GenerationConfig.MaxOutputTokens
 	default:
 		return nil
 	}
-	// Codex strips max_output_tokens even on converted requests. Claude
-	// and its cloud adaptors can replace a zero with their own default.
-	if channelType == constant.ChannelTypeCodex {
+	// Some converters omit zero or use it to request their own default.
+	// Require a positive cap even if a retry changes the target protocol.
+	if limit == nil || *limit == 0 {
 		return errors.New(unsupportedOutputLimit)
 	}
-	if zero {
-		switch channelType {
-		case constant.ChannelTypeAnthropic, constant.ChannelTypeAws, constant.ChannelTypeVertexAi:
+	switch channelType {
+	case constant.ChannelTypeCodex, constant.ChannelTypeCoze, constant.ChannelTypeDify,
+		constant.ChannelTypeTencent, constant.ChannelTypeZhipu:
+		// These generation adaptors remove or do not map the output cap.
+		return errors.New(unsupportedOutputLimit)
+	case constant.ChannelTypeBaidu:
+		if *limit < 2 { // The legacy Baidu converter rounds one up to two.
 			return errors.New(unsupportedOutputLimit)
 		}
 	}

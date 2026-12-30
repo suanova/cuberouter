@@ -28,14 +28,14 @@
 ## 准入和结算
 
 1. 原中间件早于 Distribute。新模式在该处固定策略快照，在解析公开模型后匹配。普通 Relay 校验请求后、计费预扣前一次申请所有 RPM 和 TPM。计费关闭 token 估算时仍为 TPM 单独估算输入。预留量为输入估算加各候选输出上限之和。向量和重排不预留生成输出。
-   命中 TPM 的 Chat、Completions、Responses、Claude Messages 和 Gemini 生成请求未指定上限时，将默认值写入解析后的请求和可重放的原始请求体。上例中若有两个候选，预留输出为 512，每个候选上限为 256，长回答可能因此截断。保留显式参数，含零值。Claude 只提供 max_tokens_to_sample 时，也把该上限写入 max_tokens，避免适配器另填默认值。只命中 RPM 或未命中的请求不会补入上限。嵌套 requests 的 Gemini 批量生成暂不支持逐条估算，命中 TPM 时返回 400，批量向量接口不变。部署前需核对渠道参数覆盖和供应商对相应字段的支持。
+   命中 TPM 的 Chat、Completions、Responses、Claude Messages 和 Gemini 生成请求未指定上限时，将默认值写入解析后的请求和可重放的原始请求体。上例中若有两个候选，预留输出为 512，每个候选上限为 256，长回答可能因此截断。显式参数保留原值，不把零改写成默认值。命中 TPM 的生成请求必须有正数上限，零值会被拒绝。Claude 只提供 max_tokens_to_sample 时，也把该上限写入 max_tokens，避免适配器另填默认值。只命中 RPM 或未命中的请求不会补入上限。嵌套 requests 的 Gemini 批量生成暂不支持逐条估算，命中 TPM 时返回 400，批量向量接口不变。部署前需核对渠道参数覆盖和供应商对相应字段的支持。
 2. 每个桶按 Unix 秒对齐固定窗口。拒绝不写入任何桶，返回 429、超限的维度、指标、规则 ID 和最长剩余窗口秒数 Retry-After。复用容量 rejected_429 和错误归因，日志记录用户、公开模型和规则。固定窗口边界允许相邻窗口的突发流量。
 3. 单次尝试内按累计 usage 补记，只对超过预留或先前累计值的增量增加占用。结束时按可信实际值校正。重复帧、倒退帧和本地估算不能提前释放预留。实际量超限影响后续请求。跨窗口只更新尚有效的原始桶，不复活过期桶。
 4. 未发出请求释放本次预留。共享 HTTP 链路用写入请求头或收到响应作为发送证据，发送后保留一次 RPM。错误响应的完整 usage 可以校正 TPM，显式双零释放 TPM。只有部分或无可信数据时保留预留和已观察的更高用量。重试沿用原 RPM 和窗口，为已发送的每次尝试分别留出 TPM。任一原始 TPM 窗口已过期或 Redis 丢失仍应有效的预留时，返回 503 并停止重试，不在新窗口补扣。限流结算独立于计费退款。
 5. 对没有可靠输出上限的生成路径，命中 TPM 时直接返回 400 并提示改用可设置上限的接口。包括 Realtime（在 WebSocket 升级前拒绝）、Responses 压缩、音频、图片生成及异步生成任务。单个供应商可能接受私有参数，但这些接口无法统一执行输出上限。仅 RPM、未匹配及旧模式不受此限制。向量、重排及独立搜索不需要生成上限。
 6. Claude 本地计数和视频任务查询只检查请求数，不占输出预算。已用完的用户次数会拦截查询，未向上游发送时退回本次名额。计费尝试标记不作为发送证据。Bedrock 调用沿请求上下文跟踪写入，共享 WebSocket、讯飞和火山 TTS 跟踪握手请求写入和响应，私有传输成功返回也视为已发出。没有写入、响应或用量证据的私有传输失败仍可能漏计。未安装模型限流中间件的原生视频与插件任务提交入口也读取一次新策略，沿用已绑定快照，不新增旧分组检查。异步生成任务只在提交时检查，未接入终态回调。
 
-渠道也会影响上限。首次调用在计价前检查，重试改选渠道后再次检查。命中 TPM 时，Codex 适配器会移除上限，生成请求直接返回 400。Anthropic、AWS 和 Vertex AI 转换可能把零值当作缺省值，因此遇到显式零上限时拒绝，不改写成更大的默认值。仅 RPM 不受影响。
+渠道也会影响上限。首次调用在计价前检查，重试改选渠道后再次检查。命中 TPM 时，Codex、Coze、Dify、腾讯旧版和智谱旧版生成适配器会移除或无法映射上限，返回 400。旧版百度把 1 提高到 2，所以上限小于 2 时也拒绝。Cohere 会将零替换为 4000，Claude、Ollama 等也可能忽略零。网关在转换前统一拒绝零上限。仅 RPM 不受影响。
 
 ## 验证记录
 
@@ -57,7 +57,7 @@ go vet ./...
 
 增加默认输出上限与共享 Redis 故障保护后，使用上面的命令复测。普通模式与竞态检测（GCC 16.2.0）各通过 42 个顶层测试，无跳过。重新执行构建、vet 和 relaykit 独立构建通过。
 
-- 回环 HTTP 上游分别在常规转换和原始请求转发模式收到 `max_tokens=40`。验证 Chat、推理模型、Responses、Claude、Gemini 的字段选择、重放、显式值及零值、两个候选、仅 RPM 和向量请求。另验 Responses 默认与显式上限、Claude 两种零值和 Chat 转 Claude 零值均在不支持这些参数的渠道被拒，拒绝后仍有完整的 RPM 和 TPM。验证了重选渠道时对同一请求的判断，未做跨供应商切换实测。未请求真实供应商。
+- 回环 HTTP 上游分别在常规转换和原始请求转发模式收到 `max_tokens=40`。验证 Chat、推理模型、Responses、Claude、Gemini 的字段选择、重放、显式值及零值、两个候选、仅 RPM 和向量请求。另验 Codex Responses 默认与显式上限、Claude 两种零值、Chat 转 Claude、Cohere、百度、Ollama 的零上限、百度的上限 1 和 Dify 不能映射的上限均被拒绝，拒绝后仍有完整的 RPM 和 TPM。验证了重选渠道时对同一请求的判断，未做跨供应商切换实测。未请求真实供应商。
 - 模拟 Redis 读取错误及本地策略缺失，确认返回 503，恢复读取后放行。单机未启用 Redis 时继续使用本地规则。策略读取故障期间，管理接口保留其他选项，限流编辑器将不可读的策略锁定。
 - 在 web 下执行 `bun run typecheck`、`bun run test src/features/system-settings --maxWorkers=4`（28 个文件、205 项通过）、变更组件和测试的 oxfmt、oxlint、`bun run build`。三库持久化记录为原方案验证，本轮未改表结构或读写选项的数据库操作，新增测试使用 SQLite。
 
@@ -76,7 +76,7 @@ go vet ./...
 
 ### 回归基线和未覆盖项
 
-`go test -count=1 -json ./pkg/ratelimit ./controller ./middleware ./service ./relay ./relay/helper ./relay/channel ./relay/channel/openai ./router` 在未设置外部服务测试变量时，含子测试 3535 通过、35 失败、35 跳过。原版用 git show 和 Go overlay 还原同一基线、去掉新增包，3458 通过、35 失败、34 跳过。其中 34 项与基线相同，31 项为 Windows 临时数据库文件占用，另有传输错误分类及两项渠道亲和性断言。另各有一项不同的 HTTP/2 回环重试失败，均在基线多次运行时复现，本轮失败的 CannotRetryWithoutGetBody 单独重跑通过。新增的外部 Redis 跳过项已在专用实例测试中执行。
+`go test -count=1 -json ./pkg/ratelimit ./controller ./middleware ./service ./relay ./relay/helper ./relay/channel ./relay/channel/openai ./router` 在未设置外部服务测试变量时，含子测试 3540 通过、35 失败、35 跳过。原版用 git show 和 Go overlay 还原同一基线、去掉新增包，3458 通过、35 失败、34 跳过。35 项失败与基线完全相同，31 项为 Windows 临时数据库文件占用，另有传输错误分类及两项渠道亲和性断言。另有一项 HTTP/2 回环重试失败。新增的外部 Redis 跳过项已在专用实例测试中执行。
 
 中间回归曾出现两个额外的 HTTP/2 回环连接中断。用 `go test -count=25 -run '^TestUpstreamGetBody_HTTP2(CannotRetryWithoutGetBody|RetryAfterGracefulGoAway_PassThrough)$' ./relay/channel` 分别复测，原版两项各失败 1、2 次，当前代码各失败 2、3 次。两项都直接使用测试客户端，不经过限流器。保留原有断言。
 

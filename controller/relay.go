@@ -152,7 +152,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		return
 	}
-	if err := limits.ValidateOutputChannel(request, common.GetContextKeyInt(c, constant.ContextKeyChannelType)); err != nil {
+	if err := limits.ValidateOutputChannel(c, request, common.GetContextKeyInt(c, constant.ContextKeyChannelType)); err != nil {
 		newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		return
 	}
@@ -279,7 +279,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		if lease := service.RateLease(c); lease != nil && relayInfo.RetryIndex > 0 {
-			if err := limits.ValidateOutputChannel(request, channel.Type); err != nil {
+			if err := limits.ValidateOutputChannel(c, request, channel.Type); err != nil {
 				newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 				return
 			}

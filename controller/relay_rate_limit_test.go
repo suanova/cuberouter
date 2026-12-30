@@ -576,6 +576,11 @@ func TestRateLimitHTTPRejectsLostOutputCap(t *testing.T) {
 		{"responses explicit", constant.ChannelTypeCodex, types.RelayFormatOpenAIResponses, `{"model":"public","input":"hi","max_output_tokens":15}`},
 		{"claude zero", constant.ChannelTypeAnthropic, types.RelayFormatClaude, `{"model":"public","messages":[{}],"max_tokens":0}`},
 		{"claude legacy zero", constant.ChannelTypeAnthropic, types.RelayFormatClaude, `{"model":"public","messages":[{}],"max_tokens_to_sample":0}`},
+		{"cohere zero", constant.ChannelTypeCohere, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":0}`},
+		{"baidu zero", constant.ChannelTypeBaidu, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":0}`},
+		{"baidu rounds up", constant.ChannelTypeBaidu, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":1}`},
+		{"ollama zero", constant.ChannelTypeOllama, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":0}`},
+		{"dify strips cap", constant.ChannelTypeDify, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":40}`},
 		{"converted zero", constant.ChannelTypeAnthropic, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_completion_tokens":0}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -630,12 +635,20 @@ func TestRateLimitHTTPDefaultOutputOnConvertedAndReplayBodies(t *testing.T) {
 				limits := middleware.RequestLimits(c, modelName)
 				require.NoError(t, limits.ApplyDefaultOutputLimit(c, request))
 				if tc.name == "responses" {
-					require.NoError(t, limits.ValidateOutputChannel(request, constant.ChannelTypeOpenAI))
-					require.ErrorContains(t, limits.ValidateOutputChannel(request, constant.ChannelTypeCodex), "TPM output limit")
-					require.NoError(t, middleware.RequestLimits(c, "other").ValidateOutputChannel(request, constant.ChannelTypeCodex))
+					require.NoError(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeOpenAI))
+					require.ErrorContains(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeCodex), "TPM output limit")
+					require.NoError(t, middleware.RequestLimits(c, "other").ValidateOutputChannel(c, request, constant.ChannelTypeCodex))
 				}
 				if tc.name == "claude" || tc.name == "claude alias" {
-					require.NoError(t, limits.ValidateOutputChannel(request, constant.ChannelTypeAnthropic))
+					require.NoError(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeAnthropic))
+				}
+				if tc.name == "explicit zero" {
+					require.ErrorContains(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeCohere), "TPM output limit")
+					require.NoError(t, middleware.RequestLimits(c, "other").ValidateOutputChannel(c, request, constant.ChannelTypeCohere))
+				}
+				if tc.name == "explicit" {
+					require.NoError(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeCohere))
+					require.NoError(t, limits.ValidateOutputChannel(c, request, constant.ChannelTypeBaidu))
 				}
 				converted, err := common.Marshal(request)
 				require.NoError(t, err)
