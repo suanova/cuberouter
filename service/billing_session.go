@@ -259,7 +259,7 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 	}
 	if err := s.reserveToken(delta); err != nil {
 		s.rollbackFundingReserve(delta)
-		if errors.Is(err, model.ErrQuotaReservationCommitUnknown) {
+		if errors.Is(err, model.ErrQuotaReservationUnknown) {
 			s.recordReconciliation(errTaskQuotaCommitUnknown)
 			s.refundPrincipal = false
 		}
@@ -310,7 +310,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 
 	if effectiveQuota > 0 {
 		if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
-			if errors.Is(err, model.ErrQuotaReservationCommitUnknown) {
+			if errors.Is(err, model.ErrQuotaReservationUnknown) {
 				common.SysError(fmt.Sprintf("task token reservation requires reconciliation (user=%d token=%d quota=%d)", s.relayInfo.UserId, s.relayInfo.TokenId, effectiveQuota))
 				return types.NewError(ErrTaskBillingReconciliation, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 			}
@@ -337,7 +337,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 			}
 			s.tokenConsumed = 0
 		}
-		if errors.Is(err, model.ErrQuotaReservationCommitUnknown) {
+		if errors.Is(err, model.ErrQuotaReservationUnknown) {
 			common.SysError(fmt.Sprintf("task wallet reservation requires reconciliation (user=%d token=%d quota=%d)", s.relayInfo.UserId, s.relayInfo.TokenId, effectiveQuota))
 			return types.NewError(ErrTaskBillingReconciliation, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
@@ -423,7 +423,7 @@ func (s *BillingSession) reserveToken(delta int) error {
 		return nil
 	}
 	if err := PreConsumeTokenQuota(s.relayInfo, delta); err != nil {
-		if errors.Is(err, model.ErrQuotaReservationCommitUnknown) {
+		if errors.Is(err, model.ErrQuotaReservationUnknown) {
 			common.SysError(fmt.Sprintf("additional task token reservation requires reconciliation (user=%d token=%d delta=%d)", s.relayInfo.UserId, s.relayInfo.TokenId, delta))
 			return err
 		}

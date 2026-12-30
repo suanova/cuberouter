@@ -36,6 +36,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	redisserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -52,6 +53,34 @@ func TestAsyncChargeSurvivesSubmitterLossExternalDatabases(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Task{}, &model.Midjourney{}, &model.Log{}))
 	runAsyncChargeLossCases(t)
 }
+
+// Drop a successful Lua response after Redis has applied the reservation.
+type lostReservationReply struct {
+	key      string
+	lost     atomic.Bool
+	replayed atomic.Bool
+}
+
+func (h *lostReservationReply) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (h *lostReservationReply) AfterProcess(_ context.Context, cmd redis.Cmder) error {
+	args := cmd.Args()
+	if cmd.Name() == "eval" && len(args) > 3 && args[3] == h.key && cmd.Err() == nil && h.lost.CompareAndSwap(false, true) {
+		// Simulate a transparent transport retry before the final error.
+		result, err := common.RDB.Do(context.Background(), args...).Int()
+		h.replayed.Store(err == nil && result == 1)
+		return errors.New("lost reservation reply")
+	}
+	return nil
+}
+
+func (h *lostReservationReply) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (h *lostReservationReply) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
 
 func runAsyncChargeLossCases(t *testing.T) {
 	t.Helper()
@@ -74,7 +103,7 @@ func runAsyncChargeLossCases(t *testing.T) {
 		t.Run("pending-"+scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario, true) })
 	}
 	for _, batch := range []bool{false, true} {
-		for _, kind := range []string{"task", "midjourney"} {
+		for _, kind := range []string{"redis-ack-wallet", "redis-ack-token", "task", "midjourney"} {
 			t.Run(fmt.Sprintf("%s/batch=%t", kind, batch), func(t *testing.T) {
 				runAsyncChargeLossCase(t, kind, batch)
 			})
@@ -119,6 +148,30 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 	info.PriceData.Quota = charge
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/v1/videos", nil)
+	if strings.HasPrefix(kind, "redis-ack-") {
+		userKey := fmt.Sprintf("user:%d", u.Id)
+		h := &lostReservationReply{key: tokenKey}
+		wantWallet, wantToken, wantUsed := "1000", "500", "117"
+		if kind == "redis-ack-wallet" {
+			h.key = userKey
+			wantWallet, wantToken, wantUsed = "900", "600", "17"
+		}
+		common.RDB.AddHook(h)
+		info.ForcePreConsume = true
+		apiErr := PreConsumeBilling(c, charge, info)
+		require.True(t, h.lost.Load())
+		require.True(t, h.replayed.Load())
+		assert.Nil(t, info.Billing)
+		assert.Equal(t, 1000, getUserQuota(t, u.Id))
+		assert.Equal(t, 600, getTokenRemainQuota(t, tok.Id))
+		assert.Equal(t, 17, getTokenUsedQuota(t, tok.Id))
+		assert.Equal(t, wantWallet, cache.HGet(userKey, "Quota"))
+		assert.Equal(t, wantToken, cache.HGet(tokenKey, "RemainQuota"))
+		assert.Equal(t, wantUsed, cache.HGet(tokenKey, "UsedQuota"))
+		require.NotNil(t, apiErr)
+		assert.ErrorIs(t, apiErr, ErrTaskBillingReconciliation)
+		return
+	}
 	if kind != "task" && kind != "midjourney" {
 		// Another node has reserved 30 in Redis, still absent from SQL.
 		ok, err := model.TryReserveUserQuota(u.Id, 30)

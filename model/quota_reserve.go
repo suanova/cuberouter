@@ -25,12 +25,14 @@ if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
   return -1
 end
+if KEYS[2] and redis.call('HEXISTS', KEYS[1], ARGV[5]) == 1 then return 1 end
 local quota = tonumber(redis.call('HGET', KEYS[1], 'Quota'))
 if quota == nil or quota < tonumber(ARGV[1]) then
   return 0
 end
 if KEYS[2] then redis.call('SET', KEYS[2], 1, 'EX', ARGV[4]) end
 redis.call('HINCRBY', KEYS[1], 'Quota', -tonumber(ARGV[1]))
+if KEYS[2] then redis.call('HSET', KEYS[1], ARGV[5], 1) end
 return 1`
 
 const userQuotaDeltaScript = `
@@ -51,6 +53,7 @@ if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
   return -1
 end
+if KEYS[2] and redis.call('HEXISTS', KEYS[1], ARGV[5]) == 1 then return 1 end
 local remain = tonumber(redis.call('HGET', KEYS[1], 'RemainQuota'))
 if remain == nil or remain < tonumber(ARGV[1]) then
   return 0
@@ -59,6 +62,7 @@ if KEYS[2] then redis.call('SET', KEYS[2], 1, 'EX', ARGV[4]) end
 redis.call('HINCRBY', KEYS[1], 'RemainQuota', -tonumber(ARGV[1]))
 redis.call('HINCRBY', KEYS[1], 'UsedQuota', tonumber(ARGV[1]))
 redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
+if KEYS[2] then redis.call('HSET', KEYS[1], ARGV[5], 1) end
 return 1`
 
 const tokenQuotaDeltaScript = `
@@ -91,18 +95,26 @@ func quotaResultFromLua(result int, err error) (cacheQuotaResult, error) {
 
 // Set the cold-fill fence atomically with the immediate Redis debit. The
 // live hash is already charged, so it needs no second delta on SQL commit.
-func quotaReservationKeys(key string, immediate bool) []string {
+// go-redis may retry EVAL internally after a lost reply. Keep a single-use
+// field in the live hash for the duration of that call only.
+func cacheReserveQuota(script, key string, amount int64, id int, arg int64, immediate bool) (cacheQuotaResult, error) {
+	keys := []string{key}
+	marker := ""
 	if immediate {
-		return []string{key, key + ":quota-fence"}
+		keys = append(keys, key+":quota-fence")
+		marker = "QuotaPending:" + common.GetUUID()
 	}
-	return []string{key}
+	result, err := common.RDB.Eval(context.Background(), script, keys, amount, id, arg, tokenCacheFenceSeconds, marker).Int()
+	if immediate && (err != nil || result == 1) {
+		if err := common.RDB.HDel(context.Background(), key, marker).Err(); err != nil {
+			common.SysError("failed to remove quota reservation marker: " + err.Error())
+		}
+	}
+	return quotaResultFromLua(result, err)
 }
 
 func cacheTryReserveUserQuota(userID int, amount int64, immediate bool) (cacheQuotaResult, error) {
-	keys := quotaReservationKeys(getUserCacheKey(userID), immediate)
-	result, err := common.RDB.Eval(context.Background(), userQuotaReserveScript,
-		keys, amount, userID, userCacheSchemaVersion, tokenCacheFenceSeconds).Int()
-	return quotaResultFromLua(result, err)
+	return cacheReserveQuota(userQuotaReserveScript, getUserCacheKey(userID), amount, userID, userCacheSchemaVersion, immediate)
 }
 
 func cacheApplyUserQuotaDelta(userID int, delta int64) (cacheQuotaResult, error) {
@@ -112,10 +124,7 @@ func cacheApplyUserQuotaDelta(userID int, delta int64) (cacheQuotaResult, error)
 }
 
 func cacheTryReserveTokenQuota(id int, key string, amount int64, immediate bool) (cacheQuotaResult, error) {
-	keys := quotaReservationKeys(getTokenCacheKey(key), immediate)
-	result, err := common.RDB.Eval(context.Background(), tokenQuotaReserveScript,
-		keys, amount, id, common.GetTimestamp(), tokenCacheFenceSeconds).Int()
-	return quotaResultFromLua(result, err)
+	return cacheReserveQuota(tokenQuotaReserveScript, getTokenCacheKey(key), amount, id, common.GetTimestamp(), immediate)
 }
 
 func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResult, error) {
@@ -124,9 +133,9 @@ func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResul
 	return quotaResultFromLua(result, err)
 }
 
-// ErrQuotaReservationCommitUnknown means SQL may already have debited the
+// ErrQuotaReservationUnknown means SQL or Redis may already have debited the
 // account. Returning the Redis reservation or replaying the debit is unsafe.
-var ErrQuotaReservationCommitUnknown = errors.New("quota reservation commit outcome unknown")
+var ErrQuotaReservationUnknown = errors.New("quota reservation outcome unknown")
 
 type quotaReservation struct {
 	id, quota        int
@@ -213,7 +222,7 @@ func (r quotaReservation) persist(immediate bool) (bool, error) {
 	// reservation already has it and therefore has no change to publish.
 	cache.Apply(-r.quota)
 	if err != nil {
-		return false, fmt.Errorf("%w: %w", ErrQuotaReservationCommitUnknown, err)
+		return false, fmt.Errorf("%w: %w", ErrQuotaReservationUnknown, err)
 	}
 	return true, nil
 }
@@ -243,10 +252,9 @@ func ApplyTokenQuotaDeltaTx(tx *gorm.DB, id int, delta int) error {
 // QuotaCacheChange targets only the live hash that preceded a database
 // adjustment. A replacement hash may already include the committed delta.
 type QuotaCacheChange struct {
-	key, marker    string
-	id             int
-	token          bool
-	trackingFailed bool
+	key, marker string
+	id          int
+	token       bool
 }
 
 func TrackUserQuotaCache(ctx context.Context, id int) (QuotaCacheChange, error) {
@@ -288,13 +296,10 @@ return ARGV[3]`
 	}
 	if err != nil {
 		common.SysError("failed to track quota cache: " + err.Error())
-		if common.BatchUpdateEnabled {
-			// Invalidating a live hash would discard other nodes' pending
-			// debits. Abort before COMMIT and remove only our own marker.
-			common.RDB.HDel(context.Background(), key, pending)
-			return QuotaCacheChange{}, errors.New("cannot track batched quota reservations")
-		}
-		return QuotaCacheChange{key: key, id: id, token: token, trackingFailed: true}, nil
+		// We cannot safely publish to an unidentified hash or evict it.
+		// Abort before COMMIT and remove only this transaction's marker.
+		common.RDB.HDel(context.Background(), key, pending)
+		return QuotaCacheChange{}, errors.New("cannot track quota reservations")
 	}
 	renewQuotaCacheFence(ctx, key)
 	return QuotaCacheChange{key: key, marker: marker, id: id, token: token}, nil
@@ -333,7 +338,7 @@ func renewQuotaCacheFence(ctx context.Context, key string) {
 // Apply publishes a committed change or holds a possible debit for reconciliation.
 // It preserves unrelated Redis reservations on a tracked hash.
 func (c QuotaCacheChange) Apply(delta int) {
-	if delta == 0 || (c.marker == "" && !c.trackingFailed) {
+	if delta == 0 || c.marker == "" {
 		return
 	}
 	client := common.RDB
@@ -342,13 +347,6 @@ func (c QuotaCacheChange) Apply(delta int) {
 		script, arg = tokenQuotaDeltaScript, common.GetTimestamp()
 	}
 	publish := func() error {
-		if c.trackingFailed {
-			const invalidate = `
-redis.call('SET', KEYS[2], 1, 'EX', ARGV[1])
-return redis.call('DEL', KEYS[1])`
-			return client.Eval(context.Background(), invalidate, []string{c.key, c.key + ":quota-fence"},
-				tokenCacheFenceSeconds).Err()
-		}
 		return client.Eval(context.Background(), script, []string{c.key}, delta, c.id, arg, c.marker).Err()
 	}
 	err := publish()
@@ -363,11 +361,6 @@ return redis.call('DEL', KEYS[1])`
 			time.Sleep(delay)
 			err := publish()
 			if err == nil || errors.Is(err, redis.ErrClosed) {
-				return
-			}
-			// Without a marker a late eviction could hit a replacement hash.
-			if c.trackingFailed && delay >= time.Second {
-				common.SysError(fmt.Sprintf("failed to invalidate untracked quota cache (id=%d token=%t): %v", c.id, c.token, err))
 				return
 			}
 		}
@@ -403,8 +396,8 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 	}
 	if err != nil || result == cacheQuotaMiss {
 		if err != nil {
-			if immediate && common.BatchUpdateEnabled {
-				return false, errors.New("cannot verify batched user quota reservations")
+			if immediate {
+				return false, fmt.Errorf("%w: user cache: %w", ErrQuotaReservationUnknown, err)
 			}
 			common.SysLog("user quota cache reserve unavailable, falling back to database: " + err.Error())
 		}
@@ -415,7 +408,7 @@ func ReserveUserQuota(id, quota int, immediate bool) (bool, error) {
 	}
 	reservation.cached = true
 	if _, err = reservation.persist(immediate); err != nil {
-		if errors.Is(err, ErrQuotaReservationCommitUnknown) {
+		if errors.Is(err, ErrQuotaReservationUnknown) {
 			return false, err
 		}
 		compensated, compensateErr := cacheApplyUserQuotaDelta(id, int64(quota))
@@ -457,8 +450,8 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 	}
 	if err != nil || result == cacheQuotaMiss {
 		if err != nil {
-			if immediate && common.BatchUpdateEnabled {
-				return false, errors.New("cannot verify batched token quota reservations")
+			if immediate {
+				return false, fmt.Errorf("%w: token cache: %w", ErrQuotaReservationUnknown, err)
 			}
 			common.SysLog("token quota cache reserve unavailable, falling back to database: " + err.Error())
 		}
@@ -469,7 +462,7 @@ func ReserveTokenQuota(id int, key string, quota int, unlimited, immediate bool)
 	}
 	reservation.cached = true
 	if _, err = reservation.persist(immediate); err != nil {
-		if errors.Is(err, ErrQuotaReservationCommitUnknown) {
+		if errors.Is(err, ErrQuotaReservationUnknown) {
 			return false, err
 		}
 		compensated, compensateErr := cacheApplyTokenQuotaDelta(id, key, int64(quota))

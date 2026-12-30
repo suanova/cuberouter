@@ -352,7 +352,7 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var walletChange, tokenChange QuotaCacheChange
-			require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+			txErr := DB.Transaction(func(tx *gorm.DB) error {
 				if err := UpdateUserQuotaForSettlementTx(tx, user.Id, -100); err != nil {
 					return err
 				}
@@ -369,7 +369,21 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 				}
 				tokenChange, err = TrackTokenQuotaCache(ctx, token.Id, token.Key)
 				return err
-			}))
+			})
+			if scenario == "track-error" {
+				require.Error(t, txErr)
+				assert.Equal(t, 150, getUserQuotaFromDB(t, user.Id))
+				assert.Equal(t, 150, getTokenFromDB(t, token.Id).RemainQuota)
+				cachedUser, err := cacheGetUserBase(user.Id)
+				require.NoError(t, err)
+				assert.Equal(t, 150, cachedUser.Quota)
+				cachedToken, err := cacheGetTokenByKey(token.Key)
+				require.NoError(t, err)
+				assert.Equal(t, 150, cachedToken.RemainQuota)
+				assert.Zero(t, cachedToken.UsedQuota)
+				return
+			}
+			require.NoError(t, txErr)
 			// Even after renewal stops, a delayed publication must skip a
 			// replacement hash populated from an already committed balance.
 			cancel()
@@ -408,26 +422,6 @@ func runQuotaCachePublicationAfterHydration(t *testing.T) {
 			tokenChange.Apply(-100)
 			WaitForQuotaCacheWorkers()
 			server.Server().SetPreHook(nil)
-			if scenario == "track-error" {
-				// Neither an old cache nor a reader holding a pre-commit
-				// snapshot may admit a reservation against the old 150.
-				require.NoError(t, populateUserCache(user))
-				_, err = cacheInitToken(token)
-				require.NoError(t, err)
-				assert.False(t, server.Exists(getUserCacheKey(user.Id)))
-				assert.False(t, server.Exists(getTokenCacheKey(token.Key)))
-				reserved, err := TryReserveUserQuota(user.Id, 51)
-				require.NoError(t, err)
-				assert.False(t, reserved)
-				reserved, err = TryReserveTokenQuota(token.Id, token.Key, 51, false)
-				require.NoError(t, err)
-				assert.False(t, reserved)
-				server.FastForward((tokenCacheFenceSeconds + 1) * time.Second)
-				_, err = GetUserCache(user.Id)
-				require.NoError(t, err)
-				_, err = GetTokenByKey(token.Key, true)
-				require.NoError(t, err)
-			}
 			remaining := 50
 			if scenario == "publish-error" {
 				// Replay after an unacknowledged successful publication. The
