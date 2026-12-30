@@ -282,7 +282,7 @@ describe('getPlatformOrganizationTabs', () => {
     ])
   })
 
-  it('offers the asset libraries tab only with the capability', () => {
+  it('offers the asset libraries tab with the wide-data grant', () => {
     const withCapability = getPlatformOrganizationTabs({
       capabilities: capabilities(),
       status: 'active',
@@ -294,13 +294,29 @@ describe('getPlatformOrganizationTabs', () => {
 
     const withoutCapability = getPlatformOrganizationTabs({
       capabilities: capabilities({
-        can_manage_organization_asset_libraries: false,
+        can_view_organization_wide_data: false,
+        can_manage_organization_asset_libraries: true,
       }),
       status: 'active',
     })
     expect(withoutCapability.map((tab) => tab.key)).not.toContain(
       'asset-libraries'
     )
+  })
+
+  it('keeps the asset libraries tab read-only once dissolved', () => {
+    const tabs = getPlatformOrganizationTabs({
+      capabilities: capabilities({
+        can_view_organization_wide_data: true,
+        can_manage_organization_asset_libraries: false,
+      }),
+      status: 'dissolved',
+    })
+
+    expect(tabs.find((tab) => tab.key === 'asset-libraries')).toMatchObject({
+      labelKey: 'Asset Libraries',
+      readOnly: true,
+    })
   })
 
   it('answers the members tab for a caller who may only read wide data', () => {
