@@ -129,6 +129,37 @@ describe('RatePolicyEditor', () => {
       rules: [{ model: 'chat', metric: 'tokens', user_id: 0 }],
     })
   })
+  it('checks the public model name against the 255-byte UTF-8 limit', async () => {
+    const user = userEvent.setup()
+    const save = vi.fn()
+    render(
+      <RatePolicyEditor pending={false} save={save}>
+        Legacy controls
+      </RatePolicyEditor>
+    )
+    await user.click(
+      screen.getByRole('switch', { name: 'Use user and model limits' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Add rate limit rule' })
+    )
+    const model = screen.getByLabelText('Public model name')
+    const submit = screen.getByRole('button', {
+      name: 'Save rate limit policy',
+    })
+    const name = '模'.repeat(85)
+    await user.click(model)
+    await user.paste(name + '1')
+    await user.click(submit)
+    expect(await screen.findByRole('alert')).toBeVisible()
+    expect(save).not.toHaveBeenCalled()
+    await user.clear(model)
+    await user.paste(name)
+    await user.click(submit)
+    await waitFor(() => expect(save).toHaveBeenCalledOnce())
+    expect(JSON.parse(save.mock.calls[0][0]).rules[0].model).toBe(name)
+  })
+
   it('shows all matching scopes, then updates the preview on disable and deletion', async () => {
     const user = userEvent.setup()
     const raw = JSON.stringify({

@@ -35,7 +35,7 @@
 5. 对没有可靠输出上限的生成路径，命中 TPM 时直接返回 400 并提示改用可设置上限的接口。包括 Realtime（在 WebSocket 升级前拒绝）、Responses 压缩、音频、图片生成及异步生成任务。单个供应商可能接受私有参数，但这些接口无法统一执行输出上限。仅 RPM、未匹配及旧模式不受此限制。向量、重排及独立搜索不需要生成上限。
 6. Claude 本地计数和视频任务查询只检查请求数，不占输出预算。已用完的用户次数会拦截查询，未向上游发送时退回本次名额。计费尝试标记不作为发送证据。Bedrock 调用沿请求上下文跟踪写入，共享 WebSocket、讯飞和火山 TTS 跟踪握手请求写入和响应，私有传输成功返回也视为已发出。没有写入、响应或用量证据的私有传输失败仍可能漏计。未安装模型限流中间件的原生视频与插件任务提交入口也读取一次新策略，沿用已绑定快照，不新增旧分组检查。异步生成任务只在提交时检查，未接入终态回调。
 
-渠道也会影响上限。首次调用在计价前检查，重试改选渠道后再次检查。命中 TPM 时，Codex、Coze、Dify、腾讯旧版和智谱旧版生成适配器会移除或无法映射上限，返回 400。旧版百度把 1 提高到 2，所以上限小于 2 时也拒绝。Cohere 会将零替换为 4000，Claude、Ollama 等也可能忽略零。网关在转换前统一拒绝零上限。仅 RPM 不受影响。
+渠道也会影响上限。首次调用在计价前检查，重试改选渠道后再次检查。命中 TPM 时，Codex、Coze、Dify、腾讯旧版和智谱旧版生成适配器会移除或无法映射上限，返回 400。旧版百度把 1 提高到 2，所以上限小于 2 时也拒绝。Cohere 会将零替换为 4000，Claude、Ollama 等也可能忽略零。网关在转换前统一拒绝零上限。考虑到公开模型名可被映射到 Nova，命中 TPM 的 AWS Chat 需要 max_tokens 且开启请求转换。仅提供 max_completion_tokens 或透传 Chat 原始请求体会返回 400，可能同时限制非 Nova 的 AWS Chat。仅 RPM 不受影响。
 
 ## 验证记录
 
@@ -59,7 +59,7 @@ go vet ./...
 
 - 回环 HTTP 上游分别在常规转换和原始请求转发模式收到 `max_tokens=40`。验证 Chat、推理模型、Responses、Claude、Gemini 的字段选择、重放、显式值及零值、两个候选、仅 RPM 和向量请求。另验 Codex Responses 默认与显式上限、Claude 两种零值、Chat 转 Claude、Cohere、百度、Ollama 的零上限、百度的上限 1 和 Dify 不能映射的上限均被拒绝，拒绝后仍有完整的 RPM 和 TPM。验证了重选渠道时对同一请求的判断，未做跨供应商切换实测。未请求真实供应商。
 - 模拟 Redis 读取错误及本地策略缺失，确认返回 503，恢复读取后放行。单机未启用 Redis 时继续使用本地规则。策略读取故障期间，管理接口保留其他选项，限流编辑器将不可读的策略锁定。
-- 在 web 下执行 `bun run typecheck`、`bun run test src/features/system-settings --maxWorkers=4`（28 个文件、205 项通过）、变更组件和测试的 oxfmt、oxlint、`bun run build`。三库持久化记录为原方案验证，本轮未改表结构或读写选项的数据库操作，新增测试使用 SQLite。
+- 在 web 下执行 `bun run typecheck`、`bun run test src/features/system-settings --maxWorkers=4`（28 个文件、206 项通过）、变更组件和测试的 oxfmt、oxlint、`bun run build`。三库持久化记录为原方案验证，本轮未改表结构或读写选项的数据库操作，新增测试使用 SQLite。
 
 ### 专项检查
 
@@ -76,10 +76,10 @@ go vet ./...
 
 ### 回归基线和未覆盖项
 
-`go test -count=1 -json ./pkg/ratelimit ./controller ./middleware ./service ./relay ./relay/helper ./relay/channel ./relay/channel/openai ./router` 在未设置外部服务测试变量时，含子测试 3540 通过、35 失败、35 跳过。原版用 git show 和 Go overlay 还原同一基线、去掉新增包，3458 通过、35 失败、34 跳过。35 项失败与基线完全相同，31 项为 Windows 临时数据库文件占用，另有传输错误分类及两项渠道亲和性断言。另有一项 HTTP/2 回环重试失败。新增的外部 Redis 跳过项已在专用实例测试中执行。
+`go test -count=1 -json ./pkg/ratelimit ./controller ./middleware ./service ./relay ./relay/helper ./relay/channel ./relay/channel/openai ./router` 在未设置外部服务测试变量时，含子测试 3543 通过、33 失败、35 跳过。原版用 git show 和 Go overlay 还原同一基线、去掉新增包，3458 通过、35 失败、34 跳过。33 项失败均在基线复现，31 项为 Windows 临时数据库文件占用，另有传输错误分类及一项渠道亲和性断言。基线多一项渠道亲和性和一项 HTTP/2 回环重试失败。新增的外部 Redis 跳过项已在专用实例测试中执行。
 
 中间回归曾出现两个额外的 HTTP/2 回环连接中断。用 `go test -count=25 -run '^TestUpstreamGetBody_HTTP2(CannotRetryWithoutGetBody|RetryAfterGracefulGoAway_PassThrough)$' ./relay/channel` 分别复测，原版两项各失败 1、2 次，当前代码各失败 2、3 次。两项都直接使用测试客户端，不经过限流器。保留原有断言。
 
-原先在 WebSocket 每轮结束后才校正。隔离复现表明，在 TPM 100、预留 40 时，模拟上游单轮能返回 110，事后断开已无法阻止超额。补充确认后改为准入前拒绝。真实回环握手验证剩余 TPM 充足时也返回 400，未升级连接，未占用叠加的 RPM。另验正常 Relay 在 100 的窗口内连续三次预留 40 加输入，按每次实际 12 校正。前端系统设置共 205 项通过，包含加载与失败时禁止编辑、旧模式表单独立提交、无法解析时保留旧配置入口及无启用规则时二次确认。
+原先在 WebSocket 每轮结束后才校正。隔离复现表明，在 TPM 100、预留 40 时，模拟上游单轮能返回 110，事后断开已无法阻止超额。补充确认后改为准入前拒绝。真实回环握手验证剩余 TPM 充足时也返回 400，未升级连接，未占用叠加的 RPM。另验正常 Relay 在 100 的窗口内连续三次预留 40 加输入，按每次实际 12 校正。前端系统设置共 206 项通过，包含模型名 UTF-8 长度边界（255 字节接受，256 字节拒绝）、加载与失败时禁止编辑、旧模式表单独立提交、无法解析时保留旧配置入口及无启用规则时二次确认。
 
 未运行真实供应商、全链路音频 WebSocket、全部适配器、异步任务终态、Redis 故障切换、混合版本集群或管理员限流配置的浏览器端到端测试。未在本机跑全仓测试。没有数据库结构变更，未执行发行版数据库升级或独立日志库迁移。

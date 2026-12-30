@@ -38,7 +38,11 @@ const schema = z
         .object({
           id: z.number().int().positive(),
           user_id: z.number().int().nonnegative().default(0),
-          model: z.string().trim().max(255).default(''),
+          model: z
+            .string()
+            .trim()
+            .refine((name) => new TextEncoder().encode(name).length <= 255)
+            .default(''),
           metric: z.enum(['requests', 'tokens']),
           window_seconds: z.number().int().min(1).max(86400),
           limit: z.number().int().min(1).max(1099511627776),
