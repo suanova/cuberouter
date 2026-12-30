@@ -1,5 +1,6 @@
 {
   "translation": {
+    "When TPM applies, generation requests without a supported output limit are rejected before dispatch. This includes realtime audio, Responses compaction and asynchronous generation.": "When TPM applies, generation requests without a supported output limit are rejected before dispatch. This includes realtime audio, Responses compaction and asynchronous generation.",
     "No rules are enabled. Save without user, model or group limits?": "No rules are enabled. Save without user, model or group limits?",
     "Cannot read the rate limit policy. Check the saved configuration.": "Cannot read the rate limit policy. Check the saved configuration.",
     "Use user and model limits": "Use user and model limits",

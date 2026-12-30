@@ -1,5 +1,6 @@
 {
   "translation": {
+    "When TPM applies, generation requests without a supported output limit are rejected before dispatch. This includes realtime audio, Responses compaction and asynchronous generation.": "符合 TPM 規則時，無法傳遞有效輸出上限的生成請求會在傳送前遭拒，包括即時語音、Responses 壓縮和非同步生成。",
     "No rules are enabled. Save without user, model or group limits?": "沒有啟用的規則。儲存後使用者、模型和群組均不限流，仍要儲存嗎？",
     "Cannot read the rate limit policy. Check the saved configuration.": "無法讀取限流規則，請檢查已儲存的設定。",
     "Use user and model limits": "啟用使用者和模型限流",

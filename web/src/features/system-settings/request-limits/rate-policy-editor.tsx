@@ -176,6 +176,11 @@ export function RatePolicyEditor(props: Props) {
                   'When a request matches a TPM rule and omits the output limit, the gateway sends this limit upstream. Long replies may be cut short.'
                 )}
               </p>
+              <p className='text-muted-foreground text-sm'>
+                {t(
+                  'When TPM applies, generation requests without a supported output limit are rejected before dispatch. This includes realtime audio, Responses compaction and asynchronous generation.'
+                )}
+              </p>
               {preview && (
                 <div role='status' className='rounded-md border p-3 text-sm'>
                   <strong>{t('Effective limits after saving')}</strong>

@@ -91,6 +91,9 @@ describe('RatePolicyEditor', () => {
       screen.getByRole('switch', { name: 'Use user and model limits' })
     )
     expect(screen.queryByText('Legacy controls')).not.toBeInTheDocument()
+    expect(
+      screen.getByText(/generation requests without a supported output limit/)
+    ).toBeVisible()
     await user.click(
       screen.getByRole('button', { name: 'Add rate limit rule' })
     )
