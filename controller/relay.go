@@ -92,7 +92,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
-		if !middleware.RequestLimits(c, c.GetString("original_model")).Admit(c, nil, 0, 0) {
+		if !middleware.RequestLimits(c, c.GetString("original_model")).AdmitUncappedGeneration(c) {
 			return
 		}
 		var err error
@@ -921,6 +921,12 @@ func RelayMidjourney(c *gin.Context) {
 	}
 
 	var mjErr *taskdto.MidjourneyResponse
+	if midjourneyUsageFailureMode(relayInfo.RelayMode) {
+		if !middleware.BindRatePolicy(c) || !middleware.RequestLimits(c, relayInfo.OriginModelName).AdmitUncappedGeneration(c) {
+			return
+		}
+		defer middleware.CloseRateLease(c)
+	}
 	switch relayInfo.RelayMode {
 	case relayconstant.RelayModeMidjourneyNotify:
 		mjErr = relay.RelayMidjourneyNotify(c)
@@ -1053,7 +1059,7 @@ func RelayTask(c *gin.Context) {
 		return
 	}
 
-	if !middleware.BindRatePolicy(c) || !middleware.RequestLimits(c, relayInfo.OriginModelName).Admit(c, nil, 0, 0) {
+	if !middleware.BindRatePolicy(c) || !middleware.RequestLimits(c, relayInfo.OriginModelName).AdmitUncappedGeneration(c) {
 		return
 	}
 	defer middleware.CloseRateLease(c)

@@ -261,7 +261,7 @@ func serveTaskPluginProtocol(
 		}
 
 		submissionStage = "submission"
-		if !middleware.RequestLimits(c, relayInfo.OriginModelName).Admit(c, nil, 0, 0) {
+		if !middleware.RequestLimits(c, relayInfo.OriginModelName).AdmitUncappedGeneration(c) {
 			return
 		}
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=submission_start generation=%d plugin=%q protocol=%q stream=%t", generation, pluginKey, protocolRequest.Protocol, protocolRequest.Stream)

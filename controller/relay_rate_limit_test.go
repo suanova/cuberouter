@@ -32,8 +32,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/pkg/ratelimit"
-	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -335,9 +333,9 @@ func TestStreamCumulativeUsageAndFinalCorrection(t *testing.T) {
 }
 
 func TestRateLimitHTTPNativeTaskPolicy(t *testing.T) {
-	const policy = `{"mode":"rules","output_budget":51,"rules":[{"id":41,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true}]}`
+	const policy = `{"mode":"rules","output_budget":10,"rules":[{"id":41,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true}]}`
 	wrapped := rateLimitRouter(t, policy, RelayTask)
-	require.Equal(t, http.StatusTooManyRequests, limitRequest(wrapped, "").Code)
+	require.Equal(t, http.StatusBadRequest, limitRequest(wrapped, "").Code)
 	direct := gin.New()
 	for _, path := range []string{"/v1/video/generations", "/v1/tasks/:key"} {
 		direct.POST(path, func(c *gin.Context) {
@@ -347,9 +345,16 @@ func TestRateLimitHTTPNativeTaskPolicy(t *testing.T) {
 	for _, path := range []string{"/v1/video/generations", "/v1/tasks/plugin"} {
 		rec := httptest.NewRecorder()
 		direct.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
-		require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
-		assert.Contains(t, rec.Body.String(), "model/TPM #41")
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "output limit")
 	}
+	direct.POST("/mj/submit/imagine", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "public")
+	}, RelayMidjourney)
+	rec := httptest.NewRecorder()
+	direct.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mj/submit/imagine", nil))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "output limit")
 }
 
 func TestRateLimitHTTPTaskFetchChecksExistingUserBucket(t *testing.T) {
@@ -397,119 +402,65 @@ func TestRateLimitHTTPWebsocketWriteWithoutResponse(t *testing.T) {
 	require.Equal(t, 429, limitRequest(r, "blocked").Code)
 }
 
-func TestRateLimitHTTPAudioOutputBudget(t *testing.T) {
-	r := rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[{"id":2,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true}]}`, func(c *gin.Context) {
-		defer common.CleanupBodyStorage(c)
-		c.Request.URL.Path = "/v1/audio/speech"
-		req, err := helper.GetAndValidateRequest(c, types.RelayFormatOpenAIAudio)
-		require.NoError(t, err)
-		limits := middleware.RequestLimits(c, "public")
-		require.NoError(t, limits.ApplyDefaultOutputLimit(c, req))
-		if limits.Admit(c, req, 10, 0) {
-			converted, err := common.Marshal(req)
-			require.NoError(t, err)
-			body, err := io.ReadAll(c.Request.Body)
-			require.NoError(t, err)
-			for _, data := range [][]byte{converted, body} {
-				assert.Equal(t, int64(40), gjson.GetBytes(data, "max_new_tokens").Int())
-			}
-		}
-	})
-	for _, tc := range []struct {
-		body   string
-		status int
-	}{
-		{`{"model":"public","input":"test"}`, 200},
-		{`{"model":"public","input":"test","max_new_tokens":41}`, 429},
-		{`{"model":"public","input":"test","max_new_tokens":-1}`, 400},
-		{`{"model":"public","input":"test","max_new_tokens":1073741824}`, 400},
-	} {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
-		req.Header.Set("Content-Type", "application/json")
-		r.ServeHTTP(rec, req)
-		assert.Equal(t, tc.status, rec.Code, rec.Body.String())
+func TestRateLimitHTTPUncappedGenerationRejectsBeforeDispatch(t *testing.T) {
+	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true},{"id":2,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAIRealtime, types.RelayFormatOpenAIResponsesCompaction, types.RelayFormatOpenAIAudio} {
+		t.Run(string(format), func(t *testing.T) {
+			r := rateLimitRouter(t, policy, func(c *gin.Context) {
+				defer common.CleanupBodyStorage(c)
+				if c.GetHeader("X-Scenario") == "rpm" {
+					if middleware.RequestLimits(c, "other").AdmitUncappedGeneration(c) {
+						service.MarkRateLimitSent(c)
+					}
+					return
+				}
+				if format == types.RelayFormatOpenAIAudio {
+					c.Request.URL.Path = "/v1/audio/speech"
+				}
+				Relay(c, format)
+				assert.Nil(t, service.RateLease(c))
+			})
+			blocked := limitRequest(r, "")
+			require.Equal(t, 400, blocked.Code, blocked.Body.String())
+			assert.Contains(t, blocked.Body.String(), "output limit")
+			assert.Empty(t, blocked.Header().Get("Upgrade"))
+			assert.Equal(t, 200, limitRequest(r, "rpm").Code)
+			assert.Equal(t, 429, limitRequest(r, "rpm").Code)
+		})
 	}
 }
 
-func TestRateLimitHTTPRealtimeRejectsBeforeWebSocketUpgrade(t *testing.T) {
-	r := rateLimitRouter(t, `{"mode":"rules","output_budget":51,"rules":[{"id":905,"model":"public","metric":"tokens","window_seconds":60,"limit":50,"enabled":true}]}`, func(c *gin.Context) {
+func TestRateLimitHTTPUncappedGenerationOnlyAppliesToMatchedTPM(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
+		for _, request := range []dto.Request{&dto.ImageRequest{}, &dto.OpenAIResponsesCompactionRequest{}, &dto.AudioRequest{MaxNewTokens: []byte(" null ")}, &dto.BaseRequest{}} {
+			require.ErrorContains(t, middleware.RequestLimits(c, "public").ApplyDefaultOutputLimit(c, request), "output limit")
+			require.NoError(t, middleware.RequestLimits(c, "other").ApplyDefaultOutputLimit(c, request))
+		}
+		assert.True(t, middleware.RequestLimits(c, "other").AdmitUncappedGeneration(c))
+		assert.Nil(t, service.RateLease(c))
+	})
+	assert.Equal(t, 200, limitRequest(r, "").Code)
+}
+
+func TestRateLimitHTTPRealtimeDeniesBeforeValidUpgrade(t *testing.T) {
+	r := rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {})
+	r.GET("/v1/realtime", middleware.ModelRequestRateLimit(), func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "public")
 		Relay(c, types.RelayFormatOpenAIRealtime)
 	})
-	res := limitRequest(r, "")
-	require.Equal(t, 429, res.Code, res.Body.String())
-	assert.Equal(t, "1", res.Header().Get("Retry-After"))
-}
-
-func TestRateLimitHTTPRealtimeEndsAtTurnBoundary(t *testing.T) {
-	t.Run("insufficient for another turn", func(t *testing.T) {
-		testRealtimeTurnBoundary(t, []int{30, 35}, 65)
-	})
-	t.Run("no reliable usage", func(t *testing.T) {
-		testRealtimeTurnBoundary(t, []int{0}, 0)
-	})
-}
-
-func testRealtimeTurnBoundary(t *testing.T, turns []int, expected int) {
-	t.Helper()
-	accepted := make(chan *websocket.Conn, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if assert.NoError(t, err) {
-			accepted <- conn
-		}
-	}))
+	server := httptest.NewServer(r)
 	defer server.Close()
-	clients := make([]*websocket.Conn, 2)
-	peers := make([]*websocket.Conn, 2)
-	for i := range clients {
-		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
-		require.NoError(t, err)
-		defer conn.Close()
-		clients[i] = conn
-		peers[i] = <-accepted
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/realtime", nil)
+	if conn != nil {
+		conn.Close()
 	}
-	info := &relaycommon.RelayInfo{ClientWs: peers[0], TargetWs: peers[1], UsePrice: true}
-	defer info.ClientWs.Close()
-	defer info.TargetWs.Close()
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
-	srv := miniredis.RunT(t)
-	srv.SetTime(time.Unix(359, 0))
-	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
-	defer client.Close()
-	engine := ratelimit.NewEngine(client)
-	rules := []ratelimit.Rule{{ID: 1, Metric: ratelimit.Tokens, Window: time.Hour, Limit: 100}}
-	lease, deny, err := engine.Reserve(c.Request.Context(), rules, 40)
+	require.ErrorIs(t, err, websocket.ErrBadHandshake)
+	require.NotNil(t, resp)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
-	require.Nil(t, deny)
-	c.Set(service.RateLeaseKey, lease)
-	lease.Sent()
-	done := make(chan *dto.RealtimeUsage, 1)
-	go func() {
-		_, usage := openai.OpenaiRealtimeHandler(c, info)
-		done <- usage
-	}()
-	require.NoError(t, clients[0].SetReadDeadline(time.Now().Add(5*time.Second)))
-	for _, total := range turns {
-		input := min(10, total)
-		data, err := common.Marshal(dto.RealtimeEvent{Type: dto.RealtimeEventTypeResponseDone, Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{TotalTokens: total, InputTokens: input, OutputTokens: total - input}}})
-		require.NoError(t, err)
-		require.NoError(t, clients[1].WriteMessage(websocket.TextMessage, data))
-		_, forwarded, err := clients[0].ReadMessage()
-		require.NoError(t, err)
-		require.Equal(t, data, forwarded)
-	}
-	_, _, err = clients[0].ReadMessage()
-	require.True(t, websocket.IsCloseError(err, websocket.ClosePolicyViolation), "%v", err)
-	select {
-	case usage := <-done:
-		require.NotNil(t, usage)
-		assert.Equal(t, expected, usage.TotalTokens)
-	case <-time.After(5 * time.Second):
-		t.Fatal("realtime session did not end after the denied renewal")
-	}
-	require.NoError(t, lease.Close())
+	assert.Contains(t, string(body), "output limit")
 }
 
 func TestRateLimitHTTPGeminiBatchRequiresPerItemAccounting(t *testing.T) {

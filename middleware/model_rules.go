@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package middleware
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,6 +40,7 @@ import (
 )
 
 const policyContextKey = "relay.rate.policy"
+const unsupportedOutputLimit = "This request cannot enforce a TPM output limit. Use an endpoint that supports output limits."
 
 var localLimits = ratelimit.NewEngine(nil)
 
@@ -72,6 +74,16 @@ func RequestLimits(c *gin.Context, model string) ModelLimits {
 
 func (m ModelLimits) NeedsTokens() bool { return m.output > 0 }
 
+// Requests without a per-generation cap must not start billable work
+// against a token reservation that the protocol cannot enforce.
+func (m ModelLimits) AdmitUncappedGeneration(c *gin.Context) bool {
+	if m.NeedsTokens() {
+		abortWithOpenAiMessage(c, http.StatusBadRequest, unsupportedOutputLimit)
+		return false
+	}
+	return m.Admit(c, nil, 0, 0)
+}
+
 // ApplyDefaultOutputLimit keeps the validated DTO and replayable request in
 // sync before token counting. Retries can switch between conversion and raw
 // forwarding, so both must use the same per-candidate limit.
@@ -80,7 +92,6 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 		return nil
 	}
 	var field **uint
-	var audio *dto.AudioRequest
 	var path string
 	limit := m.output
 	switch r := req.(type) {
@@ -97,14 +108,6 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 		}
 	case *dto.OpenAIResponsesRequest:
 		field, path = &r.MaxOutputTokens, "max_output_tokens"
-	case *dto.AudioRequest:
-		if relayconstant.Path2RelayMode(c.Request.URL.Path) != relayconstant.RelayModeAudioSpeech {
-			return nil
-		}
-		if len(r.MaxNewTokens) > 0 && string(r.MaxNewTokens) != "null" {
-			return nil // Admit validates and accounts for the explicit cap.
-		}
-		audio, path = r, "max_new_tokens"
 	case *dto.ClaudeRequest:
 		if r.MaxTokens == nil && r.MaxTokensToSample != nil {
 			// Otherwise the Messages adaptor inserts its own model default.
@@ -117,10 +120,12 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 			return fmt.Errorf("Gemini batch generation is unsupported under a token limit")
 		}
 		field, path = &r.GenerationConfig.MaxOutputTokens, "generationConfig.maxOutputTokens"
-	default:
+	case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest, *dto.AlphaSearchRequest:
 		return nil
+	default:
+		return errors.New(unsupportedOutputLimit)
 	}
-	if field != nil && *field != nil {
+	if *field != nil {
 		return nil
 	}
 	storage, err := common.GetBodyStorage(c)
@@ -139,11 +144,7 @@ func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) er
 	if err != nil {
 		return err
 	}
-	if audio != nil {
-		audio.MaxNewTokens = []byte(strconv.FormatInt(m.output, 10))
-	} else {
-		*field = common.GetPointer(uint(limit))
-	}
+	*field = common.GetPointer(uint(limit))
 	_ = storage.Close()
 	c.Set(common.KeyBodyStorage, replacement)
 	c.Set(common.KeyRequestBody, nil)
@@ -184,22 +185,13 @@ func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) b
 			if r.MaxTokensToSample != nil && *r.MaxTokensToSample > uint(output) {
 				output = int(*r.MaxTokensToSample)
 			}
-		case *dto.AudioRequest:
-			if len(r.MaxNewTokens) != 0 {
-				var cap uint
-				if common.Unmarshal(r.MaxNewTokens, &cap) != nil || cap > ratelimit.MaxOutputTokens {
-					abortWithOpenAiMessage(c, http.StatusBadRequest, "max_new_tokens is invalid")
-					return false
-				}
-				output = int(cap)
-			}
 		}
 		budget := int64(output)
 		if output == 0 {
 			budget = m.output
 		}
 		switch req.(type) {
-		case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest:
+		case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest, *dto.AlphaSearchRequest:
 			budget = 0
 		}
 		if input < 0 || int64(input) > ratelimit.MaxCount || budget < 0 || candidates < 1 ||
