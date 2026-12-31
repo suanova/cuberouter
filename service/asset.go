@@ -550,11 +550,144 @@ func AssetProviderConfigWarningsJSON(raw string) []string {
 	if err != nil {
 		return []string{fmt.Sprintf("AssetProviderChannels is invalid: %v", err)}
 	}
-	return assetProviderConfigWarningsForChannels(channels)
+	warnings := assetProviderConfigWarningsForChannels(channels)
+	return append(warnings, AssetProviderConfigOrganizationWarnings(raw)...)
 }
 
 func assetProviderConfigWarnings() []string {
-	return assetProviderConfigWarningsForChannels(setting.GetAssetProviderChannels())
+	channels := setting.GetAssetProviderChannels()
+	warnings := assetProviderConfigWarningsForChannels(channels)
+	return append(warnings, assetProviderOrganizationWarningsForChannels(channels)...)
+}
+
+// ValidateAssetProviderChannelsForStorage parses a candidate
+// AssetProviderChannels value and rejects library ids that collide with an
+// organization asset library id, including soft-deleted ones.
+func parseAssetProviderChannelsForStorage(raw string) (map[string]setting.AssetProviderChannel, error) {
+	channels, err := setting.ParseAssetProviderChannels(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid AssetProviderChannels: %w", err)
+	}
+	for libraryID := range channels {
+		if err := setting.ValidateAssetProviderChannelID(libraryID); err != nil {
+			return nil, fmt.Errorf("invalid AssetProviderChannels: %w", err)
+		}
+	}
+	return channels, nil
+}
+
+func parseAssetProviderChannels(raw string) (map[string]setting.AssetProviderChannel, error) {
+	channels, err := setting.ParseAssetProviderChannels(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid AssetProviderChannels: %w", err)
+	}
+	return channels, nil
+}
+
+func ValidateAssetProviderChannelsForStorage(raw string) error {
+	channels, err := parseAssetProviderChannelsForStorage(raw)
+	if err != nil {
+		return err
+	}
+	conflicts, err := organizationAssetLibraryIDConflicts(channels)
+	if err != nil {
+		return fmt.Errorf("failed to check organization asset library id conflicts: %w", err)
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf("AssetProviderChannels conflicts with organization asset library ids: %s", strings.Join(conflicts, ", "))
+	}
+	return nil
+}
+
+// SaveAssetProviderChannels persists a validated platform asset library map
+// while holding the AssetProviderChannels option row lock, so concurrent
+// organization library creation (which locks the same row) cannot reserve a
+// conflicting id on another instance. Platform ids that already exist in the
+// persisted configuration keep their legacy spelling; only newly added ids must
+// use the canonical lowercase format.
+func SaveAssetProviderChannels(raw string) error {
+	channels, err := parseAssetProviderChannels(raw)
+	if err != nil {
+		return err
+	}
+	return model.UpdateOptionWithRowLock(setting.AssetProviderChannelsKey, raw, func(tx *gorm.DB, currentValue string) error {
+		persistedChannels, err := setting.ParseAssetProviderChannels(currentValue)
+		if err != nil {
+			// A corrupt legacy value must not prevent the administrator from
+			// replacing it; treat it as having no preserved ids.
+			persistedChannels = map[string]setting.AssetProviderChannel{}
+		}
+		for libraryID := range channels {
+			if _, existed := persistedChannels[libraryID]; existed {
+				continue
+			}
+			if err := setting.ValidateAssetProviderChannelID(libraryID); err != nil {
+				return fmt.Errorf("invalid AssetProviderChannels: %w", err)
+			}
+		}
+		organizationLibraryIDs, err := model.ListOrganizationAssetLibraryIDsAnyStateWithTx(tx)
+		if err != nil {
+			return fmt.Errorf("failed to check organization asset library id conflicts: %w", err)
+		}
+		conflicts := organizationAssetLibraryIDConflictsFromIDs(channels, organizationLibraryIDs)
+		if len(conflicts) > 0 {
+			return fmt.Errorf("AssetProviderChannels conflicts with organization asset library ids: %s", strings.Join(conflicts, ", "))
+		}
+		return nil
+	})
+}
+
+// AssetProviderConfigOrganizationWarnings reports platform asset library ids
+// that collide with organization asset library ids. It returns no warnings
+// when there is no database or the value cannot be parsed, and one warning
+// when the conflict check itself fails.
+func AssetProviderConfigOrganizationWarnings(raw string) []string {
+	channels, err := setting.ParseAssetProviderChannels(raw)
+	if err != nil {
+		return nil
+	}
+	return assetProviderOrganizationWarningsForChannels(channels)
+}
+
+func assetProviderOrganizationWarningsForChannels(channels map[string]setting.AssetProviderChannel) []string {
+	conflicts, err := organizationAssetLibraryIDConflicts(channels)
+	if err != nil {
+		return []string{fmt.Sprintf("failed to check organization asset library id conflicts: %v", err)}
+	}
+	warnings := make([]string, 0, len(conflicts))
+	for _, libraryID := range conflicts {
+		warnings = append(warnings, fmt.Sprintf("asset library %q conflicts with an organization asset library", libraryID))
+	}
+	return warnings
+}
+
+func organizationAssetLibraryIDConflicts(channels map[string]setting.AssetProviderChannel) ([]string, error) {
+	if model.DB == nil || len(channels) == 0 {
+		return nil, nil
+	}
+	organizationLibraryIDs, err := model.ListOrganizationAssetLibraryIDsAnyState()
+	if err != nil {
+		return nil, err
+	}
+	return organizationAssetLibraryIDConflictsFromIDs(channels, organizationLibraryIDs), nil
+}
+
+func organizationAssetLibraryIDConflictsFromIDs(channels map[string]setting.AssetProviderChannel, organizationLibraryIDs []string) []string {
+	if len(channels) == 0 || len(organizationLibraryIDs) == 0 {
+		return nil
+	}
+	platformIDs := make(map[string]struct{}, len(channels))
+	for libraryID := range channels {
+		platformIDs[strings.ToLower(libraryID)] = struct{}{}
+	}
+	conflicts := make([]string, 0)
+	for _, libraryID := range organizationLibraryIDs {
+		if _, ok := platformIDs[strings.ToLower(libraryID)]; ok {
+			conflicts = append(conflicts, libraryID)
+		}
+	}
+	sort.Strings(conflicts)
+	return conflicts
 }
 
 func assetProviderConfigWarningsForChannels(channels map[string]setting.AssetProviderChannel) []string {
@@ -573,6 +706,9 @@ func assetProviderConfigWarningsForChannels(channels map[string]setting.AssetPro
 		if strings.TrimSpace(libraryID) == "" {
 			warnings = append(warnings, "asset library id must not be empty")
 			continue
+		}
+		if err := setting.ValidateAssetProviderChannelID(libraryID); err != nil {
+			warnings = append(warnings, err.Error())
 		}
 		if channelConfig.Provider != "" && channelConfig.Provider != setting.AssetProviderArk {
 			warnings = append(warnings, fmt.Sprintf("asset library %q has unsupported provider %q", libraryID, channelConfig.Provider))

@@ -28,6 +28,7 @@ type OrganizationMember struct {
 	DisabledSource string `json:"disabled_source" gorm:"type:varchar(16);not null;default:''"`
 	InvitedBy      int    `json:"invited_by" gorm:"index;default:0"`
 	ModelAccess    string `json:"-" gorm:"type:text;column:model_access"`
+	AssetLibraries string `json:"-" gorm:"type:text;column:asset_libraries"`
 	QuotaLimit     int    `json:"-" gorm:"not null;default:0;column:quota_limit"`
 	UsedQuota      int    `json:"-" gorm:"not null;default:0;column:used_quota"`
 	JoinedAt       int64  `json:"joined_at" gorm:"bigint;index;default:0"`

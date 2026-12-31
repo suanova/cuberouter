@@ -32,32 +32,34 @@ import (
 const organizationAuditOperatorRolePlatformRoot = "platform_root"
 
 type OrganizationActorCapabilities struct {
-	CanViewOrganization               bool `json:"can_view_organization"`
-	CanViewOrganizationWideData       bool `json:"can_view_organization_wide_data"`
-	CanViewOrganizationUsage          bool `json:"can_view_organization_usage"`
-	CanViewOrganizationTokens         bool `json:"can_view_organization_tokens"`
-	CanViewOrganizationLogs           bool `json:"can_view_organization_logs"`
-	CanUpdateOrganization             bool `json:"can_update_organization"`
-	CanDisableOrganization            bool `json:"can_disable_organization"`
-	CanEnableOrganization             bool `json:"can_enable_organization"`
-	CanManageMembers                  bool `json:"can_manage_members"`
-	CanManageMemberDiscounts          bool `json:"can_manage_member_discounts"`
-	CanManageMemberModels             bool `json:"can_manage_member_models"`
-	CanManageMemberQuotas             bool `json:"can_manage_member_quotas"`
-	CanManageOrganizationExchangeRate bool `json:"can_manage_organization_exchange_rate"`
-	CanTransferOwner                  bool `json:"can_transfer_owner"`
-	CanAddMembersDirectly             bool `json:"can_add_members_directly"`
-	CanExitOrganization               bool `json:"can_exit_organization"`
-	CanViewInvites                    bool `json:"can_view_invites"`
-	CanCreateInvites                  bool `json:"can_create_invites"`
-	CanRevokeInvites                  bool `json:"can_revoke_invites"`
-	CanManageAllTokens                bool `json:"can_manage_all_tokens"`
-	CanModifyOrganizationGroup        bool `json:"can_modify_organization_group"`
-	CanDissolveOrganization           bool `json:"can_dissolve_organization"`
-	CanViewAudit                      bool `json:"can_view_audit"`
-	CanViewOrganizationBillingSummary bool `json:"can_view_organization_billing_summary"`
-	ShowReturnOrganizationCenter      bool `json:"show_return_organization_center"`
-	ShowReturnPersonalCenter          bool `json:"show_return_personal_center"`
+	CanViewOrganization                 bool `json:"can_view_organization"`
+	CanViewOrganizationWideData         bool `json:"can_view_organization_wide_data"`
+	CanViewOrganizationUsage            bool `json:"can_view_organization_usage"`
+	CanViewOrganizationTokens           bool `json:"can_view_organization_tokens"`
+	CanViewOrganizationLogs             bool `json:"can_view_organization_logs"`
+	CanUpdateOrganization               bool `json:"can_update_organization"`
+	CanDisableOrganization              bool `json:"can_disable_organization"`
+	CanEnableOrganization               bool `json:"can_enable_organization"`
+	CanManageMembers                    bool `json:"can_manage_members"`
+	CanManageMemberDiscounts            bool `json:"can_manage_member_discounts"`
+	CanManageMemberModels               bool `json:"can_manage_member_models"`
+	CanManageMemberQuotas               bool `json:"can_manage_member_quotas"`
+	CanManageOrganizationAssetLibraries bool `json:"can_manage_organization_asset_libraries"`
+	CanManageMemberAssetLibraries       bool `json:"can_manage_member_asset_libraries"`
+	CanManageOrganizationExchangeRate   bool `json:"can_manage_organization_exchange_rate"`
+	CanTransferOwner                    bool `json:"can_transfer_owner"`
+	CanAddMembersDirectly               bool `json:"can_add_members_directly"`
+	CanExitOrganization                 bool `json:"can_exit_organization"`
+	CanViewInvites                      bool `json:"can_view_invites"`
+	CanCreateInvites                    bool `json:"can_create_invites"`
+	CanRevokeInvites                    bool `json:"can_revoke_invites"`
+	CanManageAllTokens                  bool `json:"can_manage_all_tokens"`
+	CanModifyOrganizationGroup          bool `json:"can_modify_organization_group"`
+	CanDissolveOrganization             bool `json:"can_dissolve_organization"`
+	CanViewAudit                        bool `json:"can_view_audit"`
+	CanViewOrganizationBillingSummary   bool `json:"can_view_organization_billing_summary"`
+	ShowReturnOrganizationCenter        bool `json:"show_return_organization_center"`
+	ShowReturnPersonalCenter            bool `json:"show_return_personal_center"`
 }
 
 type OrganizationActorContext struct {
@@ -185,31 +187,33 @@ func organizationActorCapabilitiesFromPolicy(decision OrganizationPolicyDecision
 	isPlatform := decision.Role == OrganizationPolicyRolePlatformAdmin || decision.Role == OrganizationPolicyRolePlatformRoot
 	isOrganizationActor := !isPlatform && decision.Role != ""
 	return OrganizationActorCapabilities{
-		CanViewOrganization:               decision.HasCapability(OrganizationCapabilityViewOrganization),
-		CanViewOrganizationWideData:       decision.HasCapability(OrganizationCapabilityViewMembersFull),
-		CanViewOrganizationUsage:          decision.HasCapability(OrganizationCapabilityViewOrganizationUsage),
-		CanViewOrganizationTokens:         decision.HasCapability(OrganizationCapabilityViewOrganizationTokens) || decision.HasCapability(OrganizationCapabilityManageOrganizationTokens),
-		CanViewOrganizationLogs:           decision.HasCapability(OrganizationCapabilityViewOrganizationLogs),
-		CanUpdateOrganization:             decision.HasCapability(OrganizationCapabilityUpdateOrganization),
-		CanDisableOrganization:            decision.HasCapability(OrganizationCapabilityDisableOrganization),
-		CanEnableOrganization:             decision.HasCapability(OrganizationCapabilityEnableOrganization),
-		CanManageMembers:                  decision.HasCapability(OrganizationCapabilityManageMembers),
-		CanManageMemberDiscounts:          decision.HasCapability(OrganizationCapabilityManageMemberDiscounts),
-		CanManageMemberModels:             decision.HasCapability(OrganizationCapabilityManageMemberModels),
-		CanManageMemberQuotas:             decision.HasCapability(OrganizationCapabilityManageMemberQuotas),
-		CanManageOrganizationExchangeRate: decision.HasCapability(OrganizationCapabilityManageOrganizationExchangeRate),
-		CanTransferOwner:                  decision.HasCapability(OrganizationCapabilityTransferOwner),
-		CanAddMembersDirectly:             isPlatform && decision.HasCapability(OrganizationCapabilityManageMembers),
-		CanExitOrganization:               isOrganizationActor && decision.HasCapability(OrganizationCapabilityExitOrganization),
-		CanViewInvites:                    decision.HasCapability(OrganizationCapabilityViewInvitations) || decision.HasCapability(OrganizationCapabilityManageInvitations),
-		CanCreateInvites:                  !isPlatform && decision.HasCapability(OrganizationCapabilityManageInvitations),
-		CanRevokeInvites:                  decision.HasCapability(OrganizationCapabilityManageInvitations),
-		CanManageAllTokens:                decision.HasCapability(OrganizationCapabilityManageOrganizationTokens),
-		CanModifyOrganizationGroup:        isPlatform && decision.HasCapability(OrganizationCapabilityUpdateOrganization),
-		CanDissolveOrganization:           decision.HasCapability(OrganizationCapabilityDissolveOrganization),
-		CanViewAudit:                      decision.HasCapability(OrganizationCapabilityViewOrganizationAuditLogs),
-		CanViewOrganizationBillingSummary: decision.HasCapability(OrganizationCapabilityViewMembersFull) && decision.HasCapability(OrganizationCapabilityViewOrganizationUsage),
-		ShowReturnOrganizationCenter:      isOrganizationActor,
-		ShowReturnPersonalCenter:          isOrganizationActor,
+		CanViewOrganization:                 decision.HasCapability(OrganizationCapabilityViewOrganization),
+		CanViewOrganizationWideData:         decision.HasCapability(OrganizationCapabilityViewMembersFull),
+		CanViewOrganizationUsage:            decision.HasCapability(OrganizationCapabilityViewOrganizationUsage),
+		CanViewOrganizationTokens:           decision.HasCapability(OrganizationCapabilityViewOrganizationTokens) || decision.HasCapability(OrganizationCapabilityManageOrganizationTokens),
+		CanViewOrganizationLogs:             decision.HasCapability(OrganizationCapabilityViewOrganizationLogs),
+		CanUpdateOrganization:               decision.HasCapability(OrganizationCapabilityUpdateOrganization),
+		CanDisableOrganization:              decision.HasCapability(OrganizationCapabilityDisableOrganization),
+		CanEnableOrganization:               decision.HasCapability(OrganizationCapabilityEnableOrganization),
+		CanManageMembers:                    decision.HasCapability(OrganizationCapabilityManageMembers),
+		CanManageMemberDiscounts:            decision.HasCapability(OrganizationCapabilityManageMemberDiscounts),
+		CanManageMemberModels:               decision.HasCapability(OrganizationCapabilityManageMemberModels),
+		CanManageMemberQuotas:               decision.HasCapability(OrganizationCapabilityManageMemberQuotas),
+		CanManageOrganizationAssetLibraries: decision.HasCapability(OrganizationCapabilityManageOrganizationAssetLibraries),
+		CanManageMemberAssetLibraries:       decision.HasCapability(OrganizationCapabilityManageMemberAssetLibraries),
+		CanManageOrganizationExchangeRate:   decision.HasCapability(OrganizationCapabilityManageOrganizationExchangeRate),
+		CanTransferOwner:                    decision.HasCapability(OrganizationCapabilityTransferOwner),
+		CanAddMembersDirectly:               isPlatform && decision.HasCapability(OrganizationCapabilityManageMembers),
+		CanExitOrganization:                 isOrganizationActor && decision.HasCapability(OrganizationCapabilityExitOrganization),
+		CanViewInvites:                      decision.HasCapability(OrganizationCapabilityViewInvitations) || decision.HasCapability(OrganizationCapabilityManageInvitations),
+		CanCreateInvites:                    !isPlatform && decision.HasCapability(OrganizationCapabilityManageInvitations),
+		CanRevokeInvites:                    decision.HasCapability(OrganizationCapabilityManageInvitations),
+		CanManageAllTokens:                  decision.HasCapability(OrganizationCapabilityManageOrganizationTokens),
+		CanModifyOrganizationGroup:          isPlatform && decision.HasCapability(OrganizationCapabilityUpdateOrganization),
+		CanDissolveOrganization:             decision.HasCapability(OrganizationCapabilityDissolveOrganization),
+		CanViewAudit:                        decision.HasCapability(OrganizationCapabilityViewOrganizationAuditLogs),
+		CanViewOrganizationBillingSummary:   decision.HasCapability(OrganizationCapabilityViewMembersFull) && decision.HasCapability(OrganizationCapabilityViewOrganizationUsage),
+		ShowReturnOrganizationCenter:        isOrganizationActor,
+		ShowReturnPersonalCenter:            isOrganizationActor,
 	}
 }

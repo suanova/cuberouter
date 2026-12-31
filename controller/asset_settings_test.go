@@ -42,7 +42,7 @@ func setupAssetSettingsTest(t *testing.T) *gorm.DB {
 	gin.SetMode(gin.TestMode)
 	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/asset-settings.db"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Option{}, &model.OrganizationAssetLibrary{}))
 	previousDB := model.DB
 	model.DB = db
 	common.OptionMapRWMutex.Lock()
@@ -60,6 +60,18 @@ func setupAssetSettingsTest(t *testing.T) *gorm.DB {
 		Status: common.ChannelStatusEnabled, Name: "ark-asset", Group: "default",
 	}).Error)
 	return db
+}
+
+func seedOrganizationAssetLibrary(t *testing.T, db *gorm.DB, libraryID string, deletedAt int64) {
+	t.Helper()
+	require.NoError(t, db.Create(&model.OrganizationAssetLibrary{
+		OrganizationId: 1,
+		LibraryId:      libraryID,
+		Provider:       model.OrganizationAssetLibraryProviderArk,
+		AccessKey:      "AKLTtestaccesskey1234",
+		SecretKey:      "secretkeyvalue5678",
+		DeletedAt:      deletedAt,
+	}).Error)
 }
 
 func TestValidateAssetLibraryConfigReturnsWarnings(t *testing.T) {
@@ -199,4 +211,82 @@ func TestAssetLibraryConfigUpdateReportsPersistenceFailure(t *testing.T) {
 	_, updated := common.OptionMap[setting.AssetProviderChannelsKey]
 	common.OptionMapRWMutex.RUnlock()
 	assert.False(t, updated)
+}
+
+func TestValidateAssetLibraryConfigReportsOrganizationAssetLibraryConflict(t *testing.T) {
+	db := setupAssetSettingsTest(t)
+	seedOrganizationAssetLibrary(t, db, "wumi-ark", 0)
+
+	raw := `{"wumi-ark":{"channel_id":54,"project_name":"org"}}`
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(
+		http.MethodPost,
+		"/api/admin/asset-library/config/validate",
+		strings.NewReader(fmt.Sprintf(`{"AssetProviderChannels":%q}`, raw)),
+	)
+	ValidateAssetLibraryConfig(c)
+
+	var parsed struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Warnings []string `json:"warnings"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &parsed))
+	assert.True(t, parsed.Success)
+	joined := strings.Join(parsed.Data.Warnings, "\n")
+	assert.Contains(t, joined, "organization asset library")
+	assert.Contains(t, joined, "wumi-ark")
+}
+
+func TestAssetLibraryConfigUpdateRejectsOrganizationAssetLibraryConflict(t *testing.T) {
+	db := setupAssetSettingsTest(t)
+	seedOrganizationAssetLibrary(t, db, "wumi-ark", 0)
+
+	raw := `{"wumi-ark":{"channel_id":54,"project_name":"org"}}`
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(
+		http.MethodPut,
+		"/api/admin/asset-library/config",
+		strings.NewReader(fmt.Sprintf(`{"AssetProviderChannels":%q}`, raw)),
+	)
+	UpdateAssetLibraryConfig(c)
+
+	var response struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.False(t, response.Success)
+	assert.Contains(t, response.Message, "organization asset library")
+	assert.Contains(t, response.Message, "wumi-ark")
+
+	var stored int64
+	require.NoError(t, db.Model(&model.Option{}).Count(&stored).Error)
+	assert.Zero(t, stored)
+	common.OptionMapRWMutex.RLock()
+	_, updated := common.OptionMap[setting.AssetProviderChannelsKey]
+	common.OptionMapRWMutex.RUnlock()
+	assert.False(t, updated)
+
+	validRaw := `{"yiguang":{"channel_id":54,"project_name":"platform"}}`
+	validRecorder := httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(validRecorder)
+	c.Request = httptest.NewRequest(
+		http.MethodPut,
+		"/api/admin/asset-library/config",
+		strings.NewReader(fmt.Sprintf(`{"AssetProviderChannels":%q}`, validRaw)),
+	)
+	UpdateAssetLibraryConfig(c)
+
+	var validResponse struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(validRecorder.Body.Bytes(), &validResponse))
+	assert.True(t, validResponse.Success)
+	var storedOption model.Option
+	require.NoError(t, db.Where("`key` = ?", setting.AssetProviderChannelsKey).First(&storedOption).Error)
+	assert.Equal(t, validRaw, storedOption.Value)
 }

@@ -21,6 +21,7 @@ package setting
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -35,7 +36,24 @@ const (
 	DefaultAssetProjectName  = "default"
 	DefaultAssetQPS          = 8
 	assetLibraryIDMaxLength  = 64
+	assetLibraryIDPattern    = `^[a-z0-9][a-z0-9_-]{0,63}$`
 )
+
+var assetLibraryIDRegexp = regexp.MustCompile(assetLibraryIDPattern)
+
+// ValidateAssetProviderChannelID validates a platform asset library ID.
+// Platform and organization library IDs share one logical namespace, and SQL
+// comparisons on MySQL are case-insensitive, so both must use the same
+// canonical lowercase form.
+func ValidateAssetProviderChannelID(id string) error {
+	if utf8.RuneCountInString(id) > assetLibraryIDMaxLength {
+		return fmt.Errorf("asset library id %q must be at most %d characters", id, assetLibraryIDMaxLength)
+	}
+	if !assetLibraryIDRegexp.MatchString(id) {
+		return fmt.Errorf("invalid asset library id %q: must match %s", id, assetLibraryIDPattern)
+	}
+	return nil
+}
 
 type AssetProviderChannel struct {
 	Provider    string   `json:"provider,omitempty"`

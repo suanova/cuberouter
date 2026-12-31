@@ -92,13 +92,14 @@ type Asset struct {
 }
 
 type AssetListFilter struct {
-	Provider   string
-	Status     string
-	AssetType  string
-	GroupId    int64
-	LibraryIds []string
-	CursorId   int64
-	Limit      int
+	Provider          string
+	Status            string
+	AssetType         string
+	GroupId           int64
+	LibraryIds        []string
+	ExcludeLibraryIds []string
+	CursorId          int64
+	Limit             int
 }
 
 func CreateAssetGroup(group *AssetGroup) error {
@@ -230,6 +231,9 @@ func ListAssetsByUser(userId int, filter AssetListFilter) ([]Asset, int64, error
 			} else {
 				query = query.Where("library_id IN ?", filter.LibraryIds)
 			}
+		}
+		if len(filter.ExcludeLibraryIds) > 0 {
+			query = query.Where("(library_id IS NULL OR library_id NOT IN ?)", filter.ExcludeLibraryIds)
 		}
 		return query
 	}

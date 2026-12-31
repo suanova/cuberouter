@@ -79,6 +79,16 @@ func setOrganizationApiRoutes(apiRouter *gin.RouterGroup) {
 		// 结算汇率：读沿用 view_organization，写是独立能力 manage_organization_exchange_rate（owner/admin）。
 		organizationRoute.GET("/:id/exchange-rate", middleware.OrganizationReadAccessAuth(service.OrganizationCapabilityViewOrganization), controller.GetOrganizationExchangeRate)
 		organizationRoute.PUT("/:id/exchange-rate", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageOrganizationExchangeRate), controller.UpdateOrganizationExchangeRate)
+		// 组织素材库：列表与成员名单同级（view_members_full），写是独立能力
+		// manage_organization_asset_libraries（owner/admin/平台管理员）。
+		organizationRoute.GET("/:id/asset-libraries", middleware.OrganizationReadAccessAuth(service.OrganizationCapabilityViewMembersFull), controller.ListOrganizationAssetLibraries)
+		organizationRoute.POST("/:id/asset-libraries", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.CreateOrganizationAssetLibrary)
+		organizationRoute.PUT("/:id/asset-libraries/:libraryId", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.UpdateOrganizationAssetLibrary)
+		organizationRoute.DELETE("/:id/asset-libraries/:libraryId", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.DeleteOrganizationAssetLibrary)
+		// 成员素材库分配只在成员面，与成员模型白名单一致：读与成员名单同级（view_members_full），
+		// 写是独立能力 manage_member_asset_libraries（owner/admin，平台管理员不持有）。
+		organizationRoute.GET("/:id/members/:userId/asset-libraries", middleware.OrganizationReadAccessAuth(service.OrganizationCapabilityViewMembersFull), controller.GetOrganizationMemberAssetLibraries)
+		organizationRoute.PUT("/:id/members/:userId/asset-libraries", middleware.OrganizationManagementAuth(service.OrganizationCapabilityManageMemberAssetLibraries), controller.UpdateOrganizationMemberAssetLibraries)
 	}
 
 	// 创建组织是平台管理动作，不是成员自助动作：只有 admin/root 能建，创建者即该组织的 owner。
@@ -143,6 +153,11 @@ func setOrganizationApiRoutes(apiRouter *gin.RouterGroup) {
 		adminOrganizationRoute.GET("/:id/audit-logs", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationAuditLogs), controller.ListOrganizationAuditLogs)
 		adminOrganizationRoute.GET("/:id/exchange-rate", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganization), controller.GetOrganizationExchangeRate)
 		adminOrganizationRoute.PUT("/:id/exchange-rate", middleware.OrganizationAdminAuth(service.OrganizationCapabilityManageOrganizationExchangeRate), controller.UpdateOrganizationExchangeRate)
+		// 管理面只开放组织素材库 CRUD；成员分配仅在成员面，与成员模型白名单一致。
+		adminOrganizationRoute.GET("/:id/asset-libraries", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewMembersFull), controller.ListOrganizationAssetLibraries)
+		adminOrganizationRoute.POST("/:id/asset-libraries", middleware.OrganizationAdminAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.CreateOrganizationAssetLibrary)
+		adminOrganizationRoute.PUT("/:id/asset-libraries/:libraryId", middleware.OrganizationAdminAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.UpdateOrganizationAssetLibrary)
+		adminOrganizationRoute.DELETE("/:id/asset-libraries/:libraryId", middleware.OrganizationAdminAuth(service.OrganizationCapabilityManageOrganizationAssetLibraries), controller.DeleteOrganizationAssetLibrary)
 	}
 
 	// 加入规则决定谁能进这个组织，而普通成员就能读到组织全部 API Key，所以配置权
