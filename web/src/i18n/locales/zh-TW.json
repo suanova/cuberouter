@@ -15,6 +15,7 @@
     "Refresh failed. Retry before saving your draft.": "重新整理失敗。請重試後再儲存草稿。",
     "Related rules": "相關規則",
     "Set an output limit from 1 to 1073741823 for TPM, or 0 to 1073741823 without TPM.": "輸出上限應為 1 到 1073741823 之間的整數。沒有 TPM 規則時可填 0。",
+    "The rate limit policy was not saved. Review the refreshed settings and try again.": "限流規則未儲存。請在重新整理後確認設定，再次儲存。",
     "The saved policy changed. Keeping your draft lets you overwrite the newer policy on your next save.": "已儲存的設定有更新。保留草稿後，下次儲存將覆蓋新版設定。",
     "This rate limit policy contains unsupported fields. Upgrade the admin interface before editing it.": "此限流規則包含目前版本不支援的欄位。請先升級管理介面再編輯。",
     "Upgrade the server to enable user and model limits. Only group settings are available.": "請升級後端以啟用使用者與模型限流。目前僅可設定群組限流。",

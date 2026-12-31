@@ -15,6 +15,7 @@
     "Refresh failed. Retry before saving your draft.": "Refresh failed. Retry before saving your draft.",
     "Related rules": "Related rules",
     "Set an output limit from 1 to 1073741823 for TPM, or 0 to 1073741823 without TPM.": "Set an output limit from 1 to 1073741823 for TPM, or 0 to 1073741823 without TPM.",
+    "The rate limit policy was not saved. Review the refreshed settings and try again.": "The rate limit policy was not saved. Review the refreshed settings and try again.",
     "The saved policy changed. Keeping your draft lets you overwrite the newer policy on your next save.": "The saved policy changed. Keeping your draft lets you overwrite the newer policy on your next save.",
     "This rate limit policy contains unsupported fields. Upgrade the admin interface before editing it.": "This rate limit policy contains unsupported fields. Upgrade the admin interface before editing it.",
     "Upgrade the server to enable user and model limits. Only group settings are available.": "Upgrade the server to enable user and model limits. Only group settings are available.",

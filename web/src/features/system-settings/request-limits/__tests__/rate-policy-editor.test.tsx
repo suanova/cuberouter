@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { Toaster, toast } from 'sonner'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 
 import { RateLimitSection } from '../rate-limit-section'
@@ -73,6 +74,7 @@ function renderSection() {
 }
 
 afterEach(() => {
+  toast.dismiss()
   vi.resetAllMocks()
   vi.restoreAllMocks()
 })
@@ -362,8 +364,12 @@ describe('RateLimitSection', () => {
         name: 'Save rate limit policy',
       })
       const refreshing = failure === 'refresh during confirmation'
-      if (refreshing) http.get.mockReturnValueOnce(pending.promise)
-      else http.put.mockReturnValueOnce(pending.promise)
+      if (refreshing) {
+        render(<Toaster />)
+        http.get.mockReturnValueOnce(pending.promise)
+      } else {
+        http.put.mockReturnValueOnce(pending.promise)
+      }
       vi.spyOn(window, 'confirm').mockImplementationOnce(() => {
         if (refreshing) {
           void client.invalidateQueries({ queryKey: ['system-options'] })
@@ -381,11 +387,63 @@ describe('RateLimitSection', () => {
         else pending.resolve({ data: { success: false, message: 'Rejected' } })
       }
       await waitFor(() => expect(submit).toBeEnabled())
+      if (refreshing) {
+        expect(
+          await screen.findByText(/policy was not saved.*try again/i)
+        ).toBeVisible()
+        expect(http.put).not.toHaveBeenCalled()
+      }
       await user.click(toggle)
       expect(screen.getByLabelText('Public model name')).toHaveValue(
         'chat-draft'
       )
       expect(submit).toBeEnabled()
+    }
+  )
+
+  it.each(['Load saved policy', 'Keep my draft'])(
+    'locks both conflict actions during a save and allows %s after rejection',
+    async (choice) => {
+      const user = userEvent.setup()
+      const pending = Promise.withResolvers<unknown>()
+      http.get.mockResolvedValueOnce(options(rawPolicy))
+      http.put.mockReturnValueOnce(pending.promise)
+      vi.spyOn(window, 'confirm').mockReturnValueOnce(true)
+      const client = renderSection()
+      await user.type(
+        await screen.findByLabelText('Public model name'),
+        '-draft'
+      )
+      const toggle = screen.getByRole('switch', {
+        name: 'Use user and model limits',
+      })
+      await user.click(toggle)
+      await user.click(
+        screen.getByRole('button', { name: 'Save rate limit policy' })
+      )
+      await waitFor(() => expect(http.put).toHaveBeenCalledOnce())
+      act(() => {
+        client.setQueryData(
+          ['system-options'],
+          options(rawPolicy.replace('chat', 'new-model')).data
+        )
+      })
+      const load = await screen.findByRole('button', {
+        name: 'Load saved policy',
+      })
+      const keep = screen.getByRole('button', { name: 'Keep my draft' })
+      expect(load).toBeDisabled()
+      expect(keep).toBeDisabled()
+      pending.resolve({ data: { success: false, message: 'Rejected' } })
+      await waitFor(() => expect(load).toBeEnabled())
+      expect(keep).toBeEnabled()
+      await user.click(screen.getByRole('button', { name: choice }))
+      const kept = choice === 'Keep my draft'
+      if (kept) await user.click(toggle)
+      expect(screen.getByLabelText('Public model name')).toHaveValue(
+        kept ? 'chat-draft' : 'new-model'
+      )
+      expect(http.put).toHaveBeenCalledOnce()
     }
   )
 

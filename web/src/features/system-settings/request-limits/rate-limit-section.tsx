@@ -22,6 +22,7 @@ import { Code2, Palette } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import * as z from 'zod'
 
 import { JsonCodeEditor } from '@/components/json-code-editor'
@@ -171,6 +172,11 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
           latest.status !== 'success' ||
           latest.data !== snapshot
         ) {
+          toast.warning(
+            t(
+              'The rate limit policy was not saved. Review the refreshed settings and try again.'
+            )
+          )
           return
         }
         updateOption.mutate(

@@ -201,6 +201,7 @@ export function RatePolicyEditor(props: Props) {
           <Button
             type='button'
             variant='outline'
+            disabled={saving}
             onClick={() => {
               reset(saved)
               setBaseline(props.raw)
@@ -211,6 +212,7 @@ export function RatePolicyEditor(props: Props) {
           <Button
             type='button'
             variant='outline'
+            disabled={saving}
             onClick={() => {
               const draft = getValues()
               reset(saved)
