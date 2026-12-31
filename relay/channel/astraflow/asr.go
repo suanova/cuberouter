@@ -50,6 +50,9 @@ const (
 	contextKeyASRLanguage       = "astraflow_asr_language"
 	contextKeyASRWantWords      = "astraflow_asr_want_words"
 	defaultASRResponseFormat    = "json"
+	// maxASRUploadBytes 限制单次转写音频体量（与 OpenAI whisper 上传上限一致），
+	// 避免 multipart 原文 + 音频字节 + base64/JSON 副本同时驻留内存。
+	maxASRUploadBytes = 25 << 20
 )
 
 // asrResponseFormats 是网关对外承诺的 response_format 取值（与 OpenAI
@@ -142,6 +145,8 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		if err != nil {
 			return nil, asrBadRequestError(fmt.Errorf("failed to parse multipart form: %w", err))
 		}
+		// ReadForm 会把超过内存阈值的大分片写到临时文件，请求结束后必须清理。
+		defer parsed.RemoveAll()
 		form = parsed
 	}
 
@@ -183,6 +188,9 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		if len(data) == 0 {
 			return nil, asrBadRequestError(errors.New("audio file is empty"))
 		}
+		if len(data) > maxASRUploadBytes {
+			return nil, asrBadRequestError(fmt.Errorf("audio file exceeds %d MB limit", maxASRUploadBytes>>20))
+		}
 		fileData = data
 		inferredFormat = asrFormatFromFilename(fileHeader.Filename)
 		if inferredFormat == "" {
@@ -209,6 +217,10 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 			return nil, asrBadRequestError(fmt.Errorf("unsupported audio format %q", format))
 		}
 		payload.AudioData = "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(fileData)
+	}
+	// JSON 直传的 data URI 同样限制体量，防止单体请求放大成数倍内存占用。
+	if payload.AudioData != "" && asrDataURIDecodedSize(payload.AudioData) > maxASRUploadBytes {
+		return nil, asrBadRequestError(fmt.Errorf("audio data exceeds %d MB limit", maxASRUploadBytes>>20))
 	}
 	formatJSON, err := common.Marshal(format)
 	if err != nil {
@@ -265,6 +277,14 @@ func asrFormatFromContentType(contentType string) string {
 		mediaType = contentType
 	}
 	return asrContentTypeFormats[strings.ToLower(strings.TrimSpace(mediaType))]
+}
+
+func asrDataURIDecodedSize(dataURI string) int {
+	comma := strings.IndexByte(dataURI, ',')
+	if comma < 0 {
+		return 0
+	}
+	return base64.StdEncoding.DecodedLen(len(dataURI) - comma - 1)
 }
 
 func parseASRMetadata(raw json.RawMessage) (map[string]json.RawMessage, error) {
@@ -511,7 +531,7 @@ func handleAudioTranscriptionResponse(c *gin.Context, resp *http.Response, info 
 	}
 
 	rawUsage := parsed.resolveUsage()
-	usage := asrQuotaUsage(rawUsage, info)
+	usage := asrQuotaUsage(c, rawUsage, text, info)
 	tokenUsage := asrTokenUsagePayload(rawUsage, usage)
 
 	responseFormat := c.GetString(contextKeyASRResponseFormat)
@@ -570,8 +590,9 @@ func writeASRJSON(c *gin.Context, payload any) *types.NewAPIError {
 }
 
 // asrQuotaUsage 把上游 usage 映射成计费 usage。上游 token 数来自响应，负数
-// 钳到 0、超大值饱和到 int32 边界；缺失用量时回退到请求估算（与 STT 既有兜底一致）。
-func asrQuotaUsage(raw *asrUsagePayload, info *relaycommon.RelayInfo) *dto.Usage {
+// 钳到 0、超大值饱和到 int32 边界；上游缺失用量时按响应文本估算 completion
+// token（ResponseText2Usage 口径），避免成功转写整单免费。
+func asrQuotaUsage(c *gin.Context, raw *asrUsagePayload, text string, info *relaycommon.RelayInfo) *dto.Usage {
 	usage := &dto.Usage{}
 	if raw != nil {
 		usage.PromptTokens = clampASRTokenCount(raw.InputTokens)
@@ -580,8 +601,14 @@ func asrQuotaUsage(raw *asrUsagePayload, info *relaycommon.RelayInfo) *dto.Usage
 			usage.PromptTokens = clampASRTokenCount(raw.TotalTokens)
 		}
 	}
-	if usage.PromptTokens == 0 && usage.CompletionTokens == 0 && info != nil {
-		usage.PromptTokens = clampASRTokenCount(info.GetEstimatePromptTokens())
+	if usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
+		promptTokens := 0
+		modelName := ""
+		if info != nil {
+			promptTokens = clampASRTokenCount(info.GetEstimatePromptTokens())
+			modelName = info.UpstreamModelName
+		}
+		usage = service.ResponseText2Usage(c, text, modelName, promptTokens)
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	return usage

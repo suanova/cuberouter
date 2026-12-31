@@ -21,7 +21,9 @@ package service
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -78,10 +80,19 @@ func newTranscriptionMultipartContext(t *testing.T, filename string, data []byte
 }
 
 // TestCountRequestTokenAudioTranscription 锁定转写请求的预扣估算：multipart
-// 上传按 1000 token/分钟口径折算，本地解析不了的格式（amr/pcm 等）退回 0 由
-// 上游校验，JSON 直传（url/audio_data）没有上传文件也不报错。
+// 上传与 JSON audio_data 都按音频时长（1000 token/分钟）折算，本地解析不了
+// 的格式（amr/pcm 等）与 url 来源退回 0，由上游校验并以响应 usage 结算。
 func TestCountRequestTokenAudioTranscription(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	newJSONContext := func(t *testing.T, body string) *gin.Context {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewBufferString(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
+		return c
+	}
+	dataURI := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(testTranscriptionWAV(3))
 	tests := []struct {
 		name string
 		ctx  func(t *testing.T) *gin.Context
@@ -102,14 +113,25 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 			want: 0,
 		},
 		{
-			name: "json request skips multipart estimation",
+			name: "json audio_data wav estimates by duration",
 			ctx: func(t *testing.T) *gin.Context {
-				c, _ := gin.CreateTestContext(httptest.NewRecorder())
-				c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions",
-					bytes.NewBufferString(`{"model":"qwen-audio-3.1-asr-flash","url":"https://example.com/a.mp3","metadata":{"format":"mp3"}}`))
-				c.Request.Header.Set("Content-Type", "application/json")
-				t.Cleanup(func() { common.CleanupBodyStorage(c) })
-				return c
+				return newJSONContext(t, fmt.Sprintf(
+					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"wav"}}`, dataURI))
+			},
+			want: 50,
+		},
+		{
+			name: "json unsupported format falls back to zero",
+			ctx: func(t *testing.T) *gin.Context {
+				return newJSONContext(t, fmt.Sprintf(
+					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"amr"}}`, dataURI))
+			},
+			want: 0,
+		},
+		{
+			name: "json url only skips estimation",
+			ctx: func(t *testing.T) *gin.Context {
+				return newJSONContext(t, `{"model":"qwen-audio-3.1-asr-flash","url":"https://example.com/a.mp3","metadata":{"format":"mp3"}}`)
 			},
 			want: 0,
 		},

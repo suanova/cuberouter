@@ -38,6 +38,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -531,9 +532,12 @@ func TestAudioTranscriptionResponseTextAndSubtitles(t *testing.T) {
 }
 
 // TestAudioTranscriptionResponseUsageFallbackAndBounds 锁定用量边界：
-// 上游缺 usage 时回退请求估算；负数钳到 0、超大值饱和到 int32 边界。
+// 上游缺 usage 时回退请求估算并按响应文本估算 completion token（避免整单免费）；
+// 负数钳到 0、超大值饱和到 int32 边界。
 func TestAudioTranscriptionResponseUsageFallbackAndBounds(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	textTokens := service.EstimateTokenByModel("qwen-audio-3.1-asr-flash", "你好")
+	require.Greater(t, textTokens, 0)
 	tests := []struct {
 		name               string
 		body               string
@@ -542,10 +546,25 @@ func TestAudioTranscriptionResponseUsageFallbackAndBounds(t *testing.T) {
 		wantCompleteTokens int
 	}{
 		{
-			name:             "missing usage falls back to estimate",
-			body:             `{"text":"你好","output":{"text":"你好"}}`,
-			estimatePrompt:   67,
-			wantPromptTokens: 67,
+			name:               "missing usage falls back to estimate plus response text",
+			body:               `{"text":"你好","output":{"text":"你好"}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   67,
+			wantCompleteTokens: textTokens,
+		},
+		{
+			name:               "zero upstream usage falls back to response text",
+			body:               `{"text":"你好","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   67,
+			wantCompleteTokens: textTokens,
+		},
+		{
+			name:               "missing usage and empty text keeps request estimate",
+			body:               `{"text":""}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   67,
+			wantCompleteTokens: 0,
 		},
 		{
 			name:               "negative tokens clamp to zero",
