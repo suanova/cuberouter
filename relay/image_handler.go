@@ -144,7 +144,9 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	}
 
 	imageN := uint(1)
-	if request.N != nil {
+	if info.Prepaid != nil && info.Prepaid.ImageCount > 0 {
+		imageN = uint(info.Prepaid.ImageCount)
+	} else if request.N != nil {
 		imageN = *request.N
 	}
 

@@ -48,11 +48,68 @@ import (
 
 var errUnboundedCustomTool = errors.New("priced custom tools have no enforceable call limit")
 
+// PrepareImagePricing selects the count before both the initial price calculation
+// and each retry. Keep the original DTO intact for retries on other channels.
+func PrepareImagePricing(c *gin.Context, info *relaycommon.RelayInfo, meta *types.TokenCountMeta) error {
+	request, ok := info.Request.(*dto.ImageRequest)
+	if !ok {
+		return nil
+	}
+	n := uint(1)
+	if request.N != nil {
+		n = *request.N
+	}
+	if n == 0 || n > dto.MaxImageN {
+		return errors.New("invalid prepaid image count")
+	}
+	if meta.BillingRatios == nil {
+		meta.BillingRatios = make(map[string]float64)
+	}
+	meta.BillingRatios["n"] = float64(n)
+	if info.RelayMode != relayconstant.RelayModeImagesGenerations || common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeAli {
+		return nil
+	}
+	base, err := url.Parse(strings.TrimSpace(common.GetContextKeyString(c, constant.ContextKeyChannelBaseUrl)))
+	if err != nil {
+		return errors.New("invalid image channel URL")
+	}
+	host := strings.ToLower(base.Hostname())
+	if !strings.HasPrefix(host, "yike.") || !strings.HasSuffix(host, ".aliyuncs.com") {
+		return nil
+	}
+	// Mirror ali.yikeImageCount: validate the top-level field even when
+	// parameters.n takes precedence. The final RPC N is checked again.
+	const maxYikeImages = 4
+	if n > maxYikeImages {
+		return errors.New("Yike n must be between 1 and 4")
+	}
+	raw, ok := request.Extra["parameters"]
+	if !ok {
+		return nil
+	}
+	var options struct {
+		N *int `json:"n"`
+	}
+	if err := common.Unmarshal(raw, &options); err != nil {
+		return fmt.Errorf("invalid Yike parameters: %w", err)
+	}
+	if options.N != nil {
+		if *options.N < 1 || *options.N > maxYikeImages {
+			return errors.New("Yike parameters.n must be between 1 and 4")
+		}
+		meta.BillingRatios["n"] = float64(*options.N)
+	}
+	return nil
+}
+
 // PreparePrepaidChannel runs on the first selected channel and every retry.
 // Embedding and rerank adaptors don't expose their converted body here. Until
 // that body can be re-priced, an override could replace the input or documents.
 // Read the active selection from Gin: InitChannelMeta has not run yet.
 func PreparePrepaidChannel(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) error {
+	if err := PrepareImagePricing(c, info, meta); err != nil {
+		return err
+	}
 	if err := ApplyPrepaidBudget(info, promptTokens, meta); err != nil {
 		return err
 	}
@@ -75,10 +132,12 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 	group := price.GroupRatioInfo.GroupRatio
 	snap := info.TieredBillingSnapshot
 	freeBase := snap == nil && ((price.UsePrice && price.ModelPrice == 0) || (!price.UsePrice && price.ModelRatio == 0))
-	if group == 0 {
-		return nil
+	// An image retry may switch between Yike and a top-level n, even
+	// when the group is unchanged. Never reuse the previous count.
+	if info.Prepaid != nil && info.Prepaid.ImageCount > 0 {
+		info.Prepaid = nil
 	}
-	if info.Prepaid != nil {
+	if group == 0 || info.Prepaid != nil {
 		return nil
 	}
 	metered := !price.UsePrice && !freeBase
@@ -105,13 +164,11 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 		}
 	case *dto.ImageRequest:
 		if !freeBase {
-			budget.ImageCount = 1
-			if request.N != nil {
-				if *request.N == 0 || *request.N > dto.MaxImageN {
-					return errors.New("invalid prepaid image count")
-				}
-				budget.ImageCount = int(*request.N)
+			n := meta.BillingRatios["n"]
+			if n < 1 || n > dto.MaxImageN || math.Trunc(n) != n {
+				return errors.New("invalid prepaid image count")
 			}
+			budget.ImageCount = int(n)
 			// Freeze the same multiplier used by admission and settlement.
 			price.AddOtherRatio("n", float64(budget.ImageCount))
 		}

@@ -118,6 +118,26 @@ func TestPrepaidToolReservation(t *testing.T) {
 	require.NotNil(t, ValidatePrepaidBody(info, body))
 }
 
+func TestPrepaidWebSearchPreviewRequiresReservedCalls(t *testing.T) {
+	const model = "gpt-4o"
+	r := &dto.OpenAIResponsesRequest{MaxOutputTokens: common.GetPointer(uint(100)), MaxToolCalls: common.GetPointer(uint(2)), Tools: []byte(`[{"type":"web_search_preview"}]`)}
+	info := &relaycommon.RelayInfo{OriginModelName: model, RelayFormat: types.RelayFormatOpenAIResponses, Request: r, PriceData: hosttypes.PriceData{UsePrice: true, ModelPrice: 0.5, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	require.NoError(t, ApplyPrepaidBudget(info, 100, &types.TokenCountMeta{}))
+	rate := operation_setting.GetToolPriceForModel("web_search_preview", model)
+	require.Positive(t, rate)
+	assert.Equal(t, common.QuotaFromFloat(math.Ceil((0.5+2*rate/1000)*common.QuotaPerUnit)), info.PriceData.QuotaToPreConsume)
+	body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(`{"max_output_tokens":100,"max_tool_calls":2,"tools":[{"type":"web_search_preview"}]}`))
+	require.NoError(t, err)
+	defer cleanup.Close()
+	require.Nil(t, ValidatePrepaidBody(info, body))
+
+	// A channel override introduces the same tool after pricing a tool-free request.
+	info.Prepaid = nil
+	r.Tools = nil
+	require.NoError(t, ApplyPrepaidBudget(info, 100, &types.TokenCountMeta{}))
+	require.NotNil(t, ValidatePrepaidBody(info, body))
+}
+
 type prepaidWireHold struct {
 	relaycommon.BillingSettler
 	reserved  int
@@ -234,6 +254,41 @@ func TestPrepaidFreeToPaidTieredRetryFreezesOutputLimit(t *testing.T) {
 	require.NotNil(t, ValidatePrepaidBody(info, body))
 }
 
+func TestPrepaidImagePricingAcrossChannelAndTariffChanges(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAli)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://yike.cn-shanghai.aliyuncs.com")
+	var request dto.ImageRequest
+	require.NoError(t, common.UnmarshalJsonStr(`{"n":1,"parameters":{"n":4}}`, &request))
+	info := &relaycommon.RelayInfo{
+		RelayMode: relayconstant.RelayModeImagesGenerations, RelayFormat: types.RelayFormatOpenAIImage,
+		Request: &request, PriceData: hosttypes.PriceData{UsePrice: true, ModelPrice: 0.25, FreeModel: true},
+	}
+	meta := request.GetTokenCountMeta()
+	info.PriceData.AddOtherRatio("quality", 1.5)
+	require.NoError(t, PreparePrepaidChannel(c, info, 0, meta))
+	assert.Nil(t, info.Prepaid)
+	assert.Zero(t, info.PriceData.QuotaToPreConsume)
+
+	// Re-selecting a paid channel must restore its own count without
+	// replacing the independent quality multiplier.
+	info.PriceData.GroupRatioInfo.GroupRatio = 1
+	require.NoError(t, PreparePrepaidChannel(c, info, 0, meta))
+	assert.Equal(t, common.QuotaFromFloat(1.5*common.QuotaPerUnit), info.PriceData.QuotaToPreConsume)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://dashscope.aliyuncs.com")
+	require.NoError(t, PreparePrepaidChannel(c, info, 0, meta))
+	assert.Equal(t, common.QuotaFromFloat(0.375*common.QuotaPerUnit), info.PriceData.QuotaToPreConsume)
+
+	info.PriceData.GroupRatioInfo.GroupRatio = 0
+	require.NoError(t, PreparePrepaidChannel(c, info, 0, meta))
+	assert.Nil(t, info.Prepaid)
+	info.PriceData = hosttypes.PriceData{ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}
+	// Recounting tokens may rebuild the metadata. Metered images still
+	// have no enforceable output cap and must not create a hold.
+	require.Error(t, ApplyPrepaidBudget(info, 0, request.GetTokenCountMeta()))
+	assert.Nil(t, info.Prepaid)
+}
+
 func TestPrepaidImageCount(t *testing.T) {
 	request := &dto.ImageRequest{N: common.GetPointer(uint(2))}
 	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIImage, Request: request, PriceData: hosttypes.PriceData{UsePrice: true, ModelPrice: 0.1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
@@ -324,7 +379,7 @@ func TestPrepaidNestedToolNames(t *testing.T) {
 		fields string
 		valid  bool
 	}{
-		{`"tools":[{"function":{"name":"free","parameters":{"type":"object"}}}]`, true},
+		{`"tools":[{"type":"function","function":{"name":"free","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]`, true},
 		{`"tools":[{"function":{"name":"paid","name":"free"}}]`, false},
 		{`"tools":[{"custom":{"name":"paid","Name":"free"}}]`, false},
 		{`"functions":[{"name":"paid","NAME":"free"}]`, false},

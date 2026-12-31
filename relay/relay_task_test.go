@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,9 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -513,4 +517,86 @@ func TestRelayTaskSubmitTieredExactQuota(t *testing.T) {
 	assert.Equal(t, 2, result.Quota)
 	assert.Equal(t, 2, info.PriceData.Quota)
 	assert.Equal(t, "1.75", common.FormatExactQuota(info.PriceData.ExactQuota))
+}
+
+func TestPrepaidYikeImageCountMatchesAdaptor(t *testing.T) {
+	const yike = "https://YIKE.cn-shanghai.aliyuncs.com:443/"
+	saved := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(saved)) })
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"wan2.7-image":0.25}`))
+	for _, tc := range []struct {
+		name, fields string
+		want         int
+	}{
+		{"default", "", 1},
+		{"top-level", `,"n":3`, 3},
+		{"minimum", `,"parameters":{"n":1}`, 1},
+		{"top-level zero defaults to one", `,"n":0`, 1},
+		{"nested", `,"parameters":{"n":4}`, 4},
+		{"override smaller", `,"n":4,"parameters":{"n":2}`, 2},
+		{"override larger", `,"n":2,"parameters":{"n":4}`, 4},
+		{"null inherits", `,"n":3,"parameters":{"n":null}`, 3},
+		{"invalid top-level", `,"n":5,"parameters":{"n":1}`, 0},
+		{"zero", `,"parameters":{"n":0}`, 0},
+		{"negative", `,"parameters":{"n":-1}`, 0},
+		{"over limit", `,"parameters":{"n":5}`, 0},
+		{"overflow", `,"parameters":{"n":18446744073709551615}`, 0},
+		{"wrong type", `,"parameters":{"n":"2"}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			body := bytes.NewBufferString(`{"model":"wan2.7-image","prompt":"poster"` + tc.fields + `}`)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", body)
+			c.Request.Header.Set("Content-Type", "application/json")
+			defer common.CleanupBodyStorage(c)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAli)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, yike)
+			req, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+			require.NoError(t, err)
+			original := *req.N
+			info := &relaycommon.RelayInfo{
+				OriginModelName: req.Model, UsingGroup: "default",
+				RelayMode:   relayconstant.RelayModeImagesGenerations,
+				RelayFormat: types.RelayFormatOpenAIImage, Request: req,
+			}
+			meta := req.GetTokenCountMeta()
+			err = helper.PrepareImagePricing(c, info, meta)
+			if tc.want == 0 {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			price, err := helper.ModelPriceHelper(c, info, 0, meta)
+			require.NoError(t, err)
+			wantQuota := common.QuotaFromFloat(float64(tc.want) * 0.25 * common.QuotaPerUnit)
+			assert.Equal(t, wantQuota, price.QuotaToPreConsume)
+			require.NoError(t, helper.ApplyPrepaidBudget(info, 0, meta))
+			assert.Equal(t, wantQuota, info.PriceData.QuotaToPreConsume)
+			require.NoError(t, helper.PreparePrepaidChannel(c, info, 0, meta))
+			require.NotNil(t, info.Prepaid)
+			assert.Equal(t, tc.want, info.Prepaid.ImageCount)
+			assert.Equal(t, float64(tc.want), info.PriceData.OtherRatios()["n"])
+			assert.Equal(t, wantQuota, info.PriceData.QuotaToPreConsume)
+			info.InitChannelMeta(c)
+			adaptor := GetAdaptor(info.ApiType)
+			require.NotNil(t, adaptor)
+			adaptor.Init(info)
+			wire, err := adaptor.ConvertImageRequest(c, info, *req)
+			require.NoError(t, err)
+			endpoint, err := adaptor.GetRequestURL(info)
+			require.NoError(t, err)
+			require.Nil(t, helper.ValidatePrepaidImageBody(info, wire.(*bytes.Buffer), "", endpoint))
+			assert.Equal(t, original, *req.N)
+			// A retry on another host or channel must return to the top-level count.
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://dashscope.aliyuncs.com")
+			require.NoError(t, helper.PreparePrepaidChannel(c, info, 0, meta))
+			assert.Equal(t, int(original), info.Prepaid.ImageCount)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, yike)
+			require.NoError(t, helper.PreparePrepaidChannel(c, info, 0, meta))
+			assert.Equal(t, tc.want, info.Prepaid.ImageCount)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			require.NoError(t, helper.PreparePrepaidChannel(c, info, 0, meta))
+			assert.Equal(t, int(original), info.Prepaid.ImageCount)
+		})
+	}
 }

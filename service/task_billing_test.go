@@ -2158,3 +2158,49 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepaidOrganizationSubmitRecoveryKeepsQuoteDiscrepancy(t *testing.T) {
+	setupServiceTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	const name = "org-prepaid-submit-quote"
+	org := createPlaygroundOrganizationFixture(t, name, "default", 2000, 0)
+	member := createMemberQuotaTestMember(t, org.Id, name, model.OrganizationMemberStatusActive, 1000, 0)
+	token, err := insertOrganizationTokenForTest(t, org, member, OrganizationTokenRequest{Name: name, ExpiredTime: -1, RemainQuota: 1000})
+	require.NoError(t, err)
+	channel := model.Channel{Name: name, Key: "sk-test", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&channel).Error)
+	info := organizationBillingRelayInfo(token, org.Id)
+	info.RequestId = name
+	info.TaskRelayInfo = &relaycommon.TaskRelayInfo{Action: "GENERATE"}
+	info.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: channel.Id}
+	info.ForcePreConsume = true
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+	require.Nil(t, PreConsumeBilling(c, 100, info))
+	task := model.InitTask(constant.TaskPlatformSuno, info)
+	task.Status, task.Quota = model.TaskStatusSuccess, 100
+	task.PrivateData.TokenId = token.Id
+	task.PrivateData.BillingContext = &model.TaskBillingContext{ExactQuota: "100", BillingRuleVersion: common.BillingRuleVersionA1, PerCallBilling: true, UnfundedSubmitQuote: 150}
+	ctx := context.Background()
+	require.NoError(t, InsertSubmittedTask(ctx, task))
+	stored := reloadTask(t, task.ID)
+	want := &model.TaskSubmitReconciliation{Reserved: 100, Quoted: 150, Shortfall: 50}
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, want, stored.PrivateData.BillingContext.PendingSubmitReconciliation)
+	require.NotNil(t, stored.PrivateData.PendingSettlement)
+	require.NotNil(t, stored.PrivateData.PendingSettlement.Plan)
+	assert.Equal(t, 100, stored.PrivateData.PendingSettlement.Plan.Quota)
+
+	// Simulate a crash immediately after insertion. Recovery must settle once
+	// at the funded amount, leaving the quote visible for manual review.
+	summary, err := retryPendingAsyncRefunds(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.SettlementsResolved)
+	summary, err = retryPendingAsyncRefunds(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, summary.SettlementsResolved)
+	assertOrganizationTaskSettlement(t, task, 100, false)
+	stored = reloadTask(t, task.ID)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, want, stored.PrivateData.BillingContext.PendingSubmitReconciliation)
+}

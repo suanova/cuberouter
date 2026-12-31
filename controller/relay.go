@@ -171,7 +171,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	relayInfo.SetEstimatePromptTokens(tokens)
 
-	_, err = helper.ModelPriceHelper(c, relayInfo, tokens, meta)
+	if err = helper.PrepareImagePricing(c, relayInfo, meta); err == nil {
+		_, err = helper.ModelPriceHelper(c, relayInfo, tokens, meta)
+	}
 	// Paid token pricing always needs a prompt estimate, even if the
 	// optional analytics counter is disabled. Keep the free/fixed fast path.
 	if err == nil && !needCountToken && !relayInfo.PriceData.UsePrice && (relayInfo.PriceData.ModelRatio > 0 || relayInfo.TieredBillingSnapshot != nil) {
