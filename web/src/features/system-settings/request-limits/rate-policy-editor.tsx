@@ -242,8 +242,9 @@ export function RatePolicyEditor(props: Props) {
               return
             }
             const legacy = { ...saved, mode: 'legacy' } as const
-            if (edited) reset(legacy, { keepDefaultValues: true })
-            props.save(JSON.stringify(legacy))
+            props.save(JSON.stringify(legacy), () => {
+              if (edited) reset(legacy, { keepDefaultValues: true })
+            })
             return
           }
           void form.handleSubmit((value) => {

@@ -343,6 +343,83 @@ describe('RateLimitSection', () => {
     expect(screen.getByLabelText('Public model name')).toHaveValue('chat-draft')
   })
 
+  it.each(['rejected save', 'network error', 'refresh during confirmation'])(
+    'keeps the rule draft when switching to legacy limits fails due to a %s',
+    async (failure) => {
+      const user = userEvent.setup()
+      const pending = Promise.withResolvers<unknown>()
+      http.get.mockResolvedValueOnce(options(rawPolicy))
+      const client = renderSection()
+      await user.type(
+        await screen.findByLabelText('Public model name'),
+        '-draft'
+      )
+      const toggle = screen.getByRole('switch', {
+        name: 'Use user and model limits',
+      })
+      await user.click(toggle)
+      const submit = screen.getByRole('button', {
+        name: 'Save rate limit policy',
+      })
+      const refreshing = failure === 'refresh during confirmation'
+      if (refreshing) http.get.mockReturnValueOnce(pending.promise)
+      else http.put.mockReturnValueOnce(pending.promise)
+      vi.spyOn(window, 'confirm').mockImplementationOnce(() => {
+        if (refreshing) {
+          void client.invalidateQueries({ queryKey: ['system-options'] })
+        }
+        return true
+      })
+      await user.click(submit)
+      await waitFor(() => expect(submit).toBeDisabled())
+      if (refreshing) {
+        expect(http.put).not.toHaveBeenCalled()
+        pending.resolve(options(rawPolicy))
+      } else {
+        expect(http.put).toHaveBeenCalledOnce()
+        if (failure === 'network error') pending.reject(new Error('Offline'))
+        else pending.resolve({ data: { success: false, message: 'Rejected' } })
+      }
+      await waitFor(() => expect(submit).toBeEnabled())
+      await user.click(toggle)
+      expect(screen.getByLabelText('Public model name')).toHaveValue(
+        'chat-draft'
+      )
+      expect(submit).toBeEnabled()
+    }
+  )
+
+  it('discards the rule draft after a successful switch to legacy limits', async () => {
+    const user = userEvent.setup()
+    const legacy = JSON.stringify({ ...original, mode: 'legacy' })
+    http.get
+      .mockResolvedValueOnce(options(rawPolicy))
+      .mockResolvedValueOnce(options(legacy))
+    http.put.mockResolvedValueOnce({ data: { success: true } })
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(true)
+    renderSection()
+    await user.type(await screen.findByLabelText('Public model name'), '-draft')
+    const toggle = screen.getByRole('switch', {
+      name: 'Use user and model limits',
+    })
+    await user.click(toggle)
+    const submit = screen.getByRole('button', {
+      name: 'Save rate limit policy',
+    })
+    await user.click(submit)
+    expect(await screen.findByText('Enable rate limiting')).toBeVisible()
+    expect(http.put).toHaveBeenCalledWith('/api/option/', {
+      key: 'ModelRateLimitPolicy',
+      value: legacy,
+    })
+    await waitFor(() =>
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    )
+    expect(submit).toBeDisabled()
+    await user.click(toggle)
+    expect(screen.getByLabelText('Public model name')).toHaveValue('chat')
+  })
+
   it.each(['offline', 'invalid response'])(
     'retains a dirty draft during %s refresh and recovery',
     async (failure) => {
