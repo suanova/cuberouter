@@ -942,7 +942,8 @@ func TestAudioTranscriptionRequestParsingAndDoRequest(t *testing.T) {
 			"language": "zh",
 			"prompt": "上下文增强",
 			"metadata": {"format": "wav", "sample_rate": "16000"},
-			"response_format": "text"
+			"response_format": "text",
+			"timestamp_granularities": ["word"]
 		}`)
 
 		request, err := helper.GetAndValidAudioRequest(c, relayconstant.RelayModeAudioTranscription)
@@ -957,6 +958,7 @@ func TestAudioTranscriptionRequestParsingAndDoRequest(t *testing.T) {
 		assert.Equal(t, "zh", payload["language"])
 		assert.Equal(t, "上下文增强", payload["prompt"])
 		assert.Equal(t, "text", c.GetString(contextKeyASRResponseFormat))
+		assert.True(t, c.GetBool(contextKeyASRWantWords))
 	})
 }
 

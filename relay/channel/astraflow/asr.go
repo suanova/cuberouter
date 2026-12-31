@@ -240,12 +240,16 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		granularities = append(granularities, form.Value["timestamp_granularities[]"]...)
 		granularities = append(granularities, form.Value["timestamp_granularities"]...)
 	} else if storage, err := common.GetBodyStorage(c); err == nil {
-		if body, err := storage.Bytes(); err == nil {
+		// 只流式读取 granularity 字段：不为这个可选参数把整包 JSON 请求体
+		// （最高 36MB，disk-backed 时会再分配一份）读进内存。
+		if reader, err := storage.NewReader(); err == nil {
 			var extra struct {
 				TimestampGranularities []string `json:"timestamp_granularities"`
 				BracketGranularities   []string `json:"timestamp_granularities[]"`
 			}
-			if common.Unmarshal(body, &extra) == nil {
+			decodeErr := common.DecodeJson(reader, &extra)
+			_ = reader.Close()
+			if decodeErr == nil {
 				granularities = append(granularities, extra.TimestampGranularities...)
 				granularities = append(granularities, extra.BracketGranularities...)
 			}

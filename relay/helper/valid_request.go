@@ -66,7 +66,7 @@ func GetAndValidAudioRequest(c *gin.Context, relayMode int) (*dto.AudioRequest, 
 			return nil, err
 		}
 		if storage.Size() > int64(dto.MaxAudioTranscriptionRequestBytes) {
-			return nil, fmt.Errorf("audio request exceeds %d MB limit", dto.MaxAudioTranscriptionRequestBytes>>20)
+			return nil, fmt.Errorf("audio request exceeds %d MB limit: %w", dto.MaxAudioTranscriptionRequestBytes>>20, common.ErrRequestBodyTooLarge)
 		}
 	}
 	audioRequest := &dto.AudioRequest{}
