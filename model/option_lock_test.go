@@ -248,6 +248,12 @@ func TestOptionRowLockSerializesConcurrentWriters(t *testing.T) {
 			require.NoError(t, <-firstErr)
 			require.NoError(t, <-secondErr)
 			assert.Equal(t, firstRaw, <-observed)
+			var stored Option
+			require.NoError(t, db.Where(&Option{Key: setting.AssetProviderChannelsKey}).First(&stored).Error)
+			assert.Equal(t, secondRaw, stored.Value)
+			common.OptionMapRWMutex.RLock()
+			assert.Equal(t, secondRaw, common.OptionMap[setting.AssetProviderChannelsKey])
+			common.OptionMapRWMutex.RUnlock()
 		})
 	}
 }

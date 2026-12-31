@@ -5,6 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -349,6 +350,12 @@ func LockOptionValue(tx *gorm.DB, key string) (string, error) {
 	return option.Value, nil
 }
 
+// optionRowWriteMutex orders the local commit + option-map refresh sequence
+// for locked option writes. The database row lock serializes commits across
+// nodes, but a process could otherwise refresh its option map out of commit
+// order when two local writers race after their transactions return.
+var optionRowWriteMutex sync.Mutex
+
 // UpdateOptionWithRowLock validates value, locks the option row, runs check
 // against the current persisted value inside the same transaction, writes the
 // normalized value, and refreshes the in-memory option map after commit.
@@ -357,6 +364,8 @@ func UpdateOptionWithRowLock(key, value string, check func(tx *gorm.DB, currentV
 		return err
 	}
 	value = normalizeOptionValue(key, value)
+	optionRowWriteMutex.Lock()
+	defer optionRowWriteMutex.Unlock()
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		current, err := LockOptionValue(tx, key)
 		if err != nil {
