@@ -28,8 +28,12 @@ import {
   InputGroupAddon,
   InputGroupInput,
 } from '@/components/ui/input-group'
-import type { VideoPriceTable } from '@/features/pricing/types'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
+import { getOffPeakWindowLabel } from '@/features/pricing/lib/video-price'
+import type { OffPeakWindow, VideoPriceTable } from '@/features/pricing/types'
 import { useBillingCurrency } from '@/lib/currency'
+import { cn } from '@/lib/utils'
 
 import { numericDraftRegex, usdPriceToDisplay } from './model-pricing-core'
 import {
@@ -45,7 +49,15 @@ import {
 export type VideoPriceEditorProps = {
   modelName?: string
   table: VideoPriceTable
+  simpleMode?: boolean
+  offPeakWindow?: OffPeakWindow
   onChange: (table: VideoPriceTable) => void
+}
+
+function tableHasOffPeakDiscount(table: VideoPriceTable): boolean {
+  return table.rows.some(
+    (row) => Math.abs(row.normal_price - row.off_peak_price) > 1e-12
+  )
 }
 
 export const VideoPriceEditor = function VideoPriceEditor(
@@ -55,6 +67,9 @@ export const VideoPriceEditor = function VideoPriceEditor(
   const { symbol: currencySymbol, exchangeRate } = useBillingCurrency()
   const [drafts, setDrafts] = useState<VideoPriceRowDraft[]>(() =>
     videoPriceDraftsFromTable(props.table)
+  )
+  const [offPeakEnabled, setOffPeakEnabled] = useState(() =>
+    props.simpleMode ? tableHasOffPeakDiscount(props.table) : true
   )
   // 草稿按加载时的汇率换算成显示货币;汇率变化时 rebase(保留底层 USD 意图),
   // 否则后续任一行的编辑会按新汇率重换算整张旧汇率草稿,写错未编辑行的价。
@@ -79,6 +94,25 @@ export const VideoPriceEditor = function VideoPriceEditor(
     handleDraftsChange(updateVideoPriceRowDraft(drafts, index, patch))
   }
 
+  const handleNormalPriceChange = (id: string, value: string) => {
+    if (!props.simpleMode || offPeakEnabled) {
+      handleRowChange(id, { normalPrice: value })
+      return
+    }
+    handleRowChange(id, { normalPrice: value, offPeakPrice: value })
+  }
+
+  const handleOffPeakToggle = (checked: boolean) => {
+    setOffPeakEnabled(checked)
+    const nextDrafts = drafts.map((draft) => ({
+      ...draft,
+      offPeakPrice: checked
+        ? draft.offPeakPrice || draft.normalPrice
+        : draft.normalPrice,
+    }))
+    handleDraftsChange(nextDrafts)
+  }
+
   const handleAddRow = () => handleDraftsChange(addVideoPriceRowDraft(drafts))
 
   const handleRemoveRow = (id: string) => {
@@ -87,11 +121,61 @@ export const VideoPriceEditor = function VideoPriceEditor(
     handleDraftsChange(removeVideoPriceRowDraft(drafts, index))
   }
 
-  const rowGridClass =
-    'grid grid-cols-[minmax(0,1fr)_minmax(100px,150px)_minmax(100px,150px)_auto] items-center gap-2'
+  const showOffPeak = !props.simpleMode || offPeakEnabled
+  const windowLabel = getOffPeakWindowLabel(props.offPeakWindow)
+  const offPeakWindowText = windowLabel
+    ? t('Off-peak window: {{start}} - {{end}}', {
+        start: windowLabel.start,
+        end: windowLabel.crossesMidnight
+          ? `${t('Next day')} ${windowLabel.end}`
+          : windowLabel.end,
+      })
+    : t('No off-peak window is configured; off-peak prices will not apply.')
+
+  const rowGridClass = cn(
+    'grid items-center gap-2',
+    showOffPeak
+      ? 'grid-cols-[minmax(0,1fr)_minmax(100px,150px)_minmax(100px,150px)_auto]'
+      : 'grid-cols-[minmax(0,1fr)_minmax(100px,150px)_auto]'
+  )
 
   return (
     <FieldGroup className='gap-4'>
+      {props.simpleMode && (
+        <div className='space-y-3 rounded-lg border p-3'>
+          <div className='flex items-start justify-between gap-3'>
+            <div className='space-y-1'>
+              <Label htmlFor='simple-video-off-peak'>
+                {t('Enable off-peak price')}
+              </Label>
+              <p className='text-muted-foreground text-xs'>
+                {t(
+                  'Charged per second of generated video, with prices by resolution.'
+                )}
+              </p>
+            </div>
+            <Switch
+              id='simple-video-off-peak'
+              checked={offPeakEnabled}
+              onCheckedChange={handleOffPeakToggle}
+              aria-label={t('Enable off-peak price')}
+            />
+          </div>
+          <p className='text-muted-foreground text-xs'>
+            {t('When disabled, the off-peak price equals the normal price.')}
+          </p>
+          <div className='text-muted-foreground space-y-1 text-xs'>
+            <p>{offPeakWindowText}</p>
+            {windowLabel && (
+              <p>
+                {t(
+                  'Off-peak prices apply during the global off-peak window configured in System Settings.'
+                )}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
       <div className='space-y-2'>
         <div className={rowGridClass}>
           <span className='text-muted-foreground text-xs'>
@@ -100,9 +184,11 @@ export const VideoPriceEditor = function VideoPriceEditor(
           <span className='text-muted-foreground text-xs'>
             {t('Video price ({{symbol}}/s)', { symbol: currencySymbol })}
           </span>
-          <span className='text-muted-foreground text-xs'>
-            {t('Off-peak price ({{symbol}}/s)', { symbol: currencySymbol })}
-          </span>
+          {showOffPeak && (
+            <span className='text-muted-foreground text-xs'>
+              {t('Off-peak price ({{symbol}}/s)', { symbol: currencySymbol })}
+            </span>
+          )}
           <span />
         </div>
         {drafts.map((draft) => (
@@ -123,25 +209,27 @@ export const VideoPriceEditor = function VideoPriceEditor(
                 onChange={(event) => {
                   const value = event.target.value
                   if (numericDraftRegex.test(value)) {
-                    handleRowChange(draft.id, { normalPrice: value })
+                    handleNormalPriceChange(draft.id, value)
                   }
                 }}
               />
             </InputGroup>
-            <InputGroup>
-              <InputGroupAddon>{currencySymbol}</InputGroupAddon>
-              <InputGroupInput
-                inputMode='decimal'
-                value={draft.offPeakPrice}
-                placeholder={usdPriceToDisplay(0.375)}
-                onChange={(event) => {
-                  const value = event.target.value
-                  if (numericDraftRegex.test(value)) {
-                    handleRowChange(draft.id, { offPeakPrice: value })
-                  }
-                }}
-              />
-            </InputGroup>
+            {showOffPeak && (
+              <InputGroup>
+                <InputGroupAddon>{currencySymbol}</InputGroupAddon>
+                <InputGroupInput
+                  inputMode='decimal'
+                  value={draft.offPeakPrice}
+                  placeholder={usdPriceToDisplay(0.375)}
+                  onChange={(event) => {
+                    const value = event.target.value
+                    if (numericDraftRegex.test(value)) {
+                      handleRowChange(draft.id, { offPeakPrice: value })
+                    }
+                  }}
+                />
+              </InputGroup>
+            )}
             <Button
               variant='ghost'
               size='icon'

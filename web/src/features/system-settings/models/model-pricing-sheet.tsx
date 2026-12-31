@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { AlertTriangle, Save } from 'lucide-react'
+import { AlertTriangle, ChevronDown, Save } from 'lucide-react'
 import {
   forwardRef,
   useCallback,
@@ -33,6 +33,11 @@ import { useTranslation } from 'react-i18next'
 import { sideDrawerContentClassName } from '@/components/drawer-layout'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import {
   Field,
   FieldDescription,
@@ -54,6 +59,8 @@ import {
   InputGroupAddon,
   InputGroupInput,
 } from '@/components/ui/input-group'
+import { Label } from '@/components/ui/label'
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import {
   Sheet,
   SheetContent,
@@ -76,7 +83,6 @@ import {
   EMPTY_LANE_ENABLED,
   EMPTY_LANE_PRICES,
   basePriceToRatio,
-  buildPreviewRows,
   buildPricingSubmitData,
   createInitialLaneState,
   createModelPricingSchema,
@@ -92,11 +98,36 @@ import {
   type ModelRatioData,
   type PricingMode,
 } from './model-pricing-core'
-import { PriceInput, PriceLane } from './model-pricing-inputs'
+import { CompactPriceLane, PriceInput } from './model-pricing-inputs'
 import {
-  formatPricingNumber,
-  rebaseDisplayPriceDraft,
-} from './pricing-format'
+  buildSimpleImagePixelExpression,
+  buildSimpleImageTokenExpression,
+  buildSimplePeakExpression,
+  buildSimpleTieredExpression,
+  buildSimpleTokenExpression,
+  buildSimpleTokenRatioFields,
+  buildSimpleVideoUsageExpression,
+  canUseSimpleVideoUsagePricing,
+  createDefaultSimpleVideoUsagePricing,
+  parseSimpleImagePixelPricing,
+  parseSimpleImageTokenPricing,
+  parseSimplePeakPricing,
+  parseSimpleTieredPricing,
+  parseSimpleTokenPricing,
+  parseSimpleVideoUsagePricing,
+  type SimpleImagePixelTier,
+  type SimpleImageTokenPricing,
+  type SimplePeakPricing,
+  type SimpleTokenPrices,
+  type SimpleTokenTier,
+  type SimpleVideoUsagePricing,
+} from './model-pricing-simple'
+import { formatPricingNumber, rebaseDisplayPriceDraft } from './pricing-format'
+import { SimpleImagePixelPricingEditor } from './simple-image-pixel-pricing-editor'
+import { SimpleImageTokenPricingEditor } from './simple-image-token-pricing-editor'
+import { SimplePeakPricingEditor } from './simple-peak-pricing-editor'
+import { SimpleTieredPricingEditor } from './simple-tiered-pricing-editor'
+import { SimpleVideoUsagePricingEditor } from './simple-video-usage-pricing-editor'
 import { TaskUsagePricingEditor } from './task-usage-pricing-editor'
 import { TieredPricingEditor } from './tiered-pricing-editor'
 import { VideoPriceEditor } from './video-price-editor'
@@ -109,6 +140,8 @@ type ModelPricingSheetProps = {
   editData?: ModelRatioData | null
   onSave?: () => void | Promise<void>
   isSaving?: boolean
+  /** Hide raw expression editing and auto-generate expressions for 1h cache write. */
+  simplePricingOnly?: boolean
 }
 
 type ModelPricingEditorPanelProps = Omit<
@@ -128,7 +161,7 @@ export const ModelPricingSheet = forwardRef<
   ModelPricingEditorPanelHandle,
   ModelPricingSheetProps
 >(function ModelPricingSheet(
-  { open, onOpenChange, editData, onSave, isSaving },
+  { open, onOpenChange, editData, onSave, isSaving, simplePricingOnly },
   ref
 ) {
   const { t } = useTranslation()
@@ -150,6 +183,7 @@ export const ModelPricingSheet = forwardRef<
           editData={editData}
           onSave={onSave}
           isSaving={isSaving}
+          simplePricingOnly={simplePricingOnly}
           className='h-full rounded-none border-0'
         />
       </SheetContent>
@@ -161,7 +195,7 @@ export const ModelPricingEditorPanel = forwardRef<
   ModelPricingEditorPanelHandle,
   ModelPricingEditorPanelProps
 >(function ModelPricingEditorPanel(
-  { editData, className, onSave, isSaving },
+  { editData, className, onSave, isSaving, simplePricingOnly = false },
   ref
 ) {
   const { t } = useTranslation()
@@ -180,6 +214,27 @@ export const ModelPricingEditorPanel = forwardRef<
   const [laneEnabled, setLaneEnabled] = useState<Record<LaneKey, boolean>>({
     ...EMPTY_LANE_ENABLED,
   })
+  const [mediaOpen, setMediaOpen] = useState(false)
+  const [createCache1hPrice, setCreateCache1hPrice] = useState('')
+  const [createCache1hEnabled, setCreateCache1hEnabled] = useState(false)
+  const [simplePricingKind, setSimplePricingKind] = useState<
+    'flat' | 'tiered' | 'peak'
+  >('flat')
+  const [simpleTiers, setSimpleTiers] = useState<SimpleTokenTier[]>([])
+  const [simplePeak, setSimplePeak] = useState<SimplePeakPricing | null>(null)
+  const [simpleImageKind, setSimpleImageKind] = useState<
+    'fixed' | 'token' | 'pixel'
+  >('fixed')
+  const [simpleImageToken, setSimpleImageToken] =
+    useState<SimpleImageTokenPricing | null>(null)
+  const [simpleImagePixelTiers, setSimpleImagePixelTiers] = useState<
+    SimpleImagePixelTier[]
+  >([])
+  const [simpleVideoKind, setSimpleVideoKind] = useState<'fixed' | 'usage'>(
+    'fixed'
+  )
+  const [simpleVideoUsage, setSimpleVideoUsage] =
+    useState<SimpleVideoUsagePricing | null>(null)
   const [billingExpr, setBillingExpr] = useState('')
   const [requestRuleExpr, setRequestRuleExpr] = useState('')
   const [editorReloadToken, setEditorReloadToken] = useState(0)
@@ -189,7 +244,7 @@ export const ModelPricingEditorPanel = forwardRef<
   const draftRateRef = useRef(exchangeRate)
   const loadedEditDataRef = useRef(editData)
   const isEditMode = !!editData
-  const { models: pricingModels } = usePricingData()
+  const { models: pricingModels, offPeakWindow } = usePricingData()
 
   const form = useForm<ModelPricingFormValues>({
     resolver: zodResolver(createModelPricingSchema(t)),
@@ -244,16 +299,267 @@ export const ModelPricingEditorPanel = forwardRef<
       ? defaultTaskBillingExpr
       : billingExpr
 
+  const simpleTokenPricing = useMemo(
+    () =>
+      simplePricingOnly && editData?.billingMode === 'tiered_expr'
+        ? parseSimpleTokenPricing(editData)
+        : null,
+    [editData, simplePricingOnly]
+  )
+  const simpleTieredPricing = useMemo(
+    () =>
+      simplePricingOnly && editData?.billingMode === 'tiered_expr'
+        ? parseSimpleTieredPricing(editData)
+        : null,
+    [editData, simplePricingOnly]
+  )
+  const simplePeakPricing = useMemo(
+    () =>
+      simplePricingOnly && editData?.billingMode === 'tiered_expr'
+        ? parseSimplePeakPricing(editData)
+        : null,
+    [editData, simplePricingOnly]
+  )
+  const simpleImageTokenPricing = useMemo(
+    () =>
+      simplePricingOnly && editData?.billingMode === 'tiered_expr'
+        ? parseSimpleImageTokenPricing(editData)
+        : null,
+    [editData, simplePricingOnly]
+  )
+  const simpleImagePixelPricing = useMemo(
+    () =>
+      simplePricingOnly && editData?.billingMode === 'tiered_expr'
+        ? parseSimpleImagePixelPricing(editData)
+        : null,
+    [editData, simplePricingOnly]
+  )
+  const simpleVideoUsagePricing = useMemo(
+    () =>
+      simplePricingOnly && editData?.billingMode === 'tiered_expr'
+        ? parseSimpleVideoUsagePricing(editData, taskUsageSchema)
+        : null,
+    [editData, simplePricingOnly, taskUsageSchema]
+  )
+  const canUseVideoUsagePricing = canUseSimpleVideoUsagePricing(taskUsageSchema)
+  const isAdvancedPricing =
+    simplePricingOnly &&
+    editData?.billingMode === 'tiered_expr' &&
+    !simpleTokenPricing &&
+    !simpleTieredPricing &&
+    !simplePeakPricing &&
+    !simpleImageTokenPricing &&
+    !simpleImagePixelPricing &&
+    !simpleVideoUsagePricing
+
   useEffect(() => {
     const nextLaneState = createInitialLaneState(editData)
+    setCreateCache1hPrice('')
+    setCreateCache1hEnabled(false)
+    setSimplePricingKind('flat')
+    setSimpleTiers([])
+    setSimplePeak(null)
+    setSimpleImageKind('fixed')
+    setSimpleImageToken(null)
+    setSimpleImagePixelTiers([])
+    setSimpleVideoKind('fixed')
+    setSimpleVideoUsage(null)
+
+    const simple = simpleTokenPricing
+
+    if (editData && simple) {
+      form.reset({
+        name: editData.name,
+        price: '',
+        ...buildSimpleTokenRatioFields(simple),
+      })
+      setPricingMode('per-token')
+      setSimplePricingKind('flat')
+      setSimpleTiers([])
+      setSimplePeak(null)
+      setVideoPriceTable({ rows: [] })
+      setImagePriceTable({ rows: [] })
+      setBillingExpr('')
+      setRequestRuleExpr('')
+      setPromptPrice(simple.promptPrice)
+      setLanePrices(simple.lanePrices)
+      setLaneEnabled(simple.laneEnabled)
+      setCreateCache1hPrice(simple.createCache1hPrice)
+      setCreateCache1hEnabled(simple.createCache1hEnabled)
+      setMediaOpen(
+        Boolean(
+          simple.laneEnabled.image ||
+          simple.laneEnabled.audioInput ||
+          simple.laneEnabled.audioOutput
+        )
+      )
+      setEditorReloadToken((token) => token + 1)
+      autoSwitchedForRef.current = null
+      return
+    }
+
+    if (editData && simpleTieredPricing) {
+      form.reset({
+        name: editData.name,
+        price: '',
+        ratio: '',
+        cacheRatio: '',
+        createCacheRatio: '',
+        completionRatio: '',
+        imageRatio: '',
+        audioRatio: '',
+        audioCompletionRatio: '',
+      })
+      setPricingMode('per-token')
+      setSimplePricingKind('tiered')
+      setSimpleTiers(simpleTieredPricing)
+      setSimplePeak(null)
+      setVideoPriceTable({ rows: [] })
+      setImagePriceTable({ rows: [] })
+      setBillingExpr('')
+      setRequestRuleExpr('')
+      setPromptPrice('')
+      setLanePrices({ ...EMPTY_LANE_PRICES })
+      setLaneEnabled({ ...EMPTY_LANE_ENABLED })
+      setCreateCache1hPrice('')
+      setCreateCache1hEnabled(false)
+      setMediaOpen(false)
+      setEditorReloadToken((token) => token + 1)
+      autoSwitchedForRef.current = null
+      return
+    }
+
+    if (editData && simplePeakPricing) {
+      form.reset({
+        name: editData.name,
+        price: '',
+        ratio: '',
+        cacheRatio: '',
+        createCacheRatio: '',
+        completionRatio: '',
+        imageRatio: '',
+        audioRatio: '',
+        audioCompletionRatio: '',
+      })
+      setPricingMode('per-token')
+      setSimplePricingKind('peak')
+      setSimpleTiers([])
+      setSimplePeak(simplePeakPricing)
+      setVideoPriceTable({ rows: [] })
+      setImagePriceTable({ rows: [] })
+      setBillingExpr('')
+      setRequestRuleExpr('')
+      setPromptPrice('')
+      setLanePrices({ ...EMPTY_LANE_PRICES })
+      setLaneEnabled({ ...EMPTY_LANE_ENABLED })
+      setCreateCache1hPrice('')
+      setCreateCache1hEnabled(false)
+      setMediaOpen(false)
+      setEditorReloadToken((token) => token + 1)
+      autoSwitchedForRef.current = null
+      return
+    }
+
+    if (editData && simpleImageTokenPricing) {
+      form.reset({
+        name: editData.name,
+        price: '',
+        ratio: '',
+        cacheRatio: '',
+        createCacheRatio: '',
+        completionRatio: '',
+        imageRatio: '',
+        audioRatio: '',
+        audioCompletionRatio: '',
+      })
+      setPricingMode('image-per-image')
+      setSimpleImageKind('token')
+      setSimpleImageToken(simpleImageTokenPricing)
+      setSimpleImagePixelTiers([])
+      setVideoPriceTable({ rows: [] })
+      setImagePriceTable({ rows: [] })
+      setBillingExpr('')
+      setRequestRuleExpr('')
+      setPromptPrice('')
+      setLanePrices({ ...EMPTY_LANE_PRICES })
+      setLaneEnabled({ ...EMPTY_LANE_ENABLED })
+      setCreateCache1hPrice('')
+      setCreateCache1hEnabled(false)
+      setMediaOpen(false)
+      setEditorReloadToken((token) => token + 1)
+      autoSwitchedForRef.current = null
+      return
+    }
+
+    if (editData && simpleImagePixelPricing) {
+      form.reset({
+        name: editData.name,
+        price: '',
+        ratio: '',
+        cacheRatio: '',
+        createCacheRatio: '',
+        completionRatio: '',
+        imageRatio: '',
+        audioRatio: '',
+        audioCompletionRatio: '',
+      })
+      setPricingMode('image-per-image')
+      setSimpleImageKind('pixel')
+      setSimpleImageToken(null)
+      setSimpleImagePixelTiers(simpleImagePixelPricing)
+      setVideoPriceTable({ rows: [] })
+      setImagePriceTable({ rows: [] })
+      setBillingExpr('')
+      setRequestRuleExpr('')
+      setPromptPrice('')
+      setLanePrices({ ...EMPTY_LANE_PRICES })
+      setLaneEnabled({ ...EMPTY_LANE_ENABLED })
+      setCreateCache1hPrice('')
+      setCreateCache1hEnabled(false)
+      setMediaOpen(false)
+      setEditorReloadToken((token) => token + 1)
+      autoSwitchedForRef.current = null
+      return
+    }
+
+    if (editData && simpleVideoUsagePricing) {
+      form.reset({
+        name: editData.name,
+        price: '',
+        ratio: '',
+        cacheRatio: '',
+        createCacheRatio: '',
+        completionRatio: '',
+        imageRatio: '',
+        audioRatio: '',
+        audioCompletionRatio: '',
+      })
+      setPricingMode('video-per-second')
+      setSimpleVideoKind('usage')
+      setSimpleVideoUsage(simpleVideoUsagePricing)
+      setSimpleImageKind('fixed')
+      setSimpleImageToken(null)
+      setSimpleImagePixelTiers([])
+      setVideoPriceTable({ rows: [] })
+      setImagePriceTable({ rows: [] })
+      setBillingExpr('')
+      setRequestRuleExpr('')
+      setPromptPrice('')
+      setLanePrices({ ...EMPTY_LANE_PRICES })
+      setLaneEnabled({ ...EMPTY_LANE_ENABLED })
+      setCreateCache1hPrice('')
+      setCreateCache1hEnabled(false)
+      setMediaOpen(false)
+      setEditorReloadToken((token) => token + 1)
+      autoSwitchedForRef.current = null
+      return
+    }
 
     if (editData) {
       // 编辑态数值字段一律为显示货币:price(美元单价)换算后进表单;ratio 家族为倍率原样保留
       form.reset({
         name: editData.name,
-        price: editData.price
-          ? usdPriceToDisplay(Number(editData.price))
-          : '',
+        price: editData.price ? usdPriceToDisplay(Number(editData.price)) : '',
         ratio: editData.ratio || '',
         cacheRatio: editData.cacheRatio || '',
         createCacheRatio: editData.createCacheRatio || '',
@@ -297,9 +603,26 @@ export const ModelPricingEditorPanel = forwardRef<
     setPromptPrice(nextLaneState.promptPrice)
     setLanePrices(nextLaneState.prices)
     setLaneEnabled(nextLaneState.enabled)
+    setMediaOpen(
+      Boolean(
+        nextLaneState.enabled.image ||
+        nextLaneState.enabled.audioInput ||
+        nextLaneState.enabled.audioOutput
+      )
+    )
     setEditorReloadToken((token) => token + 1)
     autoSwitchedForRef.current = null
-  }, [editData, form])
+  }, [
+    editData,
+    form,
+    simpleImagePixelPricing,
+    simpleImageTokenPricing,
+    simplePeakPricing,
+    simplePricingOnly,
+    simpleTieredPricing,
+    simpleTokenPricing,
+    simpleVideoUsagePricing,
+  ])
 
   // 展示货币汇率变化时 rebase 显示货币草稿(保留底层 USD 意图,不丢用户录入):
   // - per-request price:提交时 ÷当前汇率落库,不 rebase 会把旧汇率显示值按新汇率写回;
@@ -339,7 +662,7 @@ export const ModelPricingEditorPanel = forwardRef<
   }, [editData, exchangeRate, form])
 
   useEffect(() => {
-    if (!editData) return
+    if (!editData || simplePricingOnly) return
     if (editData.billingMode === 'tiered_expr') return
     // 视频按秒模型保持视频模式,不被 usage schema 自动切到表达式计费;
     // 图片按张模型同理。用与打开时相同的模式判定:只有价格表、无显式
@@ -359,7 +682,7 @@ export const ModelPricingEditorPanel = forwardRef<
 
     setPricingMode('tiered_expr')
     autoSwitchedForRef.current = editData.name
-  }, [editData, usageSchemaByModel])
+  }, [editData, simplePricingOnly, usageSchemaByModel])
 
   const setFormValue = (field: keyof ModelPricingFormValues, value: string) => {
     form.setValue(field, value, {
@@ -479,33 +802,331 @@ export const ModelPricingEditorPanel = forwardRef<
     }
   }
 
-  const previewRows = useMemo(
-    () =>
-      buildPreviewRows(
-        watchedValues,
-        pricingMode,
-        resolvedBillingExpr,
-        requestRuleExpr,
-        promptPrice,
-        lanePrices,
-        laneEnabled,
-        t,
-        videoPriceTable,
-        imagePriceTable
-      ),
-    [
-      resolvedBillingExpr,
-      laneEnabled,
-      lanePrices,
-      pricingMode,
-      promptPrice,
-      requestRuleExpr,
-      t,
-      videoPriceTable,
-      imagePriceTable,
-      watchedValues,
-    ]
-  )
+  const hasMediaPricing =
+    laneEnabled.image || laneEnabled.audioInput || laneEnabled.audioOutput
+
+  const handleSimplePricingKindChange = (value: string) => {
+    const flatPrices: SimpleTokenPrices = {
+      inputPrice: promptPrice,
+      outputPrice: laneEnabled.completion ? lanePrices.completion : '',
+      cacheReadPrice: laneEnabled.cache ? lanePrices.cache : '',
+      cacheWritePrice: laneEnabled.createCache ? lanePrices.createCache : '',
+      cacheWrite1hPrice: createCache1hEnabled ? createCache1hPrice : '',
+    }
+    const storedTier = simpleTiers[0]
+    const fallbackPrices: SimpleTokenPrices = storedTier
+      ? {
+          inputPrice: storedTier.inputPrice,
+          outputPrice: storedTier.outputPrice,
+          cacheReadPrice: storedTier.cacheReadPrice,
+          cacheWritePrice: storedTier.cacheWritePrice,
+          cacheWrite1hPrice: storedTier.cacheWrite1hPrice,
+        }
+      : flatPrices
+    const basePrices =
+      toNumberOrNull(promptPrice) === null && simplePricingKind !== 'flat'
+        ? fallbackPrices
+        : flatPrices
+
+    const applyFlatPrices = (prices: SimpleTokenPrices) => {
+      const nextPrices = {
+        ...EMPTY_LANE_PRICES,
+        completion: prices.outputPrice,
+        cache: prices.cacheReadPrice,
+        createCache: prices.cacheWritePrice,
+      }
+      const nextEnabled = {
+        ...EMPTY_LANE_ENABLED,
+        completion: prices.outputPrice !== '',
+        cache: prices.cacheReadPrice !== '',
+        createCache: prices.cacheWritePrice !== '',
+      }
+      setPromptPrice(prices.inputPrice)
+      setLanePrices(nextPrices)
+      setLaneEnabled(nextEnabled)
+      setCreateCache1hPrice(prices.cacheWrite1hPrice)
+      setCreateCache1hEnabled(prices.cacheWrite1hPrice !== '')
+      syncLaneRatios(prices.inputPrice, nextPrices, nextEnabled)
+    }
+
+    if (value === 'tiered') {
+      if (hasMediaPricing) return
+      setSimplePricingKind('tiered')
+      setSimpleTiers((current) => {
+        if (current.length >= 2) return current
+        return [
+          { ...basePrices, label: 'short', maxLen: '200000' },
+          { ...basePrices, label: 'long', maxLen: '' },
+        ]
+      })
+      return
+    }
+
+    if (value === 'peak') {
+      if (hasMediaPricing) return
+      setSimplePricingKind('peak')
+      setSimplePeak(
+        (current) =>
+          current ?? {
+            timezone: 'Asia/Shanghai',
+            weekdaysOnly: true,
+            windows: [
+              { id: 'window-0', start: '9', end: '12' },
+              { id: 'window-1', start: '14', end: '18' },
+            ],
+            peakLabel: '高峰',
+            offPeakLabel: '空闲',
+            peakPrices: basePrices,
+            offPeakPrices: basePrices,
+          }
+      )
+      return
+    }
+
+    if (toNumberOrNull(promptPrice) === null) {
+      if (simplePeak) applyFlatPrices(simplePeak.peakPrices)
+      else if (storedTier) applyFlatPrices(fallbackPrices)
+    }
+    setSimplePricingKind('flat')
+  }
+
+  const handleSimpleImageKindChange = (value: string) => {
+    if (value === 'token') {
+      setSimpleImageKind('token')
+      setSimpleImageToken(
+        (current) =>
+          current ?? {
+            label: 'base',
+            inputPrice: '',
+            outputPrice: '',
+            cacheReadPrice: '',
+            cacheWritePrice: '',
+            cacheWrite1hPrice: '',
+            imageInputPrice: '',
+            imageOutputPrice: '',
+          }
+      )
+      return
+    }
+    if (value === 'pixel') {
+      setSimpleImageKind('pixel')
+      setSimpleImagePixelTiers((current) => {
+        if (current.length > 0) return current
+        const maxPrice = imagePriceTable.rows.reduce(
+          (max, row) => Math.max(max, row.price),
+          0
+        )
+        const seed = maxPrice > 0 ? usdPriceToDisplay(maxPrice) : ''
+        return [
+          { id: `tier-${Date.now()}-0`, maxMp: '2.61', price: seed },
+          { id: `tier-${Date.now()}-1`, maxMp: '', price: seed },
+        ]
+      })
+      return
+    }
+    setSimpleImageKind('fixed')
+  }
+
+  const handleSimpleVideoKindChange = (value: string) => {
+    if (value === 'usage') {
+      if (!taskUsageSchema) return
+      const defaults = createDefaultSimpleVideoUsagePricing(taskUsageSchema)
+      if (!defaults) return
+      setSimpleVideoKind('usage')
+      setSimpleVideoUsage((current) => current ?? defaults)
+      return
+    }
+    setSimpleVideoKind('fixed')
+  }
+
+  const derivedCreateCache1hPrice =
+    laneEnabled.createCache && hasValue(lanePrices.createCache)
+      ? formatPricingNumber((toNumberOrNull(lanePrices.createCache) ?? 0) * 1.6)
+      : ''
+
+  const simpleTierIssue = useMemo(() => {
+    if (
+      !simplePricingOnly ||
+      pricingMode !== 'per-token' ||
+      simplePricingKind !== 'tiered'
+    ) {
+      return ''
+    }
+    if (simpleTiers.length < 2) return t('Add at least two tiers')
+    for (let index = 0; index < simpleTiers.length - 1; index += 1) {
+      const limit = Number(simpleTiers[index].maxLen)
+      if (!Number.isInteger(limit) || limit <= 0) {
+        return t('Enter a positive input length for each tier')
+      }
+      if (index > 0 && limit <= Number(simpleTiers[index - 1].maxLen)) {
+        return t('Tier limits must increase')
+      }
+    }
+    if (simpleTiers.some((tier) => toNumberOrNull(tier.inputPrice) === null)) {
+      return t('Enter an input price for every tier')
+    }
+    return ''
+  }, [pricingMode, simplePricingKind, simplePricingOnly, simpleTiers, t])
+
+  const simplePeakIssue = useMemo(() => {
+    if (
+      !simplePricingOnly ||
+      pricingMode !== 'per-token' ||
+      simplePricingKind !== 'peak'
+    ) {
+      return ''
+    }
+    if (!simplePeak) return t('Add at least one peak time window')
+    if (!simplePeak.timezone.trim()) return t('Select a timezone')
+    if (simplePeak.windows.length === 0) {
+      return t('Add at least one peak time window')
+    }
+    for (const window of simplePeak.windows) {
+      if (!/^\d+$/.test(window.start) || !/^\d+$/.test(window.end)) {
+        return t(
+          'Enter valid peak windows: start must be before end, within 0–24.'
+        )
+      }
+      const start = Number(window.start)
+      const end = Number(window.end)
+      if (start < 0 || start >= 24 || end <= 0 || end > 24 || start >= end) {
+        return t(
+          'Enter valid peak windows: start must be before end, within 0–24.'
+        )
+      }
+    }
+    if (
+      toNumberOrNull(simplePeak.peakPrices.inputPrice) === null ||
+      toNumberOrNull(simplePeak.offPeakPrices.inputPrice) === null
+    ) {
+      return t('Enter an input price for peak and off-peak.')
+    }
+    return ''
+  }, [pricingMode, simplePeak, simplePricingKind, simplePricingOnly, t])
+
+  const simpleImageTokenIssue = useMemo(() => {
+    if (
+      !simplePricingOnly ||
+      pricingMode !== 'image-per-image' ||
+      simpleImageKind !== 'token'
+    ) {
+      return ''
+    }
+    if (!simpleImageToken) return t('Enter an input price.')
+    if (toNumberOrNull(simpleImageToken.inputPrice) === null) {
+      return t('Enter an input price.')
+    }
+    if (toNumberOrNull(simpleImageToken.imageOutputPrice) === null) {
+      return t('Enter an image output price.')
+    }
+    return ''
+  }, [pricingMode, simpleImageKind, simpleImageToken, simplePricingOnly, t])
+
+  const simpleImagePixelIssue = useMemo(() => {
+    if (
+      !simplePricingOnly ||
+      pricingMode !== 'image-per-image' ||
+      simpleImageKind !== 'pixel'
+    ) {
+      return ''
+    }
+    if (simpleImagePixelTiers.length === 0) {
+      return t('Add at least one image price tier')
+    }
+    let previousTokens = 0
+    for (let index = 0; index < simpleImagePixelTiers.length; index += 1) {
+      const tier = simpleImagePixelTiers[index]
+      const price = toNumberOrNull(tier.price)
+      if (price === null || price <= 0) {
+        return t('Enter a positive price for every image tier')
+      }
+      const isLast = index === simpleImagePixelTiers.length - 1
+      if (simpleImagePixelTiers.length > 1 && !isLast) {
+        if (!/^\d+(\.\d+)?$/.test(tier.maxMp.trim())) {
+          return t('Enter valid output size limits in MP.')
+        }
+        const mp = Number(tier.maxMp)
+        if (!Number.isFinite(mp) || mp <= 0) {
+          return t('Enter valid output size limits in MP.')
+        }
+        const tokens = Math.floor((mp * 1_000_000) / 256)
+        if (tokens <= previousTokens) {
+          return t('Image tier limits must increase.')
+        }
+        previousTokens = tokens
+      }
+    }
+    return ''
+  }, [
+    pricingMode,
+    simpleImageKind,
+    simpleImagePixelTiers,
+    simplePricingOnly,
+    t,
+  ])
+
+  const simpleVideoFixedIssue = useMemo(() => {
+    if (
+      !simplePricingOnly ||
+      pricingMode !== 'video-per-second' ||
+      simpleVideoKind !== 'fixed'
+    ) {
+      return ''
+    }
+    if (videoPriceTable.rows.length === 0) {
+      return t('Add at least one resolution price.')
+    }
+    for (const row of videoPriceTable.rows) {
+      if (
+        !row.resolution.trim() ||
+        !(row.normal_price > 0) ||
+        !(row.off_peak_price > 0)
+      ) {
+        return t('Enter a resolution and positive prices for every row.')
+      }
+    }
+    return ''
+  }, [pricingMode, simplePricingOnly, simpleVideoKind, t, videoPriceTable])
+
+  const simpleVideoUsageIssue = useMemo(() => {
+    if (
+      !simplePricingOnly ||
+      pricingMode !== 'video-per-second' ||
+      simpleVideoKind !== 'usage'
+    ) {
+      return ''
+    }
+    if (
+      !taskUsageSchema ||
+      !simpleVideoUsage ||
+      simpleVideoUsage.usageFields.length === 0
+    ) {
+      return t('Task usage pricing schema is unavailable.')
+    }
+    for (const tier of simpleVideoUsage.tiers) {
+      let hasPositivePrice = false
+      for (const field of simpleVideoUsage.usageFields) {
+        const rawPrice = (tier.prices[field] ?? '').trim()
+        if (rawPrice === '') continue
+        const price = toNumberOrNull(rawPrice)
+        if (price === null || price < 0) {
+          return t('Enter a valid price for every combination.')
+        }
+        if (price > 0) hasPositivePrice = true
+      }
+      if (!hasPositivePrice) {
+        return t('Enter a positive price for every combination.')
+      }
+    }
+    return ''
+  }, [
+    pricingMode,
+    simplePricingOnly,
+    simpleVideoKind,
+    simpleVideoUsage,
+    t,
+    taskUsageSchema,
+  ])
 
   const warnings = useMemo(() => {
     const nextWarnings: string[] = []
@@ -549,8 +1170,40 @@ export const ModelPricingEditorPanel = forwardRef<
       nextWarnings.push(t('Audio output price requires an audio input price.'))
     }
 
+    if (
+      simplePricingOnly &&
+      pricingMode === 'per-token' &&
+      createCache1hEnabled &&
+      toNumberOrNull(createCache1hPrice) === null
+    ) {
+      nextWarnings.push(t('Enter 1h cache write price or disable it.'))
+    }
+
+    if (simpleTierIssue) nextWarnings.push(simpleTierIssue)
+    if (simplePeakIssue) nextWarnings.push(simplePeakIssue)
+    if (simpleImageTokenIssue) nextWarnings.push(simpleImageTokenIssue)
+    if (simpleImagePixelIssue) nextWarnings.push(simpleImagePixelIssue)
+    if (simpleVideoFixedIssue) nextWarnings.push(simpleVideoFixedIssue)
+    if (simpleVideoUsageIssue) nextWarnings.push(simpleVideoUsageIssue)
+
     return nextWarnings
-  }, [editData, laneEnabled, lanePrices, pricingMode, promptPrice, t])
+  }, [
+    createCache1hEnabled,
+    createCache1hPrice,
+    editData,
+    laneEnabled,
+    lanePrices,
+    pricingMode,
+    promptPrice,
+    simpleImagePixelIssue,
+    simpleImageTokenIssue,
+    simplePeakIssue,
+    simplePricingOnly,
+    simpleTierIssue,
+    simpleVideoFixedIssue,
+    simpleVideoUsageIssue,
+    t,
+  ])
 
   const validatePricingValues = useCallback(() => {
     if (
@@ -577,22 +1230,202 @@ export const ModelPricingEditorPanel = forwardRef<
       return false
     }
 
+    if (
+      simplePricingOnly &&
+      pricingMode === 'per-token' &&
+      createCache1hEnabled &&
+      toNumberOrNull(createCache1hPrice) === null
+    ) {
+      form.setError('createCacheRatio', {
+        message: t('Enter 1h cache write price or disable it.'),
+      })
+      return false
+    }
+
+    if (simpleTierIssue) {
+      form.setError('ratio', { message: simpleTierIssue })
+      return false
+    }
+
+    if (simplePeakIssue) {
+      form.setError('ratio', { message: simplePeakIssue })
+      return false
+    }
+
+    if (simpleImageTokenIssue) {
+      form.setError('ratio', { message: simpleImageTokenIssue })
+      return false
+    }
+
+    if (simpleImagePixelIssue) {
+      form.setError('ratio', { message: simpleImagePixelIssue })
+      return false
+    }
+
+    if (simpleVideoFixedIssue) {
+      form.setError('ratio', { message: simpleVideoFixedIssue })
+      return false
+    }
+
+    if (simpleVideoUsageIssue) {
+      form.setError('ratio', { message: simpleVideoUsageIssue })
+      return false
+    }
+
     return true
-  }, [form, laneEnabled, lanePrices, pricingMode, promptPrice, t])
+  }, [
+    createCache1hEnabled,
+    createCache1hPrice,
+    form,
+    laneEnabled,
+    lanePrices,
+    pricingMode,
+    promptPrice,
+    simpleImagePixelIssue,
+    simpleImageTokenIssue,
+    simplePeakIssue,
+    simplePricingOnly,
+    simpleTierIssue,
+    simpleVideoFixedIssue,
+    simpleVideoUsageIssue,
+    t,
+  ])
 
   const buildSubmitData = useCallback(
-    (values: ModelPricingFormValues) =>
+    (values: ModelPricingFormValues) => {
       // 提交组装统一走 core 的换算出口(price 显示货币 → USD 落库)
-      buildPricingSubmitData(values, pricingMode, {
+      const data = buildPricingSubmitData(values, pricingMode, {
         billingExpr: resolvedBillingExpr,
         requestRuleExpr,
         videoPrices: videoPriceTable,
         imagePrices: imagePriceTable,
-      }),
+      })
+      if (
+        simplePricingOnly &&
+        pricingMode === 'image-per-image' &&
+        simpleImageKind === 'token' &&
+        simpleImageToken
+      ) {
+        const imageTokenExpression =
+          buildSimpleImageTokenExpression(simpleImageToken)
+        if (imageTokenExpression) {
+          return {
+            ...data,
+            billingMode: 'tiered_expr' as const,
+            billingExpr: imageTokenExpression,
+            requestRuleExpr: '',
+          }
+        }
+      }
+      if (
+        simplePricingOnly &&
+        pricingMode === 'image-per-image' &&
+        simpleImageKind === 'pixel'
+      ) {
+        const imagePixelExpression = buildSimpleImagePixelExpression(
+          simpleImagePixelTiers
+        )
+        if (imagePixelExpression) {
+          return {
+            ...data,
+            billingMode: 'tiered_expr' as const,
+            billingExpr: imagePixelExpression,
+            requestRuleExpr: '',
+          }
+        }
+      }
+      if (
+        simplePricingOnly &&
+        pricingMode === 'per-token' &&
+        simplePricingKind === 'peak' &&
+        simplePeak
+      ) {
+        const peakExpression = buildSimplePeakExpression(simplePeak)
+        if (peakExpression) {
+          return {
+            ...data,
+            billingMode: 'tiered_expr' as const,
+            billingExpr: peakExpression,
+            requestRuleExpr: '',
+          }
+        }
+      }
+      if (
+        simplePricingOnly &&
+        pricingMode === 'per-token' &&
+        simplePricingKind === 'tiered'
+      ) {
+        const tieredExpression = buildSimpleTieredExpression(simpleTiers)
+        if (tieredExpression) {
+          return {
+            ...data,
+            billingMode: 'tiered_expr' as const,
+            billingExpr: tieredExpression,
+            requestRuleExpr: '',
+          }
+        }
+      }
+      if (
+        simplePricingOnly &&
+        pricingMode === 'video-per-second' &&
+        simpleVideoKind === 'usage' &&
+        simpleVideoUsage &&
+        taskUsageSchema
+      ) {
+        const videoUsageExpression = buildSimpleVideoUsageExpression(
+          simpleVideoUsage,
+          taskUsageSchema
+        )
+        if (videoUsageExpression) {
+          return {
+            ...data,
+            billingMode: 'tiered_expr' as const,
+            billingExpr: videoUsageExpression,
+            requestRuleExpr: '',
+            videoPrices: undefined,
+          }
+        }
+      }
+      if (
+        simplePricingOnly &&
+        pricingMode === 'per-token' &&
+        createCache1hEnabled &&
+        hasValue(createCache1hPrice)
+      ) {
+        return {
+          ...data,
+          billingMode: 'tiered_expr' as const,
+          billingExpr: buildSimpleTokenExpression({
+            promptPrice,
+            lanePrices,
+            laneEnabled,
+            createCache1hPrice,
+            createCache1hEnabled,
+          }),
+          requestRuleExpr: '',
+        }
+      }
+      return data
+    },
     [
+      createCache1hEnabled,
+      createCache1hPrice,
+      laneEnabled,
+      lanePrices,
       pricingMode,
+      promptPrice,
       requestRuleExpr,
       resolvedBillingExpr,
+      simpleImageKind,
+      simpleImagePixelTiers,
+      simpleImageToken,
+      simplePeak,
+      simplePricingKind,
+      simplePricingOnly,
+      simpleTiers,
+      simpleVideoKind,
+      simpleVideoUsage,
+      taskUsageSchema,
       videoPriceTable,
       imagePriceTable,
     ]
@@ -602,15 +1435,16 @@ export const ModelPricingEditorPanel = forwardRef<
     ref,
     () => ({
       commitDraft: async () => {
+        if (isAdvancedPricing) return null
         const isValid = await form.trigger()
         if (!isValid || !validatePricingValues()) return null
         return buildSubmitData(form.getValues())
       },
     }),
-    [form, validatePricingValues, buildSubmitData]
+    [form, isAdvancedPricing, validatePricingValues, buildSubmitData]
   )
 
-  const showActions = Boolean(onSave)
+  const showActions = Boolean(onSave) && !isAdvancedPricing
 
   return (
     <div
@@ -636,61 +1470,76 @@ export const ModelPricingEditorPanel = forwardRef<
           autoComplete='off'
         >
           <div className='min-h-0 flex-1 overflow-y-auto p-4 pb-6'>
-            <div className='grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(220px,260px)]'>
-              <FieldGroup>
-                {warnings.length > 0 && (
-                  <Alert variant='destructive'>
-                    <AlertTriangle data-icon='inline-start' />
-                    <AlertDescription>
-                      <div className='flex flex-col gap-1'>
-                        {warnings.map((warning) => (
-                          <span key={warning}>{warning}</span>
-                        ))}
-                      </div>
-                    </AlertDescription>
-                  </Alert>
+            <FieldGroup>
+              {warnings.length > 0 && (
+                <Alert variant='destructive'>
+                  <AlertTriangle data-icon='inline-start' />
+                  <AlertDescription>
+                    <div className='flex flex-col gap-1'>
+                      {warnings.map((warning) => (
+                        <span key={warning}>{warning}</span>
+                      ))}
+                    </div>
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              <FormField
+                control={form.control}
+                name='name'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Model name')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        placeholder={t('gpt-4')}
+                        {...field}
+                        disabled={isEditMode}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t('The exact model identifier as used in API requests.')}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
                 )}
+              />
 
-                <FormField
-                  control={form.control}
-                  name='name'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('Model name')}</FormLabel>
-                      <FormControl>
-                        <Input
-                          placeholder={t('gpt-4')}
-                          {...field}
-                          disabled={isEditMode}
-                        />
-                      </FormControl>
-                      <FormDescription>
-                        {t(
-                          'The exact model identifier as used in API requests.'
-                        )}
-                      </FormDescription>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-
+              {isAdvancedPricing ? (
+                <Alert>
+                  <AlertDescription>
+                    {t(
+                      'This model uses advanced pricing configured by a super administrator. Please edit it in System Settings → Model Pricing.'
+                    )}
+                  </AlertDescription>
+                </Alert>
+              ) : (
                 <Tabs
                   value={pricingMode}
                   onValueChange={handleModeChange}
                   className='gap-4'
                 >
-                  <TabsList className='grid w-full grid-cols-5'>
+                  <TabsList
+                    className={cn(
+                      'grid w-full',
+                      simplePricingOnly ? 'grid-cols-4' : 'grid-cols-5'
+                    )}
+                  >
                     <TabsTrigger value='per-token'>
                       {t('Per-token')}
                     </TabsTrigger>
                     <TabsTrigger value='per-request'>
                       {t('Per-request')}
                     </TabsTrigger>
-                    <TabsTrigger value='tiered_expr'>
-                      {t('Expression')}
-                    </TabsTrigger>
+                    {!simplePricingOnly && (
+                      <TabsTrigger value='tiered_expr'>
+                        {t('Expression')}
+                      </TabsTrigger>
+                    )}
                     <TabsTrigger value='video-per-second'>
-                      {t('Video per second')}
+                      {simplePricingOnly
+                        ? t('Video pricing')
+                        : t('Video per second')}
                     </TabsTrigger>
                     <TabsTrigger value='image-per-image'>
                       {t('Image per image')}
@@ -698,7 +1547,8 @@ export const ModelPricingEditorPanel = forwardRef<
                   </TabsList>
 
                   <TabsContent value='per-token' className='pt-0'>
-                    {taskUsageSchema &&
+                    {!simplePricingOnly &&
+                      taskUsageSchema &&
                       Object.keys(taskUsageSchema).length > 0 && (
                         <Alert className='mb-4'>
                           <AlertDescription className='flex flex-col gap-3 text-xs'>
@@ -725,47 +1575,231 @@ export const ModelPricingEditorPanel = forwardRef<
                         </Alert>
                       )}
                     <FieldGroup className='gap-5'>
-                      <Field>
-                        <FieldLabel>{t('Input price')}</FieldLabel>
-                        <PriceInput
-                          value={promptPrice}
-                          placeholder={usdPriceToDisplay(3)}
-                          onChange={handlePromptPriceChange}
-                        />
-                        <FieldDescription>
-                          {t('Price in {{symbol}} per 1M tokens.', {
-                            symbol: currencySymbol,
-                          })}
-                        </FieldDescription>
-                      </Field>
-
-                      <div className='grid gap-3 sm:grid-cols-[repeat(auto-fit,minmax(400px,1fr))]'>
-                        {laneConfigs.map((lane) => {
-                          const disabled =
-                            lane.key === 'audioOutput' &&
-                            (!laneEnabled.audioInput ||
-                              !hasValue(lanePrices.audioInput))
-                          return (
-                            <PriceLane
-                              key={lane.key}
-                              title={t(lane.titleKey)}
-                              description={t(lane.descriptionKey)}
-                              placeholder={usdPriceToDisplay(
-                                Number(lane.placeholder)
+                      {simplePricingOnly && (
+                        <div className='space-y-2'>
+                          <span className='text-sm font-medium'>
+                            {t('Billing method')}
+                          </span>
+                          <RadioGroup
+                            value={simplePricingKind}
+                            onValueChange={handleSimplePricingKindChange}
+                            className='flex flex-wrap gap-4'
+                          >
+                            <div className='flex items-center gap-2'>
+                              <RadioGroupItem
+                                value='flat'
+                                id='simple-pricing-flat'
+                              />
+                              <Label
+                                htmlFor='simple-pricing-flat'
+                                className='font-normal'
+                              >
+                                {t('Flat price')}
+                              </Label>
+                            </div>
+                            <div className='flex items-center gap-2'>
+                              <RadioGroupItem
+                                value='tiered'
+                                id='simple-pricing-tiered'
+                                disabled={hasMediaPricing}
+                              />
+                              <Label
+                                htmlFor='simple-pricing-tiered'
+                                className='font-normal'
+                              >
+                                {t('Tiered by input length')}
+                              </Label>
+                            </div>
+                            <div className='flex items-center gap-2'>
+                              <RadioGroupItem
+                                value='peak'
+                                id='simple-pricing-peak'
+                                disabled={hasMediaPricing}
+                              />
+                              <Label
+                                htmlFor='simple-pricing-peak'
+                                className='font-normal'
+                              >
+                                {t('Peak / off-peak')}
+                              </Label>
+                            </div>
+                          </RadioGroup>
+                          {hasMediaPricing && (
+                            <p className='text-muted-foreground text-xs'>
+                              {t(
+                                'Tiered and peak/off-peak pricing do not support image or audio prices yet.'
                               )}
-                              value={lanePrices[lane.key]}
-                              enabled={laneEnabled[lane.key]}
-                              disabled={disabled}
-                              onEnabledChange={(checked) =>
-                                handleLaneToggle(lane.key, checked)
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {simplePricingOnly && simplePricingKind === 'tiered' && (
+                        <SimpleTieredPricingEditor
+                          tiers={simpleTiers}
+                          onChange={setSimpleTiers}
+                        />
+                      )}
+                      {simplePricingOnly &&
+                        simplePricingKind === 'peak' &&
+                        simplePeak && (
+                          <SimplePeakPricingEditor
+                            value={simplePeak}
+                            onChange={setSimplePeak}
+                          />
+                        )}
+                      {(!simplePricingOnly || simplePricingKind === 'flat') && (
+                        <>
+                          <div className='space-y-3'>
+                            <div className='flex items-center justify-between gap-3'>
+                              <h4 className='text-sm font-semibold'>
+                                {t('Token prices')}
+                              </h4>
+                              <span className='bg-muted text-muted-foreground rounded-md px-2 py-1 text-xs'>
+                                {t('{{symbol}}/1M tokens', {
+                                  symbol: currencySymbol,
+                                })}
+                              </span>
+                            </div>
+                            <div className='grid gap-4 sm:grid-cols-2'>
+                              <Field className='gap-1.5'>
+                                <FieldLabel>{t('Input price')}</FieldLabel>
+                                <PriceInput
+                                  value={promptPrice}
+                                  placeholder={usdPriceToDisplay(3)}
+                                  onChange={handlePromptPriceChange}
+                                />
+                              </Field>
+                              {laneConfigs
+                                .filter((lane) =>
+                                  [
+                                    'completion',
+                                    'cache',
+                                    'createCache',
+                                  ].includes(lane.key)
+                                )
+                                .map((lane) => (
+                                  <CompactPriceLane
+                                    key={lane.key}
+                                    title={t(lane.titleKey)}
+                                    placeholder={usdPriceToDisplay(
+                                      Number(lane.placeholder)
+                                    )}
+                                    value={lanePrices[lane.key]}
+                                    enabled={laneEnabled[lane.key]}
+                                    onEnabledChange={(checked) =>
+                                      handleLaneToggle(lane.key, checked)
+                                    }
+                                    onChange={(value) =>
+                                      handleLanePriceChange(lane.key, value)
+                                    }
+                                  />
+                                ))}
+                              {simplePricingOnly ? (
+                                <CompactPriceLane
+                                  title={t('1h cache write price')}
+                                  placeholder={usdPriceToDisplay(6)}
+                                  value={createCache1hPrice}
+                                  enabled={createCache1hEnabled}
+                                  hint={t(
+                                    'Saved as an expression automatically when enabled.'
+                                  )}
+                                  onEnabledChange={(checked) => {
+                                    setCreateCache1hEnabled(checked)
+                                    if (!checked) setCreateCache1hPrice('')
+                                  }}
+                                  onChange={(value) => {
+                                    if (numericDraftRegex.test(value)) {
+                                      setCreateCache1hPrice(value)
+                                    }
+                                  }}
+                                />
+                              ) : (
+                                <Field className='gap-1.5 sm:col-span-2'>
+                                  <FieldLabel>
+                                    {t('1h cache write price')}
+                                  </FieldLabel>
+                                  <PriceInput
+                                    value={derivedCreateCache1hPrice}
+                                    placeholder='—'
+                                    disabled
+                                    onChange={() => undefined}
+                                  />
+                                  <FieldDescription>
+                                    {t(
+                                      'Auto: 5m cache write × 1.6. Use Expression mode for a separate 1h price.'
+                                    )}
+                                  </FieldDescription>
+                                </Field>
+                              )}
+                            </div>
+                          </div>
+
+                          <Collapsible
+                            open={mediaOpen}
+                            onOpenChange={setMediaOpen}
+                          >
+                            <CollapsibleTrigger
+                              render={
+                                <Button
+                                  type='button'
+                                  variant='ghost'
+                                  size='sm'
+                                  className='h-8 w-fit px-2'
+                                />
                               }
-                              onChange={(value) =>
-                                handleLanePriceChange(lane.key, value)
-                              }
-                            />
-                          )
-                        })}
-                      </div>
+                            >
+                              <ChevronDown
+                                className={cn(
+                                  'mr-1 h-4 w-4 transition-transform',
+                                  mediaOpen && 'rotate-180'
+                                )}
+                              />
+                              {t('Image & audio prices')}
+                            </CollapsibleTrigger>
+                            <CollapsibleContent className='grid gap-4 pt-3 sm:grid-cols-2'>
+                              {laneConfigs
+                                .filter((lane) =>
+                                  [
+                                    'image',
+                                    'audioInput',
+                                    'audioOutput',
+                                  ].includes(lane.key)
+                                )
+                                .map((lane) => {
+                                  const disabled =
+                                    lane.key === 'audioOutput' &&
+                                    (!laneEnabled.audioInput ||
+                                      !hasValue(lanePrices.audioInput))
+                                  return (
+                                    <CompactPriceLane
+                                      key={lane.key}
+                                      title={t(lane.titleKey)}
+                                      placeholder={usdPriceToDisplay(
+                                        Number(lane.placeholder)
+                                      )}
+                                      value={lanePrices[lane.key]}
+                                      enabled={laneEnabled[lane.key]}
+                                      disabled={disabled}
+                                      hint={
+                                        disabled
+                                          ? t(
+                                              'Configure audio input price first'
+                                            )
+                                          : undefined
+                                      }
+                                      onEnabledChange={(checked) =>
+                                        handleLaneToggle(lane.key, checked)
+                                      }
+                                      onChange={(value) =>
+                                        handleLanePriceChange(lane.key, value)
+                                      }
+                                    />
+                                  )
+                                })}
+                            </CollapsibleContent>
+                          </Collapsible>
+                        </>
+                      )}
                     </FieldGroup>
                   </TabsContent>
 
@@ -780,7 +1814,9 @@ export const ModelPricingEditorPanel = forwardRef<
                               <FieldLabel>{t('Fixed price')}</FieldLabel>
                               <FormControl>
                                 <InputGroup>
-                                  <InputGroupAddon>{currencySymbol}</InputGroupAddon>
+                                  <InputGroupAddon>
+                                    {currencySymbol}
+                                  </InputGroupAddon>
                                   <InputGroupInput
                                     inputMode='decimal'
                                     placeholder={usdPriceToDisplay(0.01)}
@@ -811,76 +1847,177 @@ export const ModelPricingEditorPanel = forwardRef<
                     </FieldGroup>
                   </TabsContent>
 
-                  <TabsContent value='tiered_expr' className='pt-0'>
+                  {!simplePricingOnly && (
+                    <TabsContent value='tiered_expr' className='pt-0'>
+                      <FieldGroup className='gap-5'>
+                        {taskUsageSchema ? (
+                          <TaskUsagePricingEditor
+                            key={`${editorReloadToken}:${watchedValues.name}`}
+                            billingExpr={resolvedBillingExpr}
+                            requestRuleExpr={requestRuleExpr}
+                            usageSchema={taskUsageSchema}
+                            usageExamples={taskUsageExamples}
+                            onBillingExprChange={setBillingExpr}
+                            onRequestRuleExprChange={setRequestRuleExpr}
+                          />
+                        ) : (
+                          <TieredPricingEditor
+                            key={editorReloadToken}
+                            modelName={watchedValues.name}
+                            billingExpr={billingExpr}
+                            requestRuleExpr={requestRuleExpr}
+                            onBillingExprChange={setBillingExpr}
+                            onRequestRuleExprChange={setRequestRuleExpr}
+                          />
+                        )}
+                      </FieldGroup>
+                    </TabsContent>
+                  )}
+                  <TabsContent value='video-per-second' className='pt-0'>
                     <FieldGroup className='gap-5'>
-                      {taskUsageSchema ? (
-                        <TaskUsagePricingEditor
-                          key={`${editorReloadToken}:${watchedValues.name}`}
-                          billingExpr={resolvedBillingExpr}
-                          requestRuleExpr={requestRuleExpr}
-                          usageSchema={taskUsageSchema}
-                          usageExamples={taskUsageExamples}
-                          onBillingExprChange={setBillingExpr}
-                          onRequestRuleExprChange={setRequestRuleExpr}
-                        />
-                      ) : (
-                        <TieredPricingEditor
+                      {simplePricingOnly && (
+                        <div className='space-y-2'>
+                          <span className='text-sm font-medium'>
+                            {t('Billing method')}
+                          </span>
+                          <RadioGroup
+                            value={simpleVideoKind}
+                            onValueChange={handleSimpleVideoKindChange}
+                            className='flex flex-wrap gap-4'
+                          >
+                            <div className='flex items-center gap-2'>
+                              <RadioGroupItem
+                                value='fixed'
+                                id='simple-video-fixed'
+                              />
+                              <Label
+                                htmlFor='simple-video-fixed'
+                                className='font-normal'
+                              >
+                                {t('Fixed price per second')}
+                              </Label>
+                            </div>
+                            <div className='flex items-center gap-2'>
+                              <RadioGroupItem
+                                value='usage'
+                                id='simple-video-usage'
+                                disabled={!canUseVideoUsagePricing}
+                              />
+                              <Label
+                                htmlFor='simple-video-usage'
+                                className='font-normal'
+                              >
+                                {t('Usage-based pricing')}
+                              </Label>
+                            </div>
+                          </RadioGroup>
+                          {!canUseVideoUsagePricing && (
+                            <p className='text-muted-foreground text-xs'>
+                              {t(
+                                'This model does not declare usage-based billing fields.'
+                              )}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {simplePricingOnly &&
+                        simpleVideoKind === 'usage' &&
+                        taskUsageSchema &&
+                        simpleVideoUsage && (
+                          <SimpleVideoUsagePricingEditor
+                            value={simpleVideoUsage}
+                            schema={taskUsageSchema}
+                            onChange={setSimpleVideoUsage}
+                          />
+                        )}
+                      {(!simplePricingOnly || simpleVideoKind === 'fixed') && (
+                        <VideoPriceEditor
                           key={editorReloadToken}
-                          modelName={watchedValues.name}
-                          billingExpr={billingExpr}
-                          requestRuleExpr={requestRuleExpr}
-                          onBillingExprChange={setBillingExpr}
-                          onRequestRuleExprChange={setRequestRuleExpr}
+                          table={videoPriceTable}
+                          simpleMode={simplePricingOnly}
+                          offPeakWindow={offPeakWindow}
+                          onChange={setVideoPriceTable}
                         />
                       )}
                     </FieldGroup>
                   </TabsContent>
-                  <TabsContent value='video-per-second' className='pt-0'>
-                    <FieldGroup className='gap-5'>
-                      <VideoPriceEditor
-                        key={editorReloadToken}
-                        table={videoPriceTable}
-                        onChange={setVideoPriceTable}
-                      />
-                    </FieldGroup>
-                  </TabsContent>
                   <TabsContent value='image-per-image' className='pt-0'>
                     <FieldGroup className='gap-5'>
-                      <ImagePriceEditor
-                        key={editorReloadToken}
-                        table={imagePriceTable}
-                        onChange={setImagePriceTable}
-                      />
+                      {simplePricingOnly && (
+                        <div className='space-y-2'>
+                          <span className='text-sm font-medium'>
+                            {t('Billing method')}
+                          </span>
+                          <RadioGroup
+                            value={simpleImageKind}
+                            onValueChange={handleSimpleImageKindChange}
+                            className='flex flex-wrap gap-4'
+                          >
+                            <div className='flex items-center gap-2'>
+                              <RadioGroupItem
+                                value='fixed'
+                                id='simple-image-fixed'
+                              />
+                              <Label
+                                htmlFor='simple-image-fixed'
+                                className='font-normal'
+                              >
+                                {t('Fixed price per image')}
+                              </Label>
+                            </div>
+                            <div className='flex items-center gap-2'>
+                              <RadioGroupItem
+                                value='token'
+                                id='simple-image-token'
+                              />
+                              <Label
+                                htmlFor='simple-image-token'
+                                className='font-normal'
+                              >
+                                {t('Image token pricing')}
+                              </Label>
+                            </div>
+                            <div className='flex items-center gap-2'>
+                              <RadioGroupItem
+                                value='pixel'
+                                id='simple-image-pixel'
+                              />
+                              <Label
+                                htmlFor='simple-image-pixel'
+                                className='font-normal'
+                              >
+                                {t('Tiered by output pixels')}
+                              </Label>
+                            </div>
+                          </RadioGroup>
+                        </div>
+                      )}
+                      {simplePricingOnly &&
+                        simpleImageKind === 'token' &&
+                        simpleImageToken && (
+                          <SimpleImageTokenPricingEditor
+                            value={simpleImageToken}
+                            onChange={setSimpleImageToken}
+                          />
+                        )}
+                      {simplePricingOnly && simpleImageKind === 'pixel' && (
+                        <SimpleImagePixelPricingEditor
+                          tiers={simpleImagePixelTiers}
+                          onChange={setSimpleImagePixelTiers}
+                        />
+                      )}
+                      {(!simplePricingOnly || simpleImageKind === 'fixed') && (
+                        <ImagePriceEditor
+                          key={editorReloadToken}
+                          table={imagePriceTable}
+                          onChange={setImagePriceTable}
+                        />
+                      )}
                     </FieldGroup>
                   </TabsContent>
                 </Tabs>
-              </FieldGroup>
-
-              <aside className='bg-muted/20 sticky top-0 rounded-lg border'>
-                <div className='border-b px-3 py-2'>
-                  <div className='text-sm font-medium'>{t('Preview')}</div>
-                </div>
-                <div className='divide-y'>
-                  {previewRows.map((row) => (
-                    <div key={row.key} className='grid gap-1 px-3 py-2.5'>
-                      <span className='text-muted-foreground text-xs'>
-                        {row.label}
-                      </span>
-                      <span
-                        className={cn(
-                          'min-w-0 text-sm',
-                          row.multiline
-                            ? 'font-mono text-xs leading-5 break-words whitespace-pre-wrap'
-                            : 'truncate'
-                        )}
-                      >
-                        {row.value}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </aside>
-            </div>
+              )}
+            </FieldGroup>
           </div>
           {showActions && (
             <div className='bg-background/95 supports-[backdrop-filter]:bg-background/80 shrink-0 border-t p-3 backdrop-blur'>

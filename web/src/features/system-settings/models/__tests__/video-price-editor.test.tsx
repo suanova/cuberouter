@@ -73,8 +73,7 @@ describe('video price editor display currency', () => {
     expect(screen.getByText('Off-peak price (¥/s)')).toBeInTheDocument()
 
     // 空行的占位示例也按显示货币给出(0.75/0.375 USD 的本地示例)
-    const normalGroup = screen
-      .getByDisplayValue('5.475')
+    const normalGroup = screen.getByDisplayValue('5.475')
       .parentElement as HTMLElement
     expect(within(normalGroup).getByText('¥')).toBeInTheDocument()
     expect(screen.getByPlaceholderText('5.475')).toBeInTheDocument()
@@ -89,8 +88,7 @@ describe('video price editor display currency', () => {
     expect(screen.getByText('Video price ($/s)')).toBeInTheDocument()
     expect(screen.getByText('Off-peak price ($/s)')).toBeInTheDocument()
 
-    const normalGroup = screen
-      .getByDisplayValue('0.75')
+    const normalGroup = screen.getByDisplayValue('0.75')
       .parentElement as HTMLElement
     expect(within(normalGroup).getByText('$')).toBeInTheDocument()
     expect(screen.getByPlaceholderText('0.75')).toBeInTheDocument()
@@ -148,5 +146,62 @@ describe('video price editor display currency', () => {
 
     fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0])
     expect(onChange).toHaveBeenLastCalledWith({ rows: [] })
+  })
+})
+
+describe('video price editor simple mode off-peak toggle', () => {
+  test('no off-peak discount: hides off-peak column and toggle defaults off', () => {
+    render(
+      <VideoPriceEditor
+        simpleMode
+        table={{
+          rows: [
+            { resolution: '1080p', normal_price: 0.75, off_peak_price: 0.75 },
+          ],
+        }}
+        onChange={vi.fn()}
+      />
+    )
+
+    expect(
+      screen.getByRole('switch', { name: 'Enable off-peak price' })
+    ).not.toBeChecked()
+    expect(screen.queryByText('Off-peak price ($/s)')).not.toBeInTheDocument()
+    expect(screen.getAllByDisplayValue('0.75')).toHaveLength(1)
+  })
+
+  test('disabling off-peak emits off-peak price equal to normal price', () => {
+    const onChange = vi.fn()
+    render(
+      <VideoPriceEditor simpleMode table={fullHdRow} onChange={onChange} />
+    )
+
+    expect(screen.getByText('Off-peak price ($/s)')).toBeInTheDocument()
+    fireEvent.click(
+      screen.getByRole('switch', { name: 'Enable off-peak price' })
+    )
+
+    expect(onChange).toHaveBeenLastCalledWith({
+      rows: [{ resolution: '1080p', normal_price: 0.75, off_peak_price: 0.75 }],
+    })
+    expect(screen.queryByText('Off-peak price ($/s)')).not.toBeInTheDocument()
+  })
+
+  test('editing normal price while off-peak is disabled keeps both prices equal', () => {
+    const onChange = vi.fn()
+    render(
+      <VideoPriceEditor simpleMode table={fullHdRow} onChange={onChange} />
+    )
+
+    fireEvent.click(
+      screen.getByRole('switch', { name: 'Enable off-peak price' })
+    )
+    fireEvent.change(screen.getByDisplayValue('0.75'), {
+      target: { value: '1.2' },
+    })
+
+    expect(onChange).toHaveBeenLastCalledWith({
+      rows: [{ resolution: '1080p', normal_price: 1.2, off_peak_price: 1.2 }],
+    })
   })
 })

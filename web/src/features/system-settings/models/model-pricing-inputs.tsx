@@ -23,6 +23,7 @@ import {
   InputGroupAddon,
   InputGroupInput,
 } from '@/components/ui/input-group'
+import { Switch } from '@/components/ui/switch'
 import { getBillingCurrency } from '@/lib/currency'
 import { cn } from '@/lib/utils'
 
@@ -95,5 +96,41 @@ export function PriceLane(props: {
           : t('Disabled lanes are omitted on save.')}
       </p>
     </SettingsControlGroup>
+  )
+}
+
+export function CompactPriceLane(props: {
+  title: string
+  placeholder: string
+  value: string
+  enabled: boolean
+  disabled?: boolean
+  hint?: string
+  onEnabledChange: (checked: boolean) => void
+  onChange: (value: string) => void
+}) {
+  const effectiveDisabled = props.disabled || !props.enabled
+
+  return (
+    <div className='space-y-1.5'>
+      <div className='flex items-center justify-between gap-2'>
+        <span className='text-sm font-medium'>{props.title}</span>
+        <Switch
+          checked={props.enabled}
+          disabled={props.disabled}
+          onCheckedChange={props.onEnabledChange}
+          aria-label={props.title}
+        />
+      </div>
+      <PriceInput
+        value={props.value}
+        placeholder={props.placeholder}
+        disabled={effectiveDisabled}
+        onChange={props.onChange}
+      />
+      {props.hint && (
+        <p className='text-muted-foreground text-xs'>{props.hint}</p>
+      )}
+    </div>
   )
 }
