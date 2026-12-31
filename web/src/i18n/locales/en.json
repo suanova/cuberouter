@@ -6709,6 +6709,7 @@
     "Asset library created": "Asset library created",
     "Asset library deleted": "Asset library deleted",
     "Asset library updated": "Asset library updated",
+    "Changing the endpoint requires re-entering both credentials.": "Changing the endpoint requires re-entering both credentials.",
     "Choose the organization asset libraries this member may use. Clear the selection to revoke access to all asset libraries.": "Choose the organization asset libraries this member may use. Clear the selection to revoke access to all asset libraries.",
     "Configure credentials and Ark project settings for this library.": "Configure credentials and Ark project settings for this library.",
     "Credentials must match your Volcengine account": "Credentials must match your Volcengine account",

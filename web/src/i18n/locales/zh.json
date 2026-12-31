@@ -6709,6 +6709,7 @@
     "Asset library created": "素材库已创建",
     "Asset library deleted": "素材库已删除",
     "Asset library updated": "素材库已更新",
+    "Changing the endpoint requires re-entering both credentials.": "更改 Endpoint 时必须重新填写两项凭据。",
     "Choose the organization asset libraries this member may use. Clear the selection to revoke access to all asset libraries.": "选择该成员可以使用的组织素材库。清空选择将撤销对所有素材库的访问权限。",
     "Configure credentials and Ark project settings for this library.": "为该素材库配置凭据和方舟项目设置。",
     "Credentials must match your Volcengine account": "凭据必须与您的火山方舟账号一致",

@@ -285,12 +285,12 @@
 }
 ```
 
-成员分配写入请求体 `{ "library_ids": ["wumi-ark"] }`（全量替换；空数组表示撤销全部权限；每个 ID 必须是本组织现存素材库，否则 400）。目标必须是本组织 active 成员（含 owner/admin 本人）。
+成员分配写入请求体 `{ "library_ids": ["wumi-ark"] }`（字段必填；缺失或 `null` 返回 400，空数组才表示撤销全部权限；全量替换；每个 ID 必须是本组织现存素材库，否则 400）。目标必须是本组织 active 成员（含 owner/admin 本人）。
 
 规则：
 
 - **库 ID**：`^[a-z0-9][a-z0-9_-]{0,63}$`（trim 后校验），保留字 `ark`；站点内全局唯一（跨组织），且不得与平台全局素材库 ID 冲突（含已删除库）。编辑时库 ID 不可更改（请求体传不同值返回 400）；删除为软删，唯一索引包含已删记录，**库 ID 删除后永久不可复用**。
-- **字段默认值**：`project_name` 缺省 `default`（≤191 字符）、`endpoint` 缺省 `https://ark.cn-beijing.volcengineapi.com`（必须为合法 https URL，≤255 字符）、`region` 缺省 `cn-beijing`（≤64 字符）、`qps` 缺省 `8`（`0` 或缺省按默认 `8`，负数返回 400）。PUT 更新为非凭据字段全量替换：省略或空的 `project_name` / `endpoint` / `region` / `qps` 分别重置为默认值。AK/SK 创建时必填（≤255 字符，trim）；更新时同时省略/为空表示保留原值，同时非空表示替换，只提供其中一个返回 400。
+- **字段默认值**：`project_name` 缺省 `default`（≤191 字符）、`endpoint` 缺省 `https://ark.cn-beijing.volcengineapi.com`（必须为不含 userinfo 的合法 https URL，≤255 字符）、`region` 缺省 `cn-beijing`（≤64 字符）、`qps` 缺省 `8`（`0` 或缺省按默认 `8`，负数返回 400）。PUT 更新为非凭据字段全量替换：省略或空的 `project_name` / `endpoint` / `region` / `qps` 分别重置为默认值。AK/SK 创建时必填（≤255 字符，trim）；更新时同时省略/为空表示保留原值，同时非空表示替换，只提供其中一个返回 400；若 PUT 修改了 `endpoint` 但未同时提供 AK/SK，返回 400（避免已有凭据被转发到新地址）。
 - **凭据**：按现有渠道先例明文落库；接口响应与组织审计快照只输出掩码/非敏感字段，不输出 AK/SK 明文（审计仅记录 `library_id`、`provider`、`project_name`、`endpoint`、`region`、`qps` 与是否更换凭据）。
 - **删除与强制删除**：默认当库下仍有未删除素材（`assets.library_id` 且未删除）时返回 409 `asset library still has assets`，需先删除素材；`force=true` 允许在仍有素材时软删库记录，清空本组织成员分配中的该库 ID，本地素材/素材组行保留但不可再访问（上游火山素材不自动删除，需组织自行在火山控制台处理），审计记录 `force` 与素材数。无存量素材时直接软删并清理成员分配；已有素材组行保持原状（库 ID 不可复用，不会与新库串用）。
 - **成员分配**：未分配 = 不能使用任何组织素材库（默认无权限）；分配变更立即生效，无需重新登录；成员退出、被移除或被禁用后分配数据保留但不生效，恢复/重新加入 active 后恢复生效。
@@ -308,4 +308,4 @@
 
 ### 组织侧错误
 
-组织管理接口走组织统一响应 `{"success": false, "message": "..."}`（非下方 OpenAI 风格）：校验失败 400（非法库 ID、保留字、与平台库或已有库冲突、AK/SK 不完整、endpoint 非 https、qps 非正、修改库 ID、未知成员库 ID、目标非 active 成员等）；权限不足或组织禁用 403；组织解散 410 Gone（`code=organization_dissolved`；仅平台管理面 GET 仍可只读查看）；组织素材库不存在 404；库下仍有素材且未带 `force=true` 409。运行时素材接口仍使用下方 OpenAI 风格错误契约。
+组织管理接口走组织统一响应 `{"success": false, "message": "..."}`（非下方 OpenAI 风格）：校验失败 400（非法库 ID、保留字、与平台库或已有库冲突、AK/SK 不完整、修改 endpoint 未同时提供 AK/SK、endpoint 非 https 或含 userinfo、qps 非正、修改库 ID、缺少/非法 `library_ids`、未知成员库 ID、目标非 active 成员等）；权限不足或组织禁用 403；组织解散 410 Gone（`code=organization_dissolved`；仅平台管理面 GET 仍可只读查看）；组织素材库不存在 404；库下仍有素材且未带 `force=true` 409。运行时素材接口仍使用下方 OpenAI 风格错误契约。

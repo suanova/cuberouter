@@ -92,8 +92,8 @@ type OrganizationAssetLibrary struct {
 - 平台配置写入的所有路径都要做冲突检查：`controller.UpdateAssetLibraryConfig`、通用 `controller.UpdateOption` 对 `AssetProviderChannels` 键增加解析与冲突校验（与组织库 ID 冲突则拒绝），以及 `ValidateAssetLibraryConfig` / `service.ValidateAssetProviderConfig` 启动告警。
 - 运行时若仍出现历史/人工造成的 ID 冲突：组织 Key 只查组织库表，个人 Key 只要发现该 ID 存在于组织库表就一律按组织库处理并拒绝/排除（见 §5.5），不产生跨命名空间可见。
 - `provider` 固定 `ark`（仅支持当前唯一的 ark 适配器）。
-- 默认值沿用现有：`project_name = default`、`endpoint = https://ark.cn-beijing.volcengineapi.com`、`region = cn-beijing`、`qps = 8`；endpoint 归一化后必须是合法 https URL；qps 必须为正整数。
-- AK/SK：创建时都必填（非空、trim、≤255）；更新时两者同时省略/空 = 保持原值，同时非空 = 替换，只给其中一个 = 400。
+- 默认值沿用现有：`project_name = default`、`endpoint = https://ark.cn-beijing.volcengineapi.com`、`region = cn-beijing`、`qps = 8`；endpoint 归一化后必须是合法 https URL（不允许 userinfo）；qps 必须为正整数。
+- AK/SK：创建时都必填（非空、trim、≤255）；更新时两者同时省略/空 = 保持原值，同时非空 = 替换，只给其中一个 = 400；若更新修改了 endpoint 而 AK/SK 留空，返回 400（强制重新提供凭据，避免已有凭据被转发到新 endpoint）。
 - 凭据存储：按现有渠道先例明文落库（仓库没有通用的静态加密设施）；接口响应、审计快照、日志一律不输出明文。
 
 ### 5.3 权限与路由
@@ -140,7 +140,7 @@ type OrganizationAssetLibrary struct {
 ```
 
 `POST /asset-libraries` 请求体：`{ "library_id", "access_key", "secret_key", "project_name"?, "endpoint"?, "region"?, "qps"? }`。
-`PUT /asset-libraries/:libraryId`：`library_id` 不可改（改 ID 会让存量素材/组失联）；其余字段同创建，凭据省略/空表示保留；返回同列表单项视图。
+`PUT /asset-libraries/:libraryId`：`library_id` 不可改（改 ID 会让存量素材/组失联）；其余字段同创建，endpoint 未变时凭据省略/空表示保留，修改 endpoint 时必须同时提供 AK/SK；返回同列表单项视图。
 `DELETE /asset-libraries/:libraryId[?force=true]`：
 - 默认若该库仍存在未删除素材（`assets.library_id = ? AND deleted_at = 0`）→ 409 拒绝删除并提示先删除素材。
 - `force=true` 允许在仍有素材时删除（组织管理员显式确认，前端弹确认框说明“库下素材将不可再访问”）：软删库记录，清空本组织成员分配中的该库 ID；本地 `Asset` / `AssetGroup` 行保留但不可达（审计记录 `force=true` 与素材数）；上游火山素材不自动删除，需要时由组织在火山控制台自行处理。
@@ -150,7 +150,7 @@ type OrganizationAssetLibrary struct {
 `GET /api/organizations/:id/members/:userId/asset-libraries`：
 - 目标必须是本组织 active 成员（含 owner/admin）；返回 `{ "library_ids": [...], "available": [ { "library_id", "project_name" } ] }`，`available` 为本组织全部素材库摘要。
 `PUT /api/organizations/:id/members/:userId/asset-libraries`：
-- 请求体 `{ "library_ids": [...] }`，全量替换；空数组 = 取消全部权限；每个 ID 必须是本组织现存素材库，否则 400。
+- 请求体 `{ "library_ids": [...] }`，`library_ids` 必填（缺失或 `null` 返回 400），全量替换；空数组 = 取消全部权限；每个 ID 必须是本组织现存素材库，否则 400。
 - 目标规则：允许本组织任意 active 成员（包括 owner/admin 本人），不复用 `ensureOrganizationMemberTargetAllowed` 的“不能操作 owner/平级”限制——该限制针对降权/禁用类动作，而素材库分配是授权动作，且共享组织 Key 的责任成员必然是 owner/admin，必须能被分配。
 - 成员退出/被移除/被禁用：分配数据保留但不生效（运行时要求 active membership）；重新加入后恢复生效。
 
@@ -214,7 +214,7 @@ type OrganizationAssetLibrary struct {
 - 平台管理员组织详情页（`web/src/features/organization-admin/lib/organization-platform-detail.ts` 与 `platform-organization-detail.tsx`）：`PLATFORM_ORGANIZATION_TAB_KEYS` / 标签表 / `getPlatformOrganizationTabs` 同步增加 `asset-libraries` tab（可见性 = `can_view_organization_wide_data`，与成员面一致，使平台管理员在已解散组织上也能只读查看），走现有 `OrganizationSections` 共享渲染（`showsOrganizationSections` 已覆盖非 join-rules/owner-repair 的 tab），复用同一 section 组件并以 `surface='admin'` 调管理面 API。
 - 新组件 `organization-asset-libraries-section.tsx`：
   - 列表：库 ID、Project、Endpoint、Region、QPS、脱敏 AK/SK、更新时间；操作按钮受 `can_manage_organization_asset_libraries` 与 `readOnly` 门控。
-  - 新建/编辑对话框：library_id（编辑时只读）、AK/SK（编辑时留空不修改）、project_name、endpoint、region、qps；提交调用 API，成功后刷新与 toast；409/400 错误就地展示。
+  - 新建/编辑对话框：library_id（编辑时只读）、AK/SK（编辑时留空不修改；修改 endpoint 时必须重新填写两项凭据）、project_name、endpoint、region、qps；提交调用 API，成功后刷新与 toast；409/400 错误就地展示。
   - 删除确认：有存量素材时提示将被拒绝，并提供“强制删除（库下素材将不可再访问）”二次确认路径（带 `force=true`）。
   - 顶部提示（Alert）：AK/SK 必须与组织成员视频生成所用火山账号一致、ProjectName 必须与上游 API Key 可访问项目一致；不匹配表现为素材可上传但生成报素材不存在；系统不自动校验。
 - 成员分配：`organization-members-section.tsx` 行操作菜单增加入口，**不受 `flags.canChangeStatus` 门控**——组织管理员（有 `can_manage_member_asset_libraries`）对任意 active 成员行（包括 owner、自己、其他管理员）都应看到入口，且即使该行没有其他可执行动作也要能渲染菜单（单独的行级可见性判断）；平台管理员行菜单保持不提供（与现有 Model Settings 说明一致）。打开新对话框 `organization-member-asset-libraries-dialog.tsx`：加载成员已分配 ID 与本组织可用库摘要，多选勾选（空 = 不使用任何组织素材库），保存 PUT 全量替换。
@@ -237,7 +237,7 @@ type OrganizationAssetLibrary struct {
 2. 组织 Key 只访问组织老板分配的库；fail-closed（DB 错误、库缺失、未分配均拒绝）。
 3. 个人 Key 不得访问组织库素材（显式堵住 unresolved fail-open 路径与空平台配置下的列表泄漏）。
 4. 素材归属仍为责任成员 `user_id`；跨成员 404、跨组织不可见；共享 Key 与责任成员共享视角。
-5. AK/SK 明文仅存在于 DB 与内存调用链；接口、审计、日志不输出明文；GET 只返回掩码。
+5. AK/SK 明文仅存在于 DB 与内存调用链；接口、审计、日志不输出明文；GET 只返回掩码。修改组织库 endpoint 必须同时重新提供 AK/SK（防止已有凭据被转发到他方地址）；endpoint 不允许 userinfo，运行时仅 https、不跟随重定向并遵循 Fetch SSRF 防护。
 6. 库 ID 站点唯一且删除后不可复用；平台配置与组织库冲突在所有写路径拒绝（含通用 option 接口），启动/校验告警；运行时冲突按个人 Key fail-closed 兜底。
 7. 组织禁用/解散：管理写能力自动失效，运行时 TokenAuth 拒绝组织 Key，`AssetCallerHasAnyLibrary` 亦无法解析。
 8. 只有组织库 CRUD 与成员分配产生组织审计记录，且审计不含凭据。
@@ -245,7 +245,7 @@ type OrganizationAssetLibrary struct {
 ## 7. 测试与验证计划
 
 - **Model**：新表与成员新列三库矩阵（SQLite / MySQL ≥5.7.8 / PostgreSQL ≥9.6）fresh + 升级 + 二次启动幂等；存量数据保留；唯一索引约束；`Parse/MarshalMemberAssetLibraries` 宽松解析、去重、上限、空语义；记录实际版本与命令结果。
-- **Service**：组织库 CRUD 校验（ID 格式、保留字/冲突、默认值、掩码、凭据更新语义）；组织 Key 解析矩阵（0/1/多库自动选择、显式库、未分配 403、跨组织 404、组织禁用、成员非 active、DB 错误 fail-closed）；删除占用 409、`force=true` 软删与分配清理、库 ID 不可复用；上游构造与队列 key；个人 Key 回归（现有 `service/asset_test.go` 全过 + 个人 Key 对组织库 fail-closed、平台配置为空时 `ListAssets` 排除组织库素材、显式组织库 ID 404）。
+- **Service**：组织库 CRUD 校验（ID 格式、保留字/冲突、默认值、掩码、凭据更新语义、修改 endpoint 未提供凭据被拒、endpoint userinfo 被拒）；组织 Key 解析矩阵（0/1/多库自动选择、显式库、未分配 403、跨组织 404、组织禁用、成员非 active、DB 错误 fail-closed）；删除占用 409、`force=true` 软删与分配清理、库 ID 不可复用；上游构造与队列 key；个人 Key 回归（现有 `service/asset_test.go` 全过 + 个人 Key 对组织库 fail-closed、平台配置为空时 `ListAssets` 排除组织库素材、显式组织库 ID 404）。
 - **Middleware/Router**：`AssetReferenceGuard` 组织 Key 引用本人活跃素材通过、未分配/他组织拒绝、他成员 404、个人 Key 引用组织库素材拒绝、Playground 路径回归；`/doubao/api/v3/assets*` 组织私有/共享 Key 全链路；组织管理接口权限矩阵（owner/admin/member/平台管理员双面）、审计落库不含明文、共享 Key 归属责任成员、成员分配目标规则（含 owner/admin 本人）；通用 `/api/option` 写 `AssetProviderChannels` 与组织库 ID 冲突被拒。
 - **前端**：成员组织页与平台管理员组织页 tab 可见性、组织库列表/表单/掩码/删除与强制删除确认、成员分配对话框（加载/勾选/空=无权限/保存/失败不关闭，owner/自己行可见入口）、能力门控与 i18n。
 - **手工/E2E**（mock Ark）：组织管理员建库 → 分配成员 A/B → A 私有组织 Key 建组/提交/查询/列表/删除 + 生成引用 `asset://`；A/B 互相不可见；共享 Key 按责任成员生效；个人 Key 回归。
