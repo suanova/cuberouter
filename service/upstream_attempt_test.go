@@ -22,11 +22,14 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -164,6 +167,95 @@ func TestUpstreamAttemptCostOnHTTPFailure(t *testing.T) {
         "upstream_status":502,"evidence":"unknown","cost_source":"usage.cost","provider_cost":0.25,
         "usage":{"input_tokens":7,"output_tokens":3,"source":"provider"},
         "reason":"bad_response_status_code","needs_review":true}]}}`, common.MapToJsonStr(other))
+}
+
+func TestUpstreamHTTPDoesNotReplayOnLostResponse(t *testing.T) {
+	for _, tc := range []struct {
+		method, key string
+		body        io.Reader
+	}{
+		{http.MethodGet, "", nil},
+		{http.MethodHead, "", http.NoBody},
+		{http.MethodPost, "Idempotency-Key", nil},
+		{http.MethodPost, "X-Idempotency-Key", http.NoBody},
+		{http.MethodPost, "Idempotency-Key", strings.NewReader("payload")},
+	} {
+		t.Run(tc.method+tc.key, func(t *testing.T) {
+			var received atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/prime" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				assert.Equal(t, tc.method, r.Method)
+				if tc.key != "" {
+					assert.Equal(t, "one", r.Header.Get(tc.key))
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				if received.Add(1) == 1 {
+					// The provider accepted the work, then lost the connection.
+					panic(http.ErrAbortHandler)
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			client := server.Client()
+			prime, err := client.Get(server.URL + "/prime")
+			require.NoError(t, err)
+			require.NoError(t, prime.Body.Close())
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			BeginUpstreamAttempt(c, 1)
+			req, err := http.NewRequest(tc.method, server.URL, tc.body)
+			require.NoError(t, err)
+			if tc.key != "" {
+				req.Header.Set(tc.key, "one")
+			}
+			resp, err := (UpstreamHTTPClient{Context: c, Client: client}).Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			assert.Error(t, err)
+			assert.EqualValues(t, 1, received.Load())
+			assert.True(t, UpstreamAttemptMayHaveRun(c))
+		})
+	}
+}
+
+func TestUpstreamHTTPBodylessRequestPreservesShardedClient(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	var proxyLookups atomic.Int32
+	client := newHTTPClientFromTransportFactory(HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 2}, func() *http.Transport {
+		base := server.Client().Transport.(*http.Transport).Clone()
+		base.Proxy = func(*http.Request) (*url.URL, error) {
+			proxyLookups.Add(1)
+			return nil, nil
+		}
+		return base
+	})
+	defer client.CloseIdleConnections()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	BeginUpstreamAttempt(c, 1)
+	req, err := http.NewRequest(http.MethodGet, server.URL, nil)
+	require.NoError(t, err)
+	resp, err := (UpstreamHTTPClient{Context: c, Client: client}).Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, 1, resp.ProtoMajor)
+	assert.True(t, resp.Close)
+	assert.EqualValues(t, 1, proxyLookups.Load())
+
+	// The same cached client must still negotiate HTTP/2 on both shards.
+	for range 2 {
+		resp, err = client.Get(server.URL)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, 2, resp.ProtoMajor)
+	}
 }
 
 func TestUpstreamHTTPRetryEvidence(t *testing.T) {

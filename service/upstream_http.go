@@ -54,6 +54,26 @@ func (u UpstreamHTTPClient) Do(req *http.Request) (*http.Response, error) {
 		// A replayable body is useful for explicit, budgeted failover, but
 		// a transport cannot independently decide to resubmit paid work.
 		req.GetBody = nil
+		if req.Body == nil || req.Body == http.NoBody {
+			// net/http can replay a bodyless request even without GetBody:
+			// HTTP/1 on a reused connection and HTTP/2 on a refused stream.
+			// Keep the proxy, dialer and TLS settings, but use a fresh,
+			// single-use HTTP/1 connection without changing shared pools.
+			rt := client.Transport
+			if rt == nil {
+				rt = http.DefaultTransport
+			}
+			if shards, ok := rt.(*shardedRoundTripper); ok {
+				rt = shards.shards[shards.pickShard(originKey(req))]
+			}
+			if base, ok := rt.(*http.Transport); ok {
+				single := base.Clone()
+				single.Protocols = nil
+				applyHTTP1Force(single)
+				single.DisableKeepAlives = true
+				client.Transport = single
+			}
+		}
 	}
 	resp, err := client.Do(req)
 	if resp != nil {

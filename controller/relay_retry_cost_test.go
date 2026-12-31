@@ -35,6 +35,7 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/task/astraflow"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -62,6 +63,36 @@ func TestRelayRetryRequiresNonExecution(t *testing.T) {
 	require.NoError(t, writeErr)
 	assert.False(t, shouldRetry(c, err, 2))
 	assert.False(t, shouldRetryTaskRelay(c, 21, taskErr, 2))
+}
+
+func TestRelayRetryRecordsCostOnProviderRejection(t *testing.T) {
+	db := setupRelayUsageFailureTestDB(t)
+	constant.ErrorLogEnabled = true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-ID", "provider-limit")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"message":"limited"},"usage":{"prompt_tokens":9,"completion_tokens":4,"cost":0.25}}`)
+	}))
+	defer server.Close()
+	c := newRelayUsageFailureContext("provider-limit-log")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+	common.SetContextKey(c, constant.ContextKeyIsStream, false)
+	info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: c.GetString("original_model")}, nil)
+	require.NoError(t, err)
+	service.BeginUpstreamAttempt(c, 30)
+	relayErr := relayHandler(c, info)
+	require.NotNil(t, relayErr)
+	require.Equal(t, http.StatusTooManyRequests, relayErr.StatusCode)
+	service.FailUpstreamAttempt(c, string(relayErr.GetErrorCode()))
+	processChannelError(c, *types.NewChannelError(30, constant.ChannelTypeOpenAI, "test", false, "", false), relayErr, info)
+	assert.False(t, shouldRetry(c, relayErr, 2))
+	var log model.Log
+	require.NoError(t, db.Where("request_id = ? AND type = ?", "provider-limit-log", model.LogTypeError).First(&log).Error)
+	assert.Contains(t, log.Other, `"upstream_request_id":"provider-limit"`)
+	assert.Contains(t, log.Other, `"provider_cost":0.25`)
+	assert.Contains(t, log.Other, `"input_tokens":9,"output_tokens":4`)
+	assert.Contains(t, log.Other, `"needs_review":true`)
 }
 
 func TestTaskRetryDoesNotReplayAcceptedMalformedResponse(t *testing.T) {
@@ -121,8 +152,14 @@ func TestTaskRetrySharesOneSettlementAfterSafeFailover(t *testing.T) {
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
 		count++
 		if count == 1 {
-			service.MarkUpstreamNotSent(c)
-			return nil, service.TaskErrorWrapperLocal(errors.New("connection refused"), "do_request_failed", http.StatusBadGateway)
+			// A port outside the TCP range fails at dial without a network
+			// round trip. Exercise the actual adapter and HTTP evidence.
+			info.ChannelBaseUrl = "http://127.0.0.1:65536"
+			adapter := &astraflow.TaskAdaptor{}
+			adapter.Init(info)
+			_, err := adapter.DoRequest(c, info, strings.NewReader("{}"))
+			require.Error(t, err)
+			return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 		}
 		service.MarkUpstreamAttempted(c)
 		return &relay.TaskSubmitResult{UpstreamTaskID: "private", Platform: constant.TaskPlatform("plugin")}, nil
