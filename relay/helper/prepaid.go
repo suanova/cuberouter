@@ -294,6 +294,10 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 			}
 			toolPrice = float64(budget.ToolCalls) * operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearch, model)
 		}
+	case *dto.OpenAIResponsesCompactionRequest:
+		if metered {
+			return errors.New("Responses compaction has no enforceable prepaid output limit")
+		}
 	case *dto.OpenAIResponsesRequest:
 		if metered && (request.PreviousResponseID != "" || len(request.Conversation) > 0 || len(request.Prompt) > 0) {
 			return errors.New("stored response context has no local prepaid input bound")
@@ -432,17 +436,19 @@ func prepaidTokenQuota(info *relaycommon.RelayInfo, prompt, output, imageTokens 
 // The wire decoder accepts only the canonical limit for each protocol.
 // Reject alternative generation controls even when a valid cap is also
 // present. Tool definitions and arbitrary JSON schemas are not controls.
-func supportedGenerationControl(key string, depth int) bool {
+func supportedGenerationControl(key string, depth int, native bool) bool {
 	name := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "_", ""), "-", ""))
 	switch name {
 	case "maxtokens", "maxcompletiontokens":
-		return depth == 0 && (key == "max_tokens" || key == "max_completion_tokens")
+		return !native && depth == 0 && (key == "max_tokens" || key == "max_completion_tokens")
 	case "maxoutputtokens":
-		return (depth == 0 && key == "max_output_tokens") || (depth == 1 && key == "maxOutputTokens")
+		return !native && ((depth == 0 && key == "max_output_tokens") || (depth == 1 && key == "maxOutputTokens"))
 	case "n", "bestof":
-		return depth == 0 && (key == "n" || key == "best_of")
+		return !native && depth == 0 && (key == "n" || key == "best_of")
 	case "candidatecount":
-		return depth == 1 && key == "candidateCount"
+		return !native && depth == 1 && key == "candidateCount"
+	case "generationconfig":
+		return !native
 	case "numpredict", "numreturnsequences", "maxgenlen", "maxgenerationlength", "maxoutputlength", "maxlength", "options", "inferenceconfig", "textgenerationconfig", "generationparameters":
 		return false
 	}
@@ -451,10 +457,11 @@ func supportedGenerationControl(key string, depth int) bool {
 
 // Providers can disagree about key casing and whether the first or last
 // duplicate wins. Inspect the original keys before accepting decoded limits.
-func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bool, format types.RelayFormat) bool {
+func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bool, format types.RelayFormat, nativePath string) bool {
 	if depth > 2 || !object.IsObject() {
 		return false
 	}
+	nativeKey, childPath, nested := strings.Cut(nativePath, ".")
 	seen := map[string]bool{}
 	valid := true
 	object.ForEach(func(key, value gjson.Result) bool {
@@ -464,7 +471,15 @@ func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bo
 			return false
 		}
 		seen[name] = true
-		if checkGeneration && !supportedGenerationControl(key.String(), depth) {
+		// Only the selected adapter's exact path can replace the standard
+		// cap. Its container still needs duplicate and alias checks.
+		if nativePath != "" && key.String() == nativeKey {
+			if nested {
+				valid = unambiguousPrepaidFields(value, depth+1, true, format, childPath)
+			}
+			return valid
+		}
+		if checkGeneration && !supportedGenerationControl(key.String(), depth, nativePath != "") {
 			valid = false
 			return false
 		}
@@ -480,9 +495,9 @@ func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bo
 				}
 			}
 		case "generationconfig":
-			valid = depth == 0 && key.String() == "generationConfig" && unambiguousPrepaidFields(value, depth+1, checkGeneration, format)
+			valid = depth == 0 && key.String() == "generationConfig" && unambiguousPrepaidFields(value, depth+1, checkGeneration, format, "")
 		case "function", "custom":
-			valid = depth == 1 && key.String() == name && unambiguousPrepaidFields(value, depth+1, false, format)
+			valid = depth == 1 && key.String() == name && unambiguousPrepaidFields(value, depth+1, false, format, "")
 		case "tools", "functions", "functiondeclarations":
 			declarations := key.String() == "functionDeclarations" || key.String() == "function_declarations"
 			topLevel := depth == 0 && key.String() == name && name != "functiondeclarations"
@@ -491,7 +506,7 @@ func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bo
 				return false
 			}
 			value.ForEach(func(_, tool gjson.Result) bool {
-				valid = unambiguousPrepaidFields(tool, depth+1, false, format)
+				valid = unambiguousPrepaidFields(tool, depth+1, false, format, "")
 				return valid
 			})
 		case "name", "maxoutputtokens", "candidatecount", "googlesearch", "googlesearchretrieval", "maxtokens", "maxcompletiontokens", "maxtoolcalls", "maxuses", "n", "type":
@@ -656,13 +671,43 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 	}
 	payload, err := io.ReadAll(reader)
 	format := info.GetFinalRequestRelayFormat()
-	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), 0, budget.MaxTokens > 0, format) {
+	if err != nil || common.Unmarshal(payload, &wire) != nil {
 		return invalid
 	}
+	var nativePath string
 	if budget.MaxTokens > 0 {
 		if wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0 {
 			return invalid
 		}
+		switch info.GetChannelType() {
+		case constant.ChannelTypeOllama:
+			nativePath = "options.num_predict"
+		case constant.ChannelTypeAws:
+			// Match the Bedrock adapter's choice after model mapping.
+			if strings.Contains(info.GetUpstreamModelName(), "nova-") {
+				nativePath = "inferenceConfig.maxTokens"
+			}
+		case constant.ChannelTypeBaidu:
+			nativePath = "max_output_tokens"
+		case constant.ChannelTypeCoze, constant.ChannelTypeDify:
+			return invalid
+		case constant.ChannelTypeCodex:
+			if info.RelayMode != relayconstant.RelayModeResponsesCompact {
+				return invalid
+			}
+		}
+	}
+	root := gjson.ParseBytes(payload)
+	if !unambiguousPrepaidFields(root, 0, budget.MaxTokens > 0, format, nativePath) {
+		return invalid
+	}
+	if nativePath != "" {
+		// None of these converters forwards a candidate count.
+		limit, err := strconv.Atoi(root.Get(nativePath).Raw)
+		if err != nil || limit != budget.MaxTokens || budget.Candidates != 1 {
+			return invalid
+		}
+	} else if budget.MaxTokens > 0 {
 		maxTokens, n := wire.MaxTokens, wire.N
 		limitCount := 0
 		for _, v := range []*int{wire.MaxTokens, wire.MaxOutput, wire.MaxCompletion} {
@@ -745,7 +790,7 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 	// to another protocol. Use the final text JSON byte count as a conservative
 	// allowance for local input, including wrappers and tool descriptions.
 	if budget.MaxTokens > 0 && info.PriceData.GroupRatioInfo.GroupRatio > 0 {
-		images, ok := prepaidImageParts(gjson.ParseBytes(payload), format, 0)
+		images, ok := prepaidImageParts(root, format, 0)
 		if !ok || len(payload) > common.MaxQuota {
 			return invalid
 		}
@@ -757,7 +802,7 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 			if info.ChannelMeta != nil && info.UpstreamModelName != "" && lowDetailImageTokens(info.UpstreamModelName) != bound {
 				return invalid
 			}
-			if bound == 0 || lowDetailImageTokens(gjson.GetBytes(payload, "model").String()) != bound || images > (common.MaxQuota-prompt)/bound {
+			if bound == 0 || lowDetailImageTokens(root.Get("model").String()) != bound || images > (common.MaxQuota-prompt)/bound {
 				return invalid
 			}
 			imageTokens = images * bound

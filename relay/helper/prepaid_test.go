@@ -733,3 +733,92 @@ func TestPrepaidAlternateGenerationLimits(t *testing.T) {
 		require.NoError(t, cleanup.Close())
 	}
 }
+
+func TestPrepaidResponsesCompaction(t *testing.T) {
+	for _, previous := range []string{"", "resp_1"} {
+		req := &dto.OpenAIResponsesCompactionRequest{Model: "compact", PreviousResponseID: previous}
+		info := &relaycommon.RelayInfo{Request: req, RelayMode: relayconstant.RelayModeResponsesCompact}
+		info.PriceData.GroupRatioInfo.GroupRatio = 1
+		info.PriceData.ModelRatio = 1
+		require.Error(t, ApplyPrepaidBudget(info, 100, req.GetTokenCountMeta()))
+		assert.Nil(t, info.Prepaid)
+		info.PriceData.ModelRatio = 0
+		require.NoError(t, ApplyPrepaidBudget(info, 100, req.GetTokenCountMeta()))
+		assert.Nil(t, info.Prepaid)
+		info.PriceData.UsePrice = true
+		info.PriceData.ModelPrice = 1
+		require.NoError(t, ApplyPrepaidBudget(info, 100, req.GetTokenCountMeta()))
+		assert.Positive(t, info.PriceData.QuotaToPreConsume)
+	}
+}
+
+func TestPrepaidNativeGenerationCaps(t *testing.T) {
+	for _, tc := range []struct {
+		channel     int
+		model, body string
+	}{
+		{constant.ChannelTypeOllama, "local", `{"options":{"temperature":0.3,"num_predict":10}}`},
+		{constant.ChannelTypeAws, "amazon.nova-lite-v1:0", `{"inferenceConfig":{"maxTokens":10,"topP":0.5}}`},
+		{constant.ChannelTypeBaidu, "ernie", `{"max_output_tokens":10}`},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: tc.channel, UpstreamModelName: tc.model},
+				Prepaid: &relaycommon.PrepaidBudget{PromptTokens: 1000, MaxTokens: 10, Candidates: 1},
+			}
+			body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(tc.body))
+			require.NoError(t, err)
+			defer cleanup.Close()
+			require.Nil(t, ValidatePrepaidBody(info, body))
+			info.Prepaid.Candidates = 2
+			require.NotNil(t, ValidatePrepaidBody(info, body))
+			info.Prepaid.Candidates = 1
+			for _, raw := range []string{
+				`{}`, `{"max_tokens":10}`,
+				strings.Replace(tc.body, ":10", ":11", 1),
+				strings.Replace(tc.body, ":10", `:"10"`, 1),
+				strings.Replace(tc.body, ":10", ":10.5", 1),
+				strings.TrimSuffix(tc.body, "}") + `,"max_tokens":10}`,
+				strings.TrimSuffix(tc.body, "}") + `,"generationConfig":{"maxOutputTokens":10}}`,
+				strings.TrimSuffix(tc.body, "}") + `,"n":2}`,
+			} {
+				changed, closer, err := relaycommon.NewOutboundJSONBody([]byte(raw))
+				require.NoError(t, err)
+				assert.NotNil(t, ValidatePrepaidBody(info, changed), raw)
+				require.NoError(t, closer.Close())
+			}
+			info.ChannelType = constant.ChannelTypeOpenAI
+			require.NotNil(t, ValidatePrepaidBody(info, body), "native cap must not enable a generic OpenAI body")
+		})
+	}
+}
+
+func TestPrepaidRejectsAmbiguousOrUnsupportedNativeCaps(t *testing.T) {
+	for _, tc := range []struct {
+		channel     int
+		model, body string
+	}{
+		{constant.ChannelTypeOllama, "local", `{"options":{"num_predict":50,"num_predict":10}}`},
+		{constant.ChannelTypeOllama, "local", `{"options":{"num_predict":10,"numPredict":50}}`},
+		{constant.ChannelTypeOllama, "local", `{"options":{"num_predict":10},"options":{"num_predict":50}}`},
+		{constant.ChannelTypeAws, "nova-lite-v1:0", `{"inferenceConfig":{"maxTokens":10,"max_new_tokens":500}}`},
+		{constant.ChannelTypeAws, "nova-lite-v1:0", `{"inference_config":{"maxTokens":10}}`},
+		{constant.ChannelTypeAws, "claude", `{"inferenceConfig":{"maxTokens":10}}`},
+		{constant.ChannelTypeBaiduV2, "ernie", `{"max_output_tokens":10}`},
+		{constant.ChannelTypeCoze, "bot", `{"max_tokens":10}`},
+		{constant.ChannelTypeDify, "bot", `{"max_tokens":10}`},
+		{constant.ChannelTypeCodex, "codex", `{"max_output_tokens":10}`},
+	} {
+		info := &relaycommon.RelayInfo{
+			RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: tc.channel, UpstreamModelName: tc.model},
+			Prepaid: &relaycommon.PrepaidBudget{PromptTokens: 1000, MaxTokens: 10, Candidates: 1},
+		}
+		if tc.channel == constant.ChannelTypeCodex {
+			info.RelayFormat = types.RelayFormatOpenAIResponses
+		}
+		body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(tc.body))
+		require.NoError(t, err)
+		assert.NotNil(t, ValidatePrepaidBody(info, body), tc.body)
+		require.NoError(t, cleanup.Close())
+	}
+}
