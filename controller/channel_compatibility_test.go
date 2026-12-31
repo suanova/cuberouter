@@ -303,6 +303,8 @@ func TestChannelCompatibilityConvertedChatStreams(t *testing.T) {
 	require.NoError(t, db.Create(&model.User{Id: 8137, Username: "stream-admin", Group: "default", Quota: 100000, Status: common.UserStatusEnabled}).Error)
 	const partial = "data: " + `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}` + "\n\n"
 	const finish = "data: " + `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":" done"}]},"finishReason":"STOP"}]}` + "\n\n"
+	const geminiError = "data: " + `{"error":{"code":500,"message":"upstream failure","status":"INTERNAL"}}` + "\n\n"
+	const geminiMetadata = "data: " + `{"error":null,"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3},"extra":{"error":"nested"}}` + "\n\n"
 	const claudePartial = `data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","model":"claude-sample","content":[],"usage":{"input_tokens":2,"output_tokens":1}}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
@@ -330,6 +332,9 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
 		{name: "broken transport", channelType: constant.ChannelTypeGemini, chunks: []string{partial}, truncate: true, wantReason: "incomplete"},
 		{name: "Gemini EOF without finishReason", channelType: constant.ChannelTypeGemini, chunks: []string{partial}, wantReason: "incomplete"},
 		{name: "Gemini complete stream", channelType: constant.ChannelTypeGemini, chunks: []string{partial, finish}},
+		{name: "Gemini valid metadata after finish", channelType: constant.ChannelTypeGemini, chunks: []string{partial, finish, geminiMetadata}},
+		{name: "Gemini error before finish", channelType: constant.ChannelTypeGemini, chunks: []string{partial, geminiError, finish}, wantReason: "invalid_response"},
+		{name: "Gemini error after finish", channelType: constant.ChannelTypeGemini, chunks: []string{partial, finish, geminiError}, wantReason: "invalid_response"},
 		{name: "terminal frame beyond the usage sample", channelType: constant.ChannelTypeGemini, chunks: []string{partial, ": " + strings.Repeat("p", 256<<10) + "\n\n", finish}},
 		{name: "one large Gemini terminal event split inside finishReason", channelType: constant.ChannelTypeGemini, chunks: []string{partial, largeFinish[:split], largeFinish[split:]}},
 		{name: "transport error despite a terminal event", channelType: constant.ChannelTypeGemini, chunks: []string{partial, finish}, truncate: true, wantReason: "incomplete"},

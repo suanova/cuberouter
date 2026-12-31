@@ -20,7 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { Boxes, Pencil, Power, Server } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -105,6 +105,13 @@ export function OnboardingWorkspace({
     () => new Map<string, EditorStatus>()
   )
   const handles = useRef(new Map<string, Editors>())
+  // The save plan runs one job at a time. Channel creation can finish before
+  // React has even mounted the query keyed by the assigned channel ID.
+  const metadataWait = useRef<{
+    check: () => void
+    cancel: () => void
+  } | null>(null)
+  useEffect(() => () => metadataWait.current?.cancel(), [])
   const [confirm, setConfirm] = useState<ConfirmAction>()
   const [report, setReport] = useState<string[]>([])
   const [failed, setFailed] = useState(false)
@@ -258,6 +265,33 @@ export function OnboardingWorkspace({
     return reloadSavedChannel({ id })
   }
 
+  function waitForMetadata(name: string, id: number) {
+    return new Promise<void>((resolve, reject) => {
+      const cancel = () => {
+        window.clearTimeout(timer)
+        metadataWait.current = null
+        reject(new Error(t('Failed to load model metadata')))
+      }
+      const timer = window.setTimeout(cancel, 30_000)
+      const check = () => {
+        const editor = handles.current.get(name)?.metadata
+        if (
+          !editor ||
+          !('channelId' in editor) ||
+          editor.channelId !== id ||
+          editor.loading
+        ) {
+          return
+        }
+        window.clearTimeout(timer)
+        metadataWait.current = null
+        resolve()
+      }
+      metadataWait.current = { check, cancel }
+      check()
+    })
+  }
+
   function jobs(): Job[] {
     const list: Job[] = []
     if (changed) {
@@ -300,6 +334,9 @@ export function OnboardingWorkspace({
           run: async () => {
             // A different tab can rebase a draft or flag a conflict while
             // the confirmation dialog is open. Use the current editor.
+            if (key === 'metadata' && createdId.current) {
+              await waitForMetadata(name, createdId.current)
+            }
             const current = handles.current.get(name)?.[key]
             if (!current) throw new Error(t('Loading failed'))
             await current.save()
@@ -513,6 +550,9 @@ export function OnboardingWorkspace({
                     if (refs.price || refs.metadata) {
                       handles.current.set(name, refs)
                     } else handles.current.delete(name)
+                    if (key === 'metadata' && handle) {
+                      metadataWait.current?.check()
+                    }
                   }}
                   changed={changed}
                 />

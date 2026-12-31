@@ -25,7 +25,13 @@ import {
 } from '@/stores/system-config-store'
 
 import {
+  buildSimpleImageTokenExpression,
+  buildSimplePeakExpression,
+  buildSimpleTieredExpression,
   buildSimpleTokenExpression,
+  parseSimpleImageTokenPricing,
+  parseSimplePeakPricing,
+  parseSimpleTieredPricing,
   parseSimpleTokenPricing,
 } from '../model-pricing-simple'
 
@@ -37,7 +43,7 @@ function openFlatPricing(billingExpr: string) {
   })
 }
 
-describe('flat token pricing', () => {
+describe('simple token pricing', () => {
   beforeEach(() => {
     useSystemConfigStore.setState((state) => ({
       config: { ...state.config, currency: { ...DEFAULT_CURRENCY_CONFIG } },
@@ -100,4 +106,95 @@ describe('flat token pricing', () => {
   ])('leaves unsupported input-only expressions read-only: %s', (expr) => {
     expect(openFlatPricing(expr)).toBeNull()
   })
+
+  const model = (billingExpr: string) => ({
+    name: 'example',
+    billingMode: 'tiered_expr' as const,
+    billingExpr,
+  })
+
+  test('tiered pricing retains explicit cache zeros without adding missing terms to other tiers', () => {
+    const expr =
+      'v1:len <= 100 ? tier("short", p * 1 + c * 3 + cr * 0 + cc * 0) : len <= 500 ? tier("mid:range", p * 2 + c * 5 + cc1h * 0) : tier("long", p * 4 + c * 9)'
+    const draft = parseSimpleTieredPricing(model(expr))
+    assert(draft)
+    expect(
+      draft.value.map((t) => [
+        t.cacheReadPrice,
+        t.cacheWritePrice,
+        t.cacheWrite1hPrice,
+      ])
+    ).toEqual([
+      ['0', '0', ''],
+      ['', '', '0'],
+      ['', '', ''],
+    ])
+    expect(buildSimpleTieredExpression(draft)).toBe(expr)
+    draft.value[0].outputPrice = '6'
+    draft.value[2].cacheReadPrice = '0'
+    const saved = buildSimpleTieredExpression(draft)
+    expect(saved).toBe(
+      expr.replace('c * 3', 'c * 6').replace('c * 9', 'c * 9 + cr * 0')
+    )
+    expect(parseSimpleTieredPricing(model(saved))?.value).toEqual(draft.value)
+  })
+
+  test.each([
+    'len <= 1 ? tier("a", p * 2 + c * 3 + img * 0) : tier("b", p * 3 + c * 5)',
+    'len <= 1 ? tier("a", p * 2 + c * 3) : tier("b", p * 3 + c * 5) * 2',
+    'len <= 1 ? tier("a", p * 2 + c * 3) : ',
+    'len <= 1 ? tier("a", p * 2 + c * 3) : len <= 1 ? tier("b", p * 3 + c * 5) : tier("c", p * 3 + c * 7)',
+    'len <= 1 ? tier("a", p * 2 + c * 3) : extra : tier("b", p * 3 + c * 5)',
+    'len <= 1 ? tier("a", p * 2 + c * 3) : tier("b", p * 3)',
+  ])('does not partially parse unsupported length tiers: %s', (expr) => {
+    expect(parseSimpleTieredPricing(model(expr))).toBeNull()
+  })
+
+  const peak =
+    'v1:(hour("UTC") >= 9 && hour("UTC") < 12) ? tier("peak", p * 3 + c * 5 + cr * 0) : tier("off", p * 1 + c * 2 + cc * 0 + cc1h * 0)'
+  test('a peak input edit retains each window’s free cache terms', () => {
+    const draft = parseSimplePeakPricing(model(peak))
+    assert(draft)
+    draft.value.peakPrices.inputPrice = '4'
+    expect(buildSimplePeakExpression(draft)).toBe(
+      peak.replace('p * 3', 'p * 4')
+    )
+  })
+
+  test.each(['img', 'img_o', 'ai', 'ao'])(
+    'leaves free %s terms read-only in the text-only peak editor',
+    (term) => {
+      const expr = peak.replace('cr * 0', `cr * 0 + ${term} * 0`)
+      expect(parseSimplePeakPricing(model(expr))).toBeNull()
+    }
+  )
+
+  test('image price edits preserve free inputs, cache and completion while absent lanes stay absent', () => {
+    const expr =
+      'v1:tier("photo", p * 0 + c * 0 + cr * 0 + cc1h * 0 + img * 0 + img_o * 3)'
+    const draft = parseSimpleImageTokenPricing(model(expr))
+    assert(draft)
+    expect(draft.value).toMatchObject({
+      inputPrice: '0',
+      outputPrice: '0',
+      cacheReadPrice: '0',
+      cacheWritePrice: '',
+      cacheWrite1hPrice: '0',
+      imageInputPrice: '0',
+    })
+    draft.value.imageOutputPrice = '0'
+    const saved = buildSimpleImageTokenExpression(draft)
+    expect(saved).toBe(expr.replace('img_o * 3', 'img_o * 0'))
+    expect(parseSimpleImageTokenPricing(model(saved))?.value).toEqual(
+      draft.value
+    )
+  })
+
+  test.each(['ai', 'ao'])(
+    'never discards a free %s term via the image editor',
+    (term) => {
+      const expr = `tier("photo", p * 1 + c * 2 + img_o * 3 + ${term} * 0)`
+      expect(parseSimpleImageTokenPricing(model(expr))).toBeNull()
+    }
+  )
 })

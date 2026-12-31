@@ -165,6 +165,23 @@ export type ModelPricingEditorPanelHandle = {
 
 const DEFAULT_TOKEN_BILLING_EXPR = 'tier("base", p * 0 + c * 0)'
 
+function hasInvalidOptionalTokenPrice(
+  prices: SimpleTokenPrices & { imageInputPrice?: string }
+): boolean {
+  const optional = [
+    prices.outputPrice,
+    prices.cacheReadPrice,
+    prices.cacheWritePrice,
+    prices.cacheWrite1hPrice,
+    prices.imageInputPrice,
+  ]
+  return optional.some((value) => {
+    if (!hasValue(value)) return false
+    const price = toNumberOrNull(value)
+    return price === null || price < 0
+  })
+}
+
 export const ModelPricingSheet = forwardRef<
   ModelPricingEditorPanelHandle,
   ModelPricingSheetProps
@@ -1043,6 +1060,9 @@ export const ModelPricingEditorPanel = forwardRef<
     if (simpleTiers.some((tier) => toNumberOrNull(tier.inputPrice) === null)) {
       return t('Enter an input price for every tier')
     }
+    if (simpleTiers.some(hasInvalidOptionalTokenPrice)) {
+      return t('Invalid model pricing')
+    }
     return ''
   }, [pricingMode, simplePricingKind, simplePricingOnly, simpleTiers, t])
 
@@ -1079,6 +1099,12 @@ export const ModelPricingEditorPanel = forwardRef<
     ) {
       return t('Enter an input price for peak and off-peak.')
     }
+    if (
+      hasInvalidOptionalTokenPrice(simplePeak.peakPrices) ||
+      hasInvalidOptionalTokenPrice(simplePeak.offPeakPrices)
+    ) {
+      return t('Invalid model pricing')
+    }
     return ''
   }, [pricingMode, simplePeak, simplePricingKind, simplePricingOnly, t])
 
@@ -1096,6 +1122,9 @@ export const ModelPricingEditorPanel = forwardRef<
     }
     if (toNumberOrNull(simpleImageToken.imageOutputPrice) === null) {
       return t('Enter an image output price.')
+    }
+    if (hasInvalidOptionalTokenPrice(simpleImageToken)) {
+      return t('Invalid model pricing')
     }
     return ''
   }, [pricingMode, simpleImageKind, simpleImageToken, simplePricingOnly, t])

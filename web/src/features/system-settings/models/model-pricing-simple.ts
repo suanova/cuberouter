@@ -30,7 +30,7 @@ import {
 } from '@/features/pricing/lib/task-expr'
 import {
   parseFlatTokenTier,
-  tryParseVisualConfig,
+  type VisualTier,
 } from '@/features/pricing/lib/tier-expr'
 import type { BillingUsageSchema } from '@/features/pricing/types'
 
@@ -270,54 +270,35 @@ export function parseSimpleTieredPricing(
   const source = simpleExpression(editData)
   if (!source) return null
 
-  const config = tryParseVisualConfig(source.body)
-  if (!config || config.tiers.length < 2) return null
-
+  // The visual configuration fills absent rates with zero. Read each
+  // length tier before that normalization so free cache terms survive edits.
+  // Sticky matching also rejects gaps, trailing expressions and partial tiers.
+  const lengthTier =
+    /(?:len\s*<=\s*(\d+)\s*\?\s*)?tier\("([^"\\]*)",\s*([^()]*)\)\s*(:\s*|$)/y
   const tiers: SimpleTokenTier[] = []
   let previousLimit = 0
-
-  for (let index = 0; index < config.tiers.length; index += 1) {
-    const tier = config.tiers[index]
-    if (
-      Number(tier.image_unit_cost) > 0 ||
-      Number(tier.image_output_unit_cost) > 0 ||
-      Number(tier.audio_input_unit_cost) > 0 ||
-      Number(tier.audio_output_unit_cost) > 0
-    ) {
-      return null
+  while (true) {
+    const match = lengthTier.exec(source.body)
+    if (!match) return null
+    const [, limit, label, body, separator] = match
+    if (Boolean(limit) !== Boolean(separator)) return null
+    if (limit) {
+      const value = Number(limit)
+      if (!Number.isSafeInteger(value) || value <= previousLimit) return null
+      previousLimit = value
     }
 
-    const isLast = index === config.tiers.length - 1
-    let maxLen = ''
-    if (isLast) {
-      if (tier.conditions.length > 0) return null
-    } else {
-      if (tier.conditions.length !== 1) return null
-      const condition = tier.conditions[0]
-      if (condition.var !== 'len' || condition.op !== '<=') return null
-      const limit = Number(condition.value)
-      if (!Number.isFinite(limit) || limit <= previousLimit) return null
-      previousLimit = limit
-      maxLen = String(condition.value)
-    }
-
+    const prices = parseTextPriceBody(body)
+    if (!prices) return null
     tiers.push({
-      id: `tier-${index}`,
-      label: tier.label || `tier_${index + 1}`,
-      maxLen,
-      inputPrice: usdPriceToDisplay(Number(tier.input_unit_cost) || 0),
-      outputPrice: usdPriceToDisplay(Number(tier.output_unit_cost) || 0),
-      cacheReadPrice: Number(tier.cache_read_unit_cost)
-        ? usdPriceToDisplay(Number(tier.cache_read_unit_cost))
-        : '',
-      cacheWritePrice: Number(tier.cache_create_unit_cost)
-        ? usdPriceToDisplay(Number(tier.cache_create_unit_cost))
-        : '',
-      cacheWrite1hPrice: Number(tier.cache_create_1h_unit_cost)
-        ? usdPriceToDisplay(Number(tier.cache_create_1h_unit_cost))
-        : '',
+      id: `tier-${tiers.length}`,
+      label: label || `tier_${tiers.length + 1}`,
+      maxLen: limit ?? '',
+      ...prices,
     })
+    if (!separator) break
   }
+  if (tiers.length < 2) return null
 
   return {
     value: tiers,
@@ -344,31 +325,33 @@ export type SimplePeakPricing = {
   offPeakPrices: SimpleTokenPrices
 }
 
+function optionalDisplayPrice(usd: number | undefined) {
+  return usd == null ? '' : usdPriceToDisplay(usd)
+}
+
+function tokenPrices(tier: Partial<VisualTier>): SimpleTokenPrices | null {
+  if (tier.input_unit_cost == null || tier.output_unit_cost == null) return null
+  return {
+    inputPrice: usdPriceToDisplay(tier.input_unit_cost),
+    outputPrice: usdPriceToDisplay(tier.output_unit_cost),
+    cacheReadPrice: optionalDisplayPrice(tier.cache_read_unit_cost),
+    cacheWritePrice: optionalDisplayPrice(tier.cache_create_unit_cost),
+    cacheWrite1hPrice: optionalDisplayPrice(tier.cache_create_1h_unit_cost),
+  }
+}
+
 function parseTextPriceBody(body: string): SimpleTokenPrices | null {
-  const config = tryParseVisualConfig(`tier("base", ${body})`)
-  if (!config || config.tiers.length !== 1) return null
-  const tier = config.tiers[0]
+  const tier = parseFlatTokenTier(`tier("base", ${body})`)
   if (
-    Number(tier.image_unit_cost) > 0 ||
-    Number(tier.image_output_unit_cost) > 0 ||
-    Number(tier.audio_input_unit_cost) > 0 ||
-    Number(tier.audio_output_unit_cost) > 0
+    !tier ||
+    tier.image_unit_cost != null ||
+    tier.image_output_unit_cost != null ||
+    tier.audio_input_unit_cost != null ||
+    tier.audio_output_unit_cost != null
   ) {
     return null
   }
-  return {
-    inputPrice: usdPriceToDisplay(Number(tier.input_unit_cost) || 0),
-    outputPrice: usdPriceToDisplay(Number(tier.output_unit_cost) || 0),
-    cacheReadPrice: Number(tier.cache_read_unit_cost)
-      ? usdPriceToDisplay(Number(tier.cache_read_unit_cost))
-      : '',
-    cacheWritePrice: Number(tier.cache_create_unit_cost)
-      ? usdPriceToDisplay(Number(tier.cache_create_unit_cost))
-      : '',
-    cacheWrite1hPrice: Number(tier.cache_create_1h_unit_cost)
-      ? usdPriceToDisplay(Number(tier.cache_create_1h_unit_cost))
-      : '',
-  }
+  return tokenPrices(tier)
 }
 
 function peakCondition({
@@ -489,38 +472,17 @@ export function parseSimplePeakPricing(
   }
 }
 
-export type SimpleImageTokenPricing = {
+export type SimpleImageTokenPricing = SimpleTokenPrices & {
   label: string
-  inputPrice: string
-  outputPrice: string
-  cacheReadPrice: string
-  cacheWritePrice: string
-  cacheWrite1hPrice: string
   imageInputPrice: string
   imageOutputPrice: string
-}
-
-function optionalDisplayPrice(usd: number) {
-  return usd > 0 ? usdPriceToDisplay(usd) : ''
 }
 
 export function buildSimpleImageTokenExpression(
   draft: SimplePricingDraft<SimpleImageTokenPricing>
 ) {
   const input = draft.value
-  const parts = [
-    `p * ${tierPriceToUsdString(input.inputPrice)}`,
-    `c * ${tierPriceToUsdString(input.outputPrice)}`,
-  ]
-  if (input.cacheReadPrice !== '') {
-    parts.push(`cr * ${tierPriceToUsdString(input.cacheReadPrice)}`)
-  }
-  if (input.cacheWritePrice !== '') {
-    parts.push(`cc * ${tierPriceToUsdString(input.cacheWritePrice)}`)
-  }
-  if (input.cacheWrite1hPrice !== '') {
-    parts.push(`cc1h * ${tierPriceToUsdString(input.cacheWrite1hPrice)}`)
-  }
+  const parts = [tokenPricesBodyExpr(input)]
   if (input.imageInputPrice !== '') {
     parts.push(`img * ${tierPriceToUsdString(input.imageInputPrice)}`)
   }
@@ -538,35 +500,22 @@ export function parseSimpleImageTokenPricing(
   const source = simpleExpression(editData)
   if (!source) return null
 
-  const config = tryParseVisualConfig(source.body)
-  if (!config || config.tiers.length !== 1) return null
-  const tier = config.tiers[0]
-  if (tier.conditions.length > 0) return null
-  if (Number(tier.image_output_unit_cost) <= 0) return null
+  const tier = parseFlatTokenTier(source.body)
   if (
-    Number(tier.audio_input_unit_cost) > 0 ||
-    Number(tier.audio_output_unit_cost) > 0
+    !tier ||
+    tier.image_output_unit_cost == null ||
+    tier.audio_input_unit_cost != null ||
+    tier.audio_output_unit_cost != null
   ) {
     return null
   }
-
+  const prices = tokenPrices(tier)
+  if (!prices) return null
   const input = {
+    ...prices,
     label: tier.label || 'base',
-    inputPrice: optionalDisplayPrice(Number(tier.input_unit_cost) || 0),
-    outputPrice: optionalDisplayPrice(Number(tier.output_unit_cost) || 0),
-    cacheReadPrice: optionalDisplayPrice(
-      Number(tier.cache_read_unit_cost) || 0
-    ),
-    cacheWritePrice: optionalDisplayPrice(
-      Number(tier.cache_create_unit_cost) || 0
-    ),
-    cacheWrite1hPrice: optionalDisplayPrice(
-      Number(tier.cache_create_1h_unit_cost) || 0
-    ),
-    imageInputPrice: optionalDisplayPrice(Number(tier.image_unit_cost) || 0),
-    imageOutputPrice: optionalDisplayPrice(
-      Number(tier.image_output_unit_cost) || 0
-    ),
+    imageInputPrice: optionalDisplayPrice(tier.image_unit_cost),
+    imageOutputPrice: usdPriceToDisplay(tier.image_output_unit_cost),
   }
   return {
     value: input,

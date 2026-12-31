@@ -449,6 +449,54 @@ test('a matching remote description becomes clean while an unrelated local edit 
   )
 })
 
+test.each(['mine', 'newer'])(
+  'an older cross-tab read cannot roll back a successful write, latest value %s',
+  async (latest) => {
+    const { client, ref, user, onSaved } = renderSection()
+    const field = await screen.findByRole('textbox', { name: 'Description' })
+    await user.clear(field)
+    await user.type(field, 'mine')
+    const queryKey = ['channel-model-metadata', 'chat-mini', 7]
+    let finishWrite!: () => void
+    const pendingWrite = new Promise<void>((resolve) => {
+      finishWrite = resolve
+    })
+    write.mockImplementationOnce(async () => {
+      await pendingWrite
+      return response({ ...exact, description: 'mine' }, 'mine')
+    })
+    let save: Promise<void> | undefined
+    act(() => {
+      save = ref.current?.save()
+    })
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1))
+    let finishRead!: () => void
+    const pendingRead = new Promise<void>((resolve) => {
+      finishRead = resolve
+    })
+    read.mockImplementationOnce(async () => {
+      await pendingRead
+      return response()
+    })
+    read.mockResolvedValue(response({ ...exact, description: latest }, latest))
+    const refresh = client.invalidateQueries({ queryKey })
+    await waitFor(() => expect(client.isFetching({ queryKey })).toBe(1))
+    await act(async () => {
+      finishWrite()
+      await save
+    })
+    expect(onSaved).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      finishRead()
+      await refresh
+    })
+    await waitFor(() => expect(client.isFetching({ queryKey })).toBe(0))
+    await waitFor(() => expect(field).toHaveValue(latest))
+    expect(client.getQueryData(queryKey)).toMatchObject({ version: latest })
+    expect(ref.current?.preview()).toEqual([])
+  }
+)
+
 test('a delayed write acknowledgement never restores the older snapshot after another tab saves', async () => {
   const { client, ref, user, onSaved } = renderSection()
   const field = await screen.findByRole('textbox', { name: 'Description' })

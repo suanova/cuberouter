@@ -63,6 +63,8 @@ type MetadataSectionProps = {
 }
 
 export type MetadataSectionHandle = {
+  channelId: number
+  loading: boolean
   save: () => Promise<void>
   preview: () => string[]
 }
@@ -192,7 +194,8 @@ export const MetadataSection = forwardRef<
         {...props}
         editorRef={ref}
         source={result.data}
-        unavailable={result.isError || result.isFetching}
+        loading={result.isFetching}
+        unavailable={result.isError || result.fetchStatus !== 'idle'}
         queryKey={queryKey}
         reload={async () => {
           const response = await result.refetch()
@@ -205,6 +208,7 @@ export const MetadataSection = forwardRef<
 
 type MetadataEditorProps = MetadataSectionProps & {
   editorRef: Ref<MetadataSectionHandle>
+  loading: boolean
   unavailable: boolean
   source: MetadataSnapshot
   queryKey: (string | number)[]
@@ -366,6 +370,10 @@ function MetadataEditor(props: MetadataEditorProps) {
   })
 
   useImperativeHandle(props.editorRef, () => ({
+    channelId: props.channelId,
+    // Wait for syncSnapshot to rebase the form or surface a conflict as well.
+    loading:
+      props.loading || (!conflict && props.source.version !== base.version),
     preview: () => {
       if (!dirty) return []
       const labels = {
@@ -417,19 +425,29 @@ function MetadataEditor(props: MetadataEditorProps) {
         const { saved, submittedVersion, queryKey } = await save.mutateAsync(
           form.getValues()
         )
+        // A cross-tab GET started during the PUT may still hold the previous
+        // snapshot. Cancel that read, then repeat it against the committed data
+        // so a notification for a newer write is not lost.
+        const query = { queryKey, exact: true }
+        const status = client.getQueryState(queryKey)?.fetchStatus
+        const refreshing = status === 'fetching' || status === 'paused'
+        if (refreshing) await client.cancelQueries(query)
         // If another tab already observed a newer version, keep its cache
         // and stop the save plan before it publishes a channel.
         const latest = client.getQueryData<MetadataSnapshot>(queryKey)
-        if (
+        const changedElsewhere =
           latest &&
           latest.version !== submittedVersion &&
           latest.version !== saved.version
-        ) {
+        if (!changedElsewhere) {
+          reset(saved)
+          client.setQueryData(queryKey, saved)
+        }
+        if (refreshing) void client.invalidateQueries(query)
+        if (changedElsewhere) {
           setConflict(true)
           throw new Error(t('Model metadata changed. Reload before saving.'))
         }
-        reset(saved)
-        client.setQueryData(queryKey, saved)
         props.onSaved()
       } catch (error) {
         if (isAxiosError(error) && error.response?.status === 409) {

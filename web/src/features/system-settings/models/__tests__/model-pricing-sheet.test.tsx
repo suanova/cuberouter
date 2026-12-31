@@ -530,6 +530,86 @@ describe('simple pricing mode (admin metadata editor)', () => {
     })
   })
 
+  test.each([
+    {
+      kind: 'length tiers',
+      billingExpr:
+        'v1:len <= 100 ? tier("short", p * 1 + c * 3 + cr * 4) : tier("long", p * 2 + c * 8 + cc * 5 + cc1h * 6)',
+    },
+    {
+      kind: 'peak and off-peak',
+      billingExpr:
+        'v1:(hour("UTC") >= 9 && hour("UTC") < 12) ? tier("peak", p * 1 + c * 3 + cc * 5) : tier("off", p * 2 + c * 8 + cr * 4 + cc1h * 6)',
+    },
+    {
+      kind: 'image tokens',
+      billingExpr:
+        'v1:tier("photo", p * 1 + c * 3 + cr * 4 + cc * 5 + cc1h * 6 + img * 7 + img_o * 8)',
+    },
+  ])(
+    '$kind reject an unfinished decimal in each optional price but allow zero or an empty field',
+    async ({ kind, billingExpr }) => {
+      const ref = createRef<ModelPricingEditorPanelHandle>()
+      render(
+        <ModelPricingEditorPanel
+          ref={ref}
+          simplePricingOnly
+          editData={{
+            name: 'optional',
+            billingMode: 'tiered_expr',
+            billingExpr,
+          }}
+        />
+      )
+      const prices: Record<string, string> = {
+        c: '3',
+        cr: '4',
+        cc: '5',
+        cc1h: '6',
+      }
+      if (kind === 'image tokens') prices.img = '7'
+
+      for (const [term, price] of Object.entries(prices)) {
+        const field = screen.getByDisplayValue(price)
+        fireEvent.change(field, { target: { value: '.' } })
+        expect(field).toHaveValue('.')
+        expect(await act(async () => ref.current?.commitDraft())).toBeNull()
+
+        fireEvent.change(field, { target: { value: '0' } })
+        const free = await act(async () => ref.current?.commitDraft())
+        expect(free?.billingExpr).toContain(`${term} * 0`)
+
+        fireEvent.change(field, { target: { value: '' } })
+        const cleared = await act(async () => ref.current?.commitDraft())
+        expect(cleared?.billingMode).toBe('tiered_expr')
+        if (term !== 'c') {
+          expect(cleared?.billingExpr).not.toContain(`${term} *`)
+        }
+        fireEvent.change(field, { target: { value: price } })
+      }
+    }
+  )
+
+  test('image tokens keep a free required input editable and preserve the original price on save', async () => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+    const billingExpr = 'tier("photo", p * 0 + c * 2 + img_o * 3)'
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{ name: 'photo', billingMode: 'tiered_expr', billingExpr }}
+      />
+    )
+    const field = screen.getByRole('textbox', { name: 'Input price' })
+    expect(field).toHaveValue('0')
+    const original = await act(async () => ref.current?.commitDraft())
+    expect(original?.billingExpr).toBe(billingExpr)
+
+    fireEvent.change(field, { target: { value: '1' } })
+    const edited = await act(async () => ref.current?.commitDraft())
+    expect(edited?.billingExpr).toBe('tier("photo", p * 1 + c * 2 + img_o * 3)')
+  })
+
   test('clearing a token expression cannot silently replace it with free pricing', async () => {
     const ref = createRef<ModelPricingEditorPanelHandle>()
     const billingExpr = 'v1:tier("custom", p * 1 + c * 5)'

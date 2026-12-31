@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func buildUsageFromGeminiMetadata(metadata *dto.GeminiUsageMetadata, fallbackPromptTokens int) dto.Usage {
@@ -171,8 +172,17 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var streamErr error
 	var accumulatedUsageMetadata *dto.GeminiUsageMetadata
 	responseText := strings.Builder{}
+	convertedProbe := info.IsChannelTest && info.RelayFormat != types.RelayFormatGemini && c.GetBool(service.ChannelCompatibilityTestKey)
+	var sawFinish bool
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		// GeminiChatResponse drops the top-level error during conversion. Even
+		// after a finishReason, an error frame invalidates the entire probe.
+		if convertedProbe && gjson.Get(data, "error").Type != gjson.Null {
+			streamErr = errors.New("Gemini stream returned an error frame")
+			sr.Stop(streamErr)
+			return
+		}
 		var geminiResponse dto.GeminiChatResponse
 		if err := common.UnmarshalJsonStr(data, &geminiResponse); err != nil {
 			streamErr = fmt.Errorf("unmarshal Gemini stream response: %w", err)
@@ -180,10 +190,10 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			return
 		}
 
-		if info.IsChannelTest && len(geminiResponse.Candidates) > 0 {
+		if convertedProbe && len(geminiResponse.Candidates) > 0 {
 			reason := geminiResponse.Candidates[0].FinishReason
-			if reason != nil && *reason != "" && c.GetBool(service.ChannelCompatibilityTestKey) {
-				c.Set(service.ChannelCompatibilityStreamEndKey, true)
+			if reason != nil && *reason != "" {
+				sawFinish = true
 			}
 		}
 
@@ -253,6 +263,8 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		// 异常结束但仍会结算（上游元数据或本地估算）：标记消费日志供对账区分。
 		info.AbnormalStreamSettled = true
 		logger.LogWarn(c, fmt.Sprintf("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
+	} else if sawFinish {
+		c.Set(service.ChannelCompatibilityStreamEndKey, true)
 	}
 
 	return usage, nil

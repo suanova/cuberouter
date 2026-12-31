@@ -31,13 +31,10 @@ import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 
 import { CompatibilitySection } from './compatibility'
-import { MetadataSection } from './metadata'
-import { PricingSection } from './pricing'
+import { MetadataSection, type MetadataSectionHandle } from './metadata'
+import { PricingSection, type PricingSectionHandle } from './pricing'
 
-export type SectionHandle = {
-  save: () => Promise<void>
-  preview: () => string[]
-}
+export type SectionHandle = PricingSectionHandle | MetadataSectionHandle
 export type EditorStatus = {
   price?: string
   metadata?: string

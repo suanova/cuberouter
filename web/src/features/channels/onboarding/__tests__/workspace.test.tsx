@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -58,7 +59,8 @@ const initialUser = useAuthStore.getState().auth.user
 function workspace(
   access: 'write' | 'read' | 'root' | 'operator' = 'write',
   endpoints = '',
-  overrides: Partial<Channel> = {}
+  overrides: Partial<Channel> = {},
+  create = false
 ) {
   useAuthStore.getState().auth.setUser({
     id: 15,
@@ -213,7 +215,7 @@ function workspace(
   render(
     <QueryClientProvider client={client}>
       <ChannelsProvider>
-        <OnboardingWorkspace initial={channel} />
+        <OnboardingWorkspace initial={create ? undefined : channel} />
       </ChannelsProvider>
     </QueryClientProvider>
   )
@@ -337,6 +339,126 @@ describe('Model onboarding workspace', () => {
       screen.getByText('Save connection changes before fetching models.')
     ).toBeVisible()
   }, 20000)
+
+  test.each(['metadata only', 'slow lookup', 'slow pricing', 'retry'])(
+    'new channel waits for its own metadata before saving (%s)',
+    async (scenario) => {
+      workspace(
+        'root',
+        '',
+        { status: 2, models: 'chat-one', model_mapping: '' },
+        true
+      )
+      fireEvent.change(screen.getByPlaceholderText('Add model'), {
+        target: { value: 'chat-one' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Add model' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Configure channel' }))
+      fireEvent.change(await screen.findByLabelText('Name *'), {
+        target: { value: 'Live channel' },
+      })
+      fireEvent.change(screen.getByLabelText('API Key *'), {
+        target: { value: 'fixture-key' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Apply to draft' }))
+      await screen.findByText('Live channel')
+      const withPrice = scenario !== 'metadata only'
+      if (withPrice) await stagePrice()
+      fireEvent.click(screen.getByRole('button', { name: /^Model metadata/ }))
+      fireEvent.change(
+        await screen.findByRole('textbox', { name: 'Description' }),
+        { target: { value: 'Revised' } }
+      )
+
+      let finishLookup!: () => void
+      const lookup = new Promise<void>((resolve) => {
+        finishLookup = resolve
+      })
+      let finishPricing!: () => void
+      const pricing = new Promise<void>((resolve) => {
+        finishPricing = resolve
+      })
+      const read = api.get.getMockImplementation()
+      const write = api.put.getMockImplementation()
+      if (!read || !write) throw new Error('Missing workspace mocks')
+      let assignedReads = 0
+      api.post.mockResolvedValue({
+        data: { success: true, data: { ids: [42] } },
+      })
+      api.get.mockImplementation(async (path, config) => {
+        const result = await read(path, config)
+        if (path === metadataPath && config.params.channel_id === 42) {
+          assignedReads++
+          await lookup
+          if (scenario === 'retry' && assignedReads === 1) {
+            throw new Error('offline')
+          }
+          result.data.data.version = 'assigned'
+          result.data.data.model.icon = 'OpenAI'
+        }
+        return result
+      })
+      api.put.mockImplementation(async (path, data) => {
+        if (path === pricingPath) await pricing
+        return write(path, data)
+      })
+      async function confirm() {
+        fireEvent.click(screen.getByRole('button', { name: 'Review changes' }))
+        const preview = await screen.findByRole('alertdialog')
+        fireEvent.click(
+          within(preview).getByRole('button', { name: 'Save changes' })
+        )
+      }
+      await confirm()
+      await waitFor(() => expect(assignedReads).toBe(1))
+      if (scenario === 'slow pricing') {
+        await act(async () => {
+          finishLookup()
+        })
+        await screen.findByDisplayValue('OpenAI')
+      }
+      expect(api.put.mock.calls.map(([path]) => path)).toEqual(
+        withPrice ? [pricingPath] : []
+      )
+      await act(async () => {
+        finishPricing()
+      })
+      if (scenario !== 'slow pricing') {
+        expect(api.put.mock.calls.map(([path]) => path)).not.toContain(
+          metadataPath
+        )
+        await act(async () => {
+          finishLookup()
+        })
+      }
+      if (scenario === 'retry') {
+        await screen.findByText(
+          /Model metadata · Failed to load model metadata/
+        )
+        expect(
+          screen.getByRole('textbox', { name: 'Description' })
+        ).toHaveValue('Revised')
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+        await screen.findByDisplayValue('OpenAI')
+        await confirm()
+      }
+      await screen.findByText(/Model metadata · Saved/)
+      expect(api.post).toHaveBeenCalledTimes(1)
+      expect(api.put.mock.calls.map(([path]) => path)).toEqual(
+        withPrice ? [pricingPath, metadataPath] : [metadataPath]
+      )
+      expect(api.put).toHaveBeenCalledWith(
+        metadataPath,
+        expect.objectContaining({
+          channel_id: 42,
+          version: 'assigned',
+          changes: { description: 'Revised' },
+        }),
+        expect.anything()
+      )
+    },
+    15000
+  )
 
   test('a committed channel is reloaded without resubmitting or dropping pending pricing and metadata', async () => {
     const { failChannelReadAfterWrite } = workspace('root', '', { status: 2 })
