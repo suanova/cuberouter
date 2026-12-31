@@ -45,11 +45,18 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 				if err := common.Unmarshal([]byte(data), &simpleResponse); err != nil {
 					logger.LogError(c, err.Error())
 					sr.Error(err)
-				} else if (info.OrganizationSyncAttempt && hasReportedTokenCounts(data, "usage", "input_tokens", "output_tokens")) || (!info.OrganizationSyncAttempt && simpleResponse.Usage.TotalTokens > 0) {
-					reported = true
-					usage.PromptTokens = simpleResponse.Usage.InputTokens
-					usage.CompletionTokens = simpleResponse.OutputTokens
-					usage.TotalTokens = simpleResponse.TotalTokens
+				} else {
+					input, output, total := simpleResponse.InputTokens, simpleResponse.OutputTokens, simpleResponse.TotalTokens
+					valid := total > 0
+					if info.OrganizationSyncAttempt {
+						total, valid = reportedSpeechTokenTotal(data, input, output, total)
+					}
+					if valid {
+						reported = true
+						usage.PromptTokens = input
+						usage.CompletionTokens = output
+						usage.TotalTokens = total
+					}
 				}
 			}
 			if err := helper.StringData(c, data); err != nil {
@@ -117,6 +124,17 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	}
 
 	return usage
+}
+
+// A speech event may omit the total. Never substitute the sum when the
+// provider explicitly reported a conflicting total, including zero.
+func reportedSpeechTokenTotal(data string, input, output, total int) (int, bool) {
+	if !hasReportedTokenCounts(data, "usage", "input_tokens", "output_tokens") ||
+		input < 0 || output < 0 || input > math.MaxInt-output {
+		return 0, false
+	}
+	sum := input + output
+	return sum, total == 0 || total == sum
 }
 
 // sttUsage 是语音转写响应里的 usage。OpenAI 语义为 {type:"tokens",...}；

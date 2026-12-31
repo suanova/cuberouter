@@ -25,6 +25,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -64,6 +65,15 @@ func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
 		{"speech stream missing usage", true, true, "data: [DONE]\n\n", nil},
 		{"speech stream empty usage", true, true, "data: " + `{"usage":{}}` + "\n\ndata: [DONE]\n\n", nil},
 		{"speech stream zero report", true, true, "data: " + `{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(0)},
+		{"TTS breakdown only", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(7)},
+		{"TTS total overflow", true, true, "data: " + `{"usage":{"input_tokens":` + strconv.Itoa(math.MaxInt) + `,"output_tokens":1}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS conflicting total", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":2}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS negative count", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":-1}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS standalone zero", true, true, "data: " + `{"usage":{"output_tokens":0}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS zero pair", true, true, "data: " + `{"usage":{"input_tokens":0,"output_tokens":0}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(0)},
+		{"STT mixed zero aliases", false, false, `{"usage":{"input_tokens":0,"completion_tokens":0}}`, nil},
+		{"STT zero prompt pair", false, false, `{"usage":{"prompt_tokens":0,"completion_tokens":0}}`, common.GetPointer(0)},
+		{"STT zero input pair", false, false, `{"usage":{"input_tokens":0,"output_tokens":0}}`, common.GetPointer(0)},
 		{"speech stream with provider usage", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(7)},
 		{"transcript empty usage", false, false, `{"text":"hello","usage":{}}`, nil},
 		{"transcript zero report", false, false, `{"text":"hello","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, common.GetPointer(0)},
@@ -86,10 +96,8 @@ func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
 				usage = transcribed
 			}
 			require.NotNil(t, usage)
-			if tc.expected != nil && *tc.expected == 0 {
-				require.Zero(t, usage.TotalTokens)
-			} else {
-				require.Positive(t, usage.TotalTokens)
+			if tc.expected != nil {
+				require.Equal(t, *tc.expected, usage.TotalTokens)
 			}
 			// Match AudioHelper's routing, including text settlement for STT.
 			if usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0 {

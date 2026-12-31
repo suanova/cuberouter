@@ -351,15 +351,16 @@ func hasReportedTokenCounts(data, path string, fields ...string) bool {
 	total := usage.Get("total_tokens")
 	zero := total.Type == gjson.Number && total.Int() == 0
 	positive := false
-	for _, field := range fields {
-		v := usage.Get(field)
-		if v.Type == gjson.Number {
-			if v.Int() < 0 {
-				return false
-			}
-			positive = positive || v.Int() > 0
-			zero = zero || v.Int() == 0
+	// A partial positive report is useful. Zero requires an explicit total
+	// or a complete input/output pair from the same naming convention.
+	for i := 0; i+1 < len(fields); i += 2 {
+		input, output := usage.Get(fields[i]), usage.Get(fields[i+1])
+		hasInput, hasOutput := input.Type == gjson.Number, output.Type == gjson.Number
+		if (hasInput && input.Int() < 0) || (hasOutput && output.Int() < 0) {
+			return false
 		}
+		positive = positive || (hasInput && input.Int() > 0) || (hasOutput && output.Int() > 0)
+		zero = zero || (hasInput && hasOutput && input.Int() == 0 && output.Int() == 0)
 	}
 	if positive {
 		return !total.Exists() || total.Int() > 0
