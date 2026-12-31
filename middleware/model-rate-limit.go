@@ -550,10 +550,23 @@ func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) b
 		if output == 0 {
 			budget = m.output
 		}
-		switch req.(type) {
+		switch r := req.(type) {
 		case *dto.GeneralOpenAIRequest:
 			if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
 				budget = 0
+				// ParseInput already counted plain strings. Include structured
+				// moderation text in TPM without changing billing or the payload.
+				parts, _ := r.Input.([]any)
+				var texts []string
+				for _, part := range parts {
+					item, _ := part.(map[string]any)
+					if text, ok := item["text"].(string); ok {
+						texts = append(texts, text)
+					}
+				}
+				if len(texts) > 0 {
+					input += service.CountTextToken(strings.Join(texts, "\n"), common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+				}
 			}
 		case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest, *dto.AlphaSearchRequest:
 			budget = 0

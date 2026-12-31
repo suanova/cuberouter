@@ -678,6 +678,38 @@ func TestRateLimitHTTPModerationInputOnly(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, limitRequest(r, "").Code)
 }
 
+func TestRateLimitHTTPStructuredModeration(t *testing.T) {
+	upstream, bodies := setupRateLimitHTTPUpstream(t)
+	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":10,"enabled":true}]}`
+	r := rateLimitRouter(t, policy, func(c *gin.Context) {
+		defer common.CleanupBodyStorage(c)
+		c.Request.URL.Path = "/v1/moderations"
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		Relay(c, types.RelayFormatOpenAI)
+	})
+	post := func(text string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"public","input":[{"type":"text","text":"`+text+`"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, enabled := range []bool{false, true} {
+		constant.CountToken = enabled
+		rec := post(strings.Repeat("moderation input ", 20))
+		require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "model/TPM #1")
+	}
+	require.Empty(t, bodies)
+	short := post("hi")
+	require.Equal(t, http.StatusOK, short.Code, short.Body.String())
+	require.Len(t, bodies, 1)
+	body := <-bodies
+	assert.Equal(t, "hi", gjson.GetBytes(body, "input.0.text").String())
+	assert.False(t, gjson.GetBytes(body, "max_tokens").Exists())
+}
+
 func TestRateLimitHTTPCompletionCandidates(t *testing.T) {
 	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`
 	r := rateLimitRouter(t, policy, func(c *gin.Context) {
@@ -931,7 +963,8 @@ func TestRateLimitHTTPPlaygroundSharesAPIQuota(t *testing.T) {
 	assert.Equal(t, int32(1), sent.Load())
 }
 
-func TestRateLimitHTTPUpstreamReceivesDefaultOutput(t *testing.T) {
+func setupRateLimitHTTPUpstream(t *testing.T) (*httptest.Server, <-chan []byte) {
+	t.Helper()
 	db := setupRelayUsageFailureTestDB(t)
 	conn, err := db.DB()
 	require.NoError(t, err)
@@ -955,7 +988,12 @@ func TestRateLimitHTTPUpstreamReceivesDefaultOutput(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"model":"public","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`)
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
+	return upstream, bodies
+}
+
+func TestRateLimitHTTPUpstreamReceivesDefaultOutput(t *testing.T) {
+	upstream, bodies := setupRateLimitHTTPUpstream(t)
 	r := rateLimitRouter(t, `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`, func(c *gin.Context) {
 		defer common.CleanupBodyStorage(c)
 		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
