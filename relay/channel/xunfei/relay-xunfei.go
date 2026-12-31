@@ -207,6 +207,7 @@ func xunfeiMakeRequest(c *gin.Context, textRequest dto.GeneralOpenAIRequest, dom
 	}
 	service.MarkUpstreamAttempted(c)
 	conn, resp, err := d.Dial(authUrl, nil)
+	service.RecordUpstreamResponse(c, resp)
 	if err != nil || resp.StatusCode != 101 {
 		return nil, nil, err
 	}

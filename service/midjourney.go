@@ -488,8 +488,7 @@ func DoMidjourneyHttpRequest(c *gin.Context, timeout time.Duration, fullRequestU
 		req.Header.Set("mj-api-secret", auth)
 	}
 	defer cancel()
-	MarkUpstreamAttempted(c)
-	resp, err := GetHttpClient().Do(req)
+	resp, err := (UpstreamHTTPClient{Context: c, Client: GetHttpClient()}).Do(req)
 	if err != nil {
 		common.SysLog("do request failed: " + err.Error())
 		respErr := MidjourneyErrorWithStatusCodeWrapper(constant.MjErrorUnknown, "do_request_failed", http.StatusInternalServerError)

@@ -394,7 +394,8 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	}
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
 	service.MarkUpstreamAttempted(c)
-	targetConn, _, err := websocket.DefaultDialer.Dial(fullRequestURL, targetHeader)
+	targetConn, handshake, err := websocket.DefaultDialer.Dial(fullRequestURL, targetHeader)
+	service.RecordUpstreamResponse(c, handshake)
 	if err != nil {
 		return nil, fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err)
 	}
@@ -483,23 +484,12 @@ func DoRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	return doRequest(c, req, info)
 }
 
-// keepUpstreamRedirectResponse stops net/http from following redirects while
-// returning the upstream 3xx response to the relay without an extra error.
-func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
-	return http.ErrUseLastResponse
-}
-
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
-	// Clients are cached and shared across channels, so override redirect
-	// behavior on a shallow copy instead of mutating the cached client. This
-	// still reuses its transport and connection pools, including HTTP/2's
-	// transparent stream retries.
-	relayClient := *client
-	relayClient.CheckRedirect = keepUpstreamRedirectResponse
+	relayClient := service.UpstreamHTTPClient{Context: c, Client: client}
 	if common2.DebugEnabled && req != nil && req.URL != nil {
 		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)
 		logger.LogDebug(c, fmt.Sprintf(
@@ -531,7 +521,6 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
-	service.MarkUpstreamAttempted(c)
 	resp, err := relayClient.Do(req)
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
@@ -561,7 +550,6 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		))
 	}
 
-	service.CaptureUpstreamRequestId(c, resp.Header)
 	if req.Body != nil {
 		_ = req.Body.Close()
 	}

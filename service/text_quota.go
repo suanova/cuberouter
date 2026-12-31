@@ -52,6 +52,12 @@ func MarkUpstreamAttempted(c *gin.Context) {
 	if c == nil {
 		return
 	}
+	if a := currentUpstreamAttempt(c); a != nil {
+		a.dispatches++
+		a.Evidence = "unknown"
+		a.Cost = nil
+		a.CostSource = "unknown"
+	}
 	common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
 	if channelId := c.GetInt("channel_id"); channelId > 0 {
 		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelId, channelId)
@@ -633,6 +639,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	// upstream usage payload, so it still counts as billable.
 	hasBillableUsage := summary.hasBillableUsage() &&
 		(originUsage != nil || !summary.ToolCallSurchargeQuota.IsZero())
+	recordUpstreamUsage(ctx, originUsage, relayInfo.AbnormalStreamSettled)
+	if !hasBillableUsage {
+		FailUpstreamAttempt(ctx, "missing_usage")
+	}
+	AttachUpstreamAttempts(ctx, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     summary.PromptTokens,

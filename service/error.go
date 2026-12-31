@@ -96,6 +96,7 @@ var upstreamErrorRequestIDHeaders = []string{
 	"X-Bce-Request-Id",  // Baidu Qianfan
 	"X-Ds-Trace-Id",     // DeepSeek
 	"X-Acs-Request-Id",  // Aliyun Yike RPC
+	"X-Amzn-Requestid",  // AWS Bedrock
 }
 
 var upstreamErrorResponseHeaders = []string{
@@ -157,6 +158,7 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		diagnostics.BodyPreview = common.LocalLogPreview(fmt.Sprintf("<read body failed: %s>", common.MaskSensitiveInfo(err.Error())))
 		return
 	}
+	CaptureUpstreamErrorUsage(resp, responseBody)
 	setUpstreamErrorBodyPreview(diagnostics, responseBody)
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)

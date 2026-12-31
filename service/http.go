@@ -38,6 +38,7 @@ var upstreamRequestIdHeaders = []string{
 	"X-Bce-Request-Id",  // Baidu Qianfan
 	"X-Ds-Trace-Id",     // DeepSeek
 	"X-Acs-Request-Id",  // Aliyun Yike RPC
+	"X-Amzn-Requestid",  // AWS Bedrock
 }
 
 // CaptureUpstreamRequestId records the highest-priority upstream request ID
