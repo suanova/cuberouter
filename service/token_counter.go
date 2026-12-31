@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -199,21 +200,17 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		return 0, nil
 	}
 	if info.RelayMode == constant2.RelayModeAudioTranscription || info.RelayMode == constant2.RelayModeAudioTranslation {
-		// JSON 转写请求（音频走 data URI / URL）没有 multipart 上传文件：
-		// data URI 尝试按本地解析出的时长估算，URL 等无法估算的来源返回 0，
-		// 结算以响应 usage 为准。只有结算有响应文本兜底的渠道才允许这种
-		// best-effort 放行，其它依赖时长估算结算的渠道保持原有报错行为。
-		channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
-		allowBestEffort := transcriptionFallbackChannels[channelType]
+		// 转写请求必须在发往上游前拿到可用于预扣与结算兜底的音频时长估算：
+		// multipart 上传按文件解析，JSON 请求按 audio_data data URI 解析；
+		// 估算不出来（url 来源、未知格式、异常时长）直接 400 拒绝，避免无法
+		// 计费的请求先打上游（上游已计费而网关只能退款）。
 		contentType := strings.ToLower(c.Request.Header.Get("Content-Type"))
 		if !strings.Contains(contentType, gin.MIMEMultipartPOSTForm) {
-			if !allowBestEffort {
-				if _, err := common.ParseMultipartFormReusable(c); err != nil {
-					return 0, fmt.Errorf("error parsing multipart form: %v", err)
-				}
-				return 0, nil
+			tokens := estimateDataURIJSONAudioTokens(c)
+			if tokens <= 0 {
+				return 0, transcriptionEstimateError()
 			}
-			return estimateDataURIJSONAudioTokens(c), nil
+			return tokens, nil
 		}
 		multiForm, err := common.ParseMultipartFormReusable(c)
 		if err != nil {
@@ -237,26 +234,15 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
 		_ = file.Close()
 		if err != nil {
-			if !allowBestEffort {
-				// 结算依赖时长估算的渠道（如走 OpenaiSTTHandler 的渠道）保持
-				// 原行为：估不出时长就拒绝，避免上游缺 usage 时零扣费。
-				return 0, fmt.Errorf("error getting audio duration: %v", err)
-			}
-			// 有响应文本兜底的渠道（AstraFlow）：本地解析器不支持的格式
-			// （如 amr/pcm）或损坏文件不做时长估算，交给上游校验并以实际
-			// usage 结算，避免把合法格式挡在预扣阶段。
 			logger.LogWarn(c, fmt.Sprintf("failed to estimate audio duration for transcription: %v", err))
-			return 0, nil
+			return 0, transcriptionEstimateError()
 		}
 		// duration 来自用户上传文件的元数据，可被伪造成负数或天文数字；
 		// estimateTranscriptionTokens 把不可信时长判为不可估算。
 		tokens, ok := estimateTranscriptionTokens(duration)
-		if !ok {
-			if !allowBestEffort {
-				return 0, fmt.Errorf("error getting audio duration: duration %.0fs out of range", duration)
-			}
+		if !ok || tokens <= 0 {
 			logger.LogWarn(c, fmt.Sprintf("audio duration out of range for transcription estimate: %.0fs", duration))
-			return 0, nil
+			return 0, transcriptionEstimateError()
 		}
 		return tokens, nil
 	}
@@ -360,20 +346,13 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 	return tkm, nil
 }
 
-// maxAudioDataURIEncodedBytes 限制估算时解码 data URI 的体量：再大就跳过
-// 估算（适配器会按上传上限拒绝），避免预估阶段再放大一份音频内存。
-const maxAudioDataURIEncodedBytes = 36 << 20
-
-// maxAudioJSONOverheadBytes 给 JSON 外层字段（model / metadata 等）留出余量。
-const maxAudioJSONOverheadBytes = 64 << 10
-
-// transcriptionFallbackChannels 是转写结算有可靠兜底的渠道类型：上游缺失
-// usage 时处理器会按响应文本估算 completion token，且无用量+空文本的响应会
-// 按坏响应拒绝而不是零扣费结算。只有这些渠道允许在本地时长解析失败或 JSON
-// 直传无法估算时放行（按 0 估算）；依赖时长估算结算的渠道保持原有报错行为，
-// 避免估不出时长时成功转写零扣费。
-var transcriptionFallbackChannels = map[int]bool{
-	constant.ChannelTypeAstraFlow: true,
+// transcriptionEstimateError 返回转写时长不可估算的客户端错误（400）。
+func transcriptionEstimateError() error {
+	return types.NewErrorWithStatusCode(
+		errors.New("audio duration cannot be estimated: submit a wav/mp3/opus/aac file or audio_data data URI with a supported format (url sources are not supported)"),
+		types.ErrorCodeInvalidRequest,
+		http.StatusBadRequest,
+	)
 }
 
 // maxTranscriptionDurationSeconds 是本地解析出的可信音频时长上限：远高于
@@ -384,10 +363,11 @@ const maxTranscriptionDurationSeconds = 24 * 60 * 60
 
 // estimateTranscriptionTokens 把本地解析出的音频时长折算成 whisper-1 口径的
 // token（1000 token/分钟，与 $price / minute 对齐）。时长来自文件头等可控
-// 元数据：负值或超过上限的异常值返回 ok=false，由调用方按解析失败处理
-// （不做估算，而不是把已接受的时长替换成上限值）。
+// 元数据：非有限值、负值或超过上限的异常值返回 ok=false，由调用方按解析失败
+// 处理（不做估算，而不是把已接受的时长替换成上限值）。
 func estimateTranscriptionTokens(duration float64) (int, bool) {
-	if duration < 0 || duration > maxTranscriptionDurationSeconds {
+	if math.IsNaN(duration) || math.IsInf(duration, 0) ||
+		duration < 0 || duration > maxTranscriptionDurationSeconds {
 		return 0, false
 	}
 	return common.QuotaRound(math.Ceil(duration) / 60.0 * 1000), true
@@ -398,7 +378,7 @@ func estimateTranscriptionTokens(duration float64) (int, bool) {
 // 折算；url 来源或解析不了的格式返回 0（结算仍以响应 usage 为准）。
 func estimateDataURIJSONAudioTokens(c *gin.Context) int {
 	storage, err := common.GetBodyStorage(c)
-	if err != nil || storage.Size() > maxAudioDataURIEncodedBytes+maxAudioJSONOverheadBytes {
+	if err != nil || storage.Size() > int64(dto.MaxAudioTranscriptionRequestBytes) {
 		return 0
 	}
 	body, err := storage.Bytes()
@@ -419,7 +399,7 @@ func estimateDataURIJSONAudioTokens(c *gin.Context) int {
 		return 0
 	}
 	encoded := payload.AudioData[comma+1:]
-	if len(encoded) == 0 || len(encoded) > maxAudioDataURIEncodedBytes {
+	if len(encoded) == 0 || len(encoded) > base64.StdEncoding.EncodedLen(dto.MaxAudioTranscriptionFileBytes)+128 {
 		return 0
 	}
 	audioBytes, err := base64.StdEncoding.DecodeString(encoded)

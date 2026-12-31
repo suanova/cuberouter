@@ -257,10 +257,6 @@ func ParseMultipartFormReusable(c *gin.Context) (*multipart.Form, error) {
 	if err != nil {
 		return nil, err
 	}
-	requestBody, err := storage.Bytes()
-	if err != nil {
-		return nil, err
-	}
 
 	// Use the original Content-Type saved on first call to avoid boundary
 	// mismatch when callers overwrite c.Request.Header after multipart rebuild.
@@ -276,7 +272,14 @@ func ParseMultipartFormReusable(c *gin.Context) (*multipart.Form, error) {
 		return nil, err
 	}
 
-	reader := multipart.NewReader(bytes.NewReader(requestBody), boundary)
+	// 直接从 body storage 流式读取，避免 storage.Bytes() 把整个请求体（可达
+	// 128MiB）先物化进内存；超出内存阈值的分片由 ReadForm 落到临时文件。
+	bodyReader, err := storage.NewReader()
+	if err != nil {
+		return nil, err
+	}
+	defer bodyReader.Close()
+	reader := multipart.NewReader(bodyReader, boundary)
 	form, err := reader.ReadForm(multipartMemoryLimit())
 	if err != nil {
 		return nil, err

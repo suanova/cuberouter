@@ -563,16 +563,21 @@ func TestAudioTranscriptionResponseTextAndSubtitles(t *testing.T) {
 // 时用总时长铺满整段文本。
 func TestAudioTranscriptionResponseSubtitlesRequireTiming(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	newInfo := func() *relaycommon.RelayInfo {
+		info := newASRInfo()
+		info.SetEstimatePromptTokens(67)
+		return info
+	}
 	t.Run("no timing emits no cues", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
 		c.Set(contextKeyASRResponseFormat, "srt")
 
-		usageAny, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(`{"text":"你好"}`), newASRInfo())
+		usageAny, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(`{"text":"你好"}`), newInfo())
 		require.Nil(t, apiErr)
 		assert.Empty(t, recorder.Body.String())
-		assert.Equal(t, 0, usageAny.(*dto.Usage).PromptTokens)
+		assert.Equal(t, 67, usageAny.(*dto.Usage).PromptTokens)
 		assert.Greater(t, usageAny.(*dto.Usage).CompletionTokens, 0, "text-only response must still bill completion tokens")
 	})
 
@@ -583,7 +588,7 @@ func TestAudioTranscriptionResponseSubtitlesRequireTiming(t *testing.T) {
 		c.Set(contextKeyASRResponseFormat, "srt")
 
 		_, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(
-			`{"text":"你好","usage":{"duration":2,"input_tokens":0,"output_tokens":0,"total_tokens":0}}`), newASRInfo())
+			`{"text":"你好","usage":{"duration":2,"input_tokens":0,"output_tokens":0,"total_tokens":0}}`), newInfo())
 		require.Nil(t, apiErr)
 		assert.Equal(t, "1\n00:00:00,000 --> 00:00:02,000\n你好\n\n", recorder.Body.String())
 	})
@@ -595,7 +600,7 @@ func TestAudioTranscriptionResponseSubtitlesRequireTiming(t *testing.T) {
 		c.Set(contextKeyASRResponseFormat, "srt")
 
 		_, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(
-			`{"text":"你好","sentence":{"sentence_id":1,"begin_time":500,"end_time":500,"text":"你好"}}`), newASRInfo())
+			`{"text":"你好","sentence":{"sentence_id":1,"begin_time":500,"end_time":500,"text":"你好"}}`), newInfo())
 		require.Nil(t, apiErr)
 		assert.Empty(t, recorder.Body.String())
 	})
@@ -630,22 +635,36 @@ func TestAudioTranscriptionResponseUsageFallbackAndBounds(t *testing.T) {
 			wantCompleteTokens: textTokens,
 		},
 		{
-			name:               "missing usage with zero estimate still bills response text",
-			body:               `{"text":"你好"}`,
-			estimatePrompt:     0,
-			wantPromptTokens:   0,
-			wantCompleteTokens: textTokens,
-		},
-		{
-			name:               "partial usage keeps prompt and estimates completion from text",
-			body:               `{"text":"你好","usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10}}`,
+			name:               "partial usage without total estimates completion from text",
+			body:               `{"text":"你好","usage":{"input_tokens":10,"output_tokens":0}}`,
 			estimatePrompt:     67,
 			wantPromptTokens:   10,
 			wantCompleteTokens: textTokens,
 		},
 		{
-			name:               "total-only usage keeps total as prompt without double counting",
+			name:               "partial usage reconciles implied output from total",
+			body:               `{"text":"你好","usage":{"input_tokens":10,"output_tokens":0,"total_tokens":15}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   10,
+			wantCompleteTokens: 5,
+		},
+		{
+			name:               "partial usage with total equal to prompt does not exceed total",
+			body:               `{"text":"你好","usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   10,
+			wantCompleteTokens: 0,
+		},
+		{
+			name:               "total-only usage splits by response text without exceeding total",
 			body:               `{"text":"你好","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":27}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   27 - textTokens,
+			wantCompleteTokens: textTokens,
+		},
+		{
+			name:               "total-only usage with empty text keeps total as prompt",
+			body:               `{"text":"","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":27}}`,
 			estimatePrompt:     67,
 			wantPromptTokens:   27,
 			wantCompleteTokens: 0,
@@ -717,20 +736,26 @@ func TestAudioTranscriptionResponseMalformedBodyIsServerError(t *testing.T) {
 }
 
 // TestAudioTranscriptionResponseRejectsUnbillableSuccess 锁定计费底线：
-// 上游缺 usage、响应文本为空、请求也无法估算（如 URL 来源）时，不能按成功
-// 零扣费结算，必须按坏响应拒绝。
+// 上游缺 usage/零 usage 且请求无法估算音频（如 URL 来源）时，即使响应有文本
+// 也不能只按文本 token 成功结算（漏收音频输入），必须按坏响应拒绝。
 func TestAudioTranscriptionResponseRejectsUnbillableSuccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
-	info := newASRInfo()
-	info.SetEstimatePromptTokens(0)
+	for _, body := range []string{
+		`{"text":""}`,
+		`{"text":"你好"}`,
+		`{"text":"你好","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`,
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		info := newASRInfo()
+		info.SetEstimatePromptTokens(0)
 
-	_, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(`{"text":""}`), info)
-	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
-	assert.Empty(t, recorder.Body.String(), "must not write a zero-billing success response")
+		_, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(body), info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+		assert.Empty(t, recorder.Body.String(), "must not write a zero-audio-billing success response")
+	}
 }
 
 // TestAudioTranscriptionRejectsMultipleFiles 锁定单文件契约：上游只接收一段

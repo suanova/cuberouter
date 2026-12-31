@@ -50,9 +50,6 @@ const (
 	contextKeyASRLanguage       = "astraflow_asr_language"
 	contextKeyASRWantWords      = "astraflow_asr_want_words"
 	defaultASRResponseFormat    = "json"
-	// maxASRUploadBytes 限制单次转写音频体量（与 OpenAI whisper 上传上限一致），
-	// 避免 multipart 原文 + 音频字节 + base64/JSON 副本同时驻留内存。
-	maxASRUploadBytes = 25 << 20
 	// maxASRResponseBytes 限制转写响应体大小，防止异常上游返回超大报文耗尽内存。
 	maxASRResponseBytes = 32 << 20
 )
@@ -188,7 +185,7 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 			return nil, asrBadRequestError(fmt.Errorf("failed to open audio file: %w", err))
 		}
 		// 只读到上限 +1 字节，超限文件不整体读入内存。
-		data, readErr := io.ReadAll(io.LimitReader(file, maxASRUploadBytes+1))
+		data, readErr := io.ReadAll(io.LimitReader(file, dto.MaxAudioTranscriptionFileBytes+1))
 		_ = file.Close()
 		if readErr != nil {
 			return nil, asrBadRequestError(fmt.Errorf("failed to read audio file: %w", readErr))
@@ -196,8 +193,8 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		if len(data) == 0 {
 			return nil, asrBadRequestError(errors.New("audio file is empty"))
 		}
-		if len(data) > maxASRUploadBytes {
-			return nil, asrBadRequestError(fmt.Errorf("audio file exceeds %d MB limit", maxASRUploadBytes>>20))
+		if len(data) > dto.MaxAudioTranscriptionFileBytes {
+			return nil, asrBadRequestError(fmt.Errorf("audio file exceeds %d MB limit", dto.MaxAudioTranscriptionFileBytes>>20))
 		}
 		fileData = data
 		inferredFormat = asrFormatFromFilename(fileHeader.Filename)
@@ -229,9 +226,9 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 	// JSON 直传的 data URI 同样限制体量，防止单体请求放大成数倍内存占用；
 	// 同时检查编码后长度，缺逗号的畸形 data URI 也不能绕过上限。
 	if payload.AudioData != "" {
-		if asrDataURIDecodedSize(payload.AudioData) > maxASRUploadBytes ||
-			len(payload.AudioData) > base64.StdEncoding.EncodedLen(maxASRUploadBytes)+128 {
-			return nil, asrBadRequestError(fmt.Errorf("audio data exceeds %d MB limit", maxASRUploadBytes>>20))
+		if asrDataURIDecodedSize(payload.AudioData) > dto.MaxAudioTranscriptionFileBytes ||
+			len(payload.AudioData) > base64.StdEncoding.EncodedLen(dto.MaxAudioTranscriptionFileBytes)+128 {
+			return nil, asrBadRequestError(fmt.Errorf("audio data exceeds %d MB limit", dto.MaxAudioTranscriptionFileBytes>>20))
 		}
 	}
 	formatJSON, err := common.Marshal(format)
@@ -630,32 +627,53 @@ func writeASRJSON(c *gin.Context, payload any) *types.NewAPIError {
 	return nil
 }
 
-// asrQuotaUsage 把上游 usage 映射成计费 usage。上游 token 数来自响应，负数
-// 钳到 0、超大值饱和到 int32 边界；缺失或全零用量时按请求估算 + 响应文本
-// 估算（ResponseText2Usage 口径）；只报了输入、输出为 0 时保留 prompt 并按
-// 响应文本补估 completion，避免部分用量响应少计输出。
+// asrQuotaUsage 把上游 usage 映射成计费 usage。上游 token 数来自响应：
+//   - 采信 input_tokens / output_tokens（负数钳 0、超大值饱和 int32）；
+//   - 只给了 total_tokens 时按响应文本估算输出占比（不超过 total），其余记输入；
+//   - 分量之和小于 total 时差额补记 output，不让估算把总量撑大；
+//   - 完全没有可用用量：按请求时长估算 prompt + 响应文本估算 completion；
+//     请求也无法估算时保持零用量，由调用方按坏响应拒绝，避免只收文本 token
+//     而漏收音频输入。
 func asrQuotaUsage(c *gin.Context, raw *asrUsagePayload, text string, info *relaycommon.RelayInfo) *dto.Usage {
 	usage := &dto.Usage{}
-	if raw != nil {
-		usage.PromptTokens = clampASRTokenCount(raw.InputTokens)
-		usage.CompletionTokens = clampASRTokenCount(raw.OutputTokens)
-		if usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
-			usage.PromptTokens = clampASRTokenCount(raw.TotalTokens)
-		}
-	}
 	modelName := ""
 	if info != nil {
 		modelName = info.UpstreamModelName
 	}
-	if usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
+	total := 0
+	if raw != nil {
+		total = clampASRTokenCount(raw.TotalTokens)
+		usage.PromptTokens = clampASRTokenCount(raw.InputTokens)
+		usage.CompletionTokens = clampASRTokenCount(raw.OutputTokens)
+	}
+	reportedTokens := usage.PromptTokens + usage.CompletionTokens
+	switch {
+	case reportedTokens == 0 && total > 0:
+		// 只报了 total：按响应文本估算输出占比，估算不超过 total。
+		estimated := 0
+		if text != "" {
+			estimated = service.EstimateTokenByModel(modelName, text)
+			if estimated > total {
+				estimated = total
+			}
+		}
+		usage.CompletionTokens = estimated
+		usage.PromptTokens = total - estimated
+	case total > reportedTokens:
+		// 分量之和小于 total：差额视为缺失的 output，不额外叠加文本估算。
+		usage.CompletionTokens += total - reportedTokens
+	case reportedTokens == 0:
+		// 上游没有可用用量：按请求估算 prompt + 响应文本估算 completion。
+		// 请求也无法估算时保持零用量，由调用方按坏响应拒绝。
 		promptTokens := 0
 		if info != nil {
 			promptTokens = clampASRTokenCount(info.GetEstimatePromptTokens())
 		}
-		usage = service.ResponseText2Usage(c, text, modelName, promptTokens)
-	} else if usage.CompletionTokens == 0 && text != "" && (raw == nil || raw.InputTokens > 0) {
-		// 上游只报了输入 token：保留 prompt，按响应文本补估 completion。
-		// 只报 total_tokens 时上方已把 total 记为 prompt，不再额外叠加 completion。
+		if promptTokens > 0 {
+			usage = service.ResponseText2Usage(c, text, modelName, promptTokens)
+		}
+	case total == 0 && usage.CompletionTokens == 0 && text != "" && usage.PromptTokens > 0:
+		// 无 total 聚合、只报了 input：按响应文本补估 completion。
 		usage.CompletionTokens = service.EstimateTokenByModel(modelName, text)
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens

@@ -37,6 +37,14 @@ type AudioRequest struct {
 	//Stream                  json.RawMessage `json:"stream,omitempty"`
 }
 
+// 语音转写请求的体量上限（与 OpenAI whisper 上传上限一致）。
+const (
+	// MaxAudioTranscriptionFileBytes 单段音频上限 25 MiB。
+	MaxAudioTranscriptionFileBytes = 25 << 20
+	// MaxAudioTranscriptionRequestBytes 整个请求体上限：给 base64 / multipart 开销留余量。
+	MaxAudioTranscriptionRequestBytes = 36 << 20
+)
+
 func (r *AudioRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	meta := &types.TokenCountMeta{
 		CombineText: r.Input,

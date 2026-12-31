@@ -24,13 +24,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -98,8 +98,8 @@ func newTranscriptionMultipartContextFiles(t *testing.T, files ...testAudioFile)
 
 // TestCountRequestTokenAudioTranscription 锁定转写请求的预扣估算：multipart
 // 上传与 JSON audio_data 都按音频时长（1000 token/分钟）折算，后缀大小写不
-// 敏感；本地解析不了的格式（amr/pcm 等）与 url 来源只在有响应文本兜底的渠道
-// 退回 0，依赖时长估算结算的渠道保持报错；异常超长时长按不可估算处理。
+// 敏感；估算不出来的请求（url 来源、未知格式、异常时长）在发往上游前直接
+// 报错拒绝，避免无法计费的请求先打上游。
 func TestCountRequestTokenAudioTranscription(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	newJSONContext := func(t *testing.T, body string) *gin.Context {
@@ -115,31 +115,27 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 		return "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(testTranscriptionWAVWithRate(seconds, sampleRate))
 	}
 	tests := []struct {
-		name        string
-		channelType int
-		ctx         func(t *testing.T) *gin.Context
-		want        int
-		wantErr     bool
+		name    string
+		ctx     func(t *testing.T) *gin.Context
+		want    int
+		wantErr bool
 	}{
 		{
-			name:        "multipart wav estimates by duration",
-			channelType: constant.ChannelTypeOpenAI,
+			name: "multipart wav estimates by duration",
 			ctx: func(t *testing.T) *gin.Context {
 				return newTranscriptionMultipartContext(t, "sample.wav", testTranscriptionWAV(3))
 			},
 			want: 50,
 		},
 		{
-			name:        "multipart uppercase extension is accepted",
-			channelType: constant.ChannelTypeOpenAI,
+			name: "multipart uppercase extension is accepted",
 			ctx: func(t *testing.T) *gin.Context {
 				return newTranscriptionMultipartContext(t, "sample.WAV", testTranscriptionWAV(3))
 			},
 			want: 50,
 		},
 		{
-			name:        "multipart estimates only the first file",
-			channelType: constant.ChannelTypeAstraFlow,
+			name: "multipart estimates only the first file",
 			ctx: func(t *testing.T) *gin.Context {
 				return newTranscriptionMultipartContextFiles(t,
 					testAudioFile{filename: "first.wav", data: testTranscriptionWAV(3)},
@@ -149,32 +145,21 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 			want: 50,
 		},
 		{
-			name:        "multipart unsupported format falls back to zero for fallback channel",
-			channelType: constant.ChannelTypeAstraFlow,
-			ctx: func(t *testing.T) *gin.Context {
-				return newTranscriptionMultipartContext(t, "sample.amr", []byte("amr-bytes"))
-			},
-			want: 0,
-		},
-		{
-			name:        "multipart unsupported format preserves error for estimate-dependent channel",
-			channelType: constant.ChannelTypeOpenAI,
+			name: "multipart unsupported format is rejected",
 			ctx: func(t *testing.T) *gin.Context {
 				return newTranscriptionMultipartContext(t, "sample.amr", []byte("amr-bytes"))
 			},
 			wantErr: true,
 		},
 		{
-			name:        "multipart unsupported format preserves error for cloudflare",
-			channelType: constant.ChannelCloudflare,
+			name: "multipart forged duration is rejected",
 			ctx: func(t *testing.T) *gin.Context {
-				return newTranscriptionMultipartContext(t, "sample.amr", []byte("amr-bytes"))
+				return newTranscriptionMultipartContext(t, "forged.wav", testTranscriptionWAVWithRate(100000, 8))
 			},
 			wantErr: true,
 		},
 		{
-			name:        "json audio_data wav estimates by duration",
-			channelType: constant.ChannelTypeAstraFlow,
+			name: "json audio_data wav estimates by duration",
 			ctx: func(t *testing.T) *gin.Context {
 				return newJSONContext(t, fmt.Sprintf(
 					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"wav"}}`, dataURI))
@@ -182,8 +167,7 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 			want: 50,
 		},
 		{
-			name:        "json two-hour audio is not capped at one-hour video limit",
-			channelType: constant.ChannelTypeAstraFlow,
+			name: "json two-hour audio is not capped at one-hour video limit",
 			ctx: func(t *testing.T) *gin.Context {
 				return newJSONContext(t, fmt.Sprintf(
 					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"wav"}}`, wavDataURI(7200, 8)))
@@ -191,50 +175,23 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 			want: 120000,
 		},
 		{
-			name:        "json implausibly long duration is not estimated",
-			channelType: constant.ChannelTypeAstraFlow,
+			name: "json implausibly long duration is rejected",
 			ctx: func(t *testing.T) *gin.Context {
 				return newJSONContext(t, fmt.Sprintf(
 					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"wav"}}`, wavDataURI(100000, 8)))
 			},
-			want: 0,
-		},
-		{
-			name:        "multipart forged duration falls back to zero for fallback channel",
-			channelType: constant.ChannelTypeAstraFlow,
-			ctx: func(t *testing.T) *gin.Context {
-				return newTranscriptionMultipartContext(t, "forged.wav", testTranscriptionWAVWithRate(100000, 8))
-			},
-			want: 0,
-		},
-		{
-			name:        "multipart forged duration preserves error for estimate-dependent channel",
-			channelType: constant.ChannelTypeOpenAI,
-			ctx: func(t *testing.T) *gin.Context {
-				return newTranscriptionMultipartContext(t, "forged.wav", testTranscriptionWAVWithRate(100000, 8))
-			},
 			wantErr: true,
 		},
 		{
-			name:        "json unsupported format falls back to zero",
-			channelType: constant.ChannelTypeAstraFlow,
+			name: "json unsupported format is rejected",
 			ctx: func(t *testing.T) *gin.Context {
 				return newJSONContext(t, fmt.Sprintf(
 					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"amr"}}`, dataURI))
 			},
-			want: 0,
+			wantErr: true,
 		},
 		{
-			name:        "json url only skips estimation for fallback channel",
-			channelType: constant.ChannelTypeAstraFlow,
-			ctx: func(t *testing.T) *gin.Context {
-				return newJSONContext(t, `{"model":"qwen-audio-3.1-asr-flash","url":"https://example.com/a.mp3","metadata":{"format":"mp3"}}`)
-			},
-			want: 0,
-		},
-		{
-			name:        "json request preserves error for estimate-dependent channel",
-			channelType: constant.ChannelTypeOpenAI,
+			name: "json url source is rejected",
 			ctx: func(t *testing.T) *gin.Context {
 				return newJSONContext(t, `{"model":"qwen-audio-3.1-asr-flash","url":"https://example.com/a.mp3","metadata":{"format":"mp3"}}`)
 			},
@@ -244,16 +201,28 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := tt.ctx(t)
-			common.SetContextKey(c, constant.ContextKeyChannelType, tt.channelType)
 			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioTranscription}
-			got, err := CountRequestToken(c, &types.TokenCountMeta{}, info)
+			got, err := CountRequestToken(tt.ctx(t), &types.TokenCountMeta{}, info)
 			if tt.wantErr {
 				require.Error(t, err)
+				assert.Contains(t, err.Error(), "audio duration cannot be estimated")
 				return
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// TestEstimateTranscriptionTokensRejectsNonFinite 锁定异常时长：NaN / ±Inf /
+// 负数 / 超过可信上限都不参与估算，避免 NaN 静默变成 0 token。
+func TestEstimateTranscriptionTokensRejectsNonFinite(t *testing.T) {
+	for _, duration := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -1, maxTranscriptionDurationSeconds + 1} {
+		tokens, ok := estimateTranscriptionTokens(duration)
+		assert.False(t, ok, "duration %v must be rejected", duration)
+		assert.Zero(t, tokens)
+	}
+	tokens, ok := estimateTranscriptionTokens(7200)
+	require.True(t, ok)
+	assert.Equal(t, 120000, tokens)
 }

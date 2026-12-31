@@ -81,11 +81,17 @@ MiniMax t2a_v2 这类按字符计费的上游,`astraflow` 适配器把 `usage_ch
 
 - 网关把 OpenAI 风格 `/v1/audio/transcriptions`(multipart 上传 `file`)转成上游的
   JSON 报文(文件编码为 `audio_data` data URI + `metadata.format`);JSON 直传
-  `url` / `audio_url` / `audio_data` 也可用。
+  `audio_data` data URI 也可用(需 `metadata.format`)。
+- 预扣按本地解析出的音频时长以 1000 token/分钟估算(支持 wav/mp3/opus/aac 等
+  可解析格式);估算不出时长的请求(`url`/`audio_url` 来源、未知格式、异常时长)
+  在发往上游前直接 400 拒绝,避免无法计费的请求产生上游成本。
 - 结算用响应 `usage` 的 `input_tokens` / `output_tokens` 作为 prompt/completion
-  token;预扣按上传文件时长以 1000 token/分钟估算(解析不了时长的格式退回 0)。
+  token;只报 `total_tokens` 时按响应文本估算输出占比(不超过 total),分量之和
+  小于 total 时差额补记 output;上游缺 usage 时回退「请求时长估算 + 响应文本
+  估算」,请求也无法估算时按坏响应拒绝。
 - `response_format` 由网关按上游 JSON 结果转换(json / text / verbose_json /
-  srt / vtt);仅支持同步非流式。
+  srt / vtt);仅支持同步非流式;单次音频上限 25MB、请求体上限 36MB、上游
+  响应体上限 32MB。
 
 ## 3. 表达式 tiered_expr(分时/阶梯/缓存写入 1h)
 
