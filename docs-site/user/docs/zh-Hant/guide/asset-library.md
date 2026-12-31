@@ -25,7 +25,7 @@
 
 **組織管理員配置與分配**
 
-1. 進入組織詳情頁的「素材庫」tab，點擊「新增素材庫」，填寫庫 ID、AK/SK、ProjectName、Endpoint、Region、QPS（Endpoint、Region、QPS 有預設值）並儲存。庫 ID 建立後不可修改，刪除後不可重複使用。編輯素材庫時，AK/SK 留空表示保留原憑證；若修改 Endpoint，必須同時重新填寫 AK/SK。
+1. 進入組織詳情頁的「素材庫」tab，點擊「新增素材庫」，填寫庫 ID、AK/SK、ProjectName、Endpoint、Region、QPS（Endpoint、Region、QPS 有預設值）並儲存。庫 ID 建立後不可修改，刪除後不可重複使用。編輯素材庫時，AK/SK 留空表示保留原憑證；若修改 Endpoint，必須同時重新填寫 AK/SK。自訂 Endpoint 必須是公網 https 位址，不允許回環、內網或鏈路本地位址。
 2. 在「成員」頁的成員行操作選單中開啟「素材庫」，勾選該成員可用的素材庫（可多選）；不分配或清空即無權限，變更立即生效。
 3. 成員使用組織 API 金鑰時，可用庫即責任成員被分配的素材庫：未分配返回 403 `AccessDenied`；分配 1 個庫時可省略 `library_id`；分配多個庫時須在創建素材組或提交素材時顯式傳入 `library_id`（否則 400 `InvalidParameter`）；傳入未分配的庫返回 403 `AccessDenied`，不存在或不屬於本組織的庫返回 404 `AssetLibraryNotFound`。
 4. 共享組織 API 金鑰創建的素材組與素材歸責任成員（`responsible_user_id`），其他成員用自己的金鑰不可見、不可引用、不可刪除；成員之間素材仍相互隔離。

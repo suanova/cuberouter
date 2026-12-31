@@ -92,7 +92,7 @@ type OrganizationAssetLibrary struct {
 - 平台配置写入的所有路径都要做冲突检查：`controller.UpdateAssetLibraryConfig`、通用 `controller.UpdateOption` 对 `AssetProviderChannels` 键增加解析与冲突校验（与组织库 ID 冲突则拒绝），以及 `ValidateAssetLibraryConfig` / `service.ValidateAssetProviderConfig` 启动告警。
 - 运行时若仍出现历史/人工造成的 ID 冲突：组织 Key 只查组织库表，个人 Key 只要发现该 ID 存在于组织库表就一律按组织库处理并拒绝/排除（见 §5.5），不产生跨命名空间可见。
 - `provider` 固定 `ark`（仅支持当前唯一的 ark 适配器）。
-- 默认值沿用现有：`project_name = default`、`endpoint = https://ark.cn-beijing.volcengineapi.com`、`region = cn-beijing`、`qps = 8`；endpoint 归一化后必须是合法 https URL（不允许 userinfo）；qps 必须为正整数。
+- 默认值沿用现有：`project_name = default`、`endpoint = https://ark.cn-beijing.volcengineapi.com`、`region = cn-beijing`、`qps = 8`；endpoint 归一化后必须是合法 https URL（不允许 userinfo）；非默认 endpoint 保存时无条件执行公网目标策略（回环、私网、链路本地、保留地址及解析到这些地址的域名均拒绝，不受 Fetch 设置影响）；运行时独立执行同一目标策略（全局 Fetch SSRF 关闭时仍拒绝私网，仅平台管理员显式开启 SSRF 防护且允许私网时放行私网目标）；qps 必须为正整数。
 - AK/SK：创建时都必填（非空、trim、≤255）；更新时两者同时省略/空 = 保持原值，同时非空 = 替换，只给其中一个 = 400；若更新修改了 endpoint 而 AK/SK 留空，返回 400（强制重新提供凭据，避免已有凭据被转发到新 endpoint）。
 - 凭据存储：按现有渠道先例明文落库（仓库没有通用的静态加密设施）；接口响应、审计快照、日志一律不输出明文。
 
@@ -237,7 +237,7 @@ type OrganizationAssetLibrary struct {
 2. 组织 Key 只访问组织老板分配的库；fail-closed（DB 错误、库缺失、未分配均拒绝）。
 3. 个人 Key 不得访问组织库素材（显式堵住 unresolved fail-open 路径与空平台配置下的列表泄漏）。
 4. 素材归属仍为责任成员 `user_id`；跨成员 404、跨组织不可见；共享 Key 与责任成员共享视角。
-5. AK/SK 明文仅存在于 DB 与内存调用链；接口、审计、日志不输出明文；GET 只返回掩码。修改组织库 endpoint 必须同时重新提供 AK/SK（防止已有凭据被转发到他方地址）；endpoint 不允许 userinfo，运行时仅 https、不跟随重定向并遵循 Fetch SSRF 防护。
+5. AK/SK 明文仅存在于 DB 与内存调用链；接口、审计、日志不输出明文；GET 只返回掩码。修改组织库 endpoint 必须同时重新提供 AK/SK（防止已有凭据被转发到他方地址）；endpoint 不允许 userinfo，运行时仅 https、不跟随重定向；组织库 endpoint 保存时无条件校验 URL 与解析结果并拒绝回环、私网、链路本地与保留地址；运行时独立 RoundTripper 校验 URL 且拨号前校验解析 IP（防 DNS 重绑定），全局 Fetch SSRF 关闭时仍拒绝私网，仅平台管理员显式开启 SSRF 防护且允许私网时放行私网目标。
 6. 库 ID 站点唯一且删除后不可复用；平台配置与组织库冲突在所有写路径拒绝（含通用 option 接口），启动/校验告警；运行时冲突按个人 Key fail-closed 兜底。
 7. 组织禁用/解散：管理写能力自动失效，运行时 TokenAuth 拒绝组织 Key，`AssetCallerHasAnyLibrary` 亦无法解析。
 8. 只有组织库 CRUD 与成员分配产生组织审计记录，且审计不含凭据。
@@ -245,7 +245,7 @@ type OrganizationAssetLibrary struct {
 ## 7. 测试与验证计划
 
 - **Model**：新表与成员新列三库矩阵（SQLite / MySQL ≥5.7.8 / PostgreSQL ≥9.6）fresh + 升级 + 二次启动幂等；存量数据保留；唯一索引约束；`Parse/MarshalMemberAssetLibraries` 宽松解析、去重、上限、空语义；记录实际版本与命令结果。
-- **Service**：组织库 CRUD 校验（ID 格式、保留字/冲突、默认值、掩码、凭据更新语义、修改 endpoint 未提供凭据被拒、endpoint userinfo 被拒）；组织 Key 解析矩阵（0/1/多库自动选择、显式库、未分配 403、跨组织 404、组织禁用、成员非 active、DB 错误 fail-closed）；删除占用 409、`force=true` 软删与分配清理、库 ID 不可复用；上游构造与队列 key；个人 Key 回归（现有 `service/asset_test.go` 全过 + 个人 Key 对组织库 fail-closed、平台配置为空时 `ListAssets` 排除组织库素材、显式组织库 ID 404）。
+- **Service**：组织库 CRUD 校验（ID 格式、保留字/冲突、默认值、掩码、凭据更新语义、修改 endpoint 未提供凭据被拒、endpoint userinfo 被拒、私网/回环/链路本地 endpoint 被拒）；组织 Key 解析矩阵（0/1/多库自动选择、显式库、未分配 403、跨组织 404、组织禁用、成员非 active、DB 错误 fail-closed）；删除占用 409、`force=true` 软删与分配清理、库 ID 不可复用；上游构造与队列 key；组织库 HTTP 客户端在关闭 Fetch SSRF/允许私网时仍拒绝私网目标（保存与运行时一致）；个人 Key 回归（现有 `service/asset_test.go` 全过 + 个人 Key 对组织库 fail-closed、平台配置为空时 `ListAssets` 排除组织库素材、显式组织库 ID 404）。
 - **Middleware/Router**：`AssetReferenceGuard` 组织 Key 引用本人活跃素材通过、未分配/他组织拒绝、他成员 404、个人 Key 引用组织库素材拒绝、Playground 路径回归；`/doubao/api/v3/assets*` 组织私有/共享 Key 全链路；组织管理接口权限矩阵（owner/admin/member/平台管理员双面）、审计落库不含明文、共享 Key 归属责任成员、成员分配目标规则（含 owner/admin 本人）；通用 `/api/option` 写 `AssetProviderChannels` 与组织库 ID 冲突被拒。
 - **前端**：成员组织页与平台管理员组织页 tab 可见性、组织库列表/表单/掩码/删除与强制删除确认、成员分配对话框（加载/勾选/空=无权限/保存/失败不关闭，owner/自己行可见入口）、能力门控与 i18n。
 - **手工/E2E**（mock Ark）：组织管理员建库 → 分配成员 A/B → A 私有组织 Key 建组/提交/查询/列表/删除 + 生成引用 `asset://`；A/B 互相不可见；共享 Key 按责任成员生效；个人 Key 回归。
