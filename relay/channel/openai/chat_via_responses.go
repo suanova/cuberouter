@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -149,7 +148,7 @@ func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayIn
 		response.ID = responseID
 	}
 
-	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
+	service.MarkUpstreamUsageMissing(c, !reported)
 	usage := relayconvert.UsageFromResponsesUsage(response.Usage)
 	if (usage == nil || usage.TotalTokens == 0) && !(info.OrganizationSyncAttempt && reported) {
 		text := service.ExtractOutputTextFromResponses(response)
@@ -305,7 +304,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, streamErr
 	}
 
-	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, reported == nil)
+	service.MarkUpstreamUsageMissing(c, reported == nil)
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
 		if info.OrganizationSyncAttempt && reported != nil {

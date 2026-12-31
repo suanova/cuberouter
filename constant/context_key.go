@@ -13,8 +13,6 @@ const (
 	// was actually attempted for this request. Final failures only write a
 	// type=8 usage failure log when the marker is set.
 	ContextKeyUpstreamAttempted ContextKey = "upstream_attempted"
-	// Per-attempt dispatch evidence, independent of the request-wide log snapshot.
-	ContextKeyRelayAttemptDispatched ContextKey = "relay_attempt_dispatched"
 	// ContextKeyUpstreamAttemptedChannelId/Name snapshot the channel active
 	// when the attempt marker was set, so retries that switch channels before
 	// failing during setup still attribute the usage-failure row correctly.
@@ -106,9 +104,6 @@ const (
 	ContextKeyUserName           ContextKey = "username"
 
 	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
-	// Tri-state evidence: true for missing counters, false for an explicit
-	// report (including zero), absent when the adapter did not inspect the wire.
-	ContextKeyUpstreamUsageMissing ContextKey = "upstream_usage_missing"
 
 	ContextKeySystemPromptOverride ContextKey = "system_prompt_override"
 

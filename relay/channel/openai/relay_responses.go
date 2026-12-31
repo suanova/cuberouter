@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -39,7 +38,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, responsesResponse.Usage == nil || !hasReportedTokenCounts(string(responseBody), "usage", "input_tokens", "output_tokens"))
+	service.MarkUpstreamUsageMissing(c, responsesResponse.Usage == nil || !hasReportedTokenCounts(string(responseBody), "usage", "input_tokens", "output_tokens"))
 	usage := relayconvert.NormalizeResponsesUsage(responsesResponse.Usage)
 	// Count actual tool invocations from Output (not tool declarations).
 	for _, output := range responsesResponse.Output {
@@ -143,7 +142,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	})
 
-	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !sawUsage)
+	service.MarkUpstreamUsageMissing(c, !sawUsage)
 
 	// 流式扫描异常（空闲超时 / 扫描器错误 / 客户端断开 / panic / ping 失败）：
 	// 上游通常已开工并按上游口径计费，按已掌握用量部分结算（宁多收不漏收）后返回错误。

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -238,7 +237,7 @@ func cohereRerankHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		reported := units.Get("input_tokens").Type == gjson.Number &&
 			(input > 0 || units.Get("output_tokens").Type == gjson.Number) &&
 			input >= 0 && output >= 0 && input <= math.MaxInt-output
-		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
+		service.MarkUpstreamUsageMissing(c, !reported)
 		if !reported {
 			input, output = 0, 0
 		}

@@ -53,7 +53,7 @@ func MarkUpstreamAttempted(c *gin.Context) {
 		return
 	}
 	common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
-	common.SetContextKey(c, constant.ContextKeyRelayAttemptDispatched, true)
+	common.SetContextKey(c, relayAttemptDispatched, true)
 	if channelId := c.GetInt("channel_id"); channelId > 0 {
 		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelId, channelId)
 		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelName, c.GetString("channel_name"))
@@ -467,8 +467,17 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
 	localCount := common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens)
-	missing, inspected := common.GetContextKeyType[bool](ctx, constant.ContextKeyUpstreamUsageMissing)
+	missing, inspected := common.GetContextKeyType[bool](ctx, upstreamUsageMissing)
 	reported := originUsage != nil && !missing && !localCount
+	// Speech adapters can return a request-side estimate even with a
+	// successful response. Only MiniMax's total is the actual character
+	// count; its prompt field is an estimate. Volcengine has no report.
+	if relayInfo.OrganizationSyncAttempt && relayInfo.RelayMode == relayconstant.RelayModeAudioSpeech && !inspected {
+		reported = reported && relayInfo.ChannelMeta != nil && relayInfo.ChannelType == constant.ChannelTypeMiniMax && originUsage.TotalTokens > 0
+		if reported {
+			usage = &dto.Usage{PromptTokens: originUsage.TotalTokens, TotalTokens: originUsage.TotalTokens}
+		}
+	}
 	unverified := relayInfo.OrganizationSyncAttempt && !reported
 	billingUsage := effectiveBillingUsage(usage)
 	if unverified {

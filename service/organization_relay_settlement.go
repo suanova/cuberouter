@@ -37,6 +37,20 @@ import (
 	"gorm.io/gorm"
 )
 
+// These markers describe the current attempt, unlike the request-wide
+// upstream channel snapshot used by failure logs.
+const (
+	relayAttemptDispatched constant.ContextKey = "relay_attempt_dispatched"
+	upstreamUsageMissing   constant.ContextKey = "upstream_usage_missing"
+)
+
+// MarkUpstreamUsageMissing records whether an adapter inspected a provider
+// report and found its billable counters missing. An explicit false can
+// establish a genuine zero, unlike an adapter that never inspected usage.
+func MarkUpstreamUsageMissing(c *gin.Context, missing bool) {
+	common.SetContextKey(c, upstreamUsageMissing, missing)
+}
+
 const organizationReviewSeconds = int64(24 * time.Hour / time.Second)
 
 var errOrganizationUsageUnknown = errors.New("organization usage pending review")
@@ -99,7 +113,8 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 	if !info.OrganizationSyncAttempt {
 		// An initially free group may retry on a paid channel.
 		if c != nil {
-			common.SetContextKey(c, constant.ContextKeyRelayAttemptDispatched, false)
+			common.SetContextKey(c, relayAttemptDispatched, false)
+			common.SetContextKey(c, upstreamUsageMissing, nil)
 		}
 		return false
 	}
@@ -118,7 +133,7 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 		types.ErrorCodeConvertRequestFailed, types.ErrorCodeChannelModelMappedError, types.ErrorCodeInvalidApiType,
 		types.ErrorCodeChannelParamOverrideInvalid, types.ErrorCodeChannelHeaderOverrideInvalid,
 		types.ErrorCodeJsonMarshalFailed, types.ErrorCodeChannelAwsClientError, types.ErrorCodeInsufficientOrganizationMemberQuota:
-		if status == 0 && !common.GetContextKeyBool(c, constant.ContextKeyRelayAttemptDispatched) {
+		if status == 0 && !common.GetContextKeyBool(c, relayAttemptDispatched) {
 			rejected = true
 		}
 	case types.ErrorCodeDoRequestFailed:
@@ -152,7 +167,8 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 	info.OrganizationSyncAttempt = false
 	// Only a proven refusal permits another attempt. Preserve the request-wide
 	// flag and last dispatched channel for final failure logs.
-	common.SetContextKey(c, constant.ContextKeyRelayAttemptDispatched, false)
+	common.SetContextKey(c, relayAttemptDispatched, false)
+	common.SetContextKey(c, upstreamUsageMissing, nil)
 	return false
 }
 

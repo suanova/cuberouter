@@ -6,7 +6,6 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -49,7 +48,7 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 	usage := convertResult.Usage
 	reported := hasChatTokenCounts(string(body))
-	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
+	service.MarkUpstreamUsageMissing(c, !reported)
 	if info.OrganizationSyncAttempt && reported {
 		usage = relayconvert.UsageFromChatUsage(&chatResp.Usage)
 	} else if usage == nil || usage.TotalTokens == 0 {
@@ -187,7 +186,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 
 	if info.OrganizationSyncAttempt {
-		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, reported == nil)
+		service.MarkUpstreamUsageMissing(c, reported == nil)
 	}
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {

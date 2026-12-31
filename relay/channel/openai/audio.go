@@ -63,7 +63,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 				sr.Error(err)
 			}
 		})
-		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
+		service.MarkUpstreamUsageMissing(c, !reported)
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, !reported)
 	} else {
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
@@ -189,7 +189,7 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			return nil, durationUsage
 		}
 		if (info.OrganizationSyncAttempt && hasReportedTokenCounts(string(responseBody), "usage", "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens")) || (!info.OrganizationSyncAttempt && responseData.Usage.TotalTokens > 0) {
-			common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, false)
+			service.MarkUpstreamUsageMissing(c, false)
 			usage := responseData.Usage
 			if usage.PromptTokens == 0 {
 				usage.PromptTokens = usage.InputTokens
@@ -201,7 +201,7 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			// An explicit contradictory zero was rejected by hasReportedTokenCounts.
 			if info.OrganizationSyncAttempt && usage.TotalTokens == 0 {
 				if usage.PromptTokens < 0 || usage.CompletionTokens < 0 || usage.PromptTokens > math.MaxInt-usage.CompletionTokens {
-					common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, true)
+					service.MarkUpstreamUsageMissing(c, true)
 					return nil, &dto.Usage{}
 				}
 				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
@@ -210,7 +210,7 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		}
 	}
 
-	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, true)
+	service.MarkUpstreamUsageMissing(c, true)
 	common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 	usage := &dto.Usage{}
 	usage.PromptTokens = info.GetEstimatePromptTokens()

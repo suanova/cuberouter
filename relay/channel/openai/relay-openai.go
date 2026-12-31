@@ -254,7 +254,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			reported = reported || hasChatTokenCounts(secondLastStreamData)
 			containStreamUsage = reported
 		}
-		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
+		service.MarkUpstreamUsageMissing(c, !reported)
 	}
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
@@ -447,7 +447,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if info.OrganizationSyncAttempt {
 		// Never fill a missing prompt with an estimate alongside real output.
 		reported := hasChatTokenCounts(string(responseBody))
-		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
+		service.MarkUpstreamUsageMissing(c, !reported)
 	} else if simpleResponse.Usage.PromptTokens == 0 {
 		completionTokens := simpleResponse.Usage.CompletionTokens
 		if completionTokens == 0 {

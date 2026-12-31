@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -328,6 +329,44 @@ func TestOrganizationRelayUsageEvidence(t *testing.T) {
 	}
 }
 
+func TestOrganizationRelaySpeechEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		channel, prompt, total int
+		missing                *bool
+		charge                 *int
+	}{
+		{"estimated speech", constant.ChannelTypeVolcEngine, 17, 17, nil, nil},
+		{"missing billed characters", constant.ChannelTypeMiniMax, 17, 0, nil, nil},
+		{"reported characters replace estimate", constant.ChannelTypeMiniMax, 17, 4, nil, common.GetPointer(4)},
+		{"fallback characters", constant.ChannelTypeAstraFlow, 17, 17, common.GetPointer(true), nil},
+		{"reported characters", constant.ChannelTypeAstraFlow, 4, 4, common.GetPointer(false), common.GetPointer(4)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, member := newOrganizationRelayFixture(t)
+			ctx, base := newSettleLogTestContext(t, member)
+			info.ChannelMeta, info.PriceData, info.StartTime = base.ChannelMeta, base.PriceData, base.StartTime
+			info.RelayMode, info.ChannelType = relayconstant.RelayModeAudioSpeech, tc.channel
+			info.SetEstimatePromptTokens(17)
+			if tc.missing != nil {
+				MarkUpstreamUsageMissing(ctx, *tc.missing)
+			}
+			PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: tc.prompt, TotalTokens: tc.total}, nil)
+			WaitForBackgroundWork()
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.charge, session.SyncActualQuota)
+			if tc.charge == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Zero(t, session.RefundedQuota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+				assert.Equal(t, *tc.charge, session.SettledQuota)
+			}
+		})
+	}
+}
+
 func TestOrganizationRelayAudioZeroEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -346,7 +385,7 @@ func TestOrganizationRelayAudioZeroEvidence(t *testing.T) {
 			ctx, base := newSettleLogTestContext(t, member)
 			info.ChannelMeta, info.PriceData, info.StartTime = base.ChannelMeta, base.PriceData, base.StartTime
 			if tc.missing != nil {
-				common.SetContextKey(ctx, constant.ContextKeyUpstreamUsageMissing, *tc.missing)
+				MarkUpstreamUsageMissing(ctx, *tc.missing)
 			}
 			PostAudioConsumeQuota(ctx, info, tc.usage, "")
 			WaitForBackgroundWork()
