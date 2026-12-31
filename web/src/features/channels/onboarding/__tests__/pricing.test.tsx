@@ -340,6 +340,53 @@ describe('single-model pricing', () => {
     )
   })
 
+  test.each([0, 3])(
+    'a draft that removed a completion ratio of %s cannot silently restore it',
+    async (previous) => {
+      const initial = snapshot({ ModelRatio: 1, CompletionRatio: previous })
+      loadModelPrice.mockResolvedValue({
+        data: {
+          success: true,
+          data: { ...initial.data.data, effectiveCompletionRatio: previous },
+        },
+      })
+      const { ref } = openSection()
+      const output = { name: 'Completion price' }
+      fireEvent.click(await screen.findByRole('switch', output))
+      await apply()
+      expect(ref.current?.preview()).not.toEqual([])
+
+      const hourly = { name: '1h cache write price' }
+      fireEvent.click(screen.getByRole('switch', hourly))
+      fireEvent.change(screen.getByRole('textbox', hourly), {
+        target: { value: '3' },
+      })
+      await apply()
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Enter a completion price. Use 0 for free output.'
+      )
+      expect(api.put).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByRole('switch', output))
+      fireEvent.change(screen.getByRole('textbox', output), {
+        target: { value: '4' },
+      })
+      const values = {
+        'billing_setting.billing_mode': 'tiered_expr',
+        'billing_setting.billing_expr':
+          'tier("base", p * 2 + c * 4 + cc1h * 3)',
+      }
+      api.put.mockResolvedValue(snapshot(values, 'saved'))
+      await apply()
+      await act(async () => ref.current?.save())
+      expect(api.put).toHaveBeenCalledWith(
+        '/api/option/model-pricing',
+        { name: 'public-name', version: 'original', values },
+        expect.anything()
+      )
+    }
+  )
+
   test('a pending input edit reuses the server rate only when converted', async () => {
     const initial = snapshot({ ModelRatio: 1 })
     loadModelPrice.mockResolvedValue({

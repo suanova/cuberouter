@@ -173,6 +173,13 @@ export const PricingSection = forwardRef<
     return <p role='status'>{t('Loading...')}</p>
   }
 
+  // Removing an override changes the rate on the next ordinary save. The
+  // server snapshot still includes that override until the draft is saved.
+  const removedCompletionRatio =
+    draft?.billingMode === 'per-token' &&
+    !draft.completionRatio &&
+    query.data.values.CompletionRatio != null
+
   return (
     <div className='min-w-0 space-y-2 px-4 [&:has(>button)]:pb-3 [&:has(>p)]:pb-3'>
       {query.data.billingKey !== props.modelName && (
@@ -222,7 +229,11 @@ export const PricingSection = forwardRef<
           editData={draft ?? saved}
           simplePricingOnly
           lockedCompletionRatio={query.data.lockedCompletionRatio}
-          effectiveCompletionRatio={query.data.effectiveCompletionRatio}
+          effectiveCompletionRatio={
+            removedCompletionRatio
+              ? undefined
+              : query.data.effectiveCompletionRatio
+          }
           onSave={applyPrice}
           saveLabel={t('Apply to draft')}
         />
