@@ -50,7 +50,7 @@ const channelPath = '/api/channel/'
 const initialUser = useAuthStore.getState().auth.user
 
 function workspace(
-  access: 'write' | 'read' | 'root' = 'write',
+  access: 'write' | 'read' | 'root' | 'operator' = 'write',
   endpoints = ''
 ) {
   useAuthStore.getState().auth.setUser({
@@ -59,6 +59,7 @@ function workspace(
     role: access === 'root' ? ROLE.SUPER_ADMIN : ROLE.ADMIN,
     permissions: {
       admin_permissions: {
+        model_metadata: { write: access === 'write' },
         channel: {
           read: true,
           write: access !== 'read',
@@ -569,10 +570,39 @@ describe('Model onboarding workspace', () => {
     expect(
       await screen.findByRole('textbox', { name: 'Description' })
     ).toHaveValue('About chat-one')
+    expect(screen.getByRole('textbox', { name: 'Description' })).toBeDisabled()
+    expect(
+      screen.queryByRole('button', { name: 'Create Vendor' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Add protocol' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Review changes' })
+    ).toBeDisabled()
     expect(api.get.mock.calls.map(([path]) => path)).not.toContain(pricingPath)
     expect(api.get.mock.calls.map(([path]) => path)).not.toContain(
       '/api/option/'
     )
+  })
+  test('testing a channel without metadata write access never stages endpoints', async () => {
+    const { user } = workspace('operator')
+    api.post.mockResolvedValue({
+      data: { success: true, data: { shape_ok: true, end_event: 'done' } },
+    })
+    await user.click(screen.getByRole('button', { name: 'Test compatibility' }))
+    await screen.findByText('Protocols supported through this gateway')
+    await user.click(screen.getByRole('button', { name: /^Model metadata/ }))
+    expect(
+      await screen.findByRole('textbox', { name: 'Description' })
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('group', { name: 'Endpoint Configuration' })
+    ).not.toHaveTextContent('Chat Completions')
+    expect(
+      screen.getByRole('button', { name: 'Review changes' })
+    ).toBeDisabled()
+    expect(api.put).not.toHaveBeenCalled()
   })
   test('a rejected root price change blocks the live channel update', async () => {
     workspace('root')

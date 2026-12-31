@@ -98,6 +98,7 @@ type Props = {
   id: number
   type: number
   canPrice: boolean
+  canEditMetadata: boolean
   canOperate: boolean
   disabled: boolean
   status: EditorStatus
@@ -167,6 +168,7 @@ export function ModelConfiguration(props: Props) {
         icon={<FileText className='size-4' />}
       >
         <MetadataSection
+          readOnly={!props.canEditMetadata}
           ref={(handle) => props.register('metadata', handle)}
           modelName={props.name}
           channelId={props.id}
@@ -205,7 +207,7 @@ export function ModelConfiguration(props: Props) {
               (!!status.metadataDirty && !filled)
             }
             onState={(test) => props.onChange({ test })}
-            onDetected={setDetected}
+            onDetected={props.canEditMetadata ? setDetected : undefined}
             onEditPricing={props.canPrice ? () => setPrice(true) : undefined}
           />
         ) : (

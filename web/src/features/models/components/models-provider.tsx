@@ -19,6 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 /* eslint-disable react-refresh/only-export-components */
 import React, { createContext, useContext, useState } from 'react'
 
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
+import { useAuthStore } from '@/stores/auth-store'
+
 import type {
   Model,
   ModelTabCategory,
@@ -45,6 +52,7 @@ type DialogType =
   | null
 
 type ModelsContextType = {
+  canWriteMetadata: boolean
   open: DialogType
   setOpen: (open: DialogType) => void
   currentRow: Model | null
@@ -78,6 +86,13 @@ const ModelsContext = createContext<ModelsContextType | undefined>(undefined)
 // ============================================================================
 
 export function ModelsProvider({ children }: { children: React.ReactNode }) {
+  const canWriteMetadata = useAuthStore((state) =>
+    hasPermission(
+      state.auth.user,
+      ADMIN_PERMISSION_RESOURCES.MODEL_METADATA,
+      ADMIN_PERMISSION_ACTIONS.WRITE
+    )
+  )
   const [open, setOpen] = useState<DialogType>(null)
   const [currentRow, setCurrentRow] = useState<Model | null>(null)
   const [currentVendor, setCurrentVendor] = useState<Vendor | null>(null)
@@ -98,10 +113,17 @@ export function ModelsProvider({ children }: { children: React.ReactNode }) {
   })
   const [tabCategory, setTabCategory] = useState<ModelTabCategory>('metadata')
 
+  const canOpenDialog =
+    canWriteMetadata ||
+    open === 'description' ||
+    open === 'missing-models' ||
+    open === 'prefill-groups'
+
   return (
     <ModelsContext.Provider
       value={{
-        open,
+        canWriteMetadata,
+        open: canOpenDialog ? open : null,
         setOpen,
         currentRow,
         setCurrentRow,

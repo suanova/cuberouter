@@ -68,6 +68,7 @@ import {
   EMPTY_PERMISSION_CATALOG,
   hasPermission,
   normalizeAdminPermissions,
+  updateAdminPermission,
 } from '@/lib/admin-permissions'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
 import { formatQuota, parseQuotaFromDollars } from '@/lib/format'
@@ -630,14 +631,14 @@ export function UsersMutateDrawer({
                                             ] === true
                                           }
                                           onCheckedChange={(checked) => {
-                                            field.onChange({
-                                              ...selected,
-                                              [resource.resource]: {
-                                                ...selected[resource.resource],
-                                                [option.action]:
-                                                  checked === true,
-                                              },
-                                            })
+                                            field.onChange(
+                                              updateAdminPermission(
+                                                selected,
+                                                resource.resource,
+                                                option.action,
+                                                checked === true
+                                              )
+                                            )
                                           }}
                                         />
                                         <span className='flex flex-col gap-1'>

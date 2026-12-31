@@ -110,6 +110,11 @@ export function OnboardingWorkspace({
     saved ? actions.WRITE : actions.SENSITIVE_WRITE
   )
   const canOperate = hasPermission(user, resources.CHANNEL, actions.OPERATE)
+  const canEditMetadata = hasPermission(
+    user,
+    resources.MODEL_METADATA,
+    actions.WRITE
+  )
   const canPrice = user?.role === ROLE.SUPER_ADMIN
   const names = [...new Set(parseModelsString(draft.models))]
   const active = names.includes(selected) ? selected : names[0]
@@ -422,6 +427,7 @@ export function OnboardingWorkspace({
                   id={saved?.id ?? 0}
                   type={draft.type}
                   canPrice={canPrice}
+                  canEditMetadata={canEditMetadata}
                   canOperate={canOperate}
                   disabled={changed || invalid || busy}
                   status={statuses.get(name) ?? {}}

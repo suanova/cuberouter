@@ -134,7 +134,7 @@ func ExplicitUserOverrides(userID int) PermissionsMap {
 }
 
 // userOverridePolicies returns the override entries that differ from the managed
-// role baseline; entries matching the baseline are omitted.
+// role baseline, including explicit metadata decisions for restricted users.
 func userOverridePolicies(e *casbin.SyncedEnforcer, resource string, actions map[string]bool) []overridePolicy {
 	overrides := make([]overridePolicy, 0, len(actions))
 	for _, action := range catalogActions(resource) {
@@ -143,7 +143,9 @@ func userOverridePolicies(e *casbin.SyncedEnforcer, resource string, actions map
 			continue
 		}
 		permission := Permission{Resource: resource, Action: action.Action}
-		if desired == roleBaselineAllows(e, managedRoleKey, permission) {
+		// An explicit metadata grant can override a legacy channel denial,
+		// even though it matches the default administrator role.
+		if permission != ModelMetadataWrite && desired == roleBaselineAllows(e, managedRoleKey, permission) {
 			continue
 		}
 		effect := EffectDeny

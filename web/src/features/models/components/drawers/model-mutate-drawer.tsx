@@ -576,7 +576,7 @@ export function ModelMutateDrawer({
                             value ? Number.parseInt(value) : undefined
                           )
                         }
-                        value={field.value ? String(field.value) : undefined}
+                        value={field.value ? String(field.value) : null}
                       >
                         <FormControl>
                           <SelectTrigger>

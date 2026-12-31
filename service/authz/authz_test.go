@@ -105,6 +105,7 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 			ActionSensitiveWrite: true,
 			ActionSecretView:     false,
 		},
+		ResourceModelMetadata: {ActionWrite: false},
 		ResourceTaskPlugin: {
 			ActionBind: false,
 		},
@@ -136,6 +137,7 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 			ActionSensitiveWrite: false,
 			ActionSecretView:     false,
 		},
+		ResourceModelMetadata: {ActionWrite: true},
 		ResourceTaskPlugin: {
 			ActionBind: false,
 		},
@@ -233,6 +235,38 @@ func TestCapabilitiesUseCatalogShape(t *testing.T) {
 	assert.False(t, capabilities[ResourceChannel][ActionSensitiveWrite])
 	assert.False(t, capabilities[ResourceChannel][ActionSecretView])
 	assert.False(t, capabilities[ResourceTaskPlugin][ActionBind])
+}
+
+func TestMetadataWritePermissions(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	const id = 42
+	assert.True(t, Can(id, common.RoleAdminUser, ModelMetadataWrite))
+	assert.False(t, Can(id, common.RoleCommonUser, ModelMetadataWrite))
+
+	// Existing read-only administrators have no explicit metadata policy.
+	require.NoError(t, SetUserPermissions(id, PermissionsMap{
+		ResourceChannel: {ActionRead: true, ActionWrite: false},
+	}))
+	require.NoError(t, Init(db))
+	assert.False(t, Capabilities(id, common.RoleAdminUser)[ResourceModelMetadata][ActionWrite])
+
+	// The independent grant survives a database reload and never grants routing.
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetUserPermissionsInTx(tx, id, PermissionsMap{
+			ResourceModelMetadata: {ActionWrite: true},
+		})
+	}))
+	require.NoError(t, ReloadPolicy())
+	assert.True(t, Can(id, common.RoleAdminUser, ModelMetadataWrite))
+	assert.False(t, Can(id, common.RoleAdminUser, ChannelWrite))
+	require.NoError(t, SetUserPermissions(id, PermissionsMap{
+		ResourceChannel:       {ActionWrite: true},
+		ResourceModelMetadata: {ActionWrite: false},
+	}))
+	assert.True(t, Can(id, common.RoleAdminUser, ChannelWrite))
+	assert.False(t, Can(id, common.RoleAdminUser, ModelMetadataWrite))
+	assert.True(t, Can(id, common.RoleRootUser, ModelMetadataWrite))
 }
 
 func TestTaskPluginBindIsRootOnlyUntilGranted(t *testing.T) {

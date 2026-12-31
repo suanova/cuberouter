@@ -40,7 +40,7 @@ import { useModels } from './models-provider'
 
 export function ModelsPrimaryButtons() {
   const { t } = useTranslation()
-  const { setOpen, setCurrentRow } = useModels()
+  const { canWriteMetadata, setOpen, setCurrentRow } = useModels()
 
   const handleCreateModel = () => {
     setCurrentRow(null)
@@ -66,14 +66,22 @@ export function ModelsPrimaryButtons() {
   return (
     <div className='flex items-center gap-2'>
       {/* Create Model */}
-      <Button onClick={handleCreateModel} size='sm'>
+      <Button
+        disabled={!canWriteMetadata}
+        onClick={handleCreateModel}
+        size='sm'
+      >
         <Plus className='h-4 w-4' />
         {t('Add Model')}
       </Button>
 
       {/* More Actions */}
       <DropdownMenu>
-        <DropdownMenuTrigger render={<Button variant='outline' size='sm' />}>
+        <DropdownMenuTrigger
+          render={
+            <Button variant='outline' size='sm' aria-label={t('Open menu')} />
+          }
+        >
           <MoreHorizontal className='h-4 w-4' />
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-56'>
@@ -84,7 +92,7 @@ export function ModelsPrimaryButtons() {
             </DropdownMenuShortcut>
           </DropdownMenuItem>
 
-          <DropdownMenuItem onClick={handleSync}>
+          <DropdownMenuItem disabled={!canWriteMetadata} onClick={handleSync}>
             {t('Sync Upstream')}
             <DropdownMenuShortcut>
               <RefreshCw className='h-4 w-4' />
@@ -100,7 +108,10 @@ export function ModelsPrimaryButtons() {
             </DropdownMenuShortcut>
           </DropdownMenuItem>
 
-          <DropdownMenuItem onClick={handleManageVendors}>
+          <DropdownMenuItem
+            disabled={!canWriteMetadata}
+            onClick={handleManageVendors}
+          >
             {t('Manage Vendors')}
             <DropdownMenuShortcut>
               <Building2 className='h-4 w-4' />

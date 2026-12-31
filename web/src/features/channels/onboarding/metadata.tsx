@@ -51,6 +51,7 @@ import { api } from '@/lib/api'
 import { MetadataFields } from './metadata-fields'
 
 type MetadataSectionProps = {
+  readOnly?: boolean
   modelName: string
   channelId: number
   detected?: string[]
@@ -224,7 +225,7 @@ function MetadataEditor(props: MetadataEditorProps) {
   // Consume each test run once, even if the metadata loads after it finishes.
   const applyDetected = useEffectEvent((protocols: string[]) => {
     const entries = parseEndpoints(form.getValues('endpoints'))
-    if (base.name_in_use || conflict || !entries) {
+    if (props.readOnly || base.name_in_use || conflict || !entries) {
       props.onDetectionHandled?.('blocked')
       if (!entries) {
         form.setError('endpoints', {
@@ -366,6 +367,9 @@ function MetadataEditor(props: MetadataEditorProps) {
     },
     save: async () => {
       if (!dirty) return
+      if (props.readOnly) {
+        throw new Error(t('No permission to perform this action'))
+      }
       if (conflict) {
         throw new Error(t('Model metadata changed. Reload before saving.'))
       }
@@ -398,16 +402,24 @@ function MetadataEditor(props: MetadataEditorProps) {
           {source}
           {base.inferred_vendor && ` · ${base.inferred_vendor}`}
         </span>
-        {(!model.id || inherited) && !dirty && !base.name_in_use && (
-          <Button
-            type='button'
-            variant='outline'
-            size='sm'
-            onClick={() => setOverride(true)}
-          >
-            {t('Create exact metadata')}
-          </Button>
+        {props.readOnly && (
+          <span className='text-muted-foreground'>
+            {t('Read-only metadata')}
+          </span>
         )}
+        {!props.readOnly &&
+          (!model.id || inherited) &&
+          !dirty &&
+          !base.name_in_use && (
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              onClick={() => setOverride(true)}
+            >
+              {t('Create exact metadata')}
+            </Button>
+          )}
         {dirty && !conflict && (
           <Button
             type='button'
@@ -435,7 +447,10 @@ function MetadataEditor(props: MetadataEditorProps) {
       <MetadataFields
         form={form}
         disabled={Boolean(
-          base.name_in_use || save.isPending || (inherited && !dirty)
+          props.readOnly ||
+          base.name_in_use ||
+          save.isPending ||
+          (inherited && !dirty)
         )}
       />
       {conflict && (

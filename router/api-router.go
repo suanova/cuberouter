@@ -507,25 +507,25 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 			vendorRoute.GET("/", controller.GetAllVendors)
 			vendorRoute.GET("/search", controller.SearchVendors)
 			vendorRoute.GET("/:id", controller.GetVendorMeta)
-			vendorRoute.POST("/", controller.CreateVendorMeta)
-			vendorRoute.PUT("/", controller.UpdateVendorMeta)
-			vendorRoute.DELETE("/:id", controller.DeleteVendorMeta)
+			vendorRoute.POST("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.CreateVendorMeta)
+			vendorRoute.PUT("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.UpdateVendorMeta)
+			vendorRoute.DELETE("/:id", middleware.RequirePermission(authz.ModelMetadataWrite), controller.DeleteVendorMeta)
 		}
 
 		modelsRoute := apiRouter.Group("/models")
 		modelsRoute.Use(middleware.AdminAuth())
 		{
 			modelsRoute.GET("/sync_upstream/preview", controller.SyncUpstreamPreview)
-			modelsRoute.POST("/sync_upstream", controller.SyncUpstreamModels)
+			modelsRoute.POST("/sync_upstream", middleware.RequirePermission(authz.ModelMetadataWrite), controller.SyncUpstreamModels)
 			modelsRoute.GET("/missing", controller.GetMissingModels)
 			modelsRoute.GET("/resolve", controller.ResolveModelMeta)
-			modelsRoute.PUT("/resolve", controller.SaveResolvedModelMeta)
+			modelsRoute.PUT("/resolve", middleware.RequirePermission(authz.ModelMetadataWrite), controller.SaveResolvedModelMeta)
 			modelsRoute.GET("/", controller.GetAllModelsMeta)
 			modelsRoute.GET("/search", controller.SearchModelsMeta)
 			modelsRoute.GET("/:id", controller.GetModelMeta)
-			modelsRoute.POST("/", controller.CreateModelMeta)
-			modelsRoute.PUT("/", controller.UpdateModelMeta)
-			modelsRoute.DELETE("/:id", controller.DeleteModelMeta)
+			modelsRoute.POST("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.CreateModelMeta)
+			modelsRoute.PUT("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.UpdateModelMeta)
+			modelsRoute.DELETE("/:id", middleware.RequirePermission(authz.ModelMetadataWrite), controller.DeleteModelMeta)
 		}
 
 		// Price sheet (purchase-source vs local price quotes)

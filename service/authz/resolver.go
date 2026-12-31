@@ -26,6 +26,14 @@ func Can(userID int, systemRole int, permission Permission) bool {
 	if effect, ok := explicitSubjectEffect(e, UserSubject(userID), permission); ok {
 		return effect == EffectAllow
 	}
+	// Before metadata had its own permission, a restricted administrator
+	// could have an explicit channel write denial but no metadata policy.
+	// Keep these users read-only unless metadata access is explicitly granted.
+	if permission == ModelMetadataWrite {
+		if effect, ok := explicitSubjectEffect(e, UserSubject(userID), ChannelWrite); ok && effect == EffectDeny {
+			return false
+		}
+	}
 	for _, role := range roles {
 		if roleBaselineAllows(e, role, permission) {
 			return true

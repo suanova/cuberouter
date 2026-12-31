@@ -50,9 +50,11 @@ interface DataTableRowActionsProps {
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const model = row.original
-  const { setOpen, setCurrentRow } = useModels()
+  const { canWriteMetadata, setOpen, setCurrentRow } = useModels()
   const queryClient = useQueryClient()
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
+
+  if (!canWriteMetadata) return null
 
   const isEnabled = isModelEnabled(model)
 
