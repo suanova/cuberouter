@@ -38,6 +38,7 @@ import (
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/errattribution"
 	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -668,7 +669,8 @@ func TestAsyncChargeCapacityRejectsBeforeSubmission(t *testing.T) {
 	defer full.Release()
 	var calls atomic.Int32
 	info := taskSubmissionRelayInfo(nil)
-	outcome, taskErr := executeTaskSubmissionWith(taskSubmissionTestContext(), info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+	ctx := taskSubmissionTestContext()
+	outcome, taskErr := executeTaskSubmissionWith(ctx, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
 		calls.Add(1)
 		return nil, nil
 	})
@@ -678,6 +680,10 @@ func TestAsyncChargeCapacityRejectsBeforeSubmission(t *testing.T) {
 	assert.Equal(t, "task_billing_busy", taskErr.Code)
 	assert.True(t, taskErr.LocalError)
 	assert.Nil(t, info.Billing)
+	want := errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: "task_billing_busy"}
+	respondTaskSubmissionError(ctx, taskErr)
+	assert.Equal(t, http.StatusServiceUnavailable, ctx.Writer.Status())
+	assert.Equal(t, want, ctx.MustGet(string(constant.ContextKeyRequestErrorAttribution)))
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -695,6 +701,7 @@ func TestAsyncChargeCapacityRejectsBeforeSubmission(t *testing.T) {
 		RelayMidjourney(c)
 		assert.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 		assert.Contains(t, recorder.Body.String(), "task_billing_busy")
+		assert.Equal(t, want, c.MustGet(string(constant.ContextKeyRequestErrorAttribution)), tc.name)
 	}
 	assert.Zero(t, calls.Load())
 	var user model.User

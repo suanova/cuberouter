@@ -168,6 +168,11 @@ func TestAttributionForMidjourneyError(t *testing.T) {
 			want: errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "502"},
 		},
 		{
+			name: "upstream billing busy is not local overload",
+			err:  &taskdto.MidjourneyResponse{Code: 4, Description: "task_billing_busy", FromUpstream: true, UpstreamStatusCode: 200},
+			want: errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "response", Code: "task_billing_busy"},
+		},
+		{
 			name: "overload code 30",
 			err:  &taskdto.MidjourneyResponse{Code: 30, Description: "queue full"},
 			want: errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: "429"},
@@ -181,6 +186,8 @@ func TestAttributionForMidjourneyError(t *testing.T) {
 }
 
 func TestTaskErrorAttributionRecognizesGatewayCodes(t *testing.T) {
+	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceUpstream, Category: "http", Code: "503"},
+		taskErrorAttribution(&taskdto.TaskError{Code: "task_billing_busy", StatusCode: 503}))
 	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "model_price_error"},
 		taskErrorAttribution(&taskdto.TaskError{Code: "model_price_error", StatusCode: 400}))
 	require.Equal(t, errattribution.Attribution{Source: errattribution.SourceGateway, Category: "channel", Code: "channel_no_available_key"},

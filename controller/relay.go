@@ -529,6 +529,8 @@ func attributionForMidjourneyError(mjErr *taskdto.MidjourneyResponse) errattribu
 		}
 	}
 	switch mjErr.Description {
+	case "task_billing_busy":
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: code}
 	case "quota_not_enough":
 		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "quota", Code: code}
 	case "get_channel_info_failed", "该任务所属渠道已被禁用":
@@ -570,7 +572,7 @@ func midjourneyErrorCode(description string) string {
 // strings into Description, which must not become metric keys.
 func isKnownMidjourneyErrorDescription(description string) bool {
 	switch description {
-	case "quota_not_enough",
+	case "quota_not_enough", "task_billing_busy",
 		"get_channel_info_failed", "该任务所属渠道已被禁用",
 		"insert_midjourney_task_failed", "update_midjourney_task_failed", "task_billing_reconciliation_required",
 		"copy_response_body_failed", "close_response_body_failed",
@@ -594,6 +596,9 @@ func isKnownMidjourneyErrorDescription(description string) bool {
 func taskErrorAttribution(taskErr *taskdto.TaskError) errattribution.Attribution {
 	if taskErr == nil {
 		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "task_error"}
+	}
+	if taskErr.LocalError && taskErr.Code == "task_billing_busy" {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: taskErr.Code}
 	}
 	cause := ""
 	if taskErr.Error != nil {
