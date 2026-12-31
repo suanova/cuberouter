@@ -28,10 +28,12 @@ import (
 )
 
 type taskSubmissionTestBilling struct {
-	events    *[]string
-	settleErr error
-	onSettle  func()
-	refunds   int
+	events     *[]string
+	settleErr  error
+	reserveErr error
+	reserved   int
+	onSettle   func()
+	refunds    int
 }
 
 func (b *taskSubmissionTestBilling) Settle(int) error {
@@ -48,10 +50,10 @@ func (b *taskSubmissionTestBilling) Refund(*gin.Context) {
 }
 
 func (b *taskSubmissionTestBilling) NeedsRefund() bool        { return b.refunds == 0 }
-func (b *taskSubmissionTestBilling) GetPreConsumedQuota() int { return 0 }
+func (b *taskSubmissionTestBilling) GetPreConsumedQuota() int { return b.reserved }
 func (b *taskSubmissionTestBilling) Reserve(int) error {
 	*b.events = append(*b.events, "reserve")
-	return nil
+	return b.reserveErr
 }
 
 func TestPresentTaskSubmissionUsesNativePresenterAfterPersistence(t *testing.T) {
@@ -137,6 +139,7 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		return &relay.TaskSubmitResult{
+			Quota:          20,
 			UpstreamTaskID: "upstream_private",
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
@@ -159,6 +162,7 @@ func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *t
 
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		return &relay.TaskSubmitResult{
+			Quota:          20,
 			UpstreamTaskID: "upstream_private",
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
@@ -229,9 +233,12 @@ func TestExecuteTaskSubmissionPersistsPinnedPluginProvenance(t *testing.T) {
 	assert.Equal(t, "upstream-private", stored.PrivateData.UpstreamTaskID)
 }
 
-func TestExecuteTaskSubmissionRefundsCancellationBeforeDurableBarrier(t *testing.T) {
+func TestExecuteTaskSubmissionPersistsAcceptedTaskAfterDisconnect(t *testing.T) {
 	events := make([]string, 0, 2)
-	setupTaskSubmissionDatabase(t, true, &events)
+	db := setupTaskSubmissionDatabase(t, true, &events)
+	previous := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previous })
 	billing := &taskSubmissionTestBilling{events: &events}
 	c := taskSubmissionTestContext()
 	requestContext, cancel := context.WithCancel(c.Request.Context())
@@ -241,16 +248,20 @@ func TestExecuteTaskSubmissionRefundsCancellationBeforeDurableBarrier(t *testing
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		cancel()
 		return &relay.TaskSubmitResult{
+			Quota:          20,
 			UpstreamTaskID: "upstream_private",
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
 	})
 
-	assert.Nil(t, outcome)
-	require.NotNil(t, taskErr)
-	assert.Equal(t, "request_cancelled", taskErr.Code)
-	assert.Equal(t, []string{"refund"}, events)
-	assert.Equal(t, 1, billing.refunds)
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
+	assert.Zero(t, billing.refunds)
+	var stored model.Task
+	require.NoError(t, db.Where("task_id = ?", "task_public").First(&stored).Error)
+	assert.Equal(t, "upstream_private", stored.PrivateData.UpstreamTaskID)
+	assert.ErrorIs(t, c.Request.Context().Err(), context.Canceled)
 	assert.False(t, c.Writer.Written())
 }
 
@@ -337,6 +348,7 @@ func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testi
 
 	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 		return &relay.TaskSubmitResult{
+			Quota:          20,
 			UpstreamTaskID: "upstream_private",
 			Platform:       constant.TaskPlatform("plugin"),
 		}, nil
@@ -531,4 +543,30 @@ func taskSubmissionRelayInfo(billing relaycommon.BillingSettler) *relaycommon.Re
 		},
 		ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1, ChannelType: constant.ChannelTypeTaskPlugin},
 	}
+}
+
+func TestPrepaidAcceptedTaskPreservesUnfundedQuote(t *testing.T) {
+	var events []string
+	db := setupTaskSubmissionDatabase(t, true, &events)
+	previous := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previous })
+	billing := &taskSubmissionTestBilling{events: &events, reserved: 80, reserveErr: service.ErrInsufficientWalletQuota}
+	info := taskSubmissionRelayInfo(billing)
+	info.PriceData.Quota = 150
+	info.PriceData.ExactQuota = decimal.NewFromInt(150)
+	outcome, taskErr := executeTaskSubmissionWith(taskSubmissionTestContext(), info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return &relay.TaskSubmitResult{Platform: constant.TaskPlatform("plugin"), UpstreamTaskID: "upstream-accepted", Quota: 150}, nil
+	})
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	assert.Zero(t, billing.refunds)
+	var stored model.Task
+	require.NoError(t, db.Where("task_id = ?", "task_public").First(&stored).Error)
+	assert.Equal(t, "upstream-accepted", stored.PrivateData.UpstreamTaskID)
+	assert.Equal(t, 80, stored.Quota)
+	assert.Equal(t, 80, info.PriceData.Quota)
+	require.NotNil(t, stored.PrivateData.BillingContext)
+	assert.Equal(t, 150, stored.PrivateData.BillingContext.UnfundedSubmitQuote)
+	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
 }

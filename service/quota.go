@@ -731,43 +731,23 @@ func postConsumeQuotaWithResultCount(relayInfo *relaycommon.RelayInfo, quota int
 		return result, orgErr
 	}
 
-	// 1) Consume from wallet quota OR subscription item
-	if relayInfo != nil && relayInfo.BillingSource == BillingSourceSubscription {
-		if relayInfo.SubscriptionId == 0 {
-			return result, errors.New("subscription id is missing")
+	// Legacy paths (including realtime and violation fees) share the same
+	// database balance and must not bypass an outstanding reservation.
+	key := personalTokenForBilling(relayInfo)
+	if relayInfo.BillingSource == BillingSourceSubscription {
+		sub := SubscriptionFunding{subscriptionId: relayInfo.SubscriptionId, token: key}
+		if err := sub.Settle(quota); err != nil {
+			return result, err
 		}
-		delta := int64(quota)
-		if delta != 0 {
-			if err := model.PostConsumeUserSubscriptionDelta(relayInfo.SubscriptionId, delta); err != nil {
-				return result, err
-			}
-			relayInfo.SubscriptionPostDelta += delta
-		}
+		relayInfo.SubscriptionPostDelta += int64(quota)
 	} else {
-		// Wallet
-		if quota > 0 {
-			err = model.DecreaseUserQuota(relayInfo.UserId, quota, false)
-		} else {
-			err = model.IncreaseUserQuota(relayInfo.UserId, -quota, false)
-		}
-		if err != nil {
+		wallet := WalletFunding{userId: relayInfo.UserId, token: key}
+		if err := wallet.Settle(quota); err != nil {
 			return result, err
 		}
 	}
 	result.FundingApplied = true
-
-	if !relayInfo.IsPlayground {
-		if quota > 0 {
-			err = model.DecreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota)
-		} else {
-			err = model.IncreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, -quota)
-		}
-		if err != nil {
-			return result, err
-		}
-		result.TokenApplied = true
-	}
-
+	result.TokenApplied = key.id > 0
 	if sendEmail {
 		if (quota + preConsumedQuota) != 0 {
 			checkAndSendQuotaNotify(relayInfo, quota, preConsumedQuota)

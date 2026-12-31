@@ -68,6 +68,14 @@ func userCacheTTLSeconds() int {
 	return ttl
 }
 
+// InvalidatePrepaidWalletCache drops the cached projection after commit.
+// Reapplying a delta to a concurrently hydrated balance would count it twice.
+func InvalidatePrepaidWalletCache(userId int) {
+	if err := invalidateUserCache(userId); err != nil {
+		common.SysError("failed to invalidate prepaid wallet cache: " + err.Error())
+	}
+}
+
 // invalidateUserCache clears user cache
 func invalidateUserCache(userId int) error {
 	if !common.RedisEnabled {

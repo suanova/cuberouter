@@ -436,15 +436,12 @@ func TestPrepareTieredBillingForSelectedGroupPaidToFreeKeepsFreeModelFalse(t *te
 	assert.Equal(t, 50_000, relayInfo.FinalPreConsumedQuota)
 }
 
-func TestPrepareTieredBillingForSelectedGroupTopUpArrearsAllowsNegativeBalance(t *testing.T) {
+func TestPrepareTieredBillingForSelectedGroupTopUpRejectsInsufficientBalance(t *testing.T) {
 	truncate(t)
 
 	const userID = 701
 	// Balance covers the initial 50k pre-consume (already deducted before this
 	// test's seed) but not the 50k top-up to the more expensive retry group.
-	// The top-up must NOT abort the request: the full delta is deducted, the
-	// uncovered 30k becomes arrears (negative balance), mirroring how
-	// settlement charges a positive delta unconditionally.
 	seedUser(t, userID, 20_000)
 
 	relayInfo := &relaycommon.RelayInfo{
@@ -471,22 +468,14 @@ func TestPrepareTieredBillingForSelectedGroupTopUpArrearsAllowsNegativeBalance(t
 	}
 	relayInfo.Billing = session
 
-	require.Nil(t, PrepareTieredBillingForSelectedGroup(nil, relayInfo))
-
-	// Full reservation recorded; wallet charged the full delta into arrears.
-	assert.Equal(t, 100_000, session.GetPreConsumedQuota())
-	assert.Equal(t, 100_000, relayInfo.FinalPreConsumedQuota)
-	assert.Equal(t, 100_000, relayInfo.TieredBillingSnapshot.EstimatedQuotaAfterGroup)
-	userQuota, err := model.GetUserQuota(userID, false)
+	require.NotNil(t, PrepareTieredBillingForSelectedGroup(nil, relayInfo))
+	assert.Equal(t, 50_000, session.GetPreConsumedQuota())
+	assert.Equal(t, 50_000, relayInfo.FinalPreConsumedQuota)
+	require.ErrorIs(t, session.Settle(80_000), ErrInsufficientWalletQuota)
+	assert.False(t, session.NeedsRefund())
+	userQuota, err := model.GetUserQuota(userID, true)
 	require.NoError(t, err)
-	assert.Equal(t, -30_000, userQuota)
-
-	// Settlement still reconciles against the full reservation: actual 80k
-	// refunds the 20k over-reserve, landing at seed - (actual - initial) = -10k.
-	require.NoError(t, session.Settle(80_000))
-	userQuota, err = model.GetUserQuota(userID, false)
-	require.NoError(t, err)
-	assert.Equal(t, -10_000, userQuota)
+	assert.Equal(t, 20_000, userQuota)
 }
 
 func TestBillingSessionReserveWalletTopUpDecrementsBalance(t *testing.T) {
@@ -1023,4 +1012,12 @@ func BenchmarkRatioBilling_Parallel(b *testing.B) {
 			ratioQuota(usage, false, 1.5, 5.0, 0.1, 1.0, 1.5)
 		}
 	})
+}
+
+func TestPrepaidHigherPriceGroupRequiresAdditionalHold(t *testing.T) {
+	billing := &recordingBillingSettler{preConsumedQuota: 100}
+	info := &relaycommon.RelayInfo{Billing: billing, Prepaid: &relaycommon.PrepaidBudget{QuotaBeforeGroup: 100}, PriceData: types.PriceData{GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 2.5}}}
+	require.Nil(t, PrepareTieredBillingForSelectedGroup(nil, info))
+	assert.Equal(t, 250, info.FinalPreConsumedQuota)
+	assert.Equal(t, []int{250}, billing.reserveTargets)
 }

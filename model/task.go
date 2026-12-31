@@ -280,13 +280,15 @@ type TaskPluginAuthorSnapshot struct {
 
 // TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
 type TaskBillingContext struct {
-	ModelPrice        float64            `json:"model_price,omitempty"`         // 模型单价
-	GroupRatio        float64            `json:"group_ratio,omitempty"`         // 分组倍率
-	UserModelDiscount float64            `json:"user_model_discount,omitempty"` // 用户×模型折扣（1=无折扣），已折叠进 GroupRatio；旧任务缺省 0 视为 1
-	ModelRatio        float64            `json:"model_ratio,omitempty"`         // 模型倍率
-	OtherRatios       map[string]float64 `json:"other_ratios,omitempty"`        // 附加倍率（时长、分辨率等）
-	OriginModelName   string             `json:"origin_model_name,omitempty"`   // 模型名称，必须为OriginModelName
-	PerCallBilling    bool               `json:"per_call_billing,omitempty"`    // 按次计费：跳过轮询阶段的差额结算
+	// A provider already accepted this job but the extra quote could not be funded.
+	UnfundedSubmitQuote int                `json:"unfunded_submit_quote,omitempty"`
+	ModelPrice          float64            `json:"model_price,omitempty"`         // 模型单价
+	GroupRatio          float64            `json:"group_ratio,omitempty"`         // 分组倍率
+	UserModelDiscount   float64            `json:"user_model_discount,omitempty"` // 用户×模型折扣（1=无折扣），已折叠进 GroupRatio；旧任务缺省 0 视为 1
+	ModelRatio          float64            `json:"model_ratio,omitempty"`         // 模型倍率
+	OtherRatios         map[string]float64 `json:"other_ratios,omitempty"`        // 附加倍率（时长、分辨率等）
+	OriginModelName     string             `json:"origin_model_name,omitempty"`   // 模型名称，必须为OriginModelName
+	PerCallBilling      bool               `json:"per_call_billing,omitempty"`    // 按次计费：跳过轮询阶段的差额结算
 	// AutoDuration 标记请求使用了自动时长（Ark duration:-1）：提交时按兜底
 	// 秒数预扣，完成时按上游实际时长等比例结算——按次计费不做差额结算的
 	// 前提下，没有这个标记就会把自动时长请求变成系统性少收。
@@ -1324,6 +1326,8 @@ func IncreaseUserQuotaForRefundTx(tx *gorm.DB, id int, quota int) error {
 	return ErrWalletQuotaLimitExceeded
 }
 
+var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
+
 // UpdateUserQuotaForSettlementTx applies a signed wallet delta inside the
 // settlement transaction, preserving the wallet upper-bound guard for credits.
 func UpdateUserQuotaForSettlementTx(tx *gorm.DB, id int, delta int) error {
@@ -1355,8 +1359,18 @@ func UpdateUserQuotaForSettlementTx(tx *gorm.DB, id int, delta int) error {
 		}
 		return ErrWalletQuotaLimitExceeded
 	}
-	return tx.Model(&User{}).Where("id = ?", id).
-		Update("quota", gorm.Expr("quota + ?", delta)).Error
+	if delta < -common.MaxQuota {
+		return ErrInsufficientWalletQuota
+	}
+	result := tx.Model(&User{}).Where("id = ? AND quota >= ?", id, -delta).
+		Update("quota", gorm.Expr("quota + ?", delta))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrInsufficientWalletQuota
+	}
+	return nil
 }
 
 // SyncUserQuotaCacheForDelta applies the post-commit Redis delta for a wallet

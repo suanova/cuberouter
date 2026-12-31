@@ -47,6 +47,30 @@ func IsMidjourneyFailureStatus(status string) bool {
 	}
 }
 
+// PreConsumeMidjourneyBilling keeps legacy personal tasks wallet-only.
+// Their durable refund marker has no subscription identifier. Organization
+// requests continue to use their existing ledger and session heartbeat.
+func PreConsumeMidjourneyBilling(c *gin.Context, quota int, info *relaycommon.RelayInfo) error {
+	if IsOrganizationBilling(info) {
+		if err := PreConsumeBilling(c, quota, info); err != nil {
+			return err
+		}
+		return nil
+	}
+	if quota == 0 {
+		return nil
+	}
+	if info.BillingSource == BillingSourceSubscription || info.UserSetting.BillingPreference == "subscription_only" {
+		return errors.New("legacy Midjourney billing does not support subscriptions")
+	}
+	session := &BillingSession{relayInfo: info, funding: &WalletFunding{userId: info.UserId, token: personalTokenForBilling(info)}}
+	if err := session.preConsume(quota); err != nil {
+		return err
+	}
+	info.Billing = session
+	return nil
+}
+
 // PrepareMidjourneyTaskBilling sets the durable refund marker before the task is inserted.
 func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.Midjourney, quota int, shouldBill bool) (bool, error) {
 	if task == nil {
@@ -68,6 +92,11 @@ func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.
 		return false, errors.New("legacy Midjourney billing does not support subscriptions")
 	}
 
+	if relayInfo.Billing != nil && !IsOrganizationBilling(relayInfo) && !relayInfo.IsPlayground {
+		// A failure notification can arrive as soon as the insert commits.
+		// Persist the charged key together with the wallet marker.
+		task.TokenId = relayInfo.TokenId
+	}
 	task.Quota = quota
 	task.BillingChannelId = task.ChannelId
 	if relayInfo.ChannelMeta != nil && relayInfo.ChannelId > 0 {
@@ -97,6 +126,13 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 		task.TokenId = relayInfo.TokenId
 		if updateErr := task.UpdateBillingState(); updateErr != nil {
 			return true, fmt.Errorf("update Midjourney billing state: %w", updateErr)
+		}
+		return true, nil
+	}
+
+	if !IsOrganizationBilling(relayInfo) && relayInfo.Billing != nil {
+		if err := relayInfo.Billing.Settle(task.Quota); err != nil {
+			return false, err
 		}
 		return true, nil
 	}

@@ -358,6 +358,18 @@ export function buildQueryRequest(){return {url:"https://provider.example"};}
 export function parseTaskResult(){return {status:"SUCCESS"};}
 `
 
+type taskQuoteReservation struct {
+	relaycommon.BillingSettler
+	reserved int
+}
+
+func (q *taskQuoteReservation) GetPreConsumedQuota() int { return q.reserved }
+
+func (q *taskQuoteReservation) Reserve(target int) error {
+	q.reserved = max(q.reserved, target)
+	return nil
+}
+
 func TestRelayTaskSubmitVideoPriceExactQuotaSingleRound(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -389,12 +401,13 @@ func TestRelayTaskSubmitVideoPriceExactQuotaSingleRound(t *testing.T) {
 	info.OriginModelName = "video-exact-quota-model"
 	info.UserGroup = "default"
 	info.UsingGroup = "default"
-	info.Billing = &service.BillingSession{}
+	info.Billing = &taskQuoteReservation{}
 	pinMappingOrderPlugin(t, c, exactQuotaVideoPlugin)
 
 	result, taskErr := RelayTaskSubmit(c, info)
 	require.Nil(t, taskErr)
 	require.NotNil(t, result)
+	assert.Equal(t, result.Quota, info.Billing.GetPreConsumedQuota())
 	assert.Equal(t, 256849, result.Quota)
 	assert.Equal(t, 256849, info.PriceData.Quota)
 	assert.Equal(t, map[string]float64{"seconds": 10, "size": 0.5}, info.PriceData.OtherRatios())
@@ -438,12 +451,13 @@ func TestRelayTaskSubmitPerCallOtherRatiosExactQuotaSingleRound(t *testing.T) {
 	info.OriginModelName = "percall-exact-model"
 	info.UserGroup = "default"
 	info.UsingGroup = "default"
-	info.Billing = &service.BillingSession{}
+	info.Billing = &taskQuoteReservation{}
 	pinMappingOrderPlugin(t, c, exactQuotaRatioPlugin)
 
 	result, taskErr := RelayTaskSubmit(c, info)
 	require.Nil(t, taskErr)
 	require.NotNil(t, result)
+	assert.Equal(t, result.Quota, info.Billing.GetPreConsumedQuota())
 	assert.Equal(t, 125002, result.Quota)
 	assert.Equal(t, 125002, info.PriceData.Quota)
 	assert.Equal(t, map[string]float64{"seconds": 5, "size": 0.5}, info.PriceData.OtherRatios())
@@ -486,12 +500,13 @@ func TestRelayTaskSubmitTieredExactQuota(t *testing.T) {
 	info.OriginModelName = "tiered-exact-model"
 	info.UserGroup = "default"
 	info.UsingGroup = "default"
-	info.Billing = &service.BillingSession{}
+	info.Billing = &taskQuoteReservation{}
 	pinMappingOrderPlugin(t, c, exactQuotaTieredPlugin)
 
 	result, taskErr := RelayTaskSubmit(c, info)
 	require.Nil(t, taskErr)
 	require.NotNil(t, result)
+	assert.Equal(t, result.Quota, info.Billing.GetPreConsumedQuota())
 	require.NotNil(t, info.TieredBillingSnapshot)
 	assert.Equal(t, "tiered-exact-model", info.TieredBillingSnapshot.ModelName)
 	// 5 seconds × 0.0000007 USD/s × 500000 = 1.75 quota, rounded once to 2.

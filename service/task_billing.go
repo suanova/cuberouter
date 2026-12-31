@@ -177,7 +177,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	if info.PriceData.GroupRatioInfo.HasUserModelDiscount {
 		other["user_model_discount"] = info.PriceData.GroupRatioInfo.UserModelDiscount
 	}
-	if info.QuotaClamp == nil && !info.PriceData.ExactQuota.IsNegative() &&
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.UnfundedSubmitQuote > 0 {
+		other["admin_info"] = map[string]any{"unfunded_submit_quote": bc.UnfundedSubmitQuote}
+	} else if info.QuotaClamp == nil && !info.PriceData.ExactQuota.IsNegative() &&
 		(!info.PriceData.ExactQuota.IsZero() || info.PriceData.Quota == 0) {
 		AttachBillingExact(other, info.PriceData.ExactQuota)
 	}
@@ -1043,16 +1045,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 				return err
 			}
 			if isSubscription {
-				var sub model.UserSubscription
-				if err := model.LockForUpdate(tx).Where("id = ?", task.PrivateData.SubscriptionId).First(&sub).Error; err != nil {
-					return err
-				}
-				newUsed := sub.AmountUsed + int64(quotaDelta)
-				if newUsed < 0 {
-					newUsed = 0
-				}
-				sub.AmountUsed = newUsed
-				if err := tx.Save(&sub).Error; err != nil {
+				if err := model.PostConsumeUserSubscriptionDeltaTx(tx, task.PrivateData.SubscriptionId, int64(quotaDelta)); err != nil {
 					return err
 				}
 			} else {
@@ -1068,16 +1061,8 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, charge TaskQuot
 				} else if err != nil {
 					return err
 				} else {
-					updates := map[string]interface{}{"accessed_time": common.GetTimestamp()}
-					if quotaDelta > 0 {
-						updates["remain_quota"] = gorm.Expr("remain_quota - ?", quotaDelta)
-						updates["used_quota"] = gorm.Expr("used_quota + ?", quotaDelta)
-					} else {
-						refundQuota := -quotaDelta
-						updates["remain_quota"] = gorm.Expr("remain_quota + ?", refundQuota)
-						updates["used_quota"] = gorm.Expr("used_quota - ?", refundQuota)
-					}
-					if err := tx.Model(&model.Token{}).Where("id = ?", tokenId).Updates(updates).Error; err != nil {
+					hold := personalTokenHold{id: token.Id, unlimited: token.UnlimitedQuota}
+					if err := hold.applyTx(tx, quotaDelta); err != nil {
 						return err
 					}
 					tokenUpdated = true

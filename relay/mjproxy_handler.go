@@ -243,38 +243,19 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	}
 	info.PriceData.GroupRatioInfo = priceData.GroupRatioInfo
 
-	userQuota, err := model.GetUserQuota(info.UserId, false)
-	if err != nil {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: err.Error(),
-		}
+	if err := service.PreConsumeMidjourneyBilling(c, priceData.Quota, info); err != nil {
+		return &dto.MidjourneyResponse{Code: 4, Description: err.Error()}
 	}
-
-	// 组织计费不看调用者的个人钱包：钱从组织账户出，个人余额允许为零。
-	preConsumedOrganization := false
 	if service.IsOrganizationBilling(info) {
-		if apiErr := service.PreConsumeBilling(c, priceData.Quota, info); apiErr != nil {
-			return &dto.MidjourneyResponse{
-				Code:        4,
-				Description: apiErr.Error(),
-			}
-		}
-		preConsumedOrganization = true
-		stopOrganizationBillingHeartbeat := service.StartOrganizationBillingSessionHeartbeat(info)
-		defer stopOrganizationBillingHeartbeat()
-	} else if userQuota-priceData.Quota < 0 {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: "quota_not_enough",
-		}
+		stop := service.StartOrganizationBillingSessionHeartbeat(info)
+		defer stop()
 	}
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	baseURL := c.GetString("base_url")
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
 	mjResp, _, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
-		if preConsumedOrganization && info.Billing != nil {
+		if info.Billing != nil {
 			info.Billing.Refund(c)
 		}
 		return &mjResp.Response
@@ -314,7 +295,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	}
 	err = midjourneyTask.Insert()
 	if err != nil {
-		if preConsumedOrganization && info.Billing != nil {
+		if info.Billing != nil {
 			info.Billing.Refund(c)
 		}
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
@@ -324,7 +305,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	if billingErr != nil {
 		common.SysLog("error settling Midjourney quota: " + billingErr.Error())
 	}
-	if !billingPrepared && preConsumedOrganization && info.Billing != nil {
+	if !billingPrepared && info.Billing != nil {
 		// 上游没成功，这笔预扣不会被结算；立刻退回，不等修复协程的租约到期。
 		info.Billing.Refund(c)
 	}
@@ -587,38 +568,19 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	}
 	relayInfo.PriceData.GroupRatioInfo = priceData.GroupRatioInfo
 
-	// 组织计费不走个人余额，改为在提交前预扣组织账本；
-	// inpaint / custom zoom 这类不计费的操作两边都不预扣。
-	preConsumedOrganization := false
-	if service.IsOrganizationBilling(relayInfo) && consumeQuota {
-		if apiErr := service.PreConsumeBilling(c, priceData.Quota, relayInfo); apiErr != nil {
-			return &dto.MidjourneyResponse{
-				Code:        4,
-				Description: apiErr.Error(),
-			}
+	// Inpaint and custom zoom do not consume quota.
+	if consumeQuota {
+		if err := service.PreConsumeMidjourneyBilling(c, priceData.Quota, relayInfo); err != nil {
+			return &dto.MidjourneyResponse{Code: 4, Description: err.Error()}
 		}
-		preConsumedOrganization = true
-		stopOrganizationBillingHeartbeat := service.StartOrganizationBillingSessionHeartbeat(relayInfo)
-		defer stopOrganizationBillingHeartbeat()
-	} else {
-		userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
-		if err != nil {
-			return &dto.MidjourneyResponse{
-				Code:        4,
-				Description: err.Error(),
-			}
-		}
-		if consumeQuota && userQuota-priceData.Quota < 0 {
-			return &dto.MidjourneyResponse{
-				Code:        4,
-				Description: "quota_not_enough",
-			}
+		if service.IsOrganizationBilling(relayInfo) {
+			stop := service.StartOrganizationBillingSessionHeartbeat(relayInfo)
+			defer stop()
 		}
 	}
-
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
-		if preConsumedOrganization && relayInfo.Billing != nil {
+		if relayInfo.Billing != nil {
 			relayInfo.Billing.Refund(c)
 		}
 		return &midjResponseWithStatus.Response
@@ -708,7 +670,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	}
 	err = midjourneyTask.Insert()
 	if err != nil {
-		if preConsumedOrganization && relayInfo.Billing != nil {
+		if relayInfo.Billing != nil {
 			relayInfo.Billing.Refund(c)
 		}
 		return &dto.MidjourneyResponse{
@@ -721,7 +683,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	if billingErr != nil {
 		common.SysLog("error settling Midjourney quota: " + billingErr.Error())
 	}
-	if !billingPrepared && preConsumedOrganization && relayInfo.Billing != nil {
+	if !billingPrepared && relayInfo.Billing != nil {
 		// 上游没成功，这笔预扣不会被结算；立刻退回，不等修复协程的租约到期。
 		relayInfo.Billing.Refund(c)
 	}

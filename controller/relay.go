@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -170,7 +171,24 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	relayInfo.SetEstimatePromptTokens(tokens)
 
-	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
+	_, err = helper.ModelPriceHelper(c, relayInfo, tokens, meta)
+	// Paid token pricing always needs a prompt estimate, even if the
+	// optional analytics counter is disabled. Keep the free/fixed fast path.
+	if err == nil && !needCountToken && !relayInfo.PriceData.UsePrice && (relayInfo.PriceData.ModelRatio > 0 || relayInfo.TieredBillingSnapshot != nil) {
+		if !needSensitiveCheck {
+			meta = request.GetTokenCountMeta()
+		}
+		tokens, err = service.CountRequestToken(c, meta, relayInfo)
+		if err != nil {
+			newAPIError = types.NewError(err, types.ErrorCodeCountTokenFailed)
+			return
+		}
+		relayInfo.SetEstimatePromptTokens(tokens)
+	}
+	if err == nil {
+		err = helper.ApplyPrepaidBudget(relayInfo, tokens, meta)
+	}
+	priceData := relayInfo.PriceData
 	if err != nil {
 		newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 		return
@@ -223,6 +241,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
+			break
+		}
+		if err := helper.ApplyPrepaidBudget(relayInfo, tokens, meta); err != nil {
+			newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 			break
 		}
 		addUsedChannel(c, channel.Id)
@@ -1008,6 +1030,7 @@ func RelayTask(c *gin.Context) {
 // presenters share the same durable task barrier. Its cancellation semantics
 // come from c.Request.Context: native task endpoints use the client context,
 // while the Responses bridge supplies an independently bounded context.
+// Once the provider accepts, persistence must survive client cancellation.
 func executeTaskSubmission(c *gin.Context, relayInfo *relaycommon.RelayInfo) (*taskSubmissionOutcome, *taskdto.TaskError) {
 	return executeTaskSubmissionWith(c, relayInfo, relay.RelayTaskSubmit)
 }
@@ -1094,6 +1117,17 @@ func executeTaskSubmissionWith(
 
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
+		if taskErr == nil && result != nil && (result.UpstreamTaskID != "" || result.Immediate != nil && result.Immediate.Status == model.TaskStatusSuccess) {
+			// An accepted task can still incur charges if the caller leaves.
+			// Keep request values and give the database its own bounded window.
+			clientRequest := c.Request
+			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(clientRequest.Context()), 30*time.Second)
+			c.Request = clientRequest.WithContext(persistCtx)
+			defer func() {
+				c.Request = clientRequest
+				cancel()
+			}()
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -1140,17 +1174,22 @@ func executeTaskSubmissionWith(
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 	}
 
+	var unfundedSubmitQuote int
 	// Reserve any submit-time upward billing adjustment before persistence.
 	// This keeps insertion failures fully refundable while ensuring settlement
 	// after the barrier normally has a zero positive delta.
-	if relayInfo.Billing != nil {
+	if relayInfo.Billing != nil && result.Quota > relayInfo.Billing.GetPreConsumedQuota() {
 		stage = "reserve"
 		diagnostics.reserve("reserve_start", result.Quota)
 		if reserveErr := relayInfo.Billing.Reserve(result.Quota); reserveErr != nil {
 			common.SysError("reserve adjusted task billing error: " + reserveErr.Error())
-			taskErr = service.TaskErrorWrapperLocal(errors.New("insufficient quota for adjusted task cost"), string(types.ErrorCodeInsufficientUserQuota), http.StatusForbidden)
-			diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
-			return nil, taskErr
+			// The provider has accepted this job. Keep the task and the
+			// original hold together even if the late price increase cannot
+			// be funded. Do not turn a live job into a pre-send refund.
+			logger.LogWarn(c, fmt.Sprintf("accepted task adjustment requires reconciliation: reserved=%d quoted=%d", relayInfo.Billing.GetPreConsumedQuota(), result.Quota))
+			unfundedSubmitQuote = result.Quota
+			result.Quota = relayInfo.Billing.GetPreConsumedQuota()
+			relayInfo.PriceData.Quota = result.Quota
 		}
 		diagnostics.reserve("reserve_complete", result.Quota)
 	}
@@ -1175,19 +1214,20 @@ func executeTaskSubmissionWith(
 		autoDuration = relaycommon.TaskRequestsAutoDuration(taskReq)
 	}
 	billingContext := &model.TaskBillingContext{
-		ModelPrice:         relayInfo.PriceData.ModelPrice,
-		GroupRatio:         relayInfo.PriceData.GroupRatioInfo.GroupRatio,
-		UserModelDiscount:  relayInfo.PriceData.GroupRatioInfo.UserModelDiscount,
-		ModelRatio:         relayInfo.PriceData.ModelRatio,
-		OtherRatios:        relayInfo.PriceData.OtherRatios(),
-		OriginModelName:    relayInfo.OriginModelName,
-		PerCallBilling:     common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
-		AutoDuration:       autoDuration,
-		TieredSnapshot:     relayInfo.TieredBillingSnapshot,
-		BillingRuleVersion: common.BillingRuleVersionA1,
+		UnfundedSubmitQuote: unfundedSubmitQuote,
+		ModelPrice:          relayInfo.PriceData.ModelPrice,
+		GroupRatio:          relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+		UserModelDiscount:   relayInfo.PriceData.GroupRatioInfo.UserModelDiscount,
+		ModelRatio:          relayInfo.PriceData.ModelRatio,
+		OtherRatios:         relayInfo.PriceData.OtherRatios(),
+		OriginModelName:     relayInfo.OriginModelName,
+		PerCallBilling:      common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
+		AutoDuration:        autoDuration,
+		TieredSnapshot:      relayInfo.TieredBillingSnapshot,
+		BillingRuleVersion:  common.BillingRuleVersionA1,
 	}
 	exactQuota := relayInfo.PriceData.ExactQuota
-	if relayInfo.QuotaClamp == nil && !exactQuota.IsNegative() && (!exactQuota.IsZero() || result.Quota == 0) {
+	if unfundedSubmitQuote == 0 && relayInfo.QuotaClamp == nil && !exactQuota.IsNegative() && (!exactQuota.IsZero() || result.Quota == 0) {
 		billingContext.ExactQuota = common.FormatExactQuotaState(exactQuota)
 	} else {
 		// 提交时精确值被钳制/非有限（或与正整数 quota 矛盾）：不得写入
