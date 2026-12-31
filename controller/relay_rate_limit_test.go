@@ -212,6 +212,12 @@ func TestRateLimitHTTPPolicyLookupAndRedisUnavailable(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Log{}, &model.User{}))
 	require.NoError(t, db.Create(&model.User{Id: 1, Username: "policy-admin", AuthVersion: 1}).Error)
 	common.OptionMap = map[string]string{}
+	fresh := httptest.NewRecorder()
+	initial, _ := gin.CreateTestContext(fresh)
+	initial.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	GetOptions(initial)
+	require.True(t, gjson.Get(fresh.Body.String(), "supports_model_rate_limit_policy").Bool())
+	assert.False(t, gjson.Get(fresh.Body.String(), `data.#(key=="ModelRateLimitPolicy")`).Exists())
 	body, err := common.Marshal(OptionUpdateRequest{Key: service.RateLimitOption, Value: raw})
 	require.NoError(t, err)
 	saved := httptest.NewRecorder()
@@ -656,6 +662,22 @@ func TestRateLimitHTTPCountOnlyDoesNotReserveOutput(t *testing.T) {
 	assert.Equal(t, http.StatusOK, limitRequest(r, "").Code, "local counting never dispatches an upstream request")
 }
 
+func TestRateLimitHTTPModerationInputOnly(t *testing.T) {
+	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":10,"enabled":true}]}`
+	r := rateLimitRouter(t, policy, func(c *gin.Context) {
+		c.Request.URL.Path = "/v1/moderations"
+		limits := middleware.RequestLimits(c, "public")
+		req := &dto.GeneralOpenAIRequest{}
+		require.NoError(t, limits.ApplyDefaultOutputLimit(c, req))
+		require.Nil(t, req.MaxTokens)
+		if limits.Admit(c, req, 10, 0) {
+			service.MarkRateLimitSent(c)
+		}
+	})
+	assert.Equal(t, http.StatusOK, limitRequest(r, "").Code)
+	assert.Equal(t, http.StatusTooManyRequests, limitRequest(r, "").Code)
+}
+
 func TestRateLimitHTTPCompletionCandidates(t *testing.T) {
 	const policy = `{"mode":"rules","output_budget":40,"rules":[{"id":1,"model":"public","metric":"tokens","window_seconds":60,"limit":100,"enabled":true}]}`
 	r := rateLimitRouter(t, policy, func(c *gin.Context) {
@@ -665,6 +687,10 @@ func TestRateLimitHTTPCompletionCandidates(t *testing.T) {
 		var req dto.GeneralOpenAIRequest
 		require.NoError(t, common.UnmarshalBodyReusable(c, &req))
 		if err := limits.ApplyDefaultOutputLimit(c, &req); err != nil {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		if err := limits.ValidateOutputChannel(c, &req, constant.ChannelTypeOpenAI); err != nil {
 			c.Status(http.StatusBadRequest)
 			return
 		}
@@ -687,6 +713,9 @@ func TestRateLimitHTTPCompletionCandidates(t *testing.T) {
 		{`{"prompt":"a","max_tokens":1000,"max_tokens":10}`, 400},
 		{`{"prompt":"a","max_completion_tokens":30,"MAX_COMPLETION_TOKENS":10}`, 400},
 		{`{"prompt":"a","N":2}`, 400},
+		{`{"prompt":"a","max_tokens":30,"max_completion_tokens":10}`, 400},
+		{`{"prompt":"a","max_tokens":10,"max_completion_tokens":30}`, 400},
+		{`{"prompt":"a","max_tokens":10,"max_completion_tokens":10}`, 200},
 	} {
 		rec := httptest.NewRecorder()
 		request := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(tc.body))
@@ -972,6 +1001,7 @@ func TestRateLimitHTTPRejectsLostOutputCap(t *testing.T) {
 		{"responses explicit", constant.ChannelTypeCodex, types.RelayFormatOpenAIResponses, `{"model":"public","input":"hi","max_output_tokens":15}`},
 		{"claude zero", constant.ChannelTypeAnthropic, types.RelayFormatClaude, `{"model":"public","messages":[{}],"max_tokens":0}`},
 		{"claude legacy zero", constant.ChannelTypeAnthropic, types.RelayFormatClaude, `{"model":"public","messages":[{}],"max_tokens_to_sample":0}`},
+		{"conflicting caps", constant.ChannelTypeOpenAI, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":2,"max_completion_tokens":3}`},
 		{"cohere zero", constant.ChannelTypeCohere, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":0}`},
 		{"baidu zero", constant.ChannelTypeBaidu, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":0}`},
 		{"baidu rounds up", constant.ChannelTypeBaidu, types.RelayFormatOpenAI, `{"model":"public","messages":[{}],"max_tokens":1}`},
@@ -1028,6 +1058,8 @@ func TestRateLimitHTTPDefaultOutputOnConvertedAndReplayBodies(t *testing.T) {
 				modelName := "public"
 				if tc.name == "RPM only" {
 					modelName = "other"
+					chat := &dto.GeneralOpenAIRequest{MaxTokens: common.GetPointer(uint(2)), MaxCompletionTokens: common.GetPointer(uint(3))}
+					require.NoError(t, middleware.RequestLimits(c, modelName).ValidateOutputChannel(c, chat, constant.ChannelTypeOpenAI))
 				}
 				limits := middleware.RequestLimits(c, modelName)
 				require.NoError(t, limits.ApplyDefaultOutputLimit(c, request))

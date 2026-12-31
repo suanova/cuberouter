@@ -331,10 +331,10 @@ func (m ModelLimits) ValidateOutputChannel(c *gin.Context, req dto.Request, chan
 		}
 		limit = r.MaxTokens
 		if r.MaxCompletionTokens != nil {
-			limit = r.MaxCompletionTokens
-			if r.MaxTokens != nil && *r.MaxTokens < *limit {
-				limit = r.MaxTokens
+			if limit != nil && *limit != *r.MaxCompletionTokens {
+				return errors.New("max_tokens and max_completion_tokens must match under a TPM output limit")
 			}
+			limit = r.MaxCompletionTokens
 		}
 	case *dto.OpenAIResponsesRequest:
 		limit = r.MaxOutputTokens
@@ -551,6 +551,10 @@ func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) b
 			budget = m.output
 		}
 		switch req.(type) {
+		case *dto.GeneralOpenAIRequest:
+			if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
+				budget = 0
+			}
 		case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest, *dto.AlphaSearchRequest:
 			budget = 0
 		}
