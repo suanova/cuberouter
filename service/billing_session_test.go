@@ -425,14 +425,23 @@ func TestPrepaidFailedSettlementRecordsUncollectedDelta(t *testing.T) {
 	assert.Equal(t, 5, key.RemainQuota)
 	require.NoError(t, model.DB.First(&user, user.Id).Error)
 	assert.Equal(t, 20, user.Quota)
-	var logs []model.Log
-	require.NoError(t, model.LOG_DB.Where("type = ? AND user_id = ?", model.LogTypeSystem, user.Id).Find(&logs).Error)
+	// Exercise the same log listing and redaction used for reconciliation
+	// by operators without root privileges, even with consume logs disabled.
+	logs, total, err := model.GetAllLogs(model.LogTypeSystem, 0, 0, "", user.Username, "", 0, 100, 0, "", "", "", "", 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
 	require.Len(t, logs, 1)
+	model.FormatAdminLogs(logs)
+	assert.Equal(t, user.Id, logs[0].UserId)
+	assert.Equal(t, "预付费结算待核对", logs[0].Content)
+	assert.NotContains(t, model.StripUserHiddenLogFields(logs[0].Other), "prepaid_settlement_pending")
 	var entry struct {
 		Admin map[string]any `json:"admin_info"`
 	}
 	require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &entry))
 	assert.Equal(t, info.RequestId, entry.Admin["request_id"])
+	assert.Equal(t, BillingSourceWallet, entry.Admin["funding_source"])
+	assert.EqualValues(t, key.Id, entry.Admin["token_id"])
 	assert.Equal(t, true, entry.Admin["prepaid_settlement_pending"])
 	assert.EqualValues(t, 80, entry.Admin["reserved"])
 	assert.EqualValues(t, 95, entry.Admin["actual"])
