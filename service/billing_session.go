@@ -61,6 +61,11 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	if s.settled {
 		return nil
 	}
+	if s.settlementStarted {
+		// A failed commit may have succeeded at the database. Replaying a
+		// wallet delta without a durable idempotency key could double charge.
+		return errors.New("prepaid settlement already flagged for reconciliation")
+	}
 	delta := actualQuota - s.preConsumedQuota
 	if delta == 0 {
 		s.settled = true
@@ -70,6 +75,22 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	// error defer return the original reservation.
 	s.settlementStarted = true
 	if err := s.funding.Settle(delta); err != nil {
+		// The normal consume log is optional and records usage, not the
+		// amount collected. Keep a separate, request-correlated audit item.
+		info := s.relayInfo
+		common.SysError(fmt.Sprintf("prepaid settlement requires reconciliation request=%s user=%d source=%s reserved=%d actual=%d delta=%d", info.RequestId, info.UserId, s.funding.Source(), s.preConsumedQuota, actualQuota, delta))
+		if model.LOG_DB != nil {
+			model.RecordLogWithAdminInfo(info.UserId, info.ActorUserId, model.LogTypeSystem, "预付费结算待核对", map[string]any{
+				"prepaid_settlement_pending": true,
+				"request_id":                 info.RequestId,
+				"funding_source":             s.funding.Source(),
+				"subscription_id":            info.SubscriptionId,
+				"token_id":                   info.TokenId,
+				"reserved":                   s.preConsumedQuota,
+				"actual":                     actualQuota,
+				"delta":                      delta,
+			})
+		}
 		return err
 	}
 	s.fundingSettled = true

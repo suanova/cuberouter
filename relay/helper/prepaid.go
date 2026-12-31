@@ -40,19 +40,26 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+var errUnboundedCustomTool = errors.New("priced custom tools have no enforceable call limit")
+
 // ApplyPrepaidBudget freezes a per-candidate upstream limit and prices the
 // aggregate output. Unpriced/free groups do not rewrite the client's request.
 func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) error {
 	price := &info.PriceData
 	group := price.GroupRatioInfo.GroupRatio
 	snap := info.TieredBillingSnapshot
-	if group == 0 || (snap == nil && ((price.UsePrice && price.ModelPrice == 0) || (!price.UsePrice && price.ModelRatio == 0))) {
+	freeBase := snap == nil && ((price.UsePrice && price.ModelPrice == 0) || (!price.UsePrice && price.ModelRatio == 0))
+	if group == 0 {
 		return nil
 	}
 	if info.Prepaid != nil {
 		return nil
 	}
-	if !price.UsePrice && len(meta.Files) > 0 {
+	metered := !price.UsePrice && !freeBase
+	if metered && (info.RelayMode == relayconstant.RelayModeAudioTranscription || info.RelayMode == relayconstant.RelayModeAudioTranslation || info.RelayMode == relayconstant.RelayModeAudioSpeech || info.RelayFormat == types.RelayFormatOpenAIRealtime || info.RelayFormat == types.RelayFormatOpenAIImage) {
+		return errors.New("this metered media request has no enforceable prepaid output limit")
+	}
+	if metered && len(meta.Files) > 0 {
 		return errors.New("metered media inputs require a bounded price")
 	}
 	budget := &relaycommon.PrepaidBudget{Candidates: 1, PromptTokens: max(promptTokens, common.PreConsumedQuota, len(meta.CombineText))}
@@ -63,7 +70,7 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 	switch request := info.Request.(type) {
 	case *dto.GeneralOpenAIRequest:
 		if info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeCompletions {
-			if !price.UsePrice && request.MaxTokens != nil && request.MaxCompletionTokens != nil {
+			if metered && request.MaxTokens != nil && request.MaxCompletionTokens != nil {
 				return errors.New("conflicting output token limits")
 			}
 			output = &request.MaxTokens
@@ -71,20 +78,23 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 				output = &request.MaxCompletionTokens
 			}
 			candidates = request.N
-			if _, batch := request.Prompt.([]any); batch && !price.UsePrice {
+			if _, batch := request.Prompt.([]any); batch && metered {
 				return errors.New("batch completions need a bounded prepaid price")
 			}
-			if !price.UsePrice && (len(request.Audio) > 0 || len(request.SearchParameters) > 0) {
+			if metered && (len(request.Audio) > 0 || len(request.SearchParameters) > 0) {
 				return errors.New("unbounded audio or search request")
 			}
-			if strings.HasSuffix(model, "search-preview") {
-				toolPrice = operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearchPreview, model)
-			} else if request.WebSearchOptions != nil {
+			for _, tool := range request.Tools {
+				if info.IsPricedCustomTool(tool.Function.Name) {
+					return errUnboundedCustomTool
+				}
+			}
+			if !freeBase && !strings.HasSuffix(model, "search-preview") && request.WebSearchOptions != nil {
 				return errors.New("web search requires a priced search model or a bounded Responses tool")
 			}
 		}
 	case *dto.ClaudeRequest:
-		if !price.UsePrice && request.MaxTokensToSample != nil {
+		if metered && request.MaxTokensToSample != nil {
 			return errors.New("prepaid messages require max_tokens instead of max_tokens_to_sample")
 		}
 		output = &request.MaxTokens
@@ -95,12 +105,16 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 			}
 			var tools []struct {
 				Type    string
+				Name    string
 				MaxUses *int `json:"max_uses"`
 			}
 			if err := common.Unmarshal(raw, &tools); err != nil {
 				return err
 			}
 			for _, tool := range tools {
+				if info.IsPricedCustomTool(tool.Name) {
+					return errUnboundedCustomTool
+				}
 				if !strings.HasPrefix(tool.Type, "web_search") {
 					continue
 				}
@@ -112,13 +126,16 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 			toolPrice = float64(budget.ToolCalls) * operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearch, model)
 		}
 	case *dto.OpenAIResponsesRequest:
-		if !price.UsePrice && (request.PreviousResponseID != "" || len(request.Conversation) > 0 || len(request.Prompt) > 0) {
+		if metered && (request.PreviousResponseID != "" || len(request.Conversation) > 0 || len(request.Prompt) > 0) {
 			return errors.New("stored response context has no local prepaid input bound")
 		}
 		output = &request.MaxOutputTokens
 		var highest float64
 		for _, tool := range request.GetToolsMap() {
 			name, _ := tool["type"].(string)
+			if customName, _ := tool["name"].(string); info.IsPricedCustomTool(customName) {
+				return errUnboundedCustomTool
+			}
 			if name == "function" || name == "custom" {
 				continue
 			}
@@ -135,7 +152,7 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 			toolPrice = highest * float64(budget.ToolCalls)
 		}
 	case *dto.GeminiChatRequest:
-		if (len(request.Requests) > 0 || request.CachedContent != "") && !price.UsePrice {
+		if (len(request.Requests) > 0 || request.CachedContent != "") && metered {
 			return errors.New("batch generation needs a bounded prepaid price")
 		}
 		output = &request.GenerationConfig.MaxOutputTokens
@@ -145,12 +162,18 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 				toolPrice = operation_setting.GetToolPriceForModel(dto.BuildInToolGoogleSearch, model)
 			}
 		}
-	default:
-		if !price.UsePrice && (info.RelayFormat == types.RelayFormatOpenAIRealtime || info.RelayFormat == types.RelayFormatOpenAIImage || info.RelayMode == relayconstant.RelayModeAudioSpeech) {
-			return errors.New("this metered media request has no enforceable prepaid output limit")
-		}
+	case *dto.AlphaSearchRequest:
+		toolPrice = operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearchPreview, model)
 	}
-	if output != nil && !price.UsePrice {
+	// The settlement fallback charges one preview call independently from
+	// calls recorded on the response (including the Alpha Search endpoint).
+	if info.RelayMode != relayconstant.RelayModeResponses && strings.HasSuffix(model, "search-preview") {
+		toolPrice += operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearchPreview, model)
+	}
+	if freeBase && toolPrice == 0 {
+		return nil
+	}
+	if output != nil && metered {
 		if candidates != nil {
 			budget.Candidates = *candidates
 		}
@@ -271,7 +294,7 @@ func unambiguousPrepaidFields(object gjson.Result, nested bool) bool {
 // overrides. Never consume the sender's reader or silently rewrite passthrough.
 func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.NewAPIError {
 	budget := info.Prepaid
-	if budget == nil || (budget.MaxTokens == 0 && budget.ToolCalls == 0) {
+	if budget == nil {
 		return nil
 	}
 	invalid := types.NewErrorWithStatusCode(errors.New("upstream output or tool limits do not match the prepaid budget"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -284,7 +307,11 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 		return invalid
 	}
 	defer reader.Close()
+	type namedTool struct {
+		Name string `json:"name"`
+	}
 	var wire struct {
+		Functions     []namedTool                    `json:"functions"`
 		MaxTokens     *int                           `json:"max_tokens"`
 		MaxCompletion *int                           `json:"max_completion_tokens"`
 		MaxOutput     *int                           `json:"max_output_tokens"`
@@ -293,16 +320,21 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 		Generation    dto.GeminiChatGenerationConfig `json:"generationConfig"`
 		ToolCalls     *int                           `json:"max_tool_calls"`
 		Tools         []struct {
-			Type                  string `json:"type"`
-			MaxUses               *int   `json:"max_uses"`
-			GoogleSearch          any    `json:"googleSearch"`
-			GoogleSearchRetrieval any    `json:"googleSearchRetrieval"`
+			namedTool
+			Function              namedTool   `json:"function"`
+			Custom                namedTool   `json:"custom"`
+			FunctionDeclarations  []namedTool `json:"functionDeclarations"`
+			SnakeDeclarations     []namedTool `json:"function_declarations"`
+			Type                  string      `json:"type"`
+			MaxUses               *int        `json:"max_uses"`
+			GoogleSearch          any         `json:"googleSearch"`
+			GoogleSearchRetrieval any         `json:"googleSearchRetrieval"`
 		} `json:"tools"`
 		Parameters json.RawMessage `json:"parameters"`
 		ExtraBody  json.RawMessage `json:"extra_body"`
 	}
 	payload, err := io.ReadAll(reader)
-	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), false) || wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0 {
+	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), false) || (budget.MaxTokens > 0 && (wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0)) {
 		return invalid
 	}
 	if budget.MaxTokens > 0 {
@@ -345,7 +377,22 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 	}
 	model := info.GetBillingModelName()
 	var cost, maxRate float64
+	for _, function := range wire.Functions {
+		if info.IsPricedCustomTool(function.Name) {
+			return invalid
+		}
+	}
 	for _, tool := range wire.Tools {
+		// max_tool_calls bounds built-in tools only. A priced user-defined
+		// function could be emitted multiple times, including after conversion.
+		if info.IsPricedCustomTool(tool.Name) || info.IsPricedCustomTool(tool.Function.Name) || info.IsPricedCustomTool(tool.Custom.Name) {
+			return invalid
+		}
+		for _, declaration := range append(tool.FunctionDeclarations, tool.SnakeDeclarations...) {
+			if info.IsPricedCustomTool(declaration.Name) {
+				return invalid
+			}
+		}
 		switch {
 		case tool.GoogleSearch != nil || tool.GoogleSearchRetrieval != nil:
 			cost += operation_setting.GetToolPriceForModel(dto.BuildInToolGoogleSearch, model)

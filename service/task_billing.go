@@ -42,6 +42,7 @@ var ErrTaskSessionInUse = errors.New("organization billing session already used"
 // holding the same session lock as expiry repair. The channel baseline must
 // be durable before a poller can apply a difference to it.
 func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
+	task.FlagUnfundedSubmitQuote()
 	if task.OrganizationBillingSessionId == 0 {
 		return task.InsertWithContext(ctx)
 	}

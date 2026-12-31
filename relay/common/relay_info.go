@@ -17,6 +17,7 @@ import (
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -876,6 +877,12 @@ func (info *RelayInfo) GetBillingModelName() string {
 		return info.BillingModelName
 	}
 	return info.OriginModelName
+}
+
+// IsPricedCustomTool follows CountBillableToolCall's reserved-name policy.
+func (info *RelayInfo) IsPricedCustomTool(name string) bool {
+	_, reserved := reservedBillableToolNames[name]
+	return name != "" && !reserved && operation_setting.GetToolPriceForModel(name, info.GetBillingModelName()) > 0
 }
 
 func (info *RelayInfo) GetUpstreamModelName() string {

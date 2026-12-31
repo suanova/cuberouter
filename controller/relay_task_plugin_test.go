@@ -546,27 +546,57 @@ func taskSubmissionRelayInfo(billing relaycommon.BillingSettler) *relaycommon.Re
 }
 
 func TestPrepaidAcceptedTaskPreservesUnfundedQuote(t *testing.T) {
-	var events []string
-	db := setupTaskSubmissionDatabase(t, true, &events)
-	previous := common.LogConsumeEnabled
-	common.LogConsumeEnabled = false
-	t.Cleanup(func() { common.LogConsumeEnabled = previous })
-	billing := &taskSubmissionTestBilling{events: &events, reserved: 80, reserveErr: service.ErrInsufficientWalletQuota}
-	info := taskSubmissionRelayInfo(billing)
-	info.PriceData.Quota = 150
-	info.PriceData.ExactQuota = decimal.NewFromInt(150)
-	outcome, taskErr := executeTaskSubmissionWith(taskSubmissionTestContext(), info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
-		return &relay.TaskSubmitResult{Platform: constant.TaskPlatform("plugin"), UpstreamTaskID: "upstream-accepted", Quota: 150}, nil
-	})
-	require.Nil(t, taskErr)
-	require.NotNil(t, outcome)
-	assert.Zero(t, billing.refunds)
-	var stored model.Task
-	require.NoError(t, db.Where("task_id = ?", "task_public").First(&stored).Error)
-	assert.Equal(t, "upstream-accepted", stored.PrivateData.UpstreamTaskID)
-	assert.Equal(t, 80, stored.Quota)
-	assert.Equal(t, 80, info.PriceData.Quota)
-	require.NotNil(t, stored.PrivateData.BillingContext)
-	assert.Equal(t, 150, stored.PrivateData.BillingContext.UnfundedSubmitQuote)
-	assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+	for _, stage := range []string{"immediate", "polled", "failure"} {
+		t.Run(stage, func(t *testing.T) {
+			db, events := setupTaskUsageFailureRun(t, true)
+			defer service.WaitForBackgroundWork()
+			previous := common.LogConsumeEnabled
+			common.LogConsumeEnabled = false
+			t.Cleanup(func() { common.LogConsumeEnabled = previous })
+			billing := &taskSubmissionTestBilling{events: events, reserved: 80, reserveErr: service.ErrInsufficientWalletQuota}
+			info := taskSubmissionRelayInfo(billing)
+			info.UserQuota = 1_000_000
+			info.PriceData.UsePrice = true
+			info.PriceData.Quota = 150
+			info.PriceData.ExactQuota = decimal.NewFromInt(150)
+			outcome, taskErr := executeTaskSubmissionWith(taskSubmissionTestContext(), info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				result := &relay.TaskSubmitResult{Platform: constant.TaskPlatform("plugin"), UpstreamTaskID: "upstream-accepted", Quota: 150}
+				if stage == "immediate" {
+					result.Immediate = &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
+				}
+				return result, nil
+			})
+			require.Nil(t, taskErr)
+			require.NotNil(t, outcome)
+			assert.Zero(t, billing.refunds)
+			var stored model.Task
+			require.NoError(t, db.Where("task_id = ?", "task_public").First(&stored).Error)
+			assert.Equal(t, "upstream-accepted", stored.PrivateData.UpstreamTaskID)
+			assert.Equal(t, 80, stored.Quota)
+			assert.Equal(t, 80, info.PriceData.Quota)
+			require.NotNil(t, stored.PrivateData.BillingContext)
+			assert.Equal(t, 150, stored.PrivateData.BillingContext.UnfundedSubmitQuote)
+			assert.True(t, stored.PrivateData.BillingContext.ExactQuotaUnavailable)
+			if stage != "immediate" {
+				assert.Nil(t, stored.PrivateData.BillingContext.PendingSubmitReconciliation)
+				original := stored.Status
+				stored.Status = model.TaskStatusSuccess
+				if stage == "failure" {
+					stored.Status = model.TaskStatusFailure
+				}
+				won, err := stored.UpdateWithStatus(original)
+				require.NoError(t, err)
+				require.True(t, won)
+				stored = model.Task{}
+				require.NoError(t, db.Where("task_id = ?", "task_public").First(&stored).Error)
+			}
+			if stage == "failure" {
+				assert.Nil(t, stored.PrivateData.BillingContext.PendingSubmitReconciliation)
+				return
+			}
+			assert.Equal(t, &model.TaskSubmitReconciliation{Quoted: 150, Reserved: 80, Shortfall: 70}, stored.PrivateData.BillingContext.PendingSubmitReconciliation)
+			assert.False(t, stored.SettlementPending)
+			assert.Equal(t, 80, stored.Quota)
+		})
+	}
 }

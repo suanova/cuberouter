@@ -293,7 +293,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	if billingErr != nil {
 		common.SysLog("error consuming Midjourney quota: " + billingErr.Error())
 	}
-	err = midjourneyTask.Insert()
+	err = service.InsertMidjourneyTask(info, midjourneyTask, billingPrepared)
 	if err != nil {
 		if info.Billing != nil {
 			info.Billing.Refund(c)
@@ -325,11 +325,13 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			Other:       other,
 			UsageSource: model.LogUsageSourceMJ,
 		}))
-		// 组织计费的用量记在组织账本上，个人看板保持零增长。
-		if !service.IsOrganizationBilling(info) {
-			model.UpdateUserUsedQuotaAndRequestCount(info.UserId, midjourneyTask.Quota)
+		// Prepaid personal tasks posted both counters in the insert transaction.
+		if info.Billing == nil || service.IsOrganizationBilling(info) {
+			if !service.IsOrganizationBilling(info) {
+				model.UpdateUserUsedQuotaAndRequestCount(info.UserId, midjourneyTask.Quota)
+			}
+			model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 		}
-		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 	}
 	c.Writer.WriteHeader(mjResp.StatusCode)
 	respBody, err := json.Marshal(midjResponse)
@@ -668,7 +670,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	if billingErr != nil {
 		common.SysLog("error consuming Midjourney quota: " + billingErr.Error())
 	}
-	err = midjourneyTask.Insert()
+	err = service.InsertMidjourneyTask(relayInfo, midjourneyTask, billingPrepared)
 	if err != nil {
 		if relayInfo.Billing != nil {
 			relayInfo.Billing.Refund(c)
@@ -703,11 +705,13 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			Other:       other,
 			UsageSource: model.LogUsageSourceMJ,
 		}))
-		// 组织计费的用量记在组织账本上，个人看板保持零增长。
-		if !service.IsOrganizationBilling(relayInfo) {
-			model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, midjourneyTask.Quota)
+		// Prepaid personal tasks posted both counters in the insert transaction.
+		if relayInfo.Billing == nil || service.IsOrganizationBilling(relayInfo) {
+			if !service.IsOrganizationBilling(relayInfo) {
+				model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, midjourneyTask.Quota)
+			}
+			model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 		}
-		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 	}
 
 	if midjResponse.Code == 22 { //22-排队中，说明任务已存在

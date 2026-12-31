@@ -20,8 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package service
 
 import (
-	"github.com/gin-gonic/gin"
-	"github.com/stretchr/testify/assert"
+	"context"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -29,7 +28,9 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
+	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -312,7 +313,7 @@ func TestPrepaidMidjourneyWallet(t *testing.T) {
 	prepared, err := PrepareMidjourneyTaskBilling(info, task, 60, true)
 	require.NoError(t, err)
 	require.True(t, prepared)
-	require.NoError(t, task.Insert())
+	require.NoError(t, InsertMidjourneyTask(info, task, prepared))
 	var stored model.Midjourney
 	require.NoError(t, model.DB.First(&stored, task.Id).Error)
 	assert.Equal(t, key.Id, stored.TokenId)
@@ -328,4 +329,113 @@ func TestPrepaidMidjourneyWallet(t *testing.T) {
 	require.NoError(t, model.DB.First(&key, key.Id).Error)
 	assert.Equal(t, 15, key.RemainQuota)
 	assert.Equal(t, 60, key.UsedQuota)
+}
+
+func TestPrepaidMidjourneyImmediateRefundAndInsertRollback(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		setupServiceTestDB(t)
+		require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+		runPrepaidMidjourneyRefund(t)
+	})
+	t.Run("external", func(t *testing.T) {
+		db, _ := setupOrganizationExternalConcurrencyDB(t)
+		require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Midjourney{}, &model.Log{}))
+		runPrepaidMidjourneyRefund(t)
+	})
+}
+
+func runPrepaidMidjourneyRefund(t *testing.T) {
+	t.Helper()
+	user := createServiceTestUser(t, common.GetUUID()[:8], common.RoleCommonUser)
+	t.Cleanup(func() {
+		WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		for _, row := range []any{&model.Log{}, &model.Midjourney{}, &model.Token{}} {
+			require.NoError(t, model.DB.Unscoped().Where("user_id = ?", user.Id).Delete(row).Error)
+		}
+		require.NoError(t, model.DB.Unscoped().Delete(&user).Error)
+	})
+	require.NoError(t, model.DB.Model(&user).Update("quota", 100).Error)
+	channel := model.Channel{Name: common.GetUUID()}
+	require.NoError(t, model.DB.Create(&channel).Error)
+	t.Cleanup(func() { require.NoError(t, model.DB.Unscoped().Delete(&channel).Error) })
+	missing := model.Channel{Name: common.GetUUID()}
+	require.NoError(t, model.DB.Create(&missing).Error)
+	require.NoError(t, model.DB.Unscoped().Delete(&missing).Error)
+	key := model.Token{UserId: user.Id, Key: common.GetUUID(), UnlimitedQuota: true, RemainQuota: 17}
+	require.NoError(t, model.DB.Create(&key).Error)
+	info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: key.Id, TokenKey: key.Key, TokenUnlimited: true}
+	ctx := &gin.Context{}
+	for _, fail := range []bool{true, false} {
+		require.NoError(t, PreConsumeMidjourneyBilling(ctx, 60, info))
+		task := &model.Midjourney{UserId: user.Id, MjId: common.GetUUID(), ChannelId: channel.Id}
+		model.ApplyMidjourneyBillingScope(task, info)
+		prepared, err := PrepareMidjourneyTaskBilling(info, task, 60, true)
+		require.NoError(t, err)
+		if fail {
+			task.BillingChannelId = missing.Id
+			require.Error(t, InsertMidjourneyTask(info, task, prepared))
+			var count int64
+			require.NoError(t, model.DB.Model(&model.Midjourney{}).Where("user_id = ?", user.Id).Count(&count).Error)
+			assert.Zero(t, count)
+			assert.True(t, info.Billing.NeedsRefund())
+		} else {
+			require.NoError(t, InsertMidjourneyTask(info, task, prepared))
+			assert.False(t, info.Billing.NeedsRefund())
+			var worker model.Midjourney
+			require.NoError(t, model.DB.First(&worker, task.Id).Error)
+			require.True(t, RefundMidjourneyQuota(context.Background(), &worker, "provider failed"))
+			applied, err := SettleMidjourneyTaskBilling(info, task, prepared)
+			require.NoError(t, err)
+			assert.True(t, applied)
+			require.True(t, RefundMidjourneyQuota(context.Background(), task, "replay"))
+		}
+		info.Billing.Refund(ctx)
+		WaitForBackgroundWork()
+		require.NoError(t, model.DB.First(&key, key.Id).Error)
+		assert.Equal(t, 17, key.RemainQuota)
+		assert.Zero(t, key.UsedQuota)
+		require.NoError(t, model.DB.First(&user, user.Id).Error)
+		assert.Equal(t, 100, user.Quota)
+		assert.Zero(t, user.UsedQuota)
+		require.NoError(t, model.DB.First(&channel, channel.Id).Error)
+		assert.Zero(t, channel.UsedQuota)
+	}
+}
+
+func TestPrepaidFailedSettlementRecordsUncollectedDelta(t *testing.T) {
+	setupServiceTestDB(t)
+	enabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = enabled })
+	user := createServiceTestUser(t, "prepaidgap", common.RoleCommonUser)
+	require.NoError(t, model.DB.Model(&user).Update("quota", 100).Error)
+	key := model.Token{UserId: user.Id, Key: common.GetUUID(), RemainQuota: 85}
+	require.NoError(t, model.DB.Create(&key).Error)
+	info := &relaycommon.RelayInfo{RequestId: common.GetUUID(), UserId: user.Id, TokenId: key.Id, TokenKey: key.Key}
+	info.UserSetting.BillingPreference = "wallet_only"
+	ctx := &gin.Context{}
+	session, apiErr := NewBillingSession(ctx, info, 80)
+	require.Nil(t, apiErr)
+	require.ErrorIs(t, session.Settle(95), ErrInsufficientTokenQuota)
+	session.Refund(ctx)
+	WaitForBackgroundWork()
+	require.Error(t, session.Settle(85))
+	require.NoError(t, model.DB.First(&key, key.Id).Error)
+	assert.Equal(t, 5, key.RemainQuota)
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	assert.Equal(t, 20, user.Quota)
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ? AND user_id = ?", model.LogTypeSystem, user.Id).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	var entry struct {
+		Admin map[string]any `json:"admin_info"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &entry))
+	assert.Equal(t, info.RequestId, entry.Admin["request_id"])
+	assert.Equal(t, true, entry.Admin["prepaid_settlement_pending"])
+	assert.EqualValues(t, 80, entry.Admin["reserved"])
+	assert.EqualValues(t, 95, entry.Admin["actual"])
+	assert.EqualValues(t, 15, entry.Admin["delta"])
+	assert.NotContains(t, logs[0].Other, key.Key)
 }

@@ -165,3 +165,64 @@ func TestPrepaidRejectsAmbiguousWireLimits(t *testing.T) {
 		require.NoError(t, cleanup.Close())
 	}
 }
+
+func TestPrepaidPricedCustomToolsNeedAnEnforceableBound(t *testing.T) {
+	const toolName = "ticket_lookup_prepaid"
+	operation_setting.SetToolPriceForTest(toolName, 8)
+	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest(toolName) })
+	for _, req := range []dto.Request{
+		&dto.ClaudeRequest{Tools: []map[string]any{{"name": toolName}}},
+		&dto.OpenAIResponsesRequest{Tools: []byte(`[{"type":"function","name":"ticket_lookup_prepaid"}]`), MaxToolCalls: common.GetPointer(uint(1))},
+		&dto.OpenAIResponsesRequest{Tools: []byte(`[{"type":"custom","name":"ticket_lookup_prepaid"}]`)},
+		&dto.GeneralOpenAIRequest{Tools: []dto.ToolCallRequest{{Type: "function", Function: dto.FunctionRequest{Name: toolName}}}},
+	} {
+		info := &relaycommon.RelayInfo{Request: req, RelayMode: relayconstant.RelayModeChatCompletions, PriceData: hosttypes.PriceData{ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+		require.ErrorIs(t, ApplyPrepaidBudget(info, 20, &types.TokenCountMeta{}), errUnboundedCustomTool)
+	}
+	info := &relaycommon.RelayInfo{Request: &dto.ClaudeRequest{Tools: []map[string]any{{"name": "unpriced_fn"}}, MaxTokens: common.GetPointer(uint(10))}, RelayFormat: types.RelayFormatClaude, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+	for _, raw := range []string{
+		`{"max_tokens":10,"tools":[{"name":"ticket_lookup_prepaid"}]}`,
+		`{"max_tokens":10,"tools":[{"function":{"name":"ticket_lookup_prepaid"}}]}`,
+		`{"max_tokens":10,"tools":[{"functionDeclarations":[{"name":"ticket_lookup_prepaid"}]}]}`,
+	} {
+		body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(raw))
+		require.NoError(t, err)
+		require.NotNil(t, ValidatePrepaidBody(info, body))
+		require.NoError(t, cleanup.Close())
+	}
+}
+
+func TestPrepaidAlphaSearchAndMeteredAudio(t *testing.T) {
+	info := &relaycommon.RelayInfo{Request: &dto.AlphaSearchRequest{}, OriginModelName: "gpt-4o", PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 2}, FreeModel: true}}
+	require.NoError(t, ApplyPrepaidBudget(info, 0, &types.TokenCountMeta{}))
+	rate := operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearchPreview, info.OriginModelName)
+	require.Positive(t, rate)
+	assert.Equal(t, common.QuotaFromFloat(math.Ceil(rate/1000*common.QuotaPerUnit*2)), info.PriceData.QuotaToPreConsume)
+	assert.False(t, info.PriceData.FreeModel)
+	for _, mode := range []int{relayconstant.RelayModeAudioTranslation, relayconstant.RelayModeAudioTranscription} {
+		info = &relaycommon.RelayInfo{RelayMode: mode, PriceData: hosttypes.PriceData{ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+		require.Error(t, ApplyPrepaidBudget(info, 100, &types.TokenCountMeta{}))
+		info.PriceData.UsePrice = true
+		info.PriceData.ModelPrice = 0.1
+		require.NoError(t, ApplyPrepaidBudget(info, 100, &types.TokenCountMeta{}))
+	}
+}
+
+func TestPrepaidFreeToPaidTieredRetryFreezesOutputLimit(t *testing.T) {
+	t.Setenv("PREPAID_DEFAULT_MAX_OUTPUT_TOKENS", "100")
+	req := &dto.OpenAIResponsesRequest{}
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIResponses, Request: req, TieredBillingSnapshot: &billingexpr.BillingSnapshot{ExprString: `c * 2`, QuotaPerUnit: 1_000_000}, PriceData: hosttypes.PriceData{FreeModel: true}}
+	require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+	assert.Nil(t, req.MaxOutputTokens)
+	info.PriceData.GroupRatioInfo.GroupRatio = 3
+	require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+	require.NotNil(t, req.MaxOutputTokens)
+	assert.Equal(t, uint(100), *req.MaxOutputTokens)
+	assert.Equal(t, 600, info.PriceData.QuotaToPreConsume)
+	assert.False(t, info.PriceData.FreeModel)
+	body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(`{"model":"unbounded"}`))
+	require.NoError(t, err)
+	defer cleanup.Close()
+	require.NotNil(t, ValidatePrepaidBody(info, body))
+}

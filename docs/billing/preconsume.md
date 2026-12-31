@@ -10,8 +10,8 @@
 
 - 按量文本生成在缺省输出上限时使用环境变量 `PREPAID_DEFAULT_MAX_OUTPUT_TOKENS`，默认 8192。管理员可配置正整数，建议按模型能力设置。显式的零、冲突上限和超出校验范围的值会被拒绝。网关不缩减用户明确传入的上限来迁就余额。
 - OpenAI Chat 和 Completions、Responses、Claude Messages、Gemini 生成请求均使用每个候选的输出上限。预留时按候选总输出计价。按量计费仍估算输入，即使关闭可选的 Token 统计。表达式计费复用编译结果，按用量变量的上界计算。时间、请求规则和用量阶梯取各分支中最高的一项，即使当前估价为零也会检查其他分支。支持非负常量、加乘、正数常量除法、`tier`、`min`、`max`、`ceil`、`floor` 和非负操作数的 `abs`。减法、以用量为分母、直接用请求参数作为价格等无法安全估算的表达式会被拒绝。
-- Responses 中配置了单价的内置工具需要 `max_tool_calls`，按最高单价和总次数预留。Claude 搜索需要正整数 `max_uses`。Gemini 搜索和搜索预览按现有单次附加费预留。
-- 网关在协议转换、渠道参数覆盖后再次检查输出和工具上限。透传原文缺少可验证上限、按量实时会话、未定价的媒体输入、仅引用历史对话 ID 的请求等无法确定预算的请求会被拒绝。文本输入按本地估计、保底值和最终请求体字节数中的最大值预留，渠道添加系统提示等导致预算增大时先补足。这个保守估计会暂时占用更多余额。按次定价不强加文本输出上限。免费分组切换到付费分组时先建立预扣，再发送。更贵的分组或异步任务重试须先补足差额。
+- Responses 中配置了单价的内置工具需要 `max_tool_calls`，按最高单价和总次数预留。Claude 搜索需要正整数 `max_uses`。Gemini 搜索、Alpha Search 和搜索预览按现有单次附加费预留。若模型基础单价为零，仍需覆盖有单独价格的工具。自定义工具的调用次数不受 `max_tool_calls` 约束，网关会拒绝配置了按次收费的自定义工具。
+- 网关在协议转换、渠道参数覆盖后再次检查输出和工具上限。透传原文缺少可验证上限、按量实时会话、按量语音转录或翻译、未定价的媒体输入、仅引用历史对话 ID 的请求等无法确定预算的请求会被拒绝。文本输入按本地估计、保底值和最终请求体字节数中的最大值预留，渠道添加系统提示等导致预算增大时先补足。这个保守估计会暂时占用更多余额。按次定价不强加文本输出上限。免费分组切换到付费分组时先建立预扣，再发送。更贵的分组或异步任务重试须先补足差额。
 
 旧版 Midjourney 和换脸接口也在提交前预留个人钱包和 Key，组织请求沿用组织账本。旧版任务没有订阅退款标识，仅允许订阅的个人账户不能提交付费任务。
 
@@ -19,7 +19,29 @@
 
 个人钱包或订阅与对应 Key 在同一个数据库事务里增减。余额和 Key 的扣减使用条件更新，订阅在事务内检查剩余额度。Redis 是缓存，预留、追加和结算不依赖异步批量刷盘。启用批量统计仍可减少用量统计的写入。升级时应先排空旧节点尚未落库的余额增量，再统一切换节点，避免旧版本继续从缓存放行。
 
-结算按实际用量退差。实际应收超过预留并且余额不足时，保留原预扣和失败记录供核对。异步任务获上游受理后，即便客户端断开，也会在独立的 30 秒时限内尝试完成入库和结算。提交时报价上涨且追加失败时，保留原有预扣，并在任务的 `billing_context.unfunded_submit_quote` 保存未获足额预留的**完整报价**，供人工核对。不得将报价直接当作已收金额。
+结算按实际用量退差。实际应收超过预留并且余额不足时，保留原预扣，并在系统日志 `预付费结算待核对` 的 `other.admin_info` 中记录 `request_id`、资金来源、订阅和 Key 标识、原预留 `reserved`、最终应收 `actual` 和带符号的差额 `delta`。这条记录不依赖消费日志开关。若日志库不可用，需同时排查服务错误日志。每笔按请求 ID 核对，数据库提交结果不明时禁止直接重放扣款。异步任务获上游受理后，即便客户端断开，也会在独立的 30 秒时限内尝试完成入库和结算。提交时报价上涨且追加失败时，保留原有预扣，并在任务的 `billing_context.unfunded_submit_quote` 保存未获足额预留的**完整报价**，供人工核对。不得将报价直接当作已收金额。
+
+对已成功的按次任务，若缺少可信的最终用量结算计划，网关将 `pending_submit_reconciliation` 与终态一同落库。即时成功和轮询成功走同一规则。对象中的 `quoted` 为完整报价，`reserved` 为原预留，`shortfall` 为二者的差额。失败任务走正常退款流程。人工核对时应按任务 ID 与实际用量、支付流水和既有调账记录比对。该标记用于核对，不构成扣款授权，也不会启动自动补扣。
+
+以下查询只读，适用于 SQLite（含 JSON 函数）和 MySQL。结果不含完整的任务私有数据。
+
+```sql
+SELECT id, task_id, user_id, quota,
+       json_extract(private_data, '$.billing_context.pending_submit_reconciliation') AS review
+FROM tasks
+WHERE status = 'SUCCESS' AND NOT settlement_pending
+  AND json_extract(private_data, '$.billing_context.pending_submit_reconciliation') IS NOT NULL;
+```
+
+PostgreSQL 可按同样条件筛查。
+
+```sql
+SELECT id, task_id, user_id, quota,
+       private_data -> 'billing_context' -> 'pending_submit_reconciliation' AS review
+FROM tasks
+WHERE status = 'SUCCESS' AND NOT settlement_pending
+  AND private_data -> 'billing_context' -> 'pending_submit_reconciliation' IS NOT NULL;
+```
 
 输入 Token、本地估算与供应商计数可能有偏差。动态计价表达式、供应商自行追加的费用和任务完成时的实际用量也可能偏离估价。额度保护不能保证供应商费用均可收回。重点监控结算失败、任务报价差异和数据库错误。个人钱包退款没有跨重启的独立幂等凭据，遇到提交结果未知时应先核账。
 

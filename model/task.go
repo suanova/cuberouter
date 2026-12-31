@@ -278,6 +278,14 @@ type TaskPluginAuthorSnapshot struct {
 	URL  string `json:"url,omitempty"`
 }
 
+// TaskSubmitReconciliation is an operator review item, never a debit
+// instruction. The provider quote alone is not verified final usage.
+type TaskSubmitReconciliation struct {
+	Reserved  int `json:"reserved"`
+	Quoted    int `json:"quoted"`
+	Shortfall int `json:"shortfall"`
+}
+
 // TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
 type TaskBillingContext struct {
 	// A provider already accepted this job but the extra quote could not be funded.
@@ -307,7 +315,23 @@ type TaskBillingContext struct {
 	OrganizationSessionRefunded bool `json:"organization_session_refunded,omitempty"`
 	// Only newer organization tasks post the channel baseline in the same
 	// transaction as the task. A legacy precharge alone is not proof of posting.
-	ChannelQuotaRecorded bool `json:"channel_quota_recorded,omitempty"`
+	ChannelQuotaRecorded        bool                      `json:"channel_quota_recorded,omitempty"`
+	PendingSubmitReconciliation *TaskSubmitReconciliation `json:"pending_submit_reconciliation,omitempty"`
+}
+
+// FlagUnfundedSubmitQuote freezes the discrepancy with the successful
+// terminal state. An authoritative completion plan takes precedence.
+func (t *Task) FlagUnfundedSubmitQuote() {
+	bc := t.PrivateData.BillingContext
+	if t.Status != TaskStatusSuccess || bc == nil || !bc.PerCallBilling || bc.TieredSnapshot != nil || bc.UnfundedSubmitQuote <= t.Quota || bc.PendingSubmitReconciliation != nil {
+		return
+	}
+	if pending := t.PrivateData.PendingSettlement; pending != nil && pending.Plan != nil && pending.Plan.Settle {
+		return
+	}
+	snapshot := *bc
+	snapshot.PendingSubmitReconciliation = &TaskSubmitReconciliation{Reserved: t.Quota, Quoted: bc.UnfundedSubmitQuote, Shortfall: bc.UnfundedSubmitQuote - t.Quota}
+	t.PrivateData.BillingContext = &snapshot
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）
@@ -1442,6 +1466,7 @@ func (t *Task) UpdateWithStatusTx(tx *gorm.DB, fromStatus TaskStatus) (bool, err
 			t.fillRefundRetryDiscountRatio()
 			t.SettlementPending = t.Quota != 0 || (hasCharge && snapshot.Plan.Quota > 0)
 		case TaskStatusSuccess:
+			t.FlagUnfundedSubmitQuote()
 			t.SettlementPending = hasCharge
 		default:
 			t.SettlementPending = false
