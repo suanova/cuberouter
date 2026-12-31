@@ -333,6 +333,8 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		tokenName := c.GetString("token_name")
 		logContent := fmt.Sprintf("模型固定价格 %.2f，有效倍率 %.2f，操作 %s", priceData.ModelPrice, priceData.GroupRatioInfo.GroupRatio, constant.MjActionSwapFace)
 		other := service.GenerateMjOtherInfo(info, priceData)
+		service.RecordUpstreamAcceptance(c)
+		service.AttachUpstreamAttempts(c, other)
 		model.RecordConsumeLog(c, info.UserId, service.RelayConsumeLogParams(info, model.RecordConsumeLogParams{
 			ChannelId:   billingChannelId,
 			ModelName:   modelName,
@@ -730,6 +732,8 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		tokenName := c.GetString("token_name")
 		logContent := fmt.Sprintf("模型固定价格 %.2f，有效倍率 %.2f，操作 %s，ID %s", priceData.ModelPrice, priceData.GroupRatioInfo.GroupRatio, midjRequest.Action, midjResponse.Result)
 		other := service.GenerateMjOtherInfo(relayInfo, priceData)
+		service.RecordUpstreamAcceptance(c)
+		service.AttachUpstreamAttempts(c, other)
 		model.RecordConsumeLog(c, relayInfo.UserId, service.RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{
 			ChannelId:   billingChannelId,
 			ModelName:   modelName,

@@ -217,8 +217,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
-		relayInfo.RetryIndex = retryParam.GetRetry()
+	// The channel selector can reset its counter on group changes. The
+	// request-wide limit is fixed at admission and never resets.
+	maxRetries := max(0, common.RetryTimes)
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		relayInfo.RetryIndex = attempt
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
@@ -226,13 +229,18 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		addUsedChannel(c, channel.Id)
+		service.BeginUpstreamAttempt(c, channel.Id)
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+			service.MarkUpstreamNotSent(c)
+			service.FailUpstreamAttempt(c, "billing_admission")
 			newAPIError = billingErr
 			break
 		}
 
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
+			service.MarkUpstreamNotSent(c)
+			service.FailUpstreamAttempt(c, "read_body")
 			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
 			if common.IsRequestBodyTooLargeError(bodyErr) || errors.Is(bodyErr, common.ErrRequestBodyTooLarge) {
 				newAPIError = types.NewErrorWithStatusCode(bodyErr, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
@@ -262,11 +270,22 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
+		// Only locally constructed failures before dispatch are safe.
+		// Missing instrumentation on other adapters is inconclusive.
+		switch newAPIError.GetErrorCode() {
+		case types.ErrorCodeChannelHeaderOverrideInvalid, types.ErrorCodeChannelModelMappedError,
+			types.ErrorCodeChannelParamOverrideInvalid, types.ErrorCodeChannelAwsClientError,
+			types.ErrorCodeChannelInvalidKey, types.ErrorCodeConvertRequestFailed:
+			service.MarkUpstreamNotSent(c)
+		}
+		service.FailUpstreamAttempt(c, string(newAPIError.GetErrorCode()))
+
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
-		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
+		if relayInfo.AbnormalStreamSettled || !shouldRetry(c, newAPIError, maxRetries-attempt) {
 			break
 		}
+		retryParam.AdvanceRelayRetry(maxRetries - attempt)
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
@@ -389,6 +408,13 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	return channel, nil
 }
 
+// A retry can never carry additional provider cost. Timeouts, 429s and
+// status codes alone do not prove that execution was rejected.
+func allowUpstreamRetry(c *gin.Context, remaining int) bool {
+	return remaining > 0 && c.Request != nil && c.Request.Context().Err() == nil &&
+		!service.UpstreamAttemptMayHaveRun(c) && !service.GetChannelConstraints(c).SuppressesRetry()
+}
+
 func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
 	if c.GetString(service.StudioExecutionContext) != "" {
 		return false
@@ -399,17 +425,11 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		return false
 	}
+	if types.IsSkipRetryError(openaiErr) || !allowUpstreamRetry(c, retryTimes) {
+		return false
+	}
 	if types.IsChannelError(openaiErr) {
 		return true
-	}
-	if types.IsSkipRetryError(openaiErr) {
-		return false
-	}
-	if retryTimes <= 0 {
-		return false
-	}
-	if service.GetChannelConstraints(c).SuppressesRetry() {
-		return false
 	}
 	code := openaiErr.StatusCode
 	if code >= 200 && code < 300 {
@@ -682,6 +702,7 @@ func processChannelErrorWithAttribution(c *gin.Context, channelError types.Chann
 		other["admin_info"] = adminInfo
 		service.AppendTaskPluginContextAuditInfo(c, other)
 		attachUpstreamErrorDiagnostics(c, other, err, relayInfo)
+		service.AttachUpstreamAttempts(c, other)
 		startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
 		if startTime.IsZero() {
 			startTime = time.Now()
@@ -770,6 +791,7 @@ func recordRelayUsageFailure(c *gin.Context, relayInfo *relaycommon.RelayInfo, c
 	if relayInfo != nil {
 		params.DiscountRatio = relayInfo.PriceData.GroupRatioInfo.UserModelDiscount
 	}
+	service.AttachUpstreamAttempts(c, other)
 	model.RecordUsageFailureLog(c, userId, service.RelayConsumeLogParams(relayInfo, params))
 }
 
@@ -867,6 +889,9 @@ func RelayMidjourney(c *gin.Context) {
 		return
 	}
 
+	if midjourneyUsageFailureMode(relayInfo.RelayMode) {
+		service.BeginUpstreamAttempt(c, c.GetInt("channel_id"))
+	}
 	var mjErr *taskdto.MidjourneyResponse
 	switch relayInfo.RelayMode {
 	case relayconstant.RelayModeMidjourneyNotify:
@@ -883,6 +908,9 @@ func RelayMidjourney(c *gin.Context) {
 	//err = relayMidjourneySubmit(c, relayMode)
 	log.Println(mjErr)
 	if mjErr != nil {
+		if common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted) {
+			service.FailUpstreamAttempt(c, "midjourney_submit_failed")
+		}
 		recordMidjourneyUsageFailure(c, relayInfo, mjErr)
 		statusCode := http.StatusBadRequest
 		if mjErr.Code == 30 {
@@ -1034,9 +1062,11 @@ func executeTaskSubmissionWith(
 			relayInfo.Billing.Refund(c)
 		}
 		if taskErr != nil {
+			service.FailUpstreamAttempt(c, taskErr.Code)
 			recordTaskSubmissionUsageFailure(c, relayInfo, taskErr)
 		}
 	}()
+	lastAttempt := 0
 	stage = "before_attempt"
 	if requestErr := c.Request.Context().Err(); requestErr != nil {
 		diagnostics.cancelled("before_attempt", 0)
@@ -1051,10 +1081,15 @@ func executeTaskSubmissionWith(
 		Retry:       common.GetPointer(0),
 	}
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	// The channel selector can reset its counter on group changes. The
+	// request-wide limit is fixed at admission and never resets.
+	maxRetries := max(0, common.RetryTimes)
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		lastAttempt = attempt + 1
+		relayInfo.RetryIndex = attempt
 		stage = "select_channel"
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
-			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
+			diagnostics.cancelled("before_attempt", lastAttempt)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 			break
 		}
@@ -1062,7 +1097,7 @@ func executeTaskSubmissionWith(
 
 		if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
 			channel = lockedCh
-			if retryParam.GetRetry() > 0 {
+			if attempt > 0 {
 				if setupErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName); setupErr != nil {
 					taskErr = service.TaskErrorWrapperLocal(setupErr.Err, "setup_locked_channel_failed", http.StatusInternalServerError)
 					break
@@ -1077,11 +1112,13 @@ func executeTaskSubmissionWith(
 				break
 			}
 		}
-		diagnostics.attempt(retryParam.GetRetry()+1, channel, relayInfo.LockedChannel != nil)
+		diagnostics.attempt(lastAttempt, channel, relayInfo.LockedChannel != nil)
 
 		addUsedChannel(c, channel.Id)
+		service.BeginUpstreamAttempt(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
+			service.MarkUpstreamNotSent(c)
 			stage = "read_body"
 			if common.IsRequestBodyTooLargeError(bodyErr) || errors.Is(bodyErr, common.ErrRequestBodyTooLarge) {
 				taskErr = service.TaskErrorWrapperLocal(bodyErr, "read_request_body_failed", http.StatusRequestEntityTooLarge)
@@ -1095,15 +1132,22 @@ func executeTaskSubmissionWith(
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
-			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
+			if taskErr == nil && result != nil {
+				service.RecordUpstreamAcceptance(c)
+			}
+			diagnostics.cancelled("after_submit", lastAttempt)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 			break
 		}
 		if taskErr == nil {
-			diagnostics.attemptSucceeded(retryParam.GetRetry()+1, result)
+			if result != nil {
+				service.RecordUpstreamAcceptance(c)
+			}
+			diagnostics.attemptSucceeded(lastAttempt, result)
 			break
 		}
 
+		service.FailUpstreamAttempt(c, taskErr.Code)
 		if !taskErr.LocalError {
 			processChannelErrorWithAttribution(c,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
@@ -1113,11 +1157,12 @@ func executeTaskSubmissionWith(
 				taskErrorAttribution(taskErr))
 		}
 
-		willRetry := shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry())
-		diagnostics.attemptFailed(retryParam.GetRetry()+1, channel, taskErr, willRetry)
+		willRetry := shouldRetryTaskRelay(c, channel.Id, taskErr, maxRetries-attempt)
+		diagnostics.attemptFailed(lastAttempt, channel, taskErr, willRetry)
 		if !willRetry {
 			break
 		}
+		retryParam.AdvanceRelayRetry(maxRetries - attempt)
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
@@ -1136,7 +1181,7 @@ func executeTaskSubmissionWith(
 		return nil, taskErr
 	}
 	if requestErr := c.Request.Context().Err(); requestErr != nil {
-		diagnostics.cancelled("before_reserve", retryParam.GetRetry()+1)
+		diagnostics.cancelled("before_reserve", lastAttempt)
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 	}
 
@@ -1155,7 +1200,7 @@ func executeTaskSubmissionWith(
 		diagnostics.reserve("reserve_complete", result.Quota)
 	}
 	if requestErr := c.Request.Context().Err(); requestErr != nil {
-		diagnostics.cancelled("before_insert", retryParam.GetRetry()+1)
+		diagnostics.cancelled("before_insert", lastAttempt)
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 	}
 
@@ -1325,10 +1370,7 @@ func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskEr
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		return false
 	}
-	if retryTimes <= 0 {
-		return false
-	}
-	if service.GetChannelConstraints(c).SuppressesRetry() {
+	if !allowUpstreamRetry(c, retryTimes) {
 		return false
 	}
 	if taskErr.StatusCode == http.StatusTooManyRequests {

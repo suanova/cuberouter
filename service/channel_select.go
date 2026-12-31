@@ -77,6 +77,25 @@ func (p *RetryParam) IncreaseRetry() {
 	*p.Retry++
 }
 
+// AdvanceRelayRetry reserves a chance for later auto groups within the
+// remaining request budget. The first selection may have happened in the
+// distributor with a different RetryParam; use the group actually selected.
+func (p *RetryParam) AdvanceRelayRetry(remaining int) {
+	if p.TokenGroup == "auto" && common.GetContextKeyBool(p.Ctx, constant.ContextKeyTokenCrossGroupRetry) {
+		groups := GetRequestAutoGroups(p.Ctx, common.GetContextKeyString(p.Ctx, constant.ContextKeyUserGroup))
+		current := common.GetContextKeyString(p.Ctx, constant.ContextKeyAutoGroup)
+		for i, group := range groups {
+			if current == group && remaining > 0 && remaining <= len(groups)-i-1 {
+				common.SetContextKey(p.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
+				p.SetRetry(0)
+				p.resetNextTry = false
+				return
+			}
+		}
+	}
+	p.IncreaseRetry()
+}
+
 func (p *RetryParam) ResetRetryNextTry() {
 	p.resetNextTry = true
 }
@@ -84,38 +103,9 @@ func (p *RetryParam) ResetRetryNextTry() {
 // CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies the requirements.
 // 尝试获取一个满足要求的随机渠道。
 //
-// For "auto" tokenGroup with cross-group Retry enabled:
-// 对于启用了跨分组重试的 "auto" tokenGroup：
-//
-//   - Each group will exhaust all its priorities before moving to the next group.
-//     每个分组会用完所有优先级后才会切换到下一个分组。
-//
-//   - Uses ContextKeyAutoGroupIndex to track current group index.
-//     使用 ContextKeyAutoGroupIndex 跟踪当前分组索引。
-//
-//   - Uses ContextKeyAutoGroupRetryIndex to track the global Retry count when current group started.
-//     使用 ContextKeyAutoGroupRetryIndex 跟踪当前分组开始时的全局重试次数。
-//
-//   - priorityRetry = Retry - startRetryIndex, represents the priority level within current group.
-//     priorityRetry = Retry - startRetryIndex，表示当前分组内的优先级级别。
-//
-//   - When GetRandomSatisfiedChannel returns nil (priorities exhausted), moves to next group.
-//     当 GetRandomSatisfiedChannel 返回 nil（优先级用完）时，切换到下一个分组。
-//
-// Example flow (2 groups, each with 2 priorities, RetryTimes=3):
-// 示例流程（2个分组，每个有2个优先级，RetryTimes=3）：
-//
-//	Retry=0: GroupA, priority0 (startRetryIndex=0, priorityRetry=0)
-//	         分组A, 优先级0
-//
-//	Retry=1: GroupA, priority1 (startRetryIndex=0, priorityRetry=1)
-//	         分组A, 优先级1
-//
-//	Retry=2: GroupA exhausted → GroupB, priority0 (startRetryIndex=2, priorityRetry=0)
-//	         分组A用完 → 分组B, 优先级0
-//
-//	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
-//	         分组B, 优先级1
+// Retry counts priority levels within one group. A relay uses
+// AdvanceRelayRetry to allocate its remaining attempts across auto groups.
+// Switching groups never increases the request-wide retry budget.
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	var channel *model.Channel
 	var err error

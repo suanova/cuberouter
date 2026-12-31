@@ -195,6 +195,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	}
 	appendTaskLogInfo(task, other)
 	attachQuotaSaturation(c, info, other)
+	AttachUpstreamAttempts(c, other)
 	model.RecordConsumeLog(c, info.UserId, RelayConsumeLogParams(info, model.RecordConsumeLogParams{
 		ChannelId:   info.ChannelId,
 		ModelName:   info.OriginModelName,

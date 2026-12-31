@@ -221,6 +221,14 @@ func ApplyOriginTaskAffinity(c *gin.Context, info *relaycommon.RelayInfo) *dto.T
 // 构建/发送/解析上游请求 → 提交后计费调整(AdjustBillingOnSubmit)。
 // 共享控制器编排负责未落库退款、最终额度预留、落库和结算。
 func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
+	// Validation and construction precede the only submit call. A plugin
+	// returning a local error after that boundary may already have run.
+	dispatched := false
+	defer func() {
+		if !dispatched {
+			service.MarkUpstreamNotSent(c)
+		}
+	}()
 	info.InitChannelMeta(c)
 
 	// Ark 风格视频端点（/v1/videos/generations/tasks）仅对 doubao/astraflow
@@ -399,6 +407,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 
 	// 9. 发送请求
+	dispatched = true
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
@@ -408,7 +417,10 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(resp.Body)
+		responseBody, readErr := io.ReadAll(resp.Body)
+		if readErr == nil {
+			service.CaptureUpstreamErrorUsage(resp, responseBody)
+		}
 		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode)
 	}
 

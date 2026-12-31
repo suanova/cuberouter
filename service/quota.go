@@ -277,6 +277,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	if settleErr != nil {
 		logContent += ", 结算失败"
 	}
+	recordUpstreamUsage(ctx, &dto.Usage{PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens}, relayInfo.AbnormalStreamSettled)
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	attachSettleFailure(other, settleErr)
@@ -290,6 +291,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		}
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
+	AttachUpstreamAttempts(ctx, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     usage.InputTokens,
@@ -436,6 +438,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	if settleErr != nil {
 		logContent += ", 结算失败"
 	}
+	recordUpstreamUsage(ctx, usage, relayInfo.AbnormalStreamSettled)
 	other := GenerateAudioOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	attachSettleFailure(other, settleErr)
@@ -449,6 +452,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		}
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
+	AttachUpstreamAttempts(ctx, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, RelayConsumeLogParams(relayInfo, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     usage.PromptTokens,

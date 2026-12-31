@@ -212,6 +212,7 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 
 	service.MarkUpstreamAttempted(c)
 	conn, resp, dialErr := websocket.DefaultDialer.DialContext(context.Background(), requestURL, header)
+	service.RecordUpstreamResponse(c, resp)
 	if dialErr != nil {
 		if resp != nil {
 			apiErr := types.NewErrorWithStatusCode(
