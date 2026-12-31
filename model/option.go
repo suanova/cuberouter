@@ -33,6 +33,10 @@ const (
 	defaultImagePriceOption    = "{}"
 )
 
+// CompletionRatioMetaOptionKey 由 GetOptions 按当前倍率实时合成，不属于可持久化配置；
+// 历史行既不能加载进 OptionMap，也不能通过 UpdateOption 写入。
+const CompletionRatioMetaOptionKey = "CompletionRatioMeta"
+
 func AllOption() ([]*Option, error) {
 	var options []*Option
 	var err error
@@ -245,11 +249,19 @@ func InitOptionMap() {
 func loadOptionsFromDatabase() {
 	options, _ := AllOption()
 	for _, option := range options {
+		if option.Key == CompletionRatioMetaOptionKey {
+			continue
+		}
 		err := updateOptionMap(option.Key, option.Value)
 		if err != nil {
 			common.SysLog("failed to update option map: " + err.Error())
 		}
 	}
+	// 该 key 由 GetOptions 实时合成；若内存中还留有历史快照（例如删库后尚未重启），
+	// 每轮同步都清掉，避免继续下发旧值。
+	common.OptionMapRWMutex.Lock()
+	delete(common.OptionMap, CompletionRatioMetaOptionKey)
+	common.OptionMapRWMutex.Unlock()
 }
 
 func SyncOptions(frequency int) {
@@ -261,6 +273,9 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == CompletionRatioMetaOptionKey {
+		return errors.New("CompletionRatioMeta 为系统合成配置项，不支持修改")
+	}
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
 	}
