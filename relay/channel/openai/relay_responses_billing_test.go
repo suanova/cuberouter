@@ -3,8 +3,10 @@ package openai
 import (
 	"bytes"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +42,72 @@ func newOrganizationRelayUsageTest(t *testing.T, body string, stream bool) (*gin
 	require.Nil(t, service.BeginOrganizationRelay(info))
 	resp.StatusCode = http.StatusOK
 	return c, resp, info
+}
+
+func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		tts, stream bool
+		body        string
+		expected    *int
+	}{
+		{"pcm duration estimated locally", true, false, "pcm data", nil},
+		{"speech stream missing usage", true, true, "data: [DONE]\n\n", nil},
+		{"speech stream empty usage", true, true, "data: " + `{"usage":{}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"speech stream zero report", true, true, "data: " + `{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(0)},
+		{"TTS breakdown only", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(7)},
+		{"TTS total overflow", true, true, "data: " + `{"usage":{"input_tokens":` + strconv.Itoa(math.MaxInt) + `,"output_tokens":1}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS conflicting total", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":2}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS negative count", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":-1}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS standalone zero", true, true, "data: " + `{"usage":{"output_tokens":0}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS zero pair", true, true, "data: " + `{"usage":{"input_tokens":0,"output_tokens":0}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(0)},
+		{"STT mixed zero aliases", false, false, `{"usage":{"input_tokens":0,"completion_tokens":0}}`, nil},
+		{"STT zero prompt pair", false, false, `{"usage":{"prompt_tokens":0,"completion_tokens":0}}`, common.GetPointer(0)},
+		{"STT zero input pair", false, false, `{"usage":{"input_tokens":0,"output_tokens":0}}`, common.GetPointer(0)},
+		{"speech stream with provider usage", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(7)},
+		{"transcript empty usage", false, false, `{"text":"hello","usage":{}}`, nil},
+		{"transcript zero report", false, false, `{"text":"hello","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, common.GetPointer(0)},
+		{"audio breakdown without total", false, false, `{"usage":{"input_tokens":4,"output_tokens":0,"prompt_tokens_details":{"audio_tokens":4}}}`, common.GetPointer(4)},
+		{"audio contradicts zero total", false, false, `{"usage":{"input_tokens":4,"output_tokens":0,"prompt_tokens_details":{"audio_tokens":4},"total_tokens":0}}`, nil},
+		{"audio detail contradicts zero", false, false, `{"usage":{"input_tokens":0,"output_tokens":0,"prompt_tokens_details":{"audio_tokens":4},"total_tokens":0}}`, nil},
+		{"transcript without usage", false, false, `{"text":"hello"}`, nil},
+		{"reported audio seconds", false, false, `{"usage":{"type":"duration","seconds":3},"text":"hello"}`, common.GetPointer(50)},
+		{"reported transcript usage", false, false, `{"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5},"text":"hello"}`, common.GetPointer(5)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, resp, info := newOrganizationRelayUsageTest(t, tc.body, tc.stream)
+			var usage *dto.Usage
+			if tc.tts {
+				info.Request = &dto.AudioRequest{ResponseFormat: "pcm"}
+				usage = OpenaiTTSHandler(c, resp, info)
+			} else {
+				apiErr, transcribed := OpenaiSTTHandler(c, resp, info, "json")
+				require.Nil(t, apiErr)
+				usage = transcribed
+			}
+			require.NotNil(t, usage)
+			if tc.expected != nil {
+				require.Equal(t, *tc.expected, usage.TotalTokens)
+			}
+			// Match AudioHelper's routing, including text settlement for STT.
+			if usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0 {
+				service.PostAudioConsumeQuota(c, info, usage, "")
+			} else {
+				service.PostTextConsumeQuota(c, info, usage, nil)
+			}
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.expected, session.SyncActualQuota)
+			if tc.expected == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Zero(t, session.RefundedQuota)
+				assert.Zero(t, latestConsumeLog(t).Quota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+				assert.Equal(t, *tc.expected, session.SettledQuota)
+			}
+		})
+	}
 }
 
 func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {

@@ -97,6 +97,10 @@ func knownOrganizationRelayRefusal(failure *types.NewAPIError, status int, strea
 // automatic refund is safe. Never infer delivery from a mapped HTTP status.
 func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo, failure *types.NewAPIError) bool {
 	if !info.OrganizationSyncAttempt {
+		// An initially free group may retry on a paid channel.
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyRelayAttemptDispatched, false)
+		}
 		return false
 	}
 	if info.AbnormalStreamSettled {
@@ -114,7 +118,7 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 		types.ErrorCodeConvertRequestFailed, types.ErrorCodeChannelModelMappedError, types.ErrorCodeInvalidApiType,
 		types.ErrorCodeChannelParamOverrideInvalid, types.ErrorCodeChannelHeaderOverrideInvalid,
 		types.ErrorCodeJsonMarshalFailed, types.ErrorCodeChannelAwsClientError, types.ErrorCodeInsufficientOrganizationMemberQuota:
-		if status == 0 && !common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted) {
+		if status == 0 && !common.GetContextKeyBool(c, constant.ContextKeyRelayAttemptDispatched) {
 			rejected = true
 		}
 	case types.ErrorCodeDoRequestFailed:
@@ -129,16 +133,26 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 		}
 		return true
 	}
-	// Reset only our outstanding attempt. A concurrently recorded intent
-	// or settlement wins, even if the handler also returned an error.
+	// Recovery may have moved a live attempt into review after a missed
+	// heartbeat. Resolve only an unconfirmed hold, never an administrator's
+	// decision (including zero), a pending debit, or a claimed refund.
+	now := common.GetTimestamp()
 	result := model.DB.Model(&model.OrganizationBillingSession{}).
-		Where("id = ? AND idempotency_key = ? AND status = ?", info.OrganizationBillingSessionId, info.OrganizationBillingSessionKey, model.OrganizationBillingSessionStatusInFlight).
-		UpdateColumns(map[string]any{"status": model.OrganizationBillingSessionStatusPreConsumed, "updated_at": common.GetTimestamp()})
+		Where("id = ? AND idempotency_key = ? AND organization_id = ? AND sync_actual_quota IS NULL",
+			info.OrganizationBillingSessionId, info.OrganizationBillingSessionKey, info.BillingAccountId).
+		Where("status = ? OR (status = ? AND expires_at > ?)", model.OrganizationBillingSessionStatusInFlight, model.OrganizationBillingSessionStatusReview, now).
+		UpdateColumns(map[string]any{
+			"status": model.OrganizationBillingSessionStatusPreConsumed, "error_message": "",
+			"last_heartbeat_at": now, "expires_at": now + organizationBillingSessionTTLSeconds(), "updated_at": now,
+		})
 	if result.Error != nil || result.RowsAffected != 1 {
 		logger.LogWarn(c, fmt.Sprintf("organization rejection could not reset session=%d: %v", info.OrganizationBillingSessionId, result.Error))
 		return true
 	}
 	info.OrganizationSyncAttempt = false
+	// Only a proven refusal permits another attempt. Preserve the request-wide
+	// flag and last dispatched channel for final failure logs.
+	common.SetContextKey(c, constant.ContextKeyRelayAttemptDispatched, false)
 	return false
 }
 

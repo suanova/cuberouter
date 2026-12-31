@@ -13,6 +13,8 @@ const (
 	// was actually attempted for this request. Final failures only write a
 	// type=8 usage failure log when the marker is set.
 	ContextKeyUpstreamAttempted ContextKey = "upstream_attempted"
+	// Per-attempt dispatch evidence, independent of the request-wide log snapshot.
+	ContextKeyRelayAttemptDispatched ContextKey = "relay_attempt_dispatched"
 	// ContextKeyUpstreamAttemptedChannelId/Name snapshot the channel active
 	// when the attempt marker was set, so retries that switch channels before
 	// failing during setup still attribute the usage-failure row correctly.

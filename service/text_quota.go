@@ -53,6 +53,7 @@ func MarkUpstreamAttempted(c *gin.Context) {
 		return
 	}
 	common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
+	common.SetContextKey(c, constant.ContextKeyRelayAttemptDispatched, true)
 	if channelId := c.GetInt("channel_id"); channelId > 0 {
 		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelId, channelId)
 		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelName, c.GetString("channel_name"))

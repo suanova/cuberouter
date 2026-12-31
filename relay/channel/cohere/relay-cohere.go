@@ -3,11 +3,13 @@ package cohere
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
 )
 
 func requestOpenAI2Cohere(textRequest dto.GeneralOpenAIRequest) *CohereRequest {
@@ -223,26 +226,32 @@ func cohereRerankHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	}
 	service.CloseResponseBodyGracefully(resp)
 	var cohereResp CohereRerankResponseResult
-	err = json.Unmarshal(responseBody, &cohereResp)
+	err = common.Unmarshal(responseBody, &cohereResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
-	usage := dto.Usage{}
-	if cohereResp.Meta.BilledUnits.InputTokens == 0 {
-		usage.PromptTokens = info.GetEstimatePromptTokens()
-		usage.CompletionTokens = 0
-		usage.TotalTokens = info.GetEstimatePromptTokens()
-	} else {
-		usage.PromptTokens = cohereResp.Meta.BilledUnits.InputTokens
-		usage.CompletionTokens = cohereResp.Meta.BilledUnits.OutputTokens
-		usage.TotalTokens = cohereResp.Meta.BilledUnits.InputTokens + cohereResp.Meta.BilledUnits.OutputTokens
+	input, output := cohereResp.Meta.BilledUnits.InputTokens, cohereResp.Meta.BilledUnits.OutputTokens
+	if info.OrganizationSyncAttempt {
+		// A rerank can report search_units without any token counts. A
+		// positive input count stands alone, but zero needs both counts.
+		units := gjson.GetBytes(responseBody, "meta.billed_units")
+		reported := units.Get("input_tokens").Type == gjson.Number &&
+			(input > 0 || units.Get("output_tokens").Type == gjson.Number) &&
+			input >= 0 && output >= 0 && input <= math.MaxInt-output
+		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
+		if !reported {
+			input, output = 0, 0
+		}
+	} else if input == 0 {
+		input, output = info.GetEstimatePromptTokens(), 0
 	}
+	usage := dto.Usage{PromptTokens: input, CompletionTokens: output, TotalTokens: input + output}
 
 	var rerankResp dto.RerankResponse
 	rerankResp.Results = cohereResp.Results
 	rerankResp.Usage = usage
 
-	jsonResponse, err := json.Marshal(rerankResp)
+	jsonResponse, err := common.Marshal(rerankResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}

@@ -98,11 +98,38 @@ func exerciseOrganizationRelayRecovery(t *testing.T) {
 		require.NoError(t, db.Unscoped().Delete(&model.User{}, []int{owner.Id, member.Id}).Error)
 	})
 	ctx := &gin.Context{}
+	// A live request can outlast its lease. Only a proven refusal may
+	// return the unconfirmed review to the ordinary refund path.
+	late := organizationBillingRelayInfo(token, org.Id)
+	late.RequestId = "refused-" + suffix
+	require.Nil(t, PreConsumeBilling(ctx, 8, late))
+	require.Nil(t, BeginOrganizationRelay(late))
+	var outstanding model.OrganizationBillingSession
+	require.NoError(t, db.First(&outstanding, late.OrganizationBillingSessionId).Error)
+	require.NoError(t, recoverOrganizationRelays(100, outstanding.ExpiresAt))
+	var reviewing model.OrganizationBillingSession
+	require.NoError(t, db.First(&reviewing, outstanding.Id).Error)
+	require.Equal(t, model.OrganizationBillingSessionStatusReview, reviewing.Status)
+	refused := types.WithOpenAIError(types.OpenAIError{Code: "rate_limit_exceeded"}, 429)
+	require.False(t, FinishOrganizationRelayFailure(ctx, late, refused))
+	var reset model.OrganizationBillingSession
+	require.NoError(t, db.First(&reset, outstanding.Id).Error)
+	require.Equal(t, model.OrganizationBillingSessionStatusPreConsumed, reset.Status)
+	assert.Nil(t, reset.SyncActualQuota)
+	assert.Empty(t, reset.ErrorMessage)
+	require.ErrorIs(t, recordOrganizationSettlementIntent(late, 9), errOrganizationSettlementConflict)
+	late.Billing.Refund(ctx)
+	WaitForBackgroundWork()
+	var refunded model.OrganizationBillingSession
+	require.NoError(t, db.First(&refunded, outstanding.Id).Error)
+	require.Equal(t, model.OrganizationBillingSessionStatusRefunded, refunded.Status)
+	assert.Equal(t, 8, refunded.RefundedQuota)
 	info := organizationBillingRelayInfo(token, org.Id)
 	info.RequestId = "settle-" + suffix
 	require.Nil(t, PreConsumeBilling(ctx, 8, info))
 	require.Nil(t, BeginOrganizationRelay(info))
 	require.ErrorContains(t, SettleBilling(ctx, info, 15), "organization quota is not enough")
+	require.True(t, FinishOrganizationRelayFailure(ctx, info, refused), "recorded intent must win over a late refusal")
 	require.ErrorIs(t, SettleBilling(ctx, info, 13), errOrganizationSettlementConflict)
 	info.Billing.Refund(ctx)
 	WaitForBackgroundWork()
@@ -133,6 +160,7 @@ func exerciseOrganizationRelayRecovery(t *testing.T) {
 	assert.Equal(t, 15, settled.SettledQuota)
 	assert.Zero(t, settled.RefundedQuota)
 	require.NoError(t, SettleBilling(ctx, info, 15))
+	require.True(t, FinishOrganizationRelayFailure(ctx, info, refused), "a settled charge must never become refundable")
 	require.NoError(t, recoverOrganizationRelays(100, held.ExpiresAt+organizationReviewSeconds))
 	var finalOrg model.Organization
 	require.NoError(t, db.First(&finalOrg, org.Id).Error)
@@ -212,6 +240,10 @@ func TestOrganizationRelayReviewAuthorization(t *testing.T) {
 	require.Error(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId+1, sessionId, review, metadata))
 	require.Error(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId, sessionId, OrganizationReviewDecision{ActualQuota: review.ActualQuota}, metadata))
 	require.NoError(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId, sessionId, review, metadata))
+	refused := types.WithOpenAIError(types.OpenAIError{Type: "permission_error"}, 403)
+	require.True(t, FinishOrganizationRelayFailure(ctx, info, refused), "admin confirmation must survive a late refusal")
+	info.Billing.Refund(ctx)
+	WaitForBackgroundWork()
 	require.NoError(t, recoverOrganizationRelays(10, common.GetTimestamp()))
 	require.NoError(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId, sessionId, review, metadata))
 	review.ActualQuota = common.GetPointer(8)
@@ -358,6 +390,48 @@ func TestOrganizationRelayConcurrentSettlementReplay(t *testing.T) {
 	var key model.Token
 	require.NoError(t, model.DB.First(&key, info.TokenId).Error)
 	assert.Equal(t, 89, key.RemainQuota)
+}
+
+func TestOrganizationRelayDispatchEvidencePerAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		channel  int
+		dispatch bool
+	}{
+		{"new channel setup failed", 12, false},
+		{"same channel setup failed", 11, false},
+		{"second attempt dispatched", 12, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, _ := newOrganizationRelayFixture(t)
+			ctx := &gin.Context{}
+			ctx.Set("channel_id", 11)
+			MarkUpstreamAttempted(ctx)
+			refused := types.WithOpenAIError(types.OpenAIError{Code: "rate_limit_exceeded"}, 429)
+			require.False(t, FinishOrganizationRelayFailure(ctx, info, refused))
+			ctx.Set("channel_id", tc.channel)
+			require.Nil(t, BeginOrganizationRelay(info))
+			if tc.dispatch {
+				MarkUpstreamAttempted(ctx)
+			}
+			failure := types.NewError(errors.New("mapping error"), types.ErrorCodeChannelModelMappedError)
+			assert.Equal(t, tc.dispatch, FinishOrganizationRelayFailure(ctx, info, failure))
+			info.Billing.Refund(ctx)
+			WaitForBackgroundWork()
+			assert.True(t, common.GetContextKeyBool(ctx, constant.ContextKeyUpstreamAttempted))
+			var stored model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&stored, info.OrganizationBillingSessionId).Error)
+			if tc.dispatch {
+				assert.Equal(t, tc.channel, common.GetContextKeyInt(ctx, constant.ContextKeyUpstreamAttemptedChannelId))
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, stored.Status)
+				assert.Zero(t, stored.RefundedQuota)
+			} else {
+				assert.Equal(t, 11, common.GetContextKeyInt(ctx, constant.ContextKeyUpstreamAttemptedChannelId))
+				assert.Equal(t, model.OrganizationBillingSessionStatusRefunded, stored.Status)
+				assert.Equal(t, 8, stored.RefundedQuota)
+			}
+		})
+	}
 }
 
 func TestOrganizationRelayFailureEvidence(t *testing.T) {
