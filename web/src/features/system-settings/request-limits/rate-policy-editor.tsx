@@ -54,6 +54,7 @@ const schema = z
         })
     ),
   })
+  .strict()
   .refine(
     (v) => v.output_budget > 0 || !v.rules.some((r) => r.metric === 'tokens'),
     { path: ['output_budget'] }
@@ -71,11 +72,11 @@ type Props = {
   children: ReactNode
 }
 
-function readPolicy(raw?: string): Policy | null {
-  if (!raw) return { mode: 'legacy', output_budget: 0, rules: [] }
+function readPolicy(raw?: string) {
   try {
-    const result = schema.safeParse(JSON.parse(raw))
-    return result.success ? result.data : null
+    return schema.safeParse(
+      raw ? JSON.parse(raw) : { mode: 'legacy', rules: [] }
+    )
   } catch {
     return null
   }
@@ -83,7 +84,8 @@ function readPolicy(raw?: string): Policy | null {
 
 export function RatePolicyEditor(props: Props) {
   const { t } = useTranslation()
-  const saved = useMemo(() => readPolicy(props.raw), [props.raw])
+  const result = useMemo(() => readPolicy(props.raw), [props.raw])
+  const saved = result?.data
   const [baseline, setBaseline] = useState(props.raw)
   const [activeRow, setActiveRow] = useState<string>()
   const form = useForm<z.input<typeof schema>, unknown, Policy>({
@@ -130,12 +132,19 @@ export function RatePolicyEditor(props: Props) {
     )
   }
   if (!saved) {
+    const unsupported = result?.error?.issues.some(
+      (issue) => issue.code === 'unrecognized_keys'
+    )
     return (
       <SettingsSection title={t('Rate Limiting')}>
         <p role='alert'>
-          {t(
-            'Cannot read the rate limit policy. Check the saved configuration.'
-          )}
+          {unsupported
+            ? t(
+                'This rate limit policy contains unsupported fields. Upgrade the admin interface before editing it.'
+              )
+            : t(
+                'Cannot read the rate limit policy. Check the saved configuration.'
+              )}
         </p>
         {props.children}
       </SettingsSection>

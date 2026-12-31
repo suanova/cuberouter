@@ -15,6 +15,7 @@
     "Related rules": "相关规则",
     "Set an output limit from 1 to 1073741823 for TPM, or 0 to 1073741823 without TPM.": "输出上限应为 1 到 1073741823 之间的整数。没有 TPM 规则时可填 0。",
     "The saved policy changed. Keeping your draft lets you overwrite the newer policy on your next save.": "已保存的配置有更新。保留草稿后，下次保存将覆盖新版配置。",
+    "This rate limit policy contains unsupported fields. Upgrade the admin interface before editing it.": "此限流策略包含当前版本不支持的字段。请升级管理界面后再编辑。",
     "Upgrade the server to enable user and model limits. Only group settings are available.": "请升级后端以启用用户和模型限流。当前仅可设置分组限流。",
     "When TPM applies, generation requests without a supported output limit are rejected before dispatch. This includes realtime audio, Responses compaction and asynchronous generation.": "命中 TPM 时，无法传递有效输出上限的生成请求会在发送前被拒绝，包括实时语音、Responses 压缩和异步生成。",
     "No rules are enabled. Save without user, model or group limits?": "没有启用的规则。保存后用户、模型和分组均不限流，仍要保存吗？",

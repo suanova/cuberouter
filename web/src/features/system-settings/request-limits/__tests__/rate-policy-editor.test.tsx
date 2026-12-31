@@ -78,6 +78,47 @@ afterEach(() => {
 })
 
 describe('RateLimitSection', () => {
+  it.each(['initial load', 'refresh with a draft'])(
+    'blocks policy writes when an unknown field appears on %s',
+    async (scenario) => {
+      const user = userEvent.setup()
+      const editing = scenario === 'refresh with a draft'
+      if (editing) http.get.mockResolvedValueOnce(options(rawPolicy))
+      http.get.mockResolvedValueOnce(
+        options(JSON.stringify({ ...original, future_option: true }))
+      )
+      const client = renderSection()
+      if (editing) {
+        await user.type(
+          await screen.findByLabelText('Public model name'),
+          '-draft'
+        )
+        await act(() =>
+          client.invalidateQueries({ queryKey: ['system-options'] })
+        )
+      }
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        /Upgrade the admin interface/
+      )
+      expect(
+        screen.queryByRole('button', { name: 'Save rate limit policy' })
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Keep my draft' })
+      ).not.toBeInTheDocument()
+      expect(http.put).not.toHaveBeenCalled()
+
+      http.get.mockResolvedValueOnce(options(rawPolicy))
+      await act(() =>
+        client.invalidateQueries({ queryKey: ['system-options'] })
+      )
+      expect(await screen.findByLabelText('Public model name')).toHaveValue(
+        editing ? 'chat-draft' : 'chat'
+      )
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    }
+  )
+
   it.each(['network error', 'unsuccessful response'])(
     'lets administrators retry an initial %s before editing the saved policy',
     async (failure) => {
