@@ -30,7 +30,7 @@ type BillingSession struct {
 	extraReserved     int   // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted           bool  // 是否命中信任额度旁路
 	reconciliationErr error // A queued credit or lost COMMIT response must not be replayed.
-	refundPrincipal   bool  // Only the failed Reserve increment belongs to the worker.
+	refundPrincipal   bool  // A failed task top-up may release the confirmed precharge once.
 	fundingSettled    bool  // funding.Settle 已成功，资金来源已提交
 	settled           bool  // Settle 全部完成（资金 + 令牌）
 	refunded          bool  // 任务退款已完成或普通请求已安排退款
@@ -262,9 +262,15 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 		s.rollbackFundingReserve(delta)
 		if errors.Is(err, model.ErrQuotaReservationUnknown) {
 			s.recordReconciliation(errTaskQuotaCommitUnknown)
-			s.refundPrincipal = false
 		}
 		if s.reconciliationErr != nil {
+			if wallet, ok := s.funding.(*WalletFunding); ok && wallet.immediate {
+				// The wallet increment may already be reversed or queued.
+				// Neither it nor the uncertain token increment belongs in
+				// the submission refund. Both original debits are confirmed.
+				wallet.consumed = s.preConsumedQuota
+				s.refundPrincipal = true
+			}
 			return s.reconciliationErr
 		}
 		return err
@@ -377,6 +383,9 @@ func (s *BillingSession) reserveFunding(delta int) error {
 		// DecreaseUserQuota 仅在数据库错误时失败。
 		if err := funding.Settle(delta); err != nil {
 			s.recordReconciliation(err)
+			// The increment has not been added to consumed. A lost COMMIT
+			// reply fences only that increment, not the earlier precharge.
+			s.refundPrincipal = funding.immediate && errors.Is(err, errTaskQuotaCommitUnknown)
 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		funding.consumed += delta
@@ -402,12 +411,6 @@ func (s *BillingSession) rollbackFundingReserve(delta int) {
 	case *WalletFunding:
 		if err := funding.Settle(-delta); err != nil {
 			s.recordReconciliation(err)
-			if errors.Is(err, errTaskCreditPending) {
-				// The worker will return only the extra reservation. The
-				// failed submission must still refund the original principal.
-				funding.consumed -= delta
-				s.refundPrincipal = true
-			}
 			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
 		} else {
 			funding.consumed -= delta

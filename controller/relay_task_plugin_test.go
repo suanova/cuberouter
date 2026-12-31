@@ -192,6 +192,45 @@ func TestExecuteTaskSubmissionInsertCommitBoundary(t *testing.T) {
 	}
 }
 
+func TestExecuteTaskSubmissionRefundsPrincipalOnLostTopUpReply(t *testing.T) {
+	db := setupRelayUsageFailureTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id: 1, Username: "topup-user", AffCode: "topup", Quota: 1000, Status: common.UserStatusEnabled,
+	}).Error)
+	token := model.Token{UserId: 1, Key: "topup-token", RemainQuota: 600, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	info := taskSubmissionRelayInfo(nil)
+	info.ForcePreConsume = true
+	info.TokenId, info.TokenKey = token.Id, token.Key
+	info.UserSetting.BillingPreference = "wallet_only"
+	c := taskSubmissionTestContext()
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(ctx *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		require.Nil(t, service.PreConsumeBilling(ctx, 80, info))
+		// Lose the replies for the wallet top-up and both principal
+		// credits. None of those committed writes may be replayed.
+		model.DB = db.Session(&gorm.Session{Context: context.Background()})
+		model.DB.Statement.ConnPool = &taskInsertAckPool{pool}
+		return &relay.TaskSubmitResult{UpstreamTaskID: "accepted", Quota: 100}, nil
+	})
+	require.Nil(t, outcome)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, http.StatusInternalServerError, taskErr.StatusCode)
+	assert.Equal(t, "task_billing_reconciliation_required", taskErr.Code)
+	assert.ErrorIs(t, info.Billing.Refund(c), service.ErrTaskBillingReconciliation)
+	service.WaitForBackgroundWork()
+	var count int64
+	require.NoError(t, db.Model(&model.Task{}).Count(&count).Error)
+	assert.Zero(t, count)
+	var user model.User
+	require.NoError(t, db.First(&user, 1).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 980, user.Quota)
+	assert.Equal(t, 600, token.RemainQuota)
+	assert.Zero(t, token.UsedQuota)
+}
+
 func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, false, &events)

@@ -104,7 +104,7 @@ func runAsyncChargeLossCases(t *testing.T) {
 		t.Run("pending-"+scenario, func(t *testing.T) { runAsyncChargeWriteFailure(t, scenario, true) })
 	}
 	for _, batch := range []bool{false, true} {
-		for _, kind := range []string{"redis-ack-wallet", "redis-ack-token", "compensate-wallet", "compensate-token", "unlimited-refund", "task", "midjourney", "task-lost-ack", "midjourney-lost-ack"} {
+		for _, kind := range []string{"redis-ack-wallet", "redis-ack-token", "redis-ack-reserve", "compensate-wallet", "compensate-token", "unlimited-refund", "task", "midjourney", "task-lost-ack", "midjourney-lost-ack"} {
 			t.Run(fmt.Sprintf("%s/batch=%t", kind, batch), func(t *testing.T) {
 				runAsyncChargeLossCase(t, kind, batch)
 			})
@@ -185,6 +185,25 @@ func runAsyncChargeLossCase(t *testing.T, kind string, batch bool) {
 		assert.False(t, ok)
 		_, err = model.TakeRefundBatchDeltas(ctx, u.Id, tok.Id, 0)
 		require.NoError(t, err)
+		return
+	}
+	if kind == "redis-ack-reserve" {
+		info.ForcePreConsume = true
+		require.Nil(t, PreConsumeBilling(c, 80, info))
+		h := &lostReservationReply{key: tokenKey}
+		common.RDB.AddHook(h)
+		require.ErrorIs(t, info.Billing.Reserve(charge), ErrTaskBillingReconciliation)
+		require.True(t, h.lost.Load())
+		require.ErrorIs(t, info.Billing.Refund(c), ErrTaskBillingReconciliation)
+		require.ErrorIs(t, info.Billing.Refund(c), ErrTaskBillingReconciliation)
+		// The extra 20 only reached Redis. Restore the original 80 on
+		// both sides without publishing a credit for the unknown delta.
+		assert.Equal(t, 1000, getUserQuota(t, u.Id))
+		assert.Equal(t, 600, getTokenRemainQuota(t, tok.Id))
+		assert.Equal(t, 17, getTokenUsedQuota(t, tok.Id))
+		assert.Equal(t, "1000", cache.HGet(fmt.Sprintf("user:%d", u.Id), "Quota"))
+		assert.Equal(t, "580", cache.HGet(tokenKey, "RemainQuota"))
+		assert.Equal(t, "37", cache.HGet(tokenKey, "UsedQuota"))
 		return
 	}
 	if strings.HasPrefix(kind, "redis-ack-") {
@@ -805,6 +824,7 @@ type lostTaskCommitPool struct {
 	gorm.ConnPool
 	db        *sql.DB
 	remaining int
+	rollback  bool
 }
 
 func (pool *lostTaskCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
@@ -814,15 +834,23 @@ func (pool *lostTaskCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions
 	}
 	pool.remaining--
 	if pool.remaining == 0 {
-		return &lostTaskCommit{tx}, nil
+		return &lostTaskCommit{Tx: tx, rollback: pool.rollback}, nil
 	}
 	return tx, nil
 }
 
-type lostTaskCommit struct{ *sql.Tx }
+type lostTaskCommit struct {
+	*sql.Tx
+	rollback bool
+}
 
 func (tx lostTaskCommit) Commit() error {
-	if err := tx.Tx.Commit(); err != nil {
+	// The same lost reply can hide either database outcome.
+	if tx.rollback {
+		if err := tx.Tx.Rollback(); err != nil {
+			return err
+		}
+	} else if err := tx.Tx.Commit(); err != nil {
 		return err
 	}
 	return errors.New("lost COMMIT acknowledgement")
@@ -841,6 +869,8 @@ func runAsyncChargeCommitResponseLost(t *testing.T) {
 		{"wallet", 1, 100, 600, 940, 500, 900, 500},
 		{"token", 2, 100, 600, 940, 540, 940, 500},
 		{"reserve", 1, 80, 600, 900, 520, 900, 520},
+		{"reserve-not-committed", 1, 80, 600, 920, 520, 900, 520},
+		{"reserve-refund-lost", 1, 80, 600, 900, 520, 900, 520},
 		{"reserve-rollback", 2, 80, 80, 920, 0, 900, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -871,7 +901,11 @@ func runAsyncChargeCommitResponseLost(t *testing.T) {
 			sqlDB, err := db.DB()
 			require.NoError(t, err)
 			model.DB = db.Session(&gorm.Session{Context: context.Background()})
-			model.DB.Statement.ConnPool = &lostTaskCommitPool{ConnPool: db.Statement.ConnPool, db: sqlDB, remaining: tc.lost}
+			pool := &lostTaskCommitPool{
+				ConnPool: db.Statement.ConnPool, db: sqlDB, remaining: tc.lost,
+				rollback: tc.name == "reserve-not-committed",
+			}
+			model.DB.Statement.ConnPool = pool
 			t.Cleanup(func() {
 				WaitForBackgroundWork()
 				model.WaitForQuotaCacheWorkers()
@@ -906,15 +940,34 @@ func runAsyncChargeCommitResponseLost(t *testing.T) {
 			assert.Equal(t, strconv.Itoa(tc.cachedWallet), cache.HGet(userKey, "Quota"))
 			assert.Equal(t, strconv.Itoa(tc.cachedToken), cache.HGet(tokenKey, "RemainQuota"))
 			assert.Equal(t, strconv.Itoa(tc.initialToken-tc.cachedToken), cache.HGet(tokenKey, "UsedQuota"))
-			assert.False(t, session.NeedsRefund())
-			session.Refund(ctx)
+			// Only a failed top-up before task insertion can release the
+			// confirmed principal. Settlement failures remain fenced.
+			principal := 0
+			if strings.HasPrefix(tc.name, "reserve") {
+				principal = tc.precharge
+			}
+			assert.Equal(t, principal > 0, session.NeedsRefund())
+			if tc.name == "reserve-refund-lost" {
+				pool.remaining = 1
+			}
+			require.ErrorIs(t, session.Refund(ctx), errTaskQuotaCommitUnknown)
 			WaitForBackgroundWork()
-			assert.Equal(t, tc.wallet, getUserQuota(t, u.Id), "automatic refund after unknown commit")
+			assert.False(t, session.NeedsRefund())
+			assert.ErrorIs(t, session.Refund(ctx), errTaskQuotaCommitUnknown)
 			assert.ErrorIs(t, session.Settle(60), errTaskQuotaCommitUnknown)
 			assert.ErrorIs(t, session.Reserve(120), errTaskQuotaCommitUnknown)
-			assert.Equal(t, tc.wallet, getUserQuota(t, u.Id))
-			assert.Equal(t, tc.tokenQuota, getTokenRemainQuota(t, token.Id))
-			assert.Equal(t, tc.initialToken-tc.tokenQuota, getTokenUsedQuota(t, token.Id))
+			WaitForBackgroundWork()
+			model.WaitForQuotaCacheWorkers()
+			assert.Equal(t, tc.wallet+principal, getUserQuota(t, u.Id))
+			assert.Equal(t, tc.tokenQuota+principal, getTokenRemainQuota(t, token.Id))
+			assert.Equal(t, tc.initialToken-tc.tokenQuota-principal, getTokenUsedQuota(t, token.Id))
+			walletCredit := principal
+			if tc.name == "reserve-refund-lost" {
+				walletCredit = 0 // Never publish a credit whose commit was not acknowledged.
+			}
+			assert.Equal(t, strconv.Itoa(tc.cachedWallet+walletCredit), cache.HGet(userKey, "Quota"))
+			assert.Equal(t, strconv.Itoa(tc.cachedToken+principal), cache.HGet(tokenKey, "RemainQuota"))
+			assert.Equal(t, strconv.Itoa(tc.initialToken-tc.cachedToken-principal), cache.HGet(tokenKey, "UsedQuota"))
 		})
 	}
 }
