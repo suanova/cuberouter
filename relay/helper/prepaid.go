@@ -20,12 +20,16 @@ For commercial licensing, please contact support@quantumnous.com
 package helper
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -68,6 +72,18 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 	var toolPrice float64
 	model := info.GetBillingModelName()
 	switch request := info.Request.(type) {
+	case *dto.ImageRequest:
+		if !freeBase {
+			budget.ImageCount = 1
+			if request.N != nil {
+				if *request.N == 0 || *request.N > dto.MaxImageN {
+					return errors.New("invalid prepaid image count")
+				}
+				budget.ImageCount = int(*request.N)
+			}
+			// Freeze the same multiplier used by admission and settlement.
+			price.AddOtherRatio("n", float64(budget.ImageCount))
+		}
 	case *dto.GeneralOpenAIRequest:
 		if info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeCompletions {
 			if metered && request.MaxTokens != nil && request.MaxCompletionTokens != nil {
@@ -159,7 +175,11 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 		candidates = request.GenerationConfig.CandidateCount
 		for _, tool := range request.GetTools() {
 			if tool.GoogleSearch != nil || tool.GoogleSearchRetrieval != nil {
-				toolPrice = operation_setting.GetToolPriceForModel(dto.BuildInToolGoogleSearch, model)
+				// The customer tariff currently records a single grounding
+				// event. It does not enforce a limit on provider searches.
+				if operation_setting.GetToolPriceForModel(dto.BuildInToolGoogleSearch, model) > 0 {
+					return errors.New("priced Google Search has no enforceable search limit")
+				}
 			}
 		}
 	case *dto.AlphaSearchRequest:
@@ -253,8 +273,8 @@ func prepaidTokenQuota(info *relaycommon.RelayInfo, prompt, output int) (float64
 
 // Providers can disagree about key casing and whether the first or last
 // duplicate wins. Inspect the original keys before accepting decoded limits.
-func unambiguousPrepaidFields(object gjson.Result, nested bool) bool {
-	if !object.IsObject() {
+func unambiguousPrepaidFields(object gjson.Result, depth int) bool {
+	if depth > 2 || !object.IsObject() {
 		return false
 	}
 	seen := map[string]bool{}
@@ -268,19 +288,23 @@ func unambiguousPrepaidFields(object gjson.Result, nested bool) bool {
 		seen[name] = true
 		switch name {
 		case "generationconfig":
-			valid = !nested && key.String() == "generationConfig" && unambiguousPrepaidFields(value, true)
-		case "tools":
-			if nested || key.String() != "tools" || !value.IsArray() {
+			valid = depth == 0 && key.String() == "generationConfig" && unambiguousPrepaidFields(value, depth+1)
+		case "function", "custom":
+			valid = depth == 1 && key.String() == name && unambiguousPrepaidFields(value, depth+1)
+		case "tools", "functions", "functiondeclarations":
+			declarations := key.String() == "functionDeclarations" || key.String() == "function_declarations"
+			topLevel := depth == 0 && key.String() == name && name != "functiondeclarations"
+			if !value.IsArray() || !(topLevel || (declarations && depth == 1)) {
 				valid = false
 				return false
 			}
 			value.ForEach(func(_, tool gjson.Result) bool {
-				valid = unambiguousPrepaidFields(tool, true)
+				valid = unambiguousPrepaidFields(tool, depth+1)
 				return valid
 			})
-		case "maxoutputtokens", "candidatecount", "googlesearch", "googlesearchretrieval", "maxtokens", "maxcompletiontokens", "maxtoolcalls", "maxuses", "n", "type":
+		case "name", "maxoutputtokens", "candidatecount", "googlesearch", "googlesearchretrieval", "maxtokens", "maxcompletiontokens", "maxtoolcalls", "maxuses", "n", "type":
 			switch key.String() {
-			case "max_output_tokens", "maxOutputTokens", "candidateCount", "googleSearch", "googleSearchRetrieval", "max_tokens", "max_completion_tokens", "max_tool_calls", "max_uses", "n", "type":
+			case "name", "max_output_tokens", "maxOutputTokens", "candidateCount", "googleSearch", "googleSearchRetrieval", "max_tokens", "max_completion_tokens", "max_tool_calls", "max_uses", "n", "type":
 			default:
 				valid = false
 			}
@@ -295,7 +319,12 @@ func unambiguousPrepaidFields(object gjson.Result, nested bool) bool {
 func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.NewAPIError {
 	budget := info.Prepaid
 	if budget == nil {
-		return nil
+		if info.PriceData.GroupRatioInfo.GroupRatio == 0 {
+			return nil
+		}
+		// A zero base tariff can still have billable tools. A channel
+		// override must not add charges to an initially free request.
+		budget = &relaycommon.PrepaidBudget{}
 	}
 	invalid := types.NewErrorWithStatusCode(errors.New("upstream output or tool limits do not match the prepaid budget"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	replay, ok := body.(common.ReplayableBody)
@@ -334,7 +363,7 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 		ExtraBody  json.RawMessage `json:"extra_body"`
 	}
 	payload, err := io.ReadAll(reader)
-	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), false) || (budget.MaxTokens > 0 && (wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0)) {
+	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), 0) || (budget.MaxTokens > 0 && (wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0)) {
 		return invalid
 	}
 	if budget.MaxTokens > 0 {
@@ -395,7 +424,9 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 		}
 		switch {
 		case tool.GoogleSearch != nil || tool.GoogleSearchRetrieval != nil:
-			cost += operation_setting.GetToolPriceForModel(dto.BuildInToolGoogleSearch, model)
+			if operation_setting.GetToolPriceForModel(dto.BuildInToolGoogleSearch, model) > 0 {
+				return invalid
+			}
 		case strings.HasPrefix(tool.Type, "web_search_20"):
 			if tool.MaxUses == nil || *tool.MaxUses <= 0 || *tool.MaxUses > budget.ToolCalls {
 				return invalid
@@ -450,6 +481,132 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 			price.PreConsumeDetail.Quota = required
 			price.PreConsumeDetail.PreConsumedTokens = prompt + output
 		}
+	}
+	return nil
+}
+
+// ValidatePrepaidImageBody checks the actual payload after format conversion
+// and parameter overrides. Leave the transport reader at its original offset.
+func ValidatePrepaidImageBody(info *relaycommon.RelayInfo, body io.Reader, contentType, imageURL string) *types.NewAPIError {
+	budget := info.Prepaid
+	if budget == nil {
+		return nil
+	}
+	invalid := types.NewErrorWithStatusCode(errors.New("cannot verify the prepaid image count in the upstream request"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	count := budget.ImageCount
+	if count < 1 || count > dto.MaxImageN || info.PriceData.OtherRatios()["n"] != float64(count) {
+		return invalid
+	}
+	expected := strconv.Itoa(count)
+	var reader io.Reader
+	switch r := body.(type) {
+	case common.ReplayableBody:
+		replay, err := r.NewReader()
+		if err != nil {
+			return invalid
+		}
+		defer replay.Close()
+		reader = replay
+	case *bytes.Buffer:
+		if r.Len() == 0 {
+			endpoint, err := url.Parse(imageURL)
+			if err != nil {
+				return invalid
+			}
+			query, err := url.ParseQuery(endpoint.RawQuery)
+			if err != nil || query.Get("Action") != "SubmitImageGenerationJob" || len(query["N"]) != 1 || query.Get("N") != expected || query.Has("n") {
+				return invalid
+			}
+			return nil
+		}
+		reader = bytes.NewReader(r.Bytes())
+	default:
+		return invalid
+	}
+	media, params, err := mime.ParseMediaType(contentType)
+	if contentType != "" && err != nil {
+		return invalid
+	}
+	if media == "multipart/form-data" {
+		form := multipart.NewReader(reader, params["boundary"])
+		seen := false
+		for {
+			part, err := form.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return invalid
+			}
+			switch strings.ToLower(strings.ReplaceAll(part.FormName(), "_", "")) {
+			case "n":
+				if seen || part.FormName() != "n" || part.FileName() != "" {
+					return invalid
+				}
+				value, err := io.ReadAll(io.LimitReader(part, int64(len(expected)+1)))
+				if err != nil || string(value) != expected {
+					return invalid
+				}
+				seen = true
+			case "batchsize", "numoutputs", "numimages", "samplecount", "parameters", "extrafields", "n[]", "imagecount", "maximages", "input":
+				return invalid
+			}
+		}
+		if !seen && count != 1 {
+			return invalid
+		}
+		return nil
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil || !gjson.ValidBytes(data) {
+		return invalid
+	}
+	root := gjson.ParseBytes(data)
+	if !root.IsObject() {
+		return invalid
+	}
+	// OpenAI n, Ali parameters.n, Imagen parameters.sampleCount,
+	// Replicate input.num_outputs and SiliconFlow batch_size.
+	objects := []gjson.Result{root}
+	seenCount := false
+	for i := 0; i < len(objects); i++ {
+		seen := map[string]bool{}
+		valid := true
+		objects[i].ForEach(func(key, value gjson.Result) bool {
+			name := strings.ToLower(strings.ReplaceAll(key.String(), "_", ""))
+			if seen[name] {
+				valid = false
+				return false
+			}
+			seen[name] = true
+			switch name {
+			case "input", "parameters", "extrafields":
+				if i != 0 || !value.IsObject() {
+					valid = false
+					return false
+				}
+				objects = append(objects, value)
+			case "instances":
+				valid = value.IsArray() && len(value.Array()) == 1
+			case "n", "samplecount", "numoutputs", "numimages", "batchsize", "maximages", "imagecount":
+				switch key.String() {
+				case "n", "sampleCount", "num_outputs", "num_images", "batch_size", "max_images", "image_count":
+					valid = !seenCount && value.Type == gjson.Number && value.Raw == expected
+				default:
+					valid = false
+				}
+				seenCount = true
+			case "sequentialimagegeneration":
+				valid = value.String() == "disabled"
+			}
+			return valid
+		})
+		if !valid {
+			return invalid
+		}
+	}
+	if !seenCount && count != 1 {
+		return invalid
 	}
 	return nil
 }

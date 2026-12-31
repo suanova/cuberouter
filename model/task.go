@@ -1397,6 +1397,14 @@ func UpdateUserQuotaForSettlementTx(tx *gorm.DB, id int, delta int) error {
 	return nil
 }
 
+// InvalidatePrepaidWalletCache drops the cached projection after commit.
+// Reapplying a delta to a concurrently hydrated balance would count it twice.
+func InvalidatePrepaidWalletCache(userId int) {
+	if err := invalidateUserCache(userId); err != nil {
+		common.SysError("failed to invalidate prepaid wallet cache: " + err.Error())
+	}
+}
+
 // SyncUserQuotaCacheForDelta applies the post-commit Redis delta for a wallet
 // change performed inside a database transaction.
 func SyncUserQuotaCacheForDelta(id int, delta int) {

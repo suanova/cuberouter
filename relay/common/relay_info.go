@@ -87,6 +87,7 @@ type TokenCountMeta struct {
 }
 
 type PrepaidBudget struct {
+	ImageCount       int
 	PromptTokens     int
 	MaxTokens        int
 	Candidates       int

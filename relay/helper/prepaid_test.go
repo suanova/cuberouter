@@ -20,9 +20,11 @@ For commercial licensing, please contact support@quantumnous.com
 package helper
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"math"
+	"mime/multipart"
 	"strings"
 	"testing"
 
@@ -225,4 +227,134 @@ func TestPrepaidFreeToPaidTieredRetryFreezesOutputLimit(t *testing.T) {
 	require.NoError(t, err)
 	defer cleanup.Close()
 	require.NotNil(t, ValidatePrepaidBody(info, body))
+}
+
+func TestPrepaidImageCount(t *testing.T) {
+	request := &dto.ImageRequest{N: common.GetPointer(uint(2))}
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIImage, Request: request, PriceData: hosttypes.PriceData{UsePrice: true, ModelPrice: 0.1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	require.NoError(t, ApplyPrepaidBudget(info, 0, request.GetTokenCountMeta()))
+	assert.Equal(t, common.QuotaFromFloat(math.Ceil(0.2*common.QuotaPerUnit)), info.PriceData.QuotaToPreConsume)
+	for _, tc := range []struct {
+		body  string
+		valid bool
+	}{
+		{`{"n":2}`, true},
+		{`{"parameters":{"n":2}}`, true},
+		{`{"parameters":{"sampleCount":2},"instances":[{"prompt":"a"}]}`, true},
+		{`{"batch_size":2}`, true},
+		{`{"input":{"num_outputs":2}}`, true},
+		{`{"n":3}`, false},
+		{`{"n":3,"n":2}`, false},
+		{`{"n":3,"N":2}`, false},
+		{`{"N":2}`, false},
+		{`{"parameters":{"sampleCount":2,"sample_count":8}}`, false},
+		{`{"parameters":{"n":5},"n":2}`, false},
+		{`{"parameters":{"sampleCount":2},"instances":[{},{}]}`, false},
+		{`{"input":{"num_outputs":8}}`, false},
+		{`{"batch_size":8}`, false},
+		{`{}`, false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(tc.body))
+			require.NoError(t, err)
+			defer cleanup.Close()
+			assert.Equal(t, tc.valid, ValidatePrepaidImageBody(info, body, "application/json", "") == nil)
+			wire, err := io.ReadAll(body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.body, string(wire))
+		})
+	}
+	for _, tc := range []struct {
+		values []string
+		valid  bool
+	}{
+		{[]string{"2"}, true}, {[]string{"3"}, false}, {[]string{"3", "2"}, false}, {nil, false},
+	} {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		require.NoError(t, writer.WriteField("prompt", "edit"))
+		for _, value := range tc.values {
+			require.NoError(t, writer.WriteField("n", value))
+		}
+		require.NoError(t, writer.Close())
+		before := body.String()
+		assert.Equal(t, tc.valid, ValidatePrepaidImageBody(info, &body, writer.FormDataContentType(), "") == nil)
+		assert.Equal(t, before, body.String())
+	}
+	const yike = "https://example.test/?Action=SubmitImageGenerationJob&N=2"
+	require.Nil(t, ValidatePrepaidImageBody(info, &bytes.Buffer{}, "", yike))
+	require.NotNil(t, ValidatePrepaidImageBody(info, &bytes.Buffer{}, "", yike+"&N=3"))
+	require.NotNil(t, ValidatePrepaidImageBody(info, &bytes.Buffer{}, "", yike+"&n=1"))
+	info.PriceData.AddOtherRatio("n", 4)
+	require.NotNil(t, ValidatePrepaidImageBody(info, bytes.NewBufferString(`{"n":2}`), "application/json", ""))
+}
+
+func TestPrepaidGeminiSearchRequiresEnforceableBound(t *testing.T) {
+	const model = "prepaid-gemini"
+	const rule = dto.BuildInToolGoogleSearch + ":" + model
+	operation_setting.SetToolPriceForTest(rule, 14)
+	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest(rule) })
+	req := &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: common.GetPointer(uint(64))}}
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatGemini, OriginModelName: model, Request: req, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	for _, tool := range []string{`[{"googleSearch":{}}]`, `[{"googleSearchRetrieval":{}}]`} {
+		req.Tools = []byte(tool)
+		require.Error(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+	}
+	req.Tools = nil
+	require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+	body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(`{"generationConfig":{"maxOutputTokens":64},"tools":[{"googleSearch":{}}]}`))
+	require.NoError(t, err)
+	defer cleanup.Close()
+	require.NotNil(t, ValidatePrepaidBody(info, body))
+	operation_setting.SetToolPriceForTest(rule, 0)
+	info.Prepaid = nil
+	req.Tools = []byte(`[{"googleSearch":{}}]`)
+	require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+	require.Nil(t, ValidatePrepaidBody(info, body))
+}
+
+func TestPrepaidNestedToolNames(t *testing.T) {
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, Prepaid: &relaycommon.PrepaidBudget{MaxTokens: 10, Candidates: 1, PromptTokens: 1000}}
+	for _, tc := range []struct {
+		fields string
+		valid  bool
+	}{
+		{`"tools":[{"function":{"name":"free","parameters":{"type":"object"}}}]`, true},
+		{`"tools":[{"function":{"name":"paid","name":"free"}}]`, false},
+		{`"tools":[{"custom":{"name":"paid","Name":"free"}}]`, false},
+		{`"functions":[{"name":"paid","NAME":"free"}]`, false},
+		{`"tools":[{"functionDeclarations":[{"name":"paid","na\u006de":"free"}]}]`, false},
+		{`"tools":[{"function_declarations":[{"name":"paid","name":"free"}]}]`, false},
+	} {
+		body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(`{"max_tokens":10,` + tc.fields + `}`))
+		require.NoError(t, err)
+		assert.Equal(t, tc.valid, ValidatePrepaidBody(info, body) == nil, tc.fields)
+		require.NoError(t, cleanup.Close())
+	}
+}
+
+func TestPrepaidFreeBaseRejectsInjectedToolCharge(t *testing.T) {
+	const name = "priced_custom_override"
+	operation_setting.SetToolPriceForTest(name, 5)
+	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest(name) })
+	info := &relaycommon.RelayInfo{Request: &dto.GeneralOpenAIRequest{}, RelayMode: relayconstant.RelayModeChatCompletions, PriceData: hosttypes.PriceData{FreeModel: true, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	require.NoError(t, ApplyPrepaidBudget(info, 10, &types.TokenCountMeta{}))
+	assert.Nil(t, info.Prepaid)
+	for _, tc := range []struct {
+		raw     string
+		allowed bool
+	}{
+		{`{"tools":[{"googleSearch":{}}]}`, false},
+		{`{"tools":[{"function":{"name":"priced_custom_override"}}]}`, false},
+		{`{"tools":[{"function":{"name":"unpriced"}}]}`, true},
+		{`{"messages":[]}`, true},
+	} {
+		body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(tc.raw))
+		require.NoError(t, err)
+		assert.Equal(t, tc.allowed, ValidatePrepaidBody(info, body) == nil, tc.raw)
+		info.PriceData.GroupRatioInfo.GroupRatio = 0
+		require.Nil(t, ValidatePrepaidBody(info, body))
+		info.PriceData.GroupRatioInfo.GroupRatio = 1
+		require.NoError(t, cleanup.Close())
+	}
 }
