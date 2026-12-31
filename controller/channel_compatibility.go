@@ -89,7 +89,11 @@ func TestChannelCompatibility(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "reason": "model"})
 		return
 	}
-	if channel.Type == constant.ChannelTypeStudioReview || channel.Type == constant.ChannelTypeSora || common.IsOpenAIVideoModel(req.Model) {
+	if common.IsOpenAIVideoModel(req.Model) {
+		c.JSON(http.StatusOK, gin.H{"success": false, "data": compatibilityEvidence{Reason: "video_model"}})
+		return
+	}
+	if channel.Type == constant.ChannelTypeStudioReview || channel.Type == constant.ChannelTypeSora {
 		c.JSON(http.StatusOK, gin.H{"success": false, "data": compatibilityEvidence{Reason: "unsupported"}})
 		return
 	}

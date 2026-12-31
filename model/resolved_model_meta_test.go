@@ -28,6 +28,80 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestModelRenameConfiguredDatabases(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := openConfiguredModelTestDB(t, dialect)
+			originalDB, originalType, originalOptions := DB, common.MainDatabaseType(), common.OptionMap
+			DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			initCol()
+			common.OptionMap = map[string]string{"ModelRatio": `{"built-in":1}`}
+			t.Cleanup(func() {
+				DB, common.OptionMap = originalDB, originalOptions
+				common.SetMainDatabaseType(originalType)
+				initCol()
+			})
+			require.NoError(t, db.AutoMigrate(&Model{}, &Ability{}, &Option{}))
+			require.NoError(t, db.Create(&[]Ability{
+				{Model: "bound", Group: "default", ChannelId: 1, Enabled: true},
+				{Model: "disabled", Group: "default", ChannelId: 2, Enabled: false},
+			}).Error)
+			options := []Option{
+				{Key: "ModelPrice", Value: `{"free":0,"target":9,"gemini-2.5-flash-thinking-*":3}`},
+				{Key: "VideoPrice", Value: `{"movie":{"rows":[{"resolution":"720p","normal_price":1,"off_peak_price":0.5}]}}`},
+			}
+			require.NoError(t, db.Create(&options).Error)
+
+			for _, tc := range []struct {
+				name, from, to   string
+				fromRule, toRule int
+				blocked          bool
+			}{
+				{"active binding", "bound", "other", NameRuleExact, NameRuleExact, true},
+				{"disabled binding", "disabled", "other", NameRuleExact, NameRuleExact, true},
+				{"explicit zero price", "free", "other", NameRuleExact, NameRuleExact, true},
+				{"default price", "built-in", "other", NameRuleExact, NameRuleExact, true},
+				{"media table", "movie", "other", NameRuleExact, NameRuleExact, true},
+				{"shared billing key", "gemini-2.5-flash-thinking-1024", "other", NameRuleExact, NameRuleExact, true},
+				{"destination price", "unused", "target", NameRuleExact, NameRuleExact, true},
+				{"destination binding", "unused", "bound", NameRuleExact, NameRuleExact, true},
+				{"cannot detach by switching rule", "bound", "bound", NameRuleExact, NameRulePrefix, true},
+				{"cannot detach by switching and renaming", "free", "other", NameRuleExact, NameRuleSuffix, true},
+				{"cannot adopt priced name via rule", "pattern", "target", NameRuleContains, NameRuleExact, true},
+				{"rule patterns are not billing keys", "free", "bound", NameRulePrefix, NameRuleSuffix, false},
+				{"unbound and unpriced", "unused", "other", NameRuleExact, NameRuleExact, false},
+				{"metadata-only changes still allowed", "bound", "bound", NameRuleExact, NameRuleExact, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					current := Model{ModelName: tc.from, NameRule: tc.fromRule, Description: "original", Status: 1}
+					require.NoError(t, current.Insert())
+					t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&current).Error) })
+					change := current
+					change.ModelName, change.NameRule, change.Description, change.Status = tc.to, tc.toRule, "edited", 0
+					err := change.Update()
+					expected := change
+					if tc.blocked {
+						require.ErrorIs(t, err, ErrModelNameInUse)
+						expected = current
+					} else {
+						require.NoError(t, err)
+					}
+					var saved Model
+					require.NoError(t, db.First(&saved, current.Id).Error)
+					assert.Equal(t, expected.ModelName, saved.ModelName)
+					assert.Equal(t, expected.NameRule, saved.NameRule)
+					assert.Equal(t, expected.Description, saved.Description)
+					assert.Equal(t, expected.Status, saved.Status)
+				})
+			}
+			var after []Option
+			require.NoError(t, db.Find(&after).Error)
+			assert.ElementsMatch(t, options, after)
+		})
+	}
+}
+
 func TestResolvedModelMetaConfiguredDatabases(t *testing.T) {
 	dialects := []string{"sqlite"}
 	if os.Getenv("TEST_MYSQL_DSN") != "" {

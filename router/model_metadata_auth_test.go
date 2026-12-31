@@ -37,6 +37,58 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMetadataRenameProtection(t *testing.T) {
+	setupOrganizationPolicyRouterTestDB(t)
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = wasMaster; model.InvalidatePricingCache() })
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}, &model.Option{}, &model.Vendor{}, &model.Channel{}))
+	require.NoError(t, authz.Init(model.DB))
+	admin := createOrganizationPolicyRouterUser(t, "metadata-writer", common.RoleAdminUser)
+	record := model.Model{ModelName: "rename-protected", Status: 1}
+	require.NoError(t, record.Insert())
+	require.NoError(t, model.DB.Create(&model.Option{Key: "ModelPrice", Value: `{"rename-protected":0}`}).Error)
+	router := gin.New()
+	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("router-test-secret"))))
+	SetApiRouter(router)
+	id := strconv.Itoa(record.Id)
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodGet, id, "", http.StatusOK},
+		{http.MethodPut, "", `{"id":` + id + `,"model_name":"new","name_locked":false}`, http.StatusConflict},
+		{http.MethodPut, "?status_only=true", `{"id":` + id + `,"status":0}`, http.StatusOK},
+	} {
+		req := httptest.NewRequest(tc.method, "/api/models/"+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", admin.GetAccessToken())
+		req.Header.Set("New-Api-User", strconv.Itoa(admin.Id))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, tc.status, rec.Code, rec.Body.String())
+		var response struct {
+			Success bool   `json:"success"`
+			Reason  string `json:"reason"`
+			Data    struct {
+				NameLocked bool `json:"name_locked"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		assert.Equal(t, tc.status == http.StatusOK, response.Success, rec.Body.String())
+		if tc.method == http.MethodGet {
+			assert.True(t, response.Data.NameLocked)
+		}
+		if tc.status == http.StatusConflict {
+			assert.Equal(t, "model_name_in_use", response.Reason)
+		}
+	}
+	var saved model.Model
+	require.NoError(t, model.DB.First(&saved, record.Id).Error)
+	assert.Equal(t, record.ModelName, saved.ModelName)
+	assert.Zero(t, saved.Status)
+}
+
 func TestMetadataReadOnlyAdminRoutes(t *testing.T) {
 	setupOrganizationPolicyRouterTestDB(t)
 	wasMaster := common.IsMasterNode

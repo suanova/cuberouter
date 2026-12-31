@@ -18,15 +18,9 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { isAxiosError } from 'axios'
 import { Loader2 } from 'lucide-react'
-import {
-  useEffect,
-  useEffectEvent,
-  useState,
-  useCallback,
-  useMemo,
-  useRef,
-} from 'react'
+import { useEffect, useEffectEvent, useState, useCallback, useRef } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -74,12 +68,6 @@ import {
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import { updateSystemOption } from '@/features/system-settings/api'
-import {
-  useSystemOptions,
-  getOptionValue,
-} from '@/features/system-settings/hooks/use-system-options'
-import type { ModelRatioData } from '@/features/system-settings/models/model-pricing-core'
 import {
   ModelPricingSheet,
   type ModelPricingEditorPanelHandle,
@@ -91,13 +79,10 @@ import {
   isTaskUsageVideoExpression,
 } from '@/features/system-settings/models/model-pricing-snapshots'
 import {
-  getModelPricingData,
-  getModelPricingSnapshot,
-  buildModelPricingOptionUpdates,
-  buildModelPricingRenameUpdates,
-  type ModelPricingSettings,
+  pricingValues,
+  useModelPricing,
 } from '@/features/system-settings/models/model-pricing-store'
-import type { ModelSettings } from '@/features/system-settings/types'
+import { useDebounce } from '@/hooks/use-debounce'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -127,8 +112,6 @@ const extendedModelFormSchema = z.object({
 
 type ExtendedModelFormValues = z.infer<typeof extendedModelFormSchema>
 
-type ModelSettingsWithPricing = ModelSettings & ModelPricingSettings
-
 type ModelMutateDrawerProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -147,9 +130,8 @@ export function ModelMutateDrawer({
   const currentModelId = currentRow?.id
   const isEditing = Boolean(currentModelId)
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [oldModelName, setOldModelName] = useState<string>('')
   const [pricingSheetOpen, setPricingSheetOpen] = useState(false)
-  const [pricingSaving, setPricingSaving] = useState(false)
+  const [priceConflict, setPriceConflict] = useState(false)
   const pricingSheetRef = useRef<ModelPricingEditorPanelHandle>(null)
 
   // Fetch vendors for dropdown
@@ -162,92 +144,29 @@ export function ModelMutateDrawer({
   const vendors = vendorsData?.data?.items || []
 
   // Fetch model detail if editing
-  const { data: modelData } = useQuery({
+  const detail = useQuery({
     queryKey: modelsQueryKeys.detail(currentModelId || 0),
-    queryFn: () => {
+    queryFn: async () => {
       if (!currentModelId) {
         throw new Error('Model ID is required')
       }
-      return getModel(currentModelId)
+      const result = await getModel(currentModelId)
+      if (!result.success || result.data?.id !== currentModelId) {
+        throw new Error(result.message || t('Loading failed'))
+      }
+      return result.data
     },
     enabled: open && isEditing,
+    meta: { errorPolicy: 'local' },
+    retry: false,
   })
 
-  // Fetch system options for the shared pricing editor
   const canPrice = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
   )
-  const { data: systemOptionsData } = useSystemOptions(open && canPrice)
-
-  // Get model settings from system options
-  const modelSettings = useMemo<ModelSettingsWithPricing | null>(() => {
-    if (!canPrice || !systemOptionsData?.data) return null
-    const defaultModelSettings: ModelSettingsWithPricing = {
-      'global.pass_through_request_enabled': false,
-      'global.thinking_model_blacklist': '[]',
-      'global.chat_completions_to_responses_policy': '{}',
-      'general_setting.ping_interval_enabled': false,
-      'general_setting.ping_interval_seconds': 60,
-      'gemini.safety_settings': '',
-      'gemini.version_settings': '',
-      'gemini.supported_imagine_models': '',
-      'gemini.thinking_adapter_enabled': false,
-      'gemini.thinking_adapter_budget_tokens_percentage': 0.6,
-      'gemini.function_call_thought_signature_enabled': false,
-      'gemini.remove_function_response_id_enabled': true,
-      'claude.model_headers_settings': '',
-      'claude.default_max_tokens': '',
-      'claude.thinking_adapter_enabled': true,
-      'claude.thinking_adapter_budget_tokens_percentage': 0.8,
-      ModelPrice: '',
-      ModelRatio: '',
-      CacheRatio: '',
-      CompletionRatio: '',
-      ImageRatio: '',
-      AudioRatio: '',
-      AudioCompletionRatio: '',
-      ExposeRatioEnabled: false,
-      'billing_setting.billing_mode': '{}',
-      'billing_setting.billing_expr': '{}',
-      VideoPrice: '{}',
-      ImagePrice: '{}',
-      'tool_price_setting.prices': '{}',
-      TopupGroupRatio: '',
-      GroupRatio: '',
-      UserUsableGroups: '',
-      GroupGroupRatio: '',
-      AutoGroups: '',
-      MaxTokenAutoGroups: 5,
-      DefaultUseAutoGroup: false,
-      CreateCacheRatio: '',
-      'group_ratio_setting.group_special_usable_group': '{}',
-      'grok.violation_deduction_enabled': false,
-      'grok.violation_deduction_amount': 0,
-      RetryTimes: 0,
-      ChannelDisableThreshold: '',
-      AutomaticDisableChannelEnabled: false,
-      AutomaticEnableChannelEnabled: false,
-      AutomaticDisableKeywords: '',
-      AutomaticDisableStatusCodes: '401',
-      AutomaticRetryStatusCodes:
-        '100-199,300-399,401-407,409-499,500-503,505-523,525-599',
-      'monitor_setting.auto_test_channel_enabled': false,
-      'monitor_setting.auto_test_channel_minutes': 10,
-      'monitor_setting.channel_test_concurrency': 1,
-      'monitor_setting.channel_test_mode': 'scheduled_all',
-      'channel_affinity_setting.enabled': false,
-      'channel_affinity_setting.switch_on_success': true,
-      'channel_affinity_setting.keep_on_channel_disabled': false,
-      'channel_affinity_setting.max_entries': 100000,
-      'channel_affinity_setting.default_ttl_seconds': 3600,
-      'channel_affinity_setting.rules': '[]',
-      'model_deployment.ionet.api_key': '',
-      'model_deployment.ionet.enabled': false,
-    }
-    return getOptionValue(systemOptionsData.data, defaultModelSettings)
-  }, [canPrice, systemOptionsData])
-
-  const waitingForModel = isEditing && !modelData?.data
+  const model = detail.data
+  const waitingForModel = isEditing && !model
+  const nameLocked = Boolean(model?.name_locked)
   const form = useForm<ExtendedModelFormValues>({
     disabled: waitingForModel,
     resolver: zodResolver(extendedModelFormSchema),
@@ -266,13 +185,22 @@ export function ModelMutateDrawer({
 
   const watchedModelName = form.watch('model_name')
 
-  const pricingSnapshot = useMemo(
-    () =>
-      modelSettings
-        ? getModelPricingSnapshot(modelSettings, watchedModelName)
-        : null,
-    [modelSettings, watchedModelName]
+  const pendingName = useDebounce(watchedModelName.trim(), 350)
+  const renamed = isEditing && model?.model_name !== watchedModelName
+  const priceName = isEditing ? model?.model_name : pendingName
+  const {
+    query: pricing,
+    saved,
+    update,
+  } = useModelPricing(
+    open && canPrice && !renamed && priceName === watchedModelName.trim()
+      ? priceName
+      : ''
   )
+  const pricingSnapshot =
+    saved && pricing.data && Object.keys(pricing.data.values).length
+      ? { ...saved, hasConflict: false }
+      : null
   const pricingSummary = pricingSnapshot
     ? getPriceSummary(pricingSnapshot, t, true)
     : t('Not configured')
@@ -286,46 +214,31 @@ export function ModelMutateDrawer({
     (pricingSnapshot.billingMode !== 'tiered_expr' || isUsageVideo)
       ? getPriceDetail(pricingSnapshot, t)
       : ''
-  const pricingEditData = useMemo<ModelRatioData | null>(() => {
-    const name = watchedModelName.trim()
-    if (!modelSettings || !name) return null
-    return getModelPricingData(modelSettings, name) ?? { name }
-  }, [modelSettings, watchedModelName])
-
-  const handlePricingSave = useCallback(async () => {
+  async function handlePricingSave() {
+    if (priceConflict || update.isPending || !saved) return
     const draft = await pricingSheetRef.current?.commitDraft()
-    if (!draft) return
-    if (!modelSettings) {
-      toast.error(t('System options are not loaded yet.'))
+    if (!draft || draft.name !== saved.name) return
+    const values = pricingValues(draft)
+    if (JSON.stringify(values) === JSON.stringify(pricingValues(saved))) {
+      toast.info(t('No pricing changes to save'))
+      setPricingSheetOpen(false)
       return
     }
-
-    setPricingSaving(true)
     try {
-      const updates = buildModelPricingOptionUpdates(modelSettings, draft)
-      if (updates.length === 0) {
-        toast.info(t('No pricing changes to save'))
-        setPricingSheetOpen(false)
+      await update.mutateAsync(values)
+      setPricingSheetOpen(false)
+      toast.success(t('Model pricing updated successfully'))
+      if (isEditing) void detail.refetch()
+    } catch (error) {
+      if (isAxiosError(error) && error.response?.status === 409) {
+        setPriceConflict(true)
         return
       }
-      for (const update of updates) {
-        const response = await updateSystemOption(update)
-        if (!response.success) {
-          throw new Error(response.message || t('Failed to save model pricing'))
-        }
-      }
-      queryClient.invalidateQueries({ queryKey: ['system-options'] })
-      queryClient.invalidateQueries({ queryKey: ['pricing'] })
-      toast.success(t('Model pricing updated successfully'))
-      setPricingSheetOpen(false)
-    } catch (error: unknown) {
       toast.error(
         (error as Error)?.message || t('Failed to save model pricing')
       )
-    } finally {
-      setPricingSaving(false)
     }
-  }, [modelSettings, queryClient, t])
+  }
 
   const { dirtyFields, defaultValues } = form.formState
   const loadModel = useEffectEvent((model: Model) => {
@@ -337,7 +250,6 @@ export function ModelMutateDrawer({
     ) {
       setEndpointConflict(true)
     }
-    setOldModelName(model.model_name)
     form.reset(
       {
         id: model.id,
@@ -359,12 +271,13 @@ export function ModelMutateDrawer({
     if (!open) {
       form.reset()
       setEndpointConflict(false)
-    } else if (isEditing && modelData?.data) {
-      loadModel(modelData.data)
+      setPricingSheetOpen(false)
+      setPriceConflict(false)
+    } else if (isEditing && model) {
+      loadModel(model)
     } else if (!isEditing) {
       // Pre-fill model name if passed from missing models.
       const modelName = currentRow?.model_name || ''
-      setOldModelName('')
       form.reset({
         model_name: modelName,
         description: '',
@@ -377,11 +290,11 @@ export function ModelMutateDrawer({
         sync_official: true,
       })
     }
-  }, [open, isEditing, modelData, currentRow, form])
+  }, [open, isEditing, model, currentRow, form])
 
   const onSubmit = useCallback(
     async (values: ExtendedModelFormValues): Promise<void> => {
-      if (endpointConflict) return
+      if (endpointConflict || waitingForModel) return
       setIsSubmitting(true)
       try {
         const submitData = {
@@ -406,44 +319,14 @@ export function ModelMutateDrawer({
           const affectsRules =
             values.name_rule !== 0 || Boolean(currentRow?.name_rule)
           notifyModelMetadataSaved(
-            affectsRules || (isEditing && oldModelName !== finalModelName)
+            affectsRules || (isEditing && model?.model_name !== finalModelName)
               ? ''
               : finalModelName
           )
-          if (
-            isEditing &&
-            oldModelName &&
-            oldModelName !== finalModelName &&
-            modelSettings
-          ) {
-            try {
-              const updates = buildModelPricingRenameUpdates(
-                modelSettings,
-                oldModelName,
-                finalModelName
-              )
-              for (const update of updates) {
-                const result = await updateSystemOption(update)
-                if (!result.success) {
-                  throw new Error(
-                    result.message || t('Failed to migrate model pricing')
-                  )
-                }
-              }
-              queryClient.invalidateQueries({ queryKey: ['system-options'] })
-              queryClient.invalidateQueries({ queryKey: ['pricing'] })
-            } catch (error: unknown) {
-              toast.error(
-                (error as Error)?.message ||
-                  t('Failed to migrate model pricing')
-              )
-            }
-          }
-
           toast.success(
             isEditing
-              ? 'Model updated successfully'
-              : 'Model created successfully'
+              ? t('Model updated successfully')
+              : t('Model created successfully')
           )
           queryClient.invalidateQueries({ queryKey: modelsQueryKeys.all })
           queryClient.invalidateQueries({
@@ -456,7 +339,23 @@ export function ModelMutateDrawer({
           toast.error(response.message || 'Operation failed')
         }
       } catch (error: unknown) {
-        toast.error((error as Error)?.message || 'Operation failed')
+        if (
+          isAxiosError(error) &&
+          error.response?.status === 409 &&
+          error.response.data?.reason === 'model_name_in_use'
+        ) {
+          form.setError(
+            'model_name',
+            {
+              message: t(
+                'A model with channels or pricing cannot be renamed. Choose an unused name.'
+              ),
+            },
+            { shouldFocus: true }
+          )
+          return
+        }
+        toast.error((error as Error)?.message || t('Operation failed'))
       } finally {
         setIsSubmitting(false)
       }
@@ -468,8 +367,9 @@ export function ModelMutateDrawer({
       currentModelId,
       queryClient,
       onOpenChange,
-      oldModelName,
-      modelSettings,
+      model?.model_name,
+      waitingForModel,
+      form,
       t,
     ]
   )
@@ -493,6 +393,28 @@ export function ModelMutateDrawer({
             </SheetDescription>
           </SheetHeader>
 
+          {waitingForModel && (
+            <div
+              className='flex items-center gap-3 px-6 py-4'
+              role={detail.isError ? 'alert' : 'status'}
+            >
+              {detail.isError ? (
+                <>
+                  {t('Failed to load model details.')}
+                  <Button
+                    type='button'
+                    variant='outline'
+                    disabled={detail.isFetching}
+                    onClick={() => void detail.refetch()}
+                  >
+                    {t('Retry')}
+                  </Button>
+                </>
+              ) : (
+                t('Loading...')
+              )}
+            </div>
+          )}
           <Form {...form}>
             <form
               id='model-form'
@@ -515,12 +437,17 @@ export function ModelMutateDrawer({
                       <FormLabel>{t('Model Name *')}</FormLabel>
                       <FormControl>
                         <Input
+                          readOnly={nameLocked}
                           placeholder={t('gpt-4, claude-3-opus, etc.')}
                           {...field}
                         />
                       </FormControl>
                       <FormDescription>
-                        {t('The unique identifier for this model')}
+                        {nameLocked
+                          ? t(
+                              'The name and matching rule are locked because this model has channels or pricing.'
+                            )
+                          : t('The unique identifier for this model')}
                       </FormDescription>
                       <FormMessage />
                     </FormItem>
@@ -640,6 +567,7 @@ export function ModelMutateDrawer({
                       <FormLabel>{t('Name Rule')}</FormLabel>
                       <FormControl>
                         <RadioGroup
+                          disabled={nameLocked || waitingForModel}
                           onValueChange={(value) =>
                             field.onChange(Number.parseInt(value))
                           }
@@ -683,7 +611,9 @@ export function ModelMutateDrawer({
                     <EndpointTags
                       value={field.value}
                       original={formState.defaultValues?.endpoints ?? ''}
-                      disabled={isSubmitting || waitingForModel}
+                      disabled={
+                        isSubmitting || waitingForModel || endpointConflict
+                      }
                       onChange={field.onChange}
                     />
                   )}
@@ -708,33 +638,65 @@ export function ModelMutateDrawer({
                       type='button'
                       variant='outline'
                       size='sm'
-                      disabled={!modelSettings || !watchedModelName.trim()}
+                      disabled={
+                        !saved ||
+                        waitingForModel ||
+                        renamed ||
+                        pricing.isFetching
+                      }
                       onClick={() => setPricingSheetOpen(true)}
                     >
                       {pricingSnapshot ? t('Edit pricing') : t('Set pricing')}
                     </Button>
                   </div>
-                  <div className='rounded-lg border p-3'>
-                    {pricingSnapshot ? (
-                      <div className='space-y-1.5'>
-                        <div className='flex flex-wrap items-center gap-2'>
-                          <Badge variant='outline'>
-                            {isUsageVideo ? t('Video pricing') : priceMode}
-                          </Badge>
-                          <span className='text-sm font-medium'>
-                            {pricingSummary}
-                          </span>
+                  {pricing.isError && (
+                    <div role='alert'>
+                      {t('Loading failed')}{' '}
+                      <Button
+                        type='button'
+                        variant='outline'
+                        onClick={() => void pricing.refetch()}
+                      >
+                        {t('Retry')}
+                      </Button>
+                    </div>
+                  )}
+                  {renamed && !waitingForModel && (
+                    <p className='text-muted-foreground text-xs'>
+                      {t('Save the new model name before editing pricing.')}
+                    </p>
+                  )}
+                  {pricing.data && pricing.data.billingKey !== priceName && (
+                    <p className='text-muted-foreground text-xs'>
+                      {t(
+                        'Shared billing key for base prices and ratios: {{key}}',
+                        { key: pricing.data.billingKey }
+                      )}
+                    </p>
+                  )}
+                  {saved && (
+                    <div className='rounded-lg border p-3'>
+                      {pricingSnapshot ? (
+                        <div className='space-y-1.5'>
+                          <div className='flex flex-wrap items-center gap-2'>
+                            <Badge variant='outline'>
+                              {isUsageVideo ? t('Video pricing') : priceMode}
+                            </Badge>
+                            <span className='text-sm font-medium'>
+                              {pricingSummary}
+                            </span>
+                          </div>
+                          <p className='text-muted-foreground text-xs'>
+                            {pricingDetail}
+                          </p>
                         </div>
+                      ) : (
                         <p className='text-muted-foreground text-xs'>
-                          {pricingDetail}
+                          {t('No pricing configured yet.')}
                         </p>
-                      </div>
-                    ) : (
-                      <p className='text-muted-foreground text-xs'>
-                        {t('No pricing configured yet.')}
-                      </p>
-                    )}
-                  </div>
+                      )}
+                    </div>
+                  )}
                   {!watchedModelName.trim() && (
                     <p className='text-muted-foreground text-xs'>
                       {t('Enter a model name first.')}
@@ -810,9 +772,9 @@ export function ModelMutateDrawer({
                   variant='link'
                   size='sm'
                   onClick={() => {
-                    if (!modelData?.data) return
+                    if (!model) return
                     form.resetField('endpoints', {
-                      defaultValue: modelData.data.endpoints ?? '',
+                      defaultValue: model.endpoints ?? '',
                     })
                     setEndpointConflict(false)
                   }}
@@ -834,14 +796,45 @@ export function ModelMutateDrawer({
           </SheetFooter>
         </SheetContent>
       </Sheet>
-      {canPrice && (
+      {canPrice && pricingSheetOpen && saved && (
         <ModelPricingSheet
           ref={pricingSheetRef}
-          open={pricingSheetOpen}
-          onOpenChange={setPricingSheetOpen}
-          editData={pricingEditData}
-          onSave={handlePricingSave}
-          isSaving={pricingSaving}
+          open
+          onOpenChange={(next) => {
+            if (update.isPending) return
+            if (!next && priceConflict) {
+              setPriceConflict(false)
+              void pricing.refetch()
+            }
+            setPricingSheetOpen(next)
+          }}
+          editData={saved}
+          lockedCompletionRatio={pricing.data?.lockedCompletionRatio}
+          onSave={priceConflict ? undefined : handlePricingSave}
+          isSaving={update.isPending}
+          notice={
+            priceConflict && (
+              <div
+                role='alert'
+                className='text-destructive space-y-2 px-4 pt-3 text-sm'
+              >
+                <p>{t('Pricing changed elsewhere. Reload before saving.')}</p>
+                <Button
+                  type='button'
+                  variant='outline'
+                  disabled={pricing.isFetching}
+                  onClick={async () => {
+                    const result = await pricing.refetch()
+                    if (!result.isSuccess) return
+                    setPriceConflict(false)
+                    setPricingSheetOpen(false)
+                  }}
+                >
+                  {t('Discard pricing draft and reload')}
+                </Button>
+              </div>
+            )
+          }
           simplePricingOnly
         />
       )}

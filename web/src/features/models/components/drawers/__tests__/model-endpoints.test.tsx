@@ -186,3 +186,24 @@ test('adding a custom protocol does not submit the new model until Save', async 
     extra: { path: '/custom', method: 'POST' },
   })
 })
+
+test('recovering unsupported endpoints lets the user choose tags before saving the model', async () => {
+  const user = renderDrawer('{"legacy":true}')
+  await user.click(
+    await screen.findByRole('button', { name: 'Reset endpoints' })
+  )
+  expect(await screen.findByRole('alertdialog')).toHaveAccessibleName(
+    'Reset endpoint configuration?'
+  )
+  await user.click(screen.getByRole('button', { name: 'Confirm' }))
+  await user.click(await screen.findByRole('button', { name: 'Add protocol' }))
+  await user.click(await screen.findByRole('menuitem', { name: 'Responses' }))
+  expect(api.put).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Update Model' }))
+  await waitFor(() => expect(api.put).toHaveBeenCalledOnce())
+  expect(
+    JSON.parse(
+      (vi.mocked(api.put).mock.calls[0][1] as { endpoints: string }).endpoints
+    )
+  ).toEqual({ 'openai-response': { path: '/v1/responses', method: 'POST' } })
+})

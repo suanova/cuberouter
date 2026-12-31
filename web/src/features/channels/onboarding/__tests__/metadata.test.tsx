@@ -46,7 +46,7 @@ function response(
 ) {
   return { data: { success: true, data: { model, version, shared_count: 3 } } }
 }
-function renderSection(detected?: string[]) {
+function renderSection(detected?: string[], readOnly = false) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -58,6 +58,7 @@ function renderSection(detected?: string[]) {
     <QueryClientProvider client={client}>
       <MetadataSection
         ref={ref}
+        readOnly={readOnly}
         channelId={7}
         modelName='chat-mini'
         detected={detected}
@@ -122,6 +123,47 @@ describe('Onboarding metadata', () => {
     )
     expect(ref.current?.preview()).toEqual([])
   })
+  test('an invalid endpoint can be reset to channel inference only on confirmed save', async () => {
+    read.mockResolvedValueOnce(
+      response({ ...exact, endpoints: 'broken-config' })
+    )
+    const { user, ref } = renderSection(['openai'])
+    await user.click(
+      await screen.findByRole('button', { name: 'Reset endpoints' })
+    )
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }))
+    expect(ref.current?.preview()).toEqual([])
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Invalid endpoint configuration'
+    )
+    await user.click(screen.getByRole('button', { name: 'Reset endpoints' }))
+    await user.click(await screen.findByRole('button', { name: 'Confirm' }))
+    expect(
+      await screen.findByRole('button', { name: 'Add protocol' })
+    ).toBeEnabled()
+    expect(ref.current?.preview().join(' ')).toContain('Endpoint Configuration')
+    expect(write).not.toHaveBeenCalled()
+    write.mockResolvedValue(response(exact, 'second'))
+    await act(async () => {
+      await ref.current?.save()
+    })
+    expect(write).toHaveBeenCalledWith(
+      '/api/models/resolve',
+      expect.objectContaining({ changes: { endpoints: '' } }),
+      expect.anything()
+    )
+  })
+
+  test('read-only users cannot reset unsupported endpoints', async () => {
+    read.mockResolvedValueOnce(response({ ...exact, endpoints: '["unknown"]' }))
+    renderSection(undefined, true)
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Invalid endpoint configuration'
+    )
+    expect(screen.queryByRole('button', { name: 'Reset endpoints' })).toBeNull()
+    expect(write).not.toHaveBeenCalled()
+  })
+
   test('only submits changed fields for the public name, including explicit zero', async () => {
     write.mockResolvedValue(response({ ...exact, sync_official: 0 }, 'second'))
     const { ref, onDirty, onSaved, onShared, user } = renderSection()

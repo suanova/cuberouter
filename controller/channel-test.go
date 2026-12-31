@@ -284,6 +284,11 @@ func runChannelTest(ctx context.Context, channel *model.Channel, testUserID int,
 	}
 
 	testModel = info.UpstreamModelName
+	// A public alias can map to a video task on a mixed text/video channel.
+	if evidence != nil && common.IsOpenAIVideoModel(testModel) {
+		evidence.Reason = "video_model"
+		return testResult{context: c, localErr: fmt.Errorf("video models require a task-specific test")}
+	}
 	// 更新请求中的模型名称
 	request.SetModelName(testModel)
 

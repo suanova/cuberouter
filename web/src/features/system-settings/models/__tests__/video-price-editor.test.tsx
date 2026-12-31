@@ -170,6 +170,94 @@ describe('video price editor simple mode off-peak toggle', () => {
     expect(screen.getAllByDisplayValue('0.75')).toHaveLength(1)
   })
 
+  test('first enabling without a discount uses the latest normal price', () => {
+    const onChange = vi.fn()
+    render(
+      <VideoPriceEditor
+        simpleMode
+        table={{
+          rows: [
+            { resolution: '1080p', normal_price: 0.75, off_peak_price: 0.75 },
+          ],
+        }}
+        onChange={onChange}
+      />
+    )
+
+    fireEvent.change(screen.getByDisplayValue('0.75'), {
+      target: { value: '1.5' },
+    })
+    fireEvent.click(
+      screen.getByRole('switch', { name: 'Enable off-peak price' })
+    )
+    expect(screen.getAllByDisplayValue('1.5')).toHaveLength(2)
+    expect(onChange).toHaveBeenLastCalledWith({
+      rows: [{ resolution: '1080p', normal_price: 1.5, off_peak_price: 1.5 }],
+    })
+  })
+
+  test('restores edited off-peak prices after normal price and currency changes while disabled', () => {
+    const onChange = vi.fn()
+    render(
+      <VideoPriceEditor simpleMode table={fullHdRow} onChange={onChange} />
+    )
+    const toggle = screen.getByRole('switch', { name: 'Enable off-peak price' })
+    fireEvent.change(screen.getByDisplayValue('0.375'), {
+      target: { value: '0.25' },
+    })
+    fireEvent.click(toggle)
+    fireEvent.change(screen.getByDisplayValue('0.75'), {
+      target: { value: '1.2' },
+    })
+    act(() => setDisplay('CNY', 7))
+    fireEvent.click(toggle)
+
+    expect(screen.getByDisplayValue('1.75')).toBeInTheDocument()
+    expect(onChange).toHaveBeenLastCalledWith({
+      rows: [{ resolution: '1080p', normal_price: 1.2, off_peak_price: 0.25 }],
+    })
+  })
+
+  test('restores only remaining discounts and defaults newly added rows to the normal price', () => {
+    const onChange = vi.fn()
+    render(
+      <VideoPriceEditor
+        simpleMode
+        table={{
+          rows: [
+            ...fullHdRow.rows,
+            { resolution: '720p', normal_price: 0.5, off_peak_price: 0 },
+          ],
+        }}
+        onChange={onChange}
+      />
+    )
+    const toggle = screen.getByRole('switch', { name: 'Enable off-peak price' })
+    fireEvent.click(toggle)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0])
+    fireEvent.click(screen.getByRole('button', { name: 'Add resolution' }))
+    fireEvent.change(screen.getAllByPlaceholderText('1080p')[1], {
+      target: { value: '4k' },
+    })
+    fireEvent.change(screen.getAllByPlaceholderText('0.75')[1], {
+      target: { value: '2' },
+    })
+    expect(onChange).toHaveBeenLastCalledWith({
+      rows: [
+        { resolution: '720p', normal_price: 0.5, off_peak_price: 0.5 },
+        { resolution: '4k', normal_price: 2, off_peak_price: 2 },
+      ],
+    })
+
+    fireEvent.click(toggle)
+    expect(onChange).toHaveBeenLastCalledWith({
+      rows: [
+        { resolution: '720p', normal_price: 0.5, off_peak_price: 0 },
+        { resolution: '4k', normal_price: 2, off_peak_price: 2 },
+      ],
+    })
+  })
+
   test('disabling off-peak emits off-peak price equal to normal price', () => {
     const onChange = vi.fn()
     render(

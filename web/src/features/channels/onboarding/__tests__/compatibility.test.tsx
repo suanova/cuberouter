@@ -194,3 +194,50 @@ test('a rate limited request stops immediately and is not counted as success', a
   expect(await screen.findByRole('alert')).toHaveTextContent('rate limit')
   expect(post).toHaveBeenCalledOnce()
 })
+
+test.each([
+  ['sora-2', undefined],
+  ['alias', 'SORA-2'],
+  ['sora-2', 'alias'],
+])(
+  'video model %s → %s never starts protocol probes',
+  (modelName, upstreamModel) => {
+    const { post } = mount({ channelType: 64, modelName, upstreamModel })
+    expect(
+      screen.getByText('Video models require a task-specific test.')
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Test compatibility' })
+    ).toBeNull()
+    expect(post).not.toHaveBeenCalled()
+  }
+)
+
+test('CubeStack text models continue after an unsupported endpoint', async () => {
+  const { user, post } = mount({
+    channelType: 64,
+    modelName: 'minimax-h3-context-ir',
+  })
+  post.mockResolvedValue(success).mockResolvedValueOnce({
+    data: { success: false, data: { reason: 'unsupported' } },
+  })
+  await user.click(start())
+  expect(
+    await screen.findByText('Protocols supported through this gateway')
+  ).toBeVisible()
+  expect(screen.getByText('Responses')).toBeVisible()
+  expect(post).toHaveBeenCalledTimes(9)
+})
+
+test('a video mapping detected on the server stops further probes', async () => {
+  const { user, post, props } = mount({ channelType: 64 })
+  post.mockResolvedValue({
+    data: { success: false, data: { reason: 'video_model' } },
+  })
+  await user.click(start())
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Video models require a task-specific test.'
+  )
+  expect(post).toHaveBeenCalledOnce()
+  expect(props.onDetected).not.toHaveBeenCalled()
+})

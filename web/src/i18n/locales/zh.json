@@ -6899,6 +6899,16 @@
     "This protocol is already selected.": "该协议已添加。",
     "Request method": "请求方法",
     "Adding a protocol does not verify compatibility.": "手动添加的协议需单独验证兼容性。",
-    "With no protocols selected, endpoints are inferred from channels.": "未选择协议时，系统会根据渠道自动推断端点。"
+    "With no protocols selected, endpoints are inferred from channels.": "未选择协议时，系统会根据渠道自动推断端点。",
+    "Video models require a task-specific test.": "视频模型需要使用专用任务测试。",
+    "Reset endpoints": "重置端点",
+    "Reset endpoint configuration?": "重置端点配置？",
+    "Saving will replace the existing endpoints. Leave the selection empty to infer protocols from channels, or add protocols manually.": "保存后将替换原端点配置。留空可按渠道自动推断，也可手动添加协议。",
+    "Failed to load model details.": "模型详情加载失败。",
+    "A model with channels or pricing cannot be renamed. Choose an unused name.": "原名称或目标名称已绑定渠道或配置价格，无法更名。",
+    "The name and matching rule are locked because this model has channels or pricing.": "该模型已绑定渠道或配置价格，名称和匹配规则已锁定。",
+    "Save the new model name before editing pricing.": "请先保存新名称，再编辑价格。",
+    "Model updated successfully": "模型更新成功",
+    "Model created successfully": "模型创建成功"
   }
 }

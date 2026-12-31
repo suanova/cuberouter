@@ -203,3 +203,52 @@ func TestCompatibilitySummaryNeverLeaksCredentialsOrAssumesNativeSupport(t *test
 		assert.Equal(t, "POST /v1/chat/completions · stream=true", evidence.RequestSummary)
 	}
 }
+
+func TestChannelCompatibilityCubeStackModels(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	oldPrice := ratio_setting.ModelPrice2JSONString()
+	oldLogging := common.LogConsumeEnabled
+	t.Cleanup(func() {
+		common.LogConsumeEnabled = oldLogging
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrice))
+	})
+	common.LogConsumeEnabled = false
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"public-alias":0.01,"sora-2":0.01,"minimax-h3-context-ir":0.01}`))
+	require.NoError(t, db.Create(&model.User{Id: 8132, Username: "cube-admin", Group: "default", Quota: 100000, Status: common.UserStatusEnabled}).Error)
+
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`)
+	}))
+	defer upstream.Close()
+	mapping := `{"public-alias":"SORA-2"}`
+	require.NoError(t, db.Create(&model.Channel{Id: 43, Name: "mixed", Type: constant.ChannelTypeCubeStack, Key: "test", Models: "public-alias,sora-2,minimax-h3-context-ir", ModelMapping: &mapping, BaseURL: &upstream.URL, Group: "default", Status: common.ChannelStatusEnabled}).Error)
+	for _, tc := range []struct {
+		name, reason string
+		wantCalls    int32
+	}{
+		{"sora-2", "video_model", 0},
+		{"public-alias", "video_model", 0},
+		{"minimax-h3-context-ir", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.Store(0)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			body, err := common.Marshal(gin.H{"model": tc.name, "endpoint_type": "openai"})
+			require.NoError(t, err)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/test/43", strings.NewReader(string(body)))
+			c.Params = gin.Params{{Key: "id", Value: "43"}}
+			c.Set("id", 8132)
+			TestChannelCompatibility(c)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, tc.wantCalls, calls.Load())
+			res := gjson.ParseBytes(w.Body.Bytes())
+			assert.Equal(t, tc.reason == "", res.Get("success").Bool(), w.Body.String())
+			assert.Equal(t, tc.reason, res.Get("data.reason").String(), w.Body.String())
+		})
+	}
+}

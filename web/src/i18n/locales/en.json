@@ -6899,6 +6899,16 @@
     "This protocol is already selected.": "This protocol is already selected.",
     "Request method": "Request method",
     "Adding a protocol does not verify compatibility.": "Adding a protocol does not verify compatibility.",
-    "With no protocols selected, endpoints are inferred from channels.": "With no protocols selected, endpoints are inferred from channels."
+    "With no protocols selected, endpoints are inferred from channels.": "With no protocols selected, endpoints are inferred from channels.",
+    "Video models require a task-specific test.": "Video models require a task-specific test.",
+    "Reset endpoints": "Reset endpoints",
+    "Reset endpoint configuration?": "Reset endpoint configuration?",
+    "Saving will replace the existing endpoints. Leave the selection empty to infer protocols from channels, or add protocols manually.": "Saving will replace the existing endpoints. Leave the selection empty to infer protocols from channels, or add protocols manually.",
+    "Failed to load model details.": "Failed to load model details.",
+    "A model with channels or pricing cannot be renamed. Choose an unused name.": "A model with channels or pricing cannot be renamed. Choose an unused name.",
+    "The name and matching rule are locked because this model has channels or pricing.": "The name and matching rule are locked because this model has channels or pricing.",
+    "Save the new model name before editing pricing.": "Save the new model name before editing pricing.",
+    "Model updated successfully": "Model updated successfully",
+    "Model created successfully": "Model created successfully"
   }
 }

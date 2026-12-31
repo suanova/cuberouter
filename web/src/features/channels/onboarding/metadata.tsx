@@ -449,6 +449,7 @@ function MetadataEditor(props: MetadataEditorProps) {
         disabled={Boolean(
           props.readOnly ||
           base.name_in_use ||
+          conflict ||
           save.isPending ||
           (inherited && !dirty)
         )}

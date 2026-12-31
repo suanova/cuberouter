@@ -144,11 +144,12 @@ type ModelPricingSheetProps = {
   simplePricingOnly?: boolean
   lockedCompletionRatio?: number
   saveLabel?: string
+  notice?: React.ReactNode
 }
 
 type ModelPricingEditorPanelProps = Omit<
   ModelPricingSheetProps,
-  'open' | 'onOpenChange'
+  'open' | 'onOpenChange' | 'notice'
 > & {
   className?: string
 }
@@ -172,6 +173,7 @@ export const ModelPricingSheet = forwardRef<
     simplePricingOnly,
     lockedCompletionRatio,
     saveLabel,
+    notice,
   },
   ref
 ) {
@@ -189,6 +191,7 @@ export const ModelPricingSheet = forwardRef<
           <SheetTitle>{title}</SheetTitle>
           <SheetDescription>{description}</SheetDescription>
         </SheetHeader>
+        {notice}
         <ModelPricingEditorPanel
           ref={ref}
           editData={editData}

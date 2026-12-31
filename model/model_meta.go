@@ -1,10 +1,13 @@
 package model
 
 import (
+	"database/sql"
+	"errors"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"gorm.io/gorm"
 )
@@ -78,8 +81,67 @@ func IsModelNameDuplicated(id int, name string) (bool, error) {
 	return cnt > 0, err
 }
 
+var ErrModelNameInUse = errors.New("An exact model with a channel or pricing cannot be renamed or reassigned.")
+
+// ModelNamesInUse checks exact model names, including disabled channel bindings
+// and zero prices. Pattern names are metadata rules, not billing keys.
+func ModelNamesInUse(db *gorm.DB, names ...string) (bool, error) {
+	if len(names) == 0 {
+		return false, nil
+	}
+	var bindings []Ability
+	// Keep the ability query separate from the pricing query even when db
+	// already carries a row-lock clause.
+	if err := db.Session(&gorm.Session{}).Select("model").Where("model IN ?", names).Limit(1).Find(&bindings).Error; err != nil {
+		return false, err
+	}
+	if len(bindings) > 0 {
+		return true, nil
+	}
+	tables, err := loadPricingMaps(db)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		price := ModelPricing{Name: name, BillingKey: ratio_setting.FormatMatchingModelName(name)}
+		for key, entries := range tables {
+			// Protect both the effective price and any legacy literal entry.
+			if entries[price.entryName(key)] != nil || entries[name] != nil {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func (mi *Model) Update() error {
-	return mi.update(DB)
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var current Model
+		if err := lockForUpdate(tx).Select("model_name", "name_rule").First(&current, mi.Id).Error; err != nil {
+			return err
+		}
+		if current.ModelName == mi.ModelName && current.NameRule == mi.NameRule {
+			return mi.update(tx)
+		}
+
+		// Validate both sides against persisted state. Changing the match rule
+		// must not silently detach an exact record or claim a priced name.
+		var names []string
+		if current.NameRule == NameRuleExact {
+			names = append(names, current.ModelName)
+		}
+		if mi.NameRule == NameRuleExact {
+			names = append(names, mi.ModelName)
+		}
+		inUse, err := ModelNamesInUse(lockForUpdate(tx), names...)
+		if err != nil {
+			return err
+		}
+		if inUse {
+			return ErrModelNameInUse
+		}
+		return mi.update(tx)
+	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
 }
 
 func (mi *Model) update(tx *gorm.DB) error {

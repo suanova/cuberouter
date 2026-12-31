@@ -350,6 +350,41 @@ describe('simple pricing mode (admin metadata editor)', () => {
     expect(data?.billingExpr).toContain('31506.84931506849')
   })
 
+  test('commits the original video discount when off-peak pricing is toggled off and back on', async () => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'viduq3-pro',
+          billingMode: 'video-per-second',
+          videoPrices: {
+            rows: [
+              {
+                resolution: '1080p',
+                normal_price: 0.75,
+                off_peak_price: 0.375,
+              },
+            ],
+          },
+        }}
+      />
+    )
+
+    const toggle = screen.getByRole('switch', { name: 'Enable off-peak price' })
+    fireEvent.click(toggle)
+    fireEvent.click(toggle)
+    expect(toggle).toBeChecked()
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.videoPrices).toEqual({
+      rows: [
+        { resolution: '1080p', normal_price: 0.75, off_peak_price: 0.375 },
+      ],
+    })
+  })
+
   test('loads a fixed video price table into Video pricing and can disable off-peak pricing', async () => {
     const ref = createRef<ModelPricingEditorPanelHandle>()
 

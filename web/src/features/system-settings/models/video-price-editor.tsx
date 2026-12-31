@@ -65,12 +65,18 @@ export const VideoPriceEditor = function VideoPriceEditor(
 ) {
   const { t } = useTranslation()
   const { symbol: currencySymbol, exchangeRate } = useBillingCurrency()
-  const [drafts, setDrafts] = useState<VideoPriceRowDraft[]>(() =>
-    videoPriceDraftsFromTable(props.table)
-  )
   const [offPeakEnabled, setOffPeakEnabled] = useState(() =>
     props.simpleMode ? tableHasOffPeakDiscount(props.table) : true
   )
+  const showOffPeak = !props.simpleMode || offPeakEnabled
+  const [drafts, setDrafts] = useState<VideoPriceRowDraft[]>(() => {
+    const rows = videoPriceDraftsFromTable(props.table)
+    // A table saved with discounts disabled has no separate off-peak draft.
+    if (!showOffPeak) {
+      for (const row of rows) row.offPeakPrice = ''
+    }
+    return rows
+  })
   // 草稿按加载时的汇率换算成显示货币;汇率变化时 rebase(保留底层 USD 意图),
   // 否则后续任一行的编辑会按新汇率重换算整张旧汇率草稿,写错未编辑行的价。
   const draftRateRef = useRef(exchangeRate)
@@ -83,9 +89,17 @@ export const VideoPriceEditor = function VideoPriceEditor(
     setDrafts((prev) => rebaseVideoPriceDrafts(prev, prevRate, nextRate))
   }, [exchangeRate])
 
-  const handleDraftsChange = (nextDrafts: VideoPriceRowDraft[]) => {
+  const handleDraftsChange = (
+    nextDrafts: VideoPriceRowDraft[],
+    useOffPeak = showOffPeak
+  ) => {
     setDrafts(nextDrafts)
-    props.onChange(videoPriceTableFromDrafts(nextDrafts))
+    // Only the effective prices follow the switch. Keep the original drafts
+    // available for re-enabling and for exchange-rate changes.
+    const effective = useOffPeak
+      ? nextDrafts
+      : nextDrafts.map((row) => ({ ...row, offPeakPrice: row.normalPrice }))
+    props.onChange(videoPriceTableFromDrafts(effective))
   }
 
   const handleRowChange = (id: string, patch: Partial<VideoPriceRowDraft>) => {
@@ -94,23 +108,15 @@ export const VideoPriceEditor = function VideoPriceEditor(
     handleDraftsChange(updateVideoPriceRowDraft(drafts, index, patch))
   }
 
-  const handleNormalPriceChange = (id: string, value: string) => {
-    if (!props.simpleMode || offPeakEnabled) {
-      handleRowChange(id, { normalPrice: value })
-      return
-    }
-    handleRowChange(id, { normalPrice: value, offPeakPrice: value })
-  }
-
   const handleOffPeakToggle = (checked: boolean) => {
     setOffPeakEnabled(checked)
-    const nextDrafts = drafts.map((draft) => ({
-      ...draft,
-      offPeakPrice: checked
-        ? draft.offPeakPrice || draft.normalPrice
-        : draft.normalPrice,
-    }))
-    handleDraftsChange(nextDrafts)
+    const nextDrafts = checked
+      ? drafts.map((row) => ({
+          ...row,
+          offPeakPrice: row.offPeakPrice || row.normalPrice,
+        }))
+      : drafts
+    handleDraftsChange(nextDrafts, checked)
   }
 
   const handleAddRow = () => handleDraftsChange(addVideoPriceRowDraft(drafts))
@@ -121,7 +127,6 @@ export const VideoPriceEditor = function VideoPriceEditor(
     handleDraftsChange(removeVideoPriceRowDraft(drafts, index))
   }
 
-  const showOffPeak = !props.simpleMode || offPeakEnabled
   const windowLabel = getOffPeakWindowLabel(props.offPeakWindow)
   const offPeakWindowText = windowLabel
     ? t('Off-peak window: {{start}} - {{end}}', {
@@ -209,7 +214,7 @@ export const VideoPriceEditor = function VideoPriceEditor(
                 onChange={(event) => {
                   const value = event.target.value
                   if (numericDraftRegex.test(value)) {
-                    handleNormalPriceChange(draft.id, value)
+                    handleRowChange(draft.id, { normalPrice: value })
                   }
                 }}
               />

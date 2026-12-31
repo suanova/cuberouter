@@ -22,6 +22,7 @@ import { Plus, X } from 'lucide-react'
 import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -56,6 +57,33 @@ type Props = {
   onChange: (raw: string) => void
 }
 
+function ResetEndpoints({ onReset }: { onReset: () => void }) {
+  const { t } = useTranslation()
+  const [confirming, setConfirming] = useState(false)
+  return (
+    <>
+      <Button
+        type='button'
+        variant='outline'
+        size='sm'
+        onClick={() => setConfirming(true)}
+      >
+        {t('Reset endpoints')}
+      </Button>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={t('Reset endpoint configuration?')}
+        desc={t(
+          'Saving will replace the existing endpoints. Leave the selection empty to infer protocols from channels, or add protocols manually.'
+        )}
+        confirmText={t('Confirm')}
+        handleConfirm={onReset}
+      />
+    </>
+  )
+}
+
 export function EndpointTags({ value, original, disabled, onChange }: Props) {
   const { t } = useTranslation()
   const labelId = useId()
@@ -70,6 +98,9 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
         <p role='alert' className='text-destructive text-sm'>
           {t('Invalid endpoint configuration')}
         </p>
+        {!disabled && (
+          <ResetEndpoints key={value} onReset={() => onChange('')} />
+        )}
       </div>
     )
   }

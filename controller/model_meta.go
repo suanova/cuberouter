@@ -2,6 +2,8 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,8 +84,19 @@ func GetModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	var nameLocked bool
+	if m.NameRule == model.NameRuleExact {
+		nameLocked, err = model.ModelNamesInUse(model.DB, m.ModelName)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	enrichModels([]*model.Model{&m})
-	common.ApiSuccess(c, &m)
+	common.ApiSuccess(c, struct {
+		model.Model
+		NameLocked bool `json:"name_locked,omitempty"`
+	}{m, nameLocked})
 }
 
 // CreateModelMeta 新建模型
@@ -144,7 +157,10 @@ func UpdateModelMeta(c *gin.Context) {
 			return
 		}
 
-		if err := m.Update(); err != nil {
+		if err := m.Update(); errors.Is(err, model.ErrModelNameInUse) {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "reason": "model_name_in_use", "message": err.Error()})
+			return
+		} else if err != nil {
 			common.ApiError(c, err)
 			return
 		}

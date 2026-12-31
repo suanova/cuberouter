@@ -62,6 +62,12 @@ const unsupportedChannels = new Set([
   CHANNEL_TYPE_STUDIO_REVIEW,
 ])
 
+// Mirror common.IsOpenAIVideoModel. CubeStack also hosts ordinary text models.
+function isVideoModel(name: string): boolean {
+  if (/minimax-h3-context-ir/i.test(name)) return false
+  return /seedance|sora|kling|wan3\.0-video|minimax-h3|happywan/i.test(name)
+}
+
 function checksForModel(channel: number, model: string): Check[] {
   if (/rerank/i.test(model)) {
     return [{ endpoint: 'jina-rerank', stream: false }]
@@ -98,7 +104,9 @@ export function CompatibilitySection(props: Props) {
     props.channelType,
     props.upstreamModel || props.modelName
   )
-  const unavailable = unsupportedChannels.has(props.channelType)
+  const video =
+    isVideoModel(props.modelName) || isVideoModel(props.upstreamModel ?? '')
+  const unavailable = video || unsupportedChannels.has(props.channelType)
   const [supported, setSupported] = useState<Map<Protocol, Check[]>>(new Map())
   const [progress, setProgress] = useState<number | null>(null)
   const [failure, setFailure] = useState('')
@@ -122,7 +130,13 @@ export function CompatibilitySection(props: Props) {
     () => () => {
       active.current?.abort()
     },
-    [disabled, props.channelId, props.modelName]
+    [
+      disabled,
+      props.channelId,
+      props.channelType,
+      props.modelName,
+      props.upstreamModel,
+    ]
   )
 
   const test = useMutation({
@@ -200,6 +214,13 @@ export function CompatibilitySection(props: Props) {
         }
         if (controller.signal.aborted) break
         setProgress(index + 1)
+        // A server-side mapping can differ from the displayed one. A video
+        // model rules out every probe, while an unsupported endpoint does not.
+        if (evidence.reason === 'video_model') {
+          found.clear()
+          reason = evidence.reason
+          break
+        }
         if (!evidence.reason) {
           const modes = found.get(check.endpoint) ?? []
           found.set(check.endpoint, [...modes, check])
@@ -242,6 +263,7 @@ export function CompatibilitySection(props: Props) {
     mapping: t('Check the model mapping for invalid names or cycles.'),
     timeout: t('The test timed out. Check upstream availability.'),
     unsupported: t('This test is unavailable for this channel or endpoint.'),
+    video_model: t('Video models require a task-specific test.'),
     incomplete: t('The stream ended without a valid completion event.'),
     invalid_response: t('The response did not match the requested protocol.'),
     not_found: t('Check the upstream endpoint and mapped model name.'),
@@ -257,7 +279,9 @@ export function CompatibilitySection(props: Props) {
   if (unavailable) {
     return (
       <p className='text-muted-foreground text-sm'>
-        {t('This channel requires a task-specific test.')}
+        {video
+          ? reasons.video_model
+          : t('This channel requires a task-specific test.')}
       </p>
     )
   }
