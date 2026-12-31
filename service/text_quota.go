@@ -466,9 +466,7 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
-	localCount := common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens)
-	missing, inspected := common.GetContextKeyType[bool](ctx, upstreamUsageMissing)
-	reported := originUsage != nil && !missing && !localCount
+	reported, inspected := relayUsageEvidence(ctx, relayInfo, usage)
 	// Speech adapters can return a request-side estimate even with a
 	// successful response. Only MiniMax's total is the actual character
 	// count; its prompt field is an estimate. Volcengine has no report.
@@ -601,7 +599,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	attachSettleFailure(other, settleErr)
-	appendUsageBillingPathForLog(other, localCount, originUsage)
+	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
 	if adminRejectReason != "" {
 		other["reject_reason"] = adminRejectReason
 	}

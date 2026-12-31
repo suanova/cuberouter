@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -106,6 +107,38 @@ func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
 			} else {
 				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
 				assert.Equal(t, *tc.expected, session.SettledQuota)
+			}
+		})
+	}
+}
+
+func TestOrganizationRelayRerankEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		channel  int
+		body     string
+		expected *int
+	}{
+		{"Xinference estimate", constant.ChannelTypeXinference, `{"results":[]}`, nil},
+		{"provider report", constant.ChannelTypeOpenAI, `{"results":[],"usage":{"total_tokens":100}}`, common.GetPointer(100)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, resp, info := newOrganizationRelayUsageTest(t, tc.body, false)
+			info.RelayMode, info.ChannelType = relayconstant.RelayModeRerank, tc.channel
+			info.SetEstimatePromptTokens(100)
+			result, apiErr := (&Adaptor{}).DoResponse(c, resp, info)
+			require.Nil(t, apiErr)
+			usage := result.(*dto.Usage)
+			require.Equal(t, 100, usage.PromptTokens)
+			service.PostTextConsumeQuota(c, info, usage, nil)
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.expected, session.SyncActualQuota)
+			if tc.expected == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Zero(t, latestConsumeLog(t).Quota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
 			}
 		})
 	}

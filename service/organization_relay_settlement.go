@@ -24,13 +24,17 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
@@ -49,6 +53,51 @@ const (
 // establish a genuine zero, unlike an adapter that never inspected usage.
 func MarkUpstreamUsageMissing(c *gin.Context, missing bool) {
 	common.SetContextKey(c, upstreamUsageMissing, missing)
+}
+
+// ResponseText2Usage marks local counts on the context. A converted
+// billing snapshot can independently carry an estimate. Neither is a
+// provider report, even if another part of the response supplied usage.
+func relayUsageEvidence(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) (reported, inspected bool) {
+	missing, inspected := common.GetContextKeyType[bool](c, upstreamUsageMissing)
+	if usage == nil || missing || common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens) {
+		return false, inspected
+	}
+	if !info.OrganizationSyncAttempt {
+		return true, inspected
+	}
+	if usage.BillingUsage != nil && usage.BillingUsage.Estimated {
+		return false, inspected
+	}
+	if inspected {
+		return true, true
+	}
+	// Xinference rerank always substitutes the request-side prompt estimate.
+	if info.RelayMode == relayconstant.RelayModeRerank && info.GetChannelType() == constant.ChannelTypeXinference {
+		return false, false
+	}
+	// Native generation can synthesize a positive DTO. Provider counts
+	// from Claude and Gemini retain their original billing snapshot.
+	// Other endpoints (e.g. embeddings) may pass through raw counts.
+	switch info.GetChannelType() {
+	case constant.ChannelCloudflare, constant.ChannelTypeAnthropic, constant.ChannelTypeGemini:
+		_, geminiChat := info.Request.(*dto.GeminiChatRequest)
+		if geminiChat || info.RelayFormat == types.RelayFormatClaude ||
+			info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeCompletions || info.RelayMode == relayconstant.RelayModeResponses {
+			_, ok := usageFromBillingUsage(usage)
+			return ok, false
+		}
+	}
+	// Direct adapters pass through provider counters. A placeholder
+	// object without a wire presence check can never establish zero.
+	actual := effectiveBillingUsage(usage)
+	return actual.PromptTokens > 0 || actual.CompletionTokens > 0 || actual.TotalTokens > 0, false
+}
+
+func resetRelayAttemptEvidence(c *gin.Context) {
+	common.SetContextKey(c, relayAttemptDispatched, false)
+	common.SetContextKey(c, upstreamUsageMissing, nil)
+	common.SetContextKey(c, constant.ContextKeyLocalCountTokens, false)
 }
 
 const organizationReviewSeconds = int64(24 * time.Hour / time.Second)
@@ -113,8 +162,7 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 	if !info.OrganizationSyncAttempt {
 		// An initially free group may retry on a paid channel.
 		if c != nil {
-			common.SetContextKey(c, relayAttemptDispatched, false)
-			common.SetContextKey(c, upstreamUsageMissing, nil)
+			resetRelayAttemptEvidence(c)
 		}
 		return false
 	}
@@ -167,8 +215,7 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 	info.OrganizationSyncAttempt = false
 	// Only a proven refusal permits another attempt. Preserve the request-wide
 	// flag and last dispatched channel for final failure logs.
-	common.SetContextKey(c, relayAttemptDispatched, false)
-	common.SetContextKey(c, upstreamUsageMissing, nil)
+	resetRelayAttemptEvidence(c)
 	return false
 }
 
@@ -276,4 +323,87 @@ func recoverOrganizationRelays(limit int, now int64) error {
 		}
 	}
 	return nil
+}
+
+// Only return the fields used for reconciliation. In particular, omit
+// raw database errors, token names and the session idempotency key.
+type OrganizationRelayReview struct {
+	Id               int    `json:"id"`
+	RequestId        string `json:"request_id"`
+	ModelName        string `json:"model_name"`
+	Status           string `json:"status"`
+	PreConsumedQuota int    `json:"pre_consumed_quota"`
+	SyncActualQuota  *int   `json:"sync_actual_quota"`
+	SettledQuota     int    `json:"settled_quota"`
+	RefundedQuota    int    `json:"refunded_quota"`
+	RepairAttempts   int    `json:"repair_attempts"`
+	ExpiresAt        int64  `json:"expires_at"`
+}
+
+func ListOrganizationRelayReviews(operatorId, organizationId int, requestId string, offset, limit int) ([]OrganizationRelayReview, int64, error) {
+	if err := requireOrganizationPolicyCapabilityWithTx(model.DB, operatorId, organizationId, OrganizationAccessModeAdmin, OrganizationCapabilityViewOrganizationUsage); err != nil {
+		return nil, 0, err
+	}
+	query := model.DB.Model(&model.OrganizationBillingSession{}).Where("organization_id = ?", organizationId)
+	if requestId == "" {
+		query = query.Where("status IN ?", []string{model.OrganizationBillingSessionStatusReview, model.OrganizationBillingSessionStatusPending})
+	} else {
+		query = query.Where("request_id = ? AND idempotency_key = ?", requestId, "request:"+requestId)
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return nil, 0, err
+	}
+	var rows []OrganizationRelayReview
+	err := query.Order("id desc").Limit(min(max(limit, 1), 100)).Offset(max(offset, 0)).Find(&rows).Error
+	return rows, count, err
+}
+
+type OrganizationReviewDecision struct {
+	ActualQuota *int   `json:"actual_quota"`
+	Evidence    string `json:"evidence"`
+}
+
+// ConfirmOrganizationRelay records a reviewed total, never a delta. The
+// existing recovery worker performs the debit after this transaction commits.
+func ConfirmOrganizationRelay(operatorId, organizationId, sessionId int, review OrganizationReviewDecision, metadata OrganizationAuditRequestMetadata) error {
+	evidence := strings.TrimSpace(review.Evidence)
+	if sessionId <= 0 || review.ActualQuota == nil || *review.ActualQuota < 0 || *review.ActualQuota > common.MaxQuota || evidence == "" || utf8.RuneCountInString(evidence) > 255 {
+		return errors.New("an explicit valid quota and evidence reference are required")
+	}
+	const action = "billing_review_confirm"
+	return runOrganizationBillingTransaction(func(tx *gorm.DB) error {
+		var session model.OrganizationBillingSession
+		if err := model.LockForUpdate(tx).Where("id = ? AND organization_id = ?", sessionId, organizationId).First(&session).Error; err != nil {
+			return err
+		}
+		org, decision, err := lockedOrganizationManagementDecisionWithTx(tx, operatorId, organizationId, OrganizationAccessModeAdmin, OrganizationCapabilityAdjustOrganizationQuota)
+		if err != nil {
+			return err
+		}
+		if session.SyncActualQuota != nil {
+			if *session.SyncActualQuota != *review.ActualQuota {
+				return errOrganizationSettlementConflict
+			}
+			var prior model.OrganizationAuditLog
+			err = tx.Where("organization_id = ? AND target_id = ? AND action_type = ? AND operator_user_id = ?", organizationId, sessionId, action, operatorId).First(&prior).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) || err == nil && prior.Reason != sanitizeOrganizationAuditText(evidence) {
+				return errOrganizationSettlementConflict
+			}
+			return err
+		}
+		now := common.GetTimestamp()
+		if session.Status != model.OrganizationBillingSessionStatusReview || session.ExpiresAt <= now {
+			return errors.New("organization session is not awaiting review")
+		}
+		if err := tx.Model(&session).UpdateColumns(map[string]any{
+			"status": model.OrganizationBillingSessionStatusPending, "sync_actual_quota": *review.ActualQuota,
+			"expires_at": now, "updated_at": now, "error_message": "",
+		}).Error; err != nil {
+			return err
+		}
+		return recordOrganizationAudit(tx, org, operatorId, decision.Role, action, "billing_session", sessionId,
+			map[string]any{"request_id": session.RequestId, "pre_consumed_quota": session.PreConsumedQuota},
+			map[string]any{"actual_quota": *review.ActualQuota}, evidence, metadata)
+	})
 }

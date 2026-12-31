@@ -329,6 +329,64 @@ func TestOrganizationRelayUsageEvidence(t *testing.T) {
 	}
 }
 
+func TestOrganizationRelayUsageProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		channel  int
+		mode     int
+		billing  *dto.BillingUsage
+		expected *int
+	}{
+		{"shared local fallback", constant.ChannelCloudflare, relayconstant.RelayModeChatCompletions, nil, nil},
+		{"unverified text counters", constant.ChannelTypeGemini, relayconstant.RelayModeChatCompletions, nil, nil},
+		{"unverified message counters", constant.ChannelTypeAnthropic, relayconstant.RelayModeChatCompletions, nil, nil},
+		{"estimated canonical usage", constant.ChannelTypeGemini, relayconstant.RelayModeChatCompletions, dto.NewEstimatedGeminiChatBillingUsage(&dto.Usage{PromptTokens: 6, TotalTokens: 6}), nil},
+		{"embedding report", constant.ChannelTypeGemini, relayconstant.RelayModeEmbeddings, nil, common.GetPointer(6)},
+		{"transcript report", constant.ChannelTypeGemini, relayconstant.RelayModeAudioTranscription, nil, common.GetPointer(6)},
+		{"provider metadata", constant.ChannelTypeGemini, relayconstant.RelayModeChatCompletions, dto.NewGeminiChatBillingUsage(&dto.GeminiUsageMetadata{PromptTokenCount: 4, TotalTokenCount: 4}), common.GetPointer(4)},
+		{"provider message", constant.ChannelTypeAnthropic, relayconstant.RelayModeChatCompletions, dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{InputTokens: 5}), common.GetPointer(5)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, member := newOrganizationRelayFixture(t)
+			ctx, base := newSettleLogTestContext(t, member)
+			info.ChannelMeta, info.PriceData, info.StartTime = base.ChannelMeta, base.PriceData, base.StartTime
+			info.ChannelType, info.RelayMode = tc.channel, tc.mode
+			usage := &dto.Usage{PromptTokens: 6, TotalTokens: 6, BillingUsage: tc.billing}
+			if tc.channel == constant.ChannelCloudflare {
+				usage = ResponseText2Usage(ctx, "delivered", "gpt-4o", 6)
+			}
+			PostTextConsumeQuota(ctx, info, usage, nil)
+			WaitForBackgroundWork()
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.expected, session.SyncActualQuota)
+			if tc.expected == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Zero(t, session.RefundedQuota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+			}
+		})
+	}
+}
+
+func TestOrganizationRelayRetryAfterEstimate(t *testing.T) {
+	info, member := newOrganizationRelayFixture(t)
+	ctx, base := newSettleLogTestContext(t, member)
+	info.ChannelMeta, info.PriceData, info.StartTime = base.ChannelMeta, base.PriceData, base.StartTime
+	ResponseText2Usage(ctx, "", "gpt-4o", 100)
+	refused := types.NewError(errors.New("blocked"), types.ErrorCodePromptBlocked)
+	require.False(t, FinishOrganizationRelayFailure(ctx, info, refused))
+	require.Nil(t, BeginOrganizationRelay(info))
+	MarkUpstreamUsageMissing(ctx, false)
+	PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 6, TotalTokens: 6}, nil)
+	WaitForBackgroundWork()
+	var session model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+	assert.Equal(t, 6, session.SettledQuota)
+}
+
 func TestOrganizationRelaySpeechEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
@@ -378,6 +436,7 @@ func TestOrganizationRelayAudioZeroEvidence(t *testing.T) {
 		{"empty placeholder", &dto.Usage{}, nil, false},
 		{"missing report", &dto.Usage{}, common.GetPointer(true), false},
 		{"reported zero", &dto.Usage{}, common.GetPointer(false), true},
+		{"estimated audio", &dto.Usage{PromptTokens: 5, TotalTokens: 5, BillingUsage: &dto.BillingUsage{Estimated: true}}, nil, false},
 		{"inconsistent audio detail", &dto.Usage{PromptTokensDetails: dto.InputTokenDetails{AudioTokens: 5}}, common.GetPointer(false), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

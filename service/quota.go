@@ -335,12 +335,11 @@ func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData)
 }
 
 func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent string) {
-	missing, inspected := common.GetContextKeyType[bool](ctx, upstreamUsageMissing)
-	reported := usage != nil && !missing && !common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) &&
-		(usage.TotalTokens > 0 || inspected)
+	reported, inspected := relayUsageEvidence(ctx, relayInfo, usage)
 	if usage == nil {
 		usage = &dto.Usage{}
 	}
+	reported = reported && (usage.TotalTokens > 0 || inspected)
 	if usage.TotalTokens == 0 && (usage.PromptTokens != 0 || usage.CompletionTokens != 0 ||
 		usage.PromptTokensDetails.AudioTokens != 0 || usage.CompletionTokenDetails.AudioTokens != 0 ||
 		usage.PromptTokensDetails.TextTokens != 0 || usage.CompletionTokenDetails.TextTokens != 0) {
