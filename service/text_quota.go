@@ -53,6 +53,7 @@ func MarkUpstreamAttempted(c *gin.Context) {
 		return
 	}
 	common.SetContextKey(c, constant.ContextKeyUpstreamAttempted, true)
+	common.SetContextKey(c, relayAttemptDispatched, true)
 	if channelId := c.GetInt("channel_id"); channelId > 0 {
 		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelId, channelId)
 		common.SetContextKey(c, constant.ContextKeyUpstreamAttemptedChannelName, c.GetString("channel_name"))
@@ -216,7 +217,7 @@ func calculateTextToolCallSurcharge(ctx *gin.Context, relayInfo *relaycommon.Rel
 			items = collectToolSurchargeItem(items, name, tool.CallCount, summary.ModelName)
 		}
 	}
-	if relayInfo.RelayMode != relayconstant.RelayModeResponses &&
+	if relayInfo.RelayMode != relayconstant.RelayModeResponses && (!relayInfo.OrganizationSyncAttempt || summary.TotalTokens > 0) &&
 		strings.HasSuffix(summary.ModelName, "search-preview") {
 		items = collectToolSurchargeItem(items, dto.BuildInToolWebSearchPreview, 1, summary.ModelName)
 	}
@@ -363,7 +364,8 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 	summary.ToolCallSurchargeQuota = calculateTextToolCallSurcharge(ctx, relayInfo, &summary)
 
 	var audioInputQuota decimal.Decimal
-	if !relayInfo.PriceData.UsePrice {
+	// A verified tool call alone does not prove the model's fixed price is due.
+	if !relayInfo.PriceData.UsePrice || (relayInfo.OrganizationSyncAttempt && summary.TotalTokens == 0) {
 		baseTokens := dPromptTokens
 
 		var cachedTokensWithRatio decimal.Decimal
@@ -462,13 +464,47 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 	return "openai"
 }
 
+func PostImageConsumeQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
+	if usage == nil {
+		usage = &dto.Usage{}
+	}
+	// Keep the legacy placeholder for per-image pricing and personal
+	// billing. A metered organization image must use real counts only:
+	// a missing prompt cannot turn into one extra billable token.
+	if !info.OrganizationSyncAttempt || (info.PriceData.UsePrice && info.TieredBillingSnapshot == nil) {
+		if usage.TotalTokens == 0 {
+			usage.TotalTokens = 1
+		}
+		if usage.PromptTokens == 0 {
+			usage.PromptTokens = 1
+		}
+	}
+	PostTextConsumeQuota(ctx, info, usage, extraContent)
+}
+
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
+	reported, inspected := relayUsageEvidence(ctx, relayInfo, usage)
+	// Speech adapters can return a request-side estimate even with a
+	// successful response. Only MiniMax's total is the actual character
+	// count; its prompt field is an estimate. Volcengine has no report.
+	if relayInfo.OrganizationSyncAttempt && relayInfo.RelayMode == relayconstant.RelayModeAudioSpeech && !inspected {
+		reported = reported && relayInfo.ChannelMeta != nil && relayInfo.ChannelType == constant.ChannelTypeMiniMax && originUsage.TotalTokens > 0
+		if reported {
+			usage = &dto.Usage{PromptTokens: originUsage.TotalTokens, TotalTokens: originUsage.TotalTokens}
+		}
+	}
+	unverified := relayInfo.OrganizationSyncAttempt && !reported
 	billingUsage := effectiveBillingUsage(usage)
+	if unverified {
+		// Discard estimates before pricing. A separately observed tool call
+		// proves its own surcharge, never the estimated tokens or a tiered fee.
+		billingUsage = &dto.Usage{}
+	}
 	if usage == nil {
 		extraContent = append(extraContent, "上游无计费信息")
 	}
-	if originUsage != nil {
+	if originUsage != nil && !unverified {
 		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, billingUsage, relayInfo.GetFinalRequestRelayFormat())
 	}
 
@@ -477,7 +513,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	var tieredResult *billingexpr.TieredResult
 	tieredBillingApplied := false
-	if originUsage != nil {
+	if originUsage != nil && !unverified {
 		var tieredUsedVars map[string]bool
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 			tieredUsedVars = billingexpr.UsedVars(snap.ExprString)
@@ -512,7 +548,14 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, fmt.Sprintf("Audio Input 花费 %s", logger.LogQuota(common.QuotaFromDecimal(q))))
 	}
 
-	if !summary.hasBillableUsage() {
+	// A normalized empty object cannot establish zero by itself, even
+	// when the stream ended normally. A wire report can, even after EOF.
+	evidence := !summary.ToolCallSurchargeQuota.IsZero() || (reported && (inspected || summary.TotalTokens > 0))
+	if relayInfo.OrganizationSyncAttempt && !evidence {
+		// Do not include the estimate in channel spend or the consume log.
+		summary.Quota, summary.ExactQuota, summary.QuotaFloorApplied = 0, decimal.Zero, false
+		extraContent = append(extraContent, "用量待核对")
+	} else if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, "上游没有返回计费信息，无法扣费（可能是上游超时）")
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
@@ -526,7 +569,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, summary.Quota)
+	settleErr := settleRelayUsage(ctx, relayInfo, summary.Quota, evidence)
 	if settleErr != nil {
 		logger.LogError(ctx, fmt.Sprintf(
 			"error settling billing: request_id=%s model=%s channel=%d quota=%d error=%v",

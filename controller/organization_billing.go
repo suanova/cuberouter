@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,40 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func ListOrganizationRelayReviews(c *gin.Context) {
+	id, ok := parseOrganizationId(c)
+	if !ok {
+		return
+	}
+	page := common.GetPageQuery(c)
+	reviews, total, err := service.ListOrganizationRelayReviews(c.GetInt("id"), id, c.Query("request_id"), page.GetStartIdx(), page.GetPageSize())
+	if err != nil {
+		writeOrganizationError(c, err)
+		return
+	}
+	page.SetItems(reviews)
+	page.SetTotal(int(total))
+	common.ApiSuccess(c, page)
+}
+
+func ConfirmOrganizationRelay(c *gin.Context) {
+	id, ok := parseOrganizationId(c)
+	if !ok {
+		return
+	}
+	sessionId, err := strconv.Atoi(c.Param("sessionId"))
+	var review service.OrganizationReviewDecision
+	if err != nil || sessionId <= 0 || c.ShouldBindJSON(&review) != nil {
+		writeOrganizationError(c, errors.New("invalid billing review"))
+		return
+	}
+	if err := service.ConfirmOrganizationRelay(c.GetInt("id"), id, sessionId, review, organizationAuditRequestMetadata(c)); err != nil {
+		writeOrganizationError(c, err)
+		return
+	}
+	common.ApiSuccess(c, nil)
+}
 
 // GetOrganizationBillingSummary 获取组织账单总览
 func GetOrganizationBillingSummary(c *gin.Context) {

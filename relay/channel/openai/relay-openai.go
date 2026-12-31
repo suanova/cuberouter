@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
@@ -233,8 +234,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 		err := common.Unmarshal([]byte(secondLastStreamData), &streamResp)
 		if err == nil && streamResp.Usage != nil &&
-			streamResp.Usage.PromptTokens > 0 &&
-			(streamResp.Usage.CompletionTokens > 0 || streamResp.Usage.TotalTokens > 0) {
+			((info.OrganizationSyncAttempt && service.ValidUsage(streamResp.Usage)) ||
+				(streamResp.Usage.PromptTokens > 0 && (streamResp.Usage.CompletionTokens > 0 || streamResp.Usage.TotalTokens > 0))) {
 			usage = dto.MergeUsageNonZero(usage, streamResp.Usage)
 			containStreamUsage = true
 			usageFrame = secondLastStreamData
@@ -247,6 +248,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
+	if info.OrganizationSyncAttempt {
+		reported := hasChatTokenCounts(usageFrame)
+		if !containStreamUsage {
+			reported = reported || hasChatTokenCounts(secondLastStreamData)
+			containStreamUsage = reported
+		}
+		service.MarkUpstreamUsageMissing(c, !reported)
+	}
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
@@ -329,6 +338,59 @@ func collectStreamFunctionCallNames(data string, seen map[string]struct{}, names
 	}
 }
 
+// Chat DTOs store usage by value. Check the wire data when zero counts
+// could mean either missing usage or an explicit report of zero tokens.
+func hasChatTokenCounts(data string) bool {
+	return hasReportedTokenCounts(data, "usage", "prompt_tokens", "completion_tokens")
+}
+
+// A decoded usage object can be empty, null, or carry unrelated metadata.
+// A positive total without a usable breakdown cannot establish a zero bill.
+func hasReportedTokenCounts(data, path string, fields ...string) bool {
+	usage := gjson.Get(data, path)
+	total := usage.Get("total_tokens")
+	zero := total.Type == gjson.Number && total.Int() == 0
+	positive := false
+	// A partial positive report is useful. Zero requires an explicit total
+	// or a complete input/output pair from the same naming convention.
+	for i := 0; i+1 < len(fields); i += 2 {
+		input, output := usage.Get(fields[i]), usage.Get(fields[i+1])
+		hasInput, hasOutput := input.Type == gjson.Number, output.Type == gjson.Number
+		if (hasInput && input.Int() < 0) || (hasOutput && output.Int() < 0) {
+			return false
+		}
+		positive = positive || (hasInput && input.Int() > 0) || (hasOutput && output.Int() > 0)
+		zero = zero || (hasInput && hasOutput && input.Int() == 0 && output.Int() == 0)
+	}
+	if positive {
+		return !total.Exists() || total.Int() > 0
+	}
+	if !zero || total.Int() != 0 {
+		return false
+	}
+	// Reuse the accounting DTO's checks for cache writes, image, reasoning,
+	// and other counters. OutputTokensDetails is a separate native alias.
+	var counts dto.Usage
+	if common.UnmarshalJsonStr(usage.Raw, &counts) != nil {
+		return false
+	}
+	for current := &counts; current != nil; {
+		if dto.HasOpenAIUsageTokens(current) ||
+			(current.OutputTokensDetails != nil && *current.OutputTokensDetails != (dto.OutputTokenDetails{})) {
+			return false
+		}
+		billing := current.BillingUsage
+		if billing == nil {
+			break
+		}
+		if dto.HasClaudeUsageTokens(billing.ClaudeUsage) || dto.HasGeminiUsageMetadataTokens(billing.GeminiUsageMetadata) {
+			return false
+		}
+		current = billing.OpenAIUsage
+	}
+	return true
+}
+
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
@@ -382,7 +444,11 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	usageModified := false
-	if simpleResponse.Usage.PromptTokens == 0 {
+	if info.OrganizationSyncAttempt {
+		// Never fill a missing prompt with an estimate alongside real output.
+		reported := hasChatTokenCounts(string(responseBody))
+		service.MarkUpstreamUsageMissing(c, !reported)
+	} else if simpleResponse.Usage.PromptTokens == 0 {
 		completionTokens := simpleResponse.Usage.CompletionTokens
 		if completionTokens == 0 {
 			for _, choice := range simpleResponse.Choices {

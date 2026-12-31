@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) *dto.Usage {
@@ -38,22 +39,33 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	c.Writer.WriteHeader(resp.StatusCode)
 
 	if info.IsStream {
+		reported := false
 		helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 			if service.SundaySearch(data, "usage") {
 				var simpleResponse dto.SimpleResponse
 				if err := common.Unmarshal([]byte(data), &simpleResponse); err != nil {
 					logger.LogError(c, err.Error())
 					sr.Error(err)
-				} else if simpleResponse.Usage.TotalTokens != 0 {
-					usage.PromptTokens = simpleResponse.Usage.InputTokens
-					usage.CompletionTokens = simpleResponse.OutputTokens
-					usage.TotalTokens = simpleResponse.TotalTokens
+				} else {
+					input, output, total := simpleResponse.InputTokens, simpleResponse.OutputTokens, simpleResponse.TotalTokens
+					valid := total > 0
+					if info.OrganizationSyncAttempt {
+						total, valid = reportedSpeechTokenTotal(data, input, output, total)
+					}
+					if valid {
+						reported = true
+						usage.PromptTokens = input
+						usage.CompletionTokens = output
+						usage.TotalTokens = total
+					}
 				}
 			}
 			if err := helper.StringData(c, data); err != nil {
 				sr.Error(err)
 			}
 		})
+		service.MarkUpstreamUsageMissing(c, !reported)
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, !reported)
 	} else {
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 		// 读取响应体到缓冲区
@@ -115,6 +127,20 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	return usage
 }
 
+// A speech event may omit the total. Never substitute the sum when the
+// provider explicitly reported a conflicting total, including zero.
+func reportedSpeechTokenTotal(data string, input, output, total int) (int, bool) {
+	if !hasReportedTokenCounts(data, "usage", "input_tokens", "output_tokens") ||
+		input < 0 || output < 0 || input > math.MaxInt-output {
+		return 0, false
+	}
+	sum := input + output
+	if total != sum && gjson.Get(data, "usage.total_tokens").Exists() {
+		return 0, false
+	}
+	return sum, true
+}
+
 // sttUsage 是语音转写响应里的 usage。OpenAI 语义为 {type:"tokens",...}；
 // 按音频时长计费的上游（如 MOSS）返回
 // {type:"duration", seconds, input_audio_seconds, prompt_tokens,...}。
@@ -166,7 +192,8 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		if durationUsage := durationBilledSTTUsage(responseData.Usage); durationUsage != nil {
 			return nil, durationUsage
 		}
-		if responseData.Usage.TotalTokens > 0 {
+		if (info.OrganizationSyncAttempt && hasReportedTokenCounts(string(responseBody), "usage", "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens")) || (!info.OrganizationSyncAttempt && responseData.Usage.TotalTokens > 0) {
+			service.MarkUpstreamUsageMissing(c, false)
 			usage := responseData.Usage
 			if usage.PromptTokens == 0 {
 				usage.PromptTokens = usage.InputTokens
@@ -174,10 +201,21 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			if usage.CompletionTokens == 0 {
 				usage.CompletionTokens = usage.OutputTokens
 			}
+			// A provider can omit the total while reporting a usable breakdown.
+			// An explicit contradictory zero was rejected by hasReportedTokenCounts.
+			if info.OrganizationSyncAttempt && usage.TotalTokens == 0 {
+				if usage.PromptTokens < 0 || usage.CompletionTokens < 0 || usage.PromptTokens > math.MaxInt-usage.CompletionTokens {
+					service.MarkUpstreamUsageMissing(c, true)
+					return nil, &dto.Usage{}
+				}
+				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			}
 			return nil, &usage.Usage
 		}
 	}
 
+	service.MarkUpstreamUsageMissing(c, true)
+	common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 	usage := &dto.Usage{}
 	usage.PromptTokens = info.GetEstimatePromptTokens()
 	usage.CompletionTokens = 0

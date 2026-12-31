@@ -38,7 +38,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	// compute usage
+	service.MarkUpstreamUsageMissing(c, responsesResponse.Usage == nil || !hasReportedTokenCounts(string(responseBody), "usage", "input_tokens", "output_tokens"))
 	usage := relayconvert.NormalizeResponsesUsage(responsesResponse.Usage)
 	// Count actual tool invocations from Output (not tool declarations).
 	for _, output := range responsesResponse.Output {
@@ -74,7 +74,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	var usage = &dto.Usage{}
 	var responseTextBuilder strings.Builder
-	var sawCompleted bool
+	var sawCompleted, sawUsage bool
 	imageCounter := &relaycommon.ImageGenerationCallCounter{}
 	imageCommitted := false
 
@@ -88,14 +88,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 		sendResponsesStreamData(c, streamResponse, data)
+		// Capture partial consumption independently of completion and image delivery.
+		completed := streamResponse.Type == "response.completed" || streamResponse.Type == "response.done"
+		if (completed || (info.OrganizationSyncAttempt && streamResponse.Type == "response.incomplete")) &&
+			streamResponse.Response != nil && streamResponse.Response.Usage != nil {
+			sawUsage = sawUsage || hasReportedTokenCounts(data, "response.usage", "input_tokens", "output_tokens")
+			incomingUsage := relayconvert.NormalizeResponsesUsage(streamResponse.Response.Usage)
+			usage = dto.MergeUsageNonZero(usage, incomingUsage)
+		}
 		switch streamResponse.Type {
 		case "response.completed", "response.done":
 			sawCompleted = true
 			if streamResponse.Response != nil {
-				if streamResponse.Response.Usage != nil {
-					incomingUsage := relayconvert.NormalizeResponsesUsage(streamResponse.Response.Usage)
-					usage = dto.MergeUsageNonZero(usage, incomingUsage)
-				}
 				if !imageCommitted {
 					if relaycommon.IsNonBillableResponsesStatus(streamResponse.Response.Status) {
 						imageCounter.Reset()
@@ -138,6 +142,8 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	})
 
+	service.MarkUpstreamUsageMissing(c, !sawUsage)
+
 	// 流式扫描异常（空闲超时 / 扫描器错误 / 客户端断开 / panic / ping 失败）：
 	// 上游通常已开工并按上游口径计费，按已掌握用量部分结算（宁多收不漏收）后返回错误。
 	if st := info.StreamStatus; st != nil && !st.IsNormalEnd() {
@@ -161,6 +167,10 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 func responsesStreamTailUsage(info *relaycommon.RelayInfo, usage *dto.Usage, responseText string) *dto.Usage {
 	if usage == nil {
 		usage = &dto.Usage{}
+	}
+	if info.OrganizationSyncAttempt {
+		// Keep missing or partial usage distinct from local estimates.
+		return usage
 	}
 	if usage.CompletionTokens == 0 && responseText != "" {
 		usage.CompletionTokens = service.CountTextToken(responseText, info.UpstreamModelName)

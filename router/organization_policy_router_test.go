@@ -287,6 +287,58 @@ func TestAdminOrganizationWriteReturnsGoneWhenDissolvedAfterPolicy(t *testing.T)
 	require.Contains(t, recorder.Body.String(), `"code":"`+string(types.ErrorCodeOrganizationDissolved)+`"`)
 }
 
+func TestOrganizationBillingReviewAdminRoute(t *testing.T) {
+	setupOrganizationPolicyRouterTestDB(t)
+	owner := createOrganizationPolicyRouterUser(t, "relay-owner", common.RoleCommonUser)
+	admin := createOrganizationPolicyRouterUser(t, "relay-admin", common.RoleAdminUser)
+	organization, err := service.CreateOrganization(owner.Id, service.CreateOrganizationRequest{Name: "Admin Review"})
+	require.NoError(t, err)
+	session := model.OrganizationBillingSession{
+		OrganizationId: organization.Id, RequestId: "request-42", IdempotencyKey: "request:request-42",
+		Status: model.OrganizationBillingSessionStatusReview, PreConsumedQuota: 8, ExpiresAt: common.GetTimestamp() + 3600,
+	}
+	require.NoError(t, model.DB.Create(&session).Error)
+	r := gin.New()
+	r.Use(sessions.Sessions("session", cookie.NewStore([]byte("router-test-secret"))))
+	SetApiRouter(r)
+	path := "/api/admin/organizations/" + strconv.Itoa(organization.Id) + "/billing/reviews"
+	decision := path + "/" + strconv.Itoa(session.Id)
+	for _, tc := range []struct {
+		user               model.User
+		method, path, body string
+		success            bool
+	}{
+		{owner, http.MethodGet, path, "", false},
+		{owner, http.MethodPost, decision, `{"actual_quota":5,"evidence":"provider-1"}`, false},
+		{admin, http.MethodGet, path, "", true},
+		{admin, http.MethodPost, decision, `{"evidence":"provider-1"}`, false},
+		{admin, http.MethodPost, decision, `{"actual_quota":0,"evidence":"provider-1"}`, true},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", tc.user.GetAccessToken())
+		req.Header.Set("New-Api-User", strconv.Itoa(tc.user.Id))
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		r.ServeHTTP(recorder, req)
+		if !tc.success {
+			require.NotContains(t, recorder.Body.String(), `"success":true`)
+			require.NotContains(t, recorder.Body.String(), session.RequestId)
+			continue
+		}
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.Contains(t, recorder.Body.String(), `"success":true`)
+		if tc.method == http.MethodGet {
+			require.Contains(t, recorder.Body.String(), session.RequestId)
+			require.NotContains(t, recorder.Body.String(), session.IdempotencyKey)
+		}
+	}
+	var stored model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&stored, session.Id).Error)
+	require.Equal(t, model.OrganizationBillingSessionStatusPending, stored.Status)
+	require.NotNil(t, stored.SyncActualQuota)
+	require.Zero(t, *stored.SyncActualQuota)
+}
+
 func TestOrganizationBillingSummaryRouteRequiresFullMemberVisibility(t *testing.T) {
 	setupOrganizationPolicyRouterTestDB(t)
 	owner := createOrganizationPolicyRouterUser(t, "router-billing-owner", common.RoleCommonUser)

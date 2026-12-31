@@ -30,6 +30,7 @@ func OaiResponsesCompactionHandler(c *gin.Context, resp *http.Response) (*dto.Us
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
+	service.MarkUpstreamUsageMissing(c, compactResp.Usage == nil || !hasReportedTokenCounts(string(responseBody), "usage", "input_tokens", "output_tokens"))
 	usage := dto.Usage{}
 	if compactResp.Usage != nil {
 		usage.PromptTokens = compactResp.Usage.InputTokens

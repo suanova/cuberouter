@@ -133,13 +133,6 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		imageN = *request.N
 	}
 
-	if usage.(*dto.Usage).TotalTokens == 0 {
-		usage.(*dto.Usage).TotalTokens = 1
-	}
-	if usage.(*dto.Usage).PromptTokens == 0 {
-		usage.(*dto.Usage).PromptTokens = 1
-	}
-
 	quality := request.Quality
 	if quality == "" {
 		quality = "standard"
@@ -163,6 +156,6 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 			return types.NewErrorWithStatusCode(fmt.Errorf("studio_result_not_committed"), types.ErrorCode("studio_result_not_committed"), http.StatusConflict, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
 	}
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
+	service.PostImageConsumeQuota(c, info, usage.(*dto.Usage), logContent)
 	return nil
 }

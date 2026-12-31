@@ -45,9 +45,12 @@ const contextKeyTTSFormat = "astraflow_tts_format"
 // audioSpeechUsage 把上游的计费字符数写进 prompt_tokens：语音按字符计费，而
 // 平台文本结算正好以 prompt_tokens 乘模型单价（tiered_expr 的 p 变量），字符数
 // 因此能一对一映射到按字符定价，不经过音频 token 的时长折算。上游没给字符数
-// （截断流、异常响应）时退回请求估算，避免整单免费。
-func audioSpeechUsage(info *relaycommon.RelayInfo, usageCharacters int64) *dto.Usage {
+// （截断流、异常响应）时保留原估算，但组织同步结算只认可上游的正数报告。
+func audioSpeechUsage(c *gin.Context, info *relaycommon.RelayInfo, usageCharacters int64) *dto.Usage {
 	characters := minimax.ClampUsageCharacters(usageCharacters)
+	if info.OrganizationSyncAttempt {
+		service.MarkUpstreamUsageMissing(c, characters == 0)
+	}
 	if characters == 0 {
 		characters = info.GetEstimatePromptTokens()
 	}
@@ -107,7 +110,7 @@ func handleAudioSpeechResponse(c *gin.Context, resp *http.Response, info *relayc
 		}
 		c.Data(http.StatusOK, minimax.ContentTypeForFormat(format), audio)
 	}
-	return audioSpeechUsage(info, usageCharacters), nil
+	return audioSpeechUsage(c, info, usageCharacters), nil
 }
 
 func writeAudioSpeechDelta(c *gin.Context, audio []byte) error {
@@ -168,7 +171,7 @@ func handleAudioSpeechStreamResponse(c *gin.Context, resp *http.Response, info *
 		if parseErr != nil {
 			return nil, types.NewErrorWithStatusCode(parseErr, types.ErrorCodeBadResponse, ttsParseErrorStatus(parseErr))
 		}
-		usage := audioSpeechUsage(info, usageCharacters)
+		usage := audioSpeechUsage(c, info, usageCharacters)
 		if audioURL != "" {
 			c.Redirect(http.StatusFound, audioURL)
 			return usage, nil
@@ -190,7 +193,7 @@ func handleAudioSpeechStreamResponse(c *gin.Context, resp *http.Response, info *
 		io.Closer
 	}{Reader: io.MultiReader(strings.NewReader(prefix), reader), Closer: resp.Body}
 
-	usage := audioSpeechUsage(info, 0)
+	usage := audioSpeechUsage(c, info, 0)
 	doneSent := false
 	failed := false
 
@@ -202,7 +205,7 @@ func handleAudioSpeechStreamResponse(c *gin.Context, resp *http.Response, info *
 			return
 		}
 		if usageCharacters > 0 {
-			usage = audioSpeechUsage(info, usageCharacters)
+			usage = audioSpeechUsage(c, info, usageCharacters)
 		}
 		if len(audio) > 0 {
 			if err := writeAudioSpeechDelta(c, audio); err != nil {

@@ -262,7 +262,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, quota)
+	settleErr := settleRelayUsage(ctx, relayInfo, quota, totalTokens != 0)
 	if settleErr != nil {
 		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
 	}
@@ -335,6 +335,16 @@ func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData)
 }
 
 func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent string) {
+	reported, inspected := relayUsageEvidence(ctx, relayInfo, usage)
+	if usage == nil {
+		usage = &dto.Usage{}
+	}
+	reported = reported && (usage.TotalTokens > 0 || inspected)
+	if usage.TotalTokens == 0 && (usage.PromptTokens != 0 || usage.CompletionTokens != 0 ||
+		usage.PromptTokensDetails.AudioTokens != 0 || usage.CompletionTokenDetails.AudioTokens != 0 ||
+		usage.PromptTokensDetails.TextTokens != 0 || usage.CompletionTokenDetails.TextTokens != 0) {
+		reported = false
+	}
 
 	var tieredUsedVars map[string]bool
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
@@ -401,17 +411,19 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logContent = fmt.Sprintf("模型价格 %.2f，分组倍率 %.2f", modelPrice, groupRatio)
 	}
 
-	// record all the consume log even if quota is 0
-	if totalTokens == 0 {
-		// in this case, must be some error happened
-		// we cannot just return, because we may have to return the pre-consumed quota
+	// Locally measured or estimated audio is not a provider usage report.
+	if totalTokens == 0 || (relayInfo.OrganizationSyncAttempt && !reported) {
 		quota = 0
 		exact = decimal.Zero
 		exactAvailable = true
 		floorApplied = false
-		logContent += "（可能是上游超时）"
-		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
-			"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
+		if relayInfo.OrganizationSyncAttempt && !reported {
+			logContent += "（用量待核对）"
+		} else if !reported {
+			logContent += "（可能是上游超时）"
+			logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
+				"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
+		}
 	} else {
 		// 组织请求的个人用量在组织结算事务里不落账：调用者的钱包、订阅与
 		// 个人看板都不参与，只有渠道用量仍按请求计一次。
@@ -421,7 +433,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, quota)
+	settleErr := settleRelayUsage(ctx, relayInfo, quota, reported)
 	if settleErr != nil {
 		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
 	}

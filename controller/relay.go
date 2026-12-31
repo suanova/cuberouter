@@ -193,8 +193,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	// 非流式长请求没有 chunk 可以触发续租；不启动心跳的话，修复协程会在
 	// 会话 TTL（StreamingTimeout*2）到期时把仍在进行的预扣当成孤儿退款。
-	stopOrganizationBillingHeartbeat := startRelayOrganizationBillingHeartbeat(relayInfo)
-	defer stopOrganizationBillingHeartbeat()
+	var stopOrganizationBillingHeartbeat func()
+	if relayInfo.OrganizationBillingSessionId > 0 {
+		stopOrganizationBillingHeartbeat = startRelayOrganizationBillingHeartbeat(relayInfo)
+		defer stopOrganizationBillingHeartbeat()
+	}
 
 	defer func() {
 		// Only return quota if downstream failed and quota was actually pre-consumed
@@ -243,6 +246,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
 
+		if billingErr := service.BeginOrganizationRelay(relayInfo); billingErr != nil {
+			newAPIError = billingErr
+			break
+		}
+		// A free initial group can become paid after channel selection.
+		if relayInfo.OrganizationSyncAttempt && stopOrganizationBillingHeartbeat == nil {
+			stopOrganizationBillingHeartbeat = startRelayOrganizationBillingHeartbeat(relayInfo)
+			defer stopOrganizationBillingHeartbeat()
+		}
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -263,6 +275,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
+		if service.FinishOrganizationRelayFailure(c, relayInfo, newAPIError) {
+			break
+		}
 
 		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
 			break

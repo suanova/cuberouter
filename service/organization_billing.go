@@ -600,6 +600,12 @@ func (f *OrganizationFunding) ReserveMoreWithToken(delta int) error {
 			return err
 		}
 		switch session.Status {
+		case model.OrganizationBillingSessionStatusInFlight:
+			if !f.relayInfo.OrganizationSyncAttempt {
+				return errOrganizationBillingSessionConflict
+			}
+		case model.OrganizationBillingSessionStatusPending, model.OrganizationBillingSessionStatusReview:
+			return errOrganizationBillingSessionConflict
 		case model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed, model.OrganizationBillingSessionStatusRepairing:
 			session.Status = model.OrganizationBillingSessionStatusPreConsumed
 		default:
@@ -732,6 +738,10 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 			return nil
 		}
 		settledReplay = false
+		if session.Status == model.OrganizationBillingSessionStatusInFlight || session.Status == model.OrganizationBillingSessionStatusReview ||
+			(session.Status == model.OrganizationBillingSessionStatusPending && (session.SyncActualQuota == nil || *session.SyncActualQuota != actualQuota)) {
+			return errOrganizationSettlementConflict
+		}
 		if session.Status == model.OrganizationBillingSessionStatusRefunded {
 			return errOrganizationSessionRefunded
 		}
@@ -788,6 +798,9 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 		}
 		f.relayInfo.OrganizationId = tokenRelayInfo.OrganizationId
 		f.relayInfo.OrganizationQuota = tokenRelayInfo.OrganizationQuota
+		if f.relayInfo.TokenKey == "" {
+			f.relayInfo.TokenKey = tokenRelayInfo.TokenKey
+		}
 		if afterSettlement != nil {
 			return afterSettlement(tx, false)
 		}
@@ -813,12 +826,20 @@ func (f *OrganizationFunding) settleWithTokenActual(actualQuota int, afterSettle
 	return nil
 }
 
+type organizationRefundMode uint8
+
+const (
+	organizationRefundOnFailure organizationRefundMode = iota
+	organizationRefundExplicit
+	organizationRefundRepair
+)
+
 // RefundWithToken 把还没结算掉的会话整笔退回组织。
 //
 // 已结算的会话要按 settled 而不是预扣金额退——中间那次结算可能已经改过账。
 // RefundedQuota 让重复调用只退差额，令牌额度则靠 TokenRefunded 标志保证只退一次。
 func (f *OrganizationFunding) RefundWithToken() error {
-	return f.refundWithToken(false, nil)
+	return f.refundWithToken(organizationRefundExplicit, nil)
 }
 
 // RefundWithTokenAndThen runs afterRefund inside the same transaction after the
@@ -826,10 +847,10 @@ func (f *OrganizationFunding) RefundWithToken() error {
 // whether the session was already refunded so it can reject a stale caller
 // whose task quota was cleared without owning the refund.
 func (f *OrganizationFunding) RefundWithTokenAndThen(afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
-	return f.refundWithToken(false, afterRefund)
+	return f.refundWithToken(organizationRefundExplicit, afterRefund)
 }
 
-func (f *OrganizationFunding) refundWithToken(repair bool, afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
+func (f *OrganizationFunding) refundWithToken(mode organizationRefundMode, afterRefund func(tx *gorm.DB, alreadyRefunded bool) error) error {
 	if f == nil || f.relayInfo == nil || !IsOrganizationBilling(f.relayInfo) {
 		return nil
 	}
@@ -844,7 +865,16 @@ func (f *OrganizationFunding) refundWithToken(repair bool, afterRefund func(tx *
 		if err := model.LockForUpdate(tx).Where("id = ?", f.session.Id).First(&session).Error; err != nil {
 			return err
 		}
-		if repair {
+		// An error defer may belong to a stale duplicate request. Only an
+		// explicit reversal may undo a completed charge.
+		if mode == organizationRefundOnFailure && session.Status == model.OrganizationBillingSessionStatusSettled {
+			return nil
+		}
+		if session.Status == model.OrganizationBillingSessionStatusInFlight ||
+			session.Status == model.OrganizationBillingSessionStatusReview || session.Status == model.OrganizationBillingSessionStatusPending {
+			return errOrganizationRepairSuperseded
+		}
+		if mode == organizationRefundRepair {
 			// Lock session then task, in the same order as a successful poll.
 			// Before the terminal CAS the task still owns its precharge. After
 			// the CAS the durable settlement plan owns it, even on failure.
@@ -956,6 +986,9 @@ func (f *OrganizationFunding) refundWithToken(repair bool, afterRefund func(tx *
 		}
 		f.relayInfo.OrganizationId = tokenRelayInfo.OrganizationId
 		f.relayInfo.OrganizationQuota = tokenRelayInfo.OrganizationQuota
+		if f.relayInfo.TokenKey == "" {
+			f.relayInfo.TokenKey = tokenRelayInfo.TokenKey
+		}
 		if afterRefund != nil {
 			return afterRefund(tx, false)
 		}
@@ -1011,7 +1044,7 @@ func TouchOrganizationBillingSession(relayInfo *relaycommon.RelayInfo, ttlSecond
 	}
 	now := common.GetTimestamp()
 	return model.DB.Model(&model.OrganizationBillingSession{}).
-		Where("id = ? AND idempotency_key = ? AND status = ?", relayInfo.OrganizationBillingSessionId, relayInfo.OrganizationBillingSessionKey, model.OrganizationBillingSessionStatusPreConsumed).
+		Where("id = ? AND idempotency_key = ? AND status IN ?", relayInfo.OrganizationBillingSessionId, relayInfo.OrganizationBillingSessionKey, []string{model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusInFlight}).
 		UpdateColumns(map[string]any{"last_heartbeat_at": now, "expires_at": now + ttlSeconds, "updated_at": now}).Error
 }
 
@@ -1027,7 +1060,7 @@ func ClaimExpiredOrganizationBillingSessions(limit int, now int64) ([]model.Orga
 	staleRepairingBefore := now - OrganizationBillingRepairLeaseSeconds
 	var candidates []model.OrganizationBillingSession
 	err := model.DB.
-		Where("((status IN ? AND expires_at > 0 AND expires_at <= ?) OR (status = ? AND last_heartbeat_at <= ?))", []string{model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed}, now, model.OrganizationBillingSessionStatusRepairing, staleRepairingBefore).
+		Where("((status IN ? AND expires_at > 0 AND expires_at <= ?) OR (status = ? AND last_heartbeat_at <= ?))", []string{model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed, model.OrganizationBillingSessionStatusReview}, now, model.OrganizationBillingSessionStatusRepairing, staleRepairingBefore).
 		Order("expires_at asc, id asc").
 		Limit(limit).
 		Find(&candidates).Error
@@ -1043,6 +1076,10 @@ func ClaimExpiredOrganizationBillingSessions(limit int, now int64) ([]model.Orga
 		if session == nil {
 			continue
 		}
+		if candidate.Status == model.OrganizationBillingSessionStatusReview {
+			common.SysError(fmt.Sprintf("organization review expired without evidence, releasing hold: session=%d organization=%d held_quota=%d deadline=%d provider_usage=unknown",
+				session.Id, session.OrganizationId, session.PreConsumedQuota, candidate.ExpiresAt))
+		}
 		claimed = append(claimed, *session)
 	}
 	return claimed, nil
@@ -1051,7 +1088,7 @@ func ClaimExpiredOrganizationBillingSessions(limit int, now int64) ([]model.Orga
 func claimExpiredOrganizationBillingSession(sessionId int, now int64) (*model.OrganizationBillingSession, error) {
 	staleRepairingBefore := now - OrganizationBillingRepairLeaseSeconds
 	result := model.DB.Model(&model.OrganizationBillingSession{}).
-		Where("id = ? AND ((status IN ? AND expires_at > 0 AND expires_at <= ?) OR (status = ? AND last_heartbeat_at <= ?))", sessionId, []string{model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed}, now, model.OrganizationBillingSessionStatusRepairing, staleRepairingBefore).
+		Where("id = ? AND ((status IN ? AND expires_at > 0 AND expires_at <= ?) OR (status = ? AND last_heartbeat_at <= ?))", sessionId, []string{model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusFailed, model.OrganizationBillingSessionStatusReview}, now, model.OrganizationBillingSessionStatusRepairing, staleRepairingBefore).
 		UpdateColumns(map[string]any{
 			"status":            model.OrganizationBillingSessionStatusRepairing,
 			"repair_attempts":   gorm.Expr("repair_attempts + ?", 1),
@@ -1100,7 +1137,7 @@ func RepairOrganizationBillingSessions(sessions []model.OrganizationBillingSessi
 		}
 		relayInfo := organizationBillingRelayInfoFromSession(&session)
 		funding := &OrganizationFunding{relayInfo: relayInfo, session: &session, tokenConsumed: session.TokenRemainDeductedQuota}
-		if err := funding.refundWithToken(true, nil); err != nil {
+		if err := funding.refundWithToken(organizationRefundRepair, nil); err != nil {
 			if errors.Is(err, errOrganizationRepairSuperseded) {
 				continue
 			}
