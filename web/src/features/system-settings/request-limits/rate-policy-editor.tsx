@@ -383,6 +383,16 @@ export function RatePolicyEditor(props: Props) {
                     key={row.rowKey}
                     hidden={!visible && !error && activeRow !== row.rowKey}
                     className='rounded-md border p-3'
+                    onFocus={() => setActiveRow(row.rowKey)}
+                    onBlur={({ currentTarget, relatedTarget }) => {
+                      if (
+                        relatedTarget instanceof Node &&
+                        currentTarget.contains(relatedTarget)
+                      ) {
+                        return
+                      }
+                      setActiveRow(undefined)
+                    }}
                   >
                     <legend className='px-1 text-sm'>
                       {t('Rate limit rule')} #{row.id}
@@ -398,8 +408,6 @@ export function RatePolicyEditor(props: Props) {
                                 ? `policy-${row.id}-user_id-error`
                                 : undefined
                             }
-                            onFocus={() => setActiveRow(row.rowKey)}
-                            onBlurCapture={() => setActiveRow(undefined)}
                             type='number'
                             min={1}
                             value={rule.user_id || ''}
@@ -437,8 +445,6 @@ export function RatePolicyEditor(props: Props) {
                                 ? `policy-${row.id}-model-error`
                                 : undefined
                             }
-                            onFocus={() => setActiveRow(row.rowKey)}
-                            onBlurCapture={() => setActiveRow(undefined)}
                             maxLength={255}
                             {...form.register(`rules.${index}.model`, {
                               deps: [`rules.${index}.user_id`],

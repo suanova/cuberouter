@@ -488,21 +488,49 @@ describe('RatePolicyEditor', () => {
     }
   )
 
-  it('keeps the focused model input visible while it stops matching the filter', async () => {
+  it('keeps a filtered rule visible while tabbing from the model to the metric', async () => {
     const user = userEvent.setup()
     render(
       <RatePolicyEditor raw={rawPolicy} save={vi.fn()} pending={false}>
         Legacy controls
       </RatePolicyEditor>
     )
-    await user.type(screen.getByLabelText('Filter by public model'), 'chat')
+    const filter = screen.getByLabelText('Filter by public model')
+    await user.type(filter, 'chat')
     const input = screen.getByLabelText('Public model name')
+    const metric = screen.getByLabelText('Metric')
     await user.clear(input)
     await user.type(input, 'other')
     expect(input).toHaveFocus()
     expect(input).toBeVisible()
     expect(input).toHaveValue('other')
     await user.tab()
+    expect(metric).toHaveFocus()
+    expect(metric).toBeVisible()
+    await user.selectOptions(metric, 'tokens')
+    await user.click(filter)
+    expect(input).not.toBeVisible()
+    await user.clear(filter)
+    expect(input).toBeVisible()
+    expect(input).toHaveValue('other')
+    expect(metric).toHaveValue('tokens')
+  })
+
+  it('keeps a nonmatching user rule visible until a click outside the row', async () => {
+    const user = userEvent.setup()
+    render(
+      <RatePolicyEditor raw={rawPolicy} save={vi.fn()} pending={false}>
+        Legacy controls
+      </RatePolicyEditor>
+    )
+    await user.type(screen.getByLabelText('Filter by user ID'), '7')
+    const input = screen.getByLabelText('User ID')
+    await user.type(input, '8')
+    const limit = screen.getByLabelText('Limit')
+    await user.click(limit)
+    expect(limit).toHaveFocus()
+    expect(limit).toBeVisible()
+    await user.click(document.body)
     expect(input).not.toBeVisible()
   })
 
