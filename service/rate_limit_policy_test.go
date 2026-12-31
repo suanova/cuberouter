@@ -98,6 +98,16 @@ func testRatePolicyPersistence(t *testing.T, db *gorm.DB) {
 	legacy := `{"vip":[60,30]}`
 	require.NoError(t, db.Create(&model.Option{Key: "ModelRequestRateLimitGroup", Value: legacy}).Error)
 	require.NoError(t, SaveRateLimitPolicy(ctx, testRatePolicy))
+	for _, invalid := range []string{
+		`{"mode":"rules","rules":[],"extra":true}`,
+		`{"mode":"rules","rules":[],"output_budget":null}`,
+		`{"Mode":"legacy","rules":[]}`,
+	} {
+		assert.Error(t, SaveRateLimitPolicy(ctx, invalid), invalid)
+	}
+	unchanged, err := RateLimitPolicyValue(ctx)
+	require.NoError(t, err)
+	require.Equal(t, testRatePolicy, unchanged)
 	srv.SetError("ERR shared policy unavailable")
 	require.Error(t, SaveRateLimitPolicy(ctx, `{"mode":"legacy","rules":[]}`))
 	srv.SetError("")
@@ -129,6 +139,15 @@ func testRatePolicyPersistence(t *testing.T, db *gorm.DB) {
 	require.NoError(t, err)
 	require.NotNil(t, reloaded)
 	assert.Equal(t, matches, reloaded.Rules.Match(15, "chat"))
+
+	// A policy accepted by an older writer must still protect traffic on reload.
+	common.OptionMap[RateLimitOption] = `{"mode":"rules","extra":true,"output_budget":null,"rules":[{"id":1,"user_id":15,"metric":"requests","limit":3,"window_seconds":60,"enabled":true}]}`
+	reloaded, err = CurrentRateLimits(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	require.NotNil(t, reloaded.Rules)
+	assert.Len(t, reloaded.Rules.Match(15, "chat"), 1)
+
 	require.NoError(t, SaveRateLimitPolicy(ctx, `{"mode":"legacy","rules":[]}`))
 	fallback, err := CurrentRateLimits(ctx)
 	require.NoError(t, err)

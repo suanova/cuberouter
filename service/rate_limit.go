@@ -161,6 +161,23 @@ func SaveRateLimitPolicy(ctx context.Context, raw string) error {
 	if err != nil {
 		return err
 	}
+	// Enforce the editor's schema on writes only. Older stored policies must
+	// remain enforceable even if the editor cannot safely rewrite them.
+	var fields map[string]json.RawMessage
+	if err := common.UnmarshalJsonStr(raw, &fields); err != nil {
+		return err
+	}
+	for key, value := range fields {
+		switch key {
+		case "mode", "rules", "output_budget":
+			if string(value) == "null" {
+				return fmt.Errorf("null rate limit policy field %q", key)
+			}
+		default:
+			return fmt.Errorf("unsupported rate limit policy field %q", key)
+		}
+	}
+
 	var previous, marker string
 	ttl := max(60, common.SyncFrequency) * 3
 	client := common.RDB
