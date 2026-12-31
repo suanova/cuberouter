@@ -20,8 +20,10 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,7 +34,39 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
+
+type optionLockSQLLogger struct {
+	mu   sync.Mutex
+	sqls []string
+}
+
+func (l *optionLockSQLLogger) LogMode(logger.LogLevel) logger.Interface { return l }
+
+func (l *optionLockSQLLogger) Info(context.Context, string, ...interface{}) {}
+
+func (l *optionLockSQLLogger) Warn(context.Context, string, ...interface{}) {}
+
+func (l *optionLockSQLLogger) Error(context.Context, string, ...interface{}) {}
+
+func (l *optionLockSQLLogger) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	l.mu.Lock()
+	l.sqls = append(l.sqls, sql)
+	l.mu.Unlock()
+}
+
+func (l *optionLockSQLLogger) contains(substr string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, sql := range l.sqls {
+		if strings.Contains(strings.ToUpper(sql), strings.ToUpper(substr)) {
+			return true
+		}
+	}
+	return false
+}
 
 func setOptionLockTestDatabaseType(t *testing.T, dialect string) {
 	t.Helper()
@@ -82,13 +116,20 @@ func TestOptionRowLockHelpers(t *testing.T) {
 				common.OptionMapRWMutex.Unlock()
 			})
 
+			capture := &optionLockSQLLogger{}
+			captureDB := db.Session(&gorm.Session{Logger: capture})
 			var current string
-			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+			require.NoError(t, captureDB.Transaction(func(tx *gorm.DB) error {
 				var err error
 				current, err = LockOptionValue(tx, setting.AssetProviderChannelsKey)
 				return err
 			}))
 			assert.Equal(t, setting.AssetProviderChannels2JsonString(), current)
+			if dialect == "sqlite" {
+				assert.False(t, capture.contains("FOR UPDATE"), "sqlite must not emit FOR UPDATE")
+			} else {
+				assert.True(t, capture.contains("FOR UPDATE"), "expected SELECT ... FOR UPDATE on %s", dialect)
+			}
 
 			raw := `{"yiguang":{"channel_id":54}}`
 			var checked string
@@ -153,9 +194,11 @@ func TestOptionRowLockSerializesConcurrentWriters(t *testing.T) {
 			releaseFirst := func() {
 				releaseOnce.Do(func() { close(release) })
 			}
-			t.Cleanup(releaseFirst)
+			var wg sync.WaitGroup
 			firstErr := make(chan error, 1)
+			wg.Add(1)
 			go func() {
+				defer wg.Done()
 				firstErr <- db.Transaction(func(tx *gorm.DB) error {
 					if _, err := LockOptionValue(tx, setting.AssetProviderChannelsKey); err != nil {
 						return err
@@ -167,6 +210,10 @@ func TestOptionRowLockSerializesConcurrentWriters(t *testing.T) {
 						Update("value", firstRaw).Error
 				})
 			}()
+			t.Cleanup(func() {
+				releaseFirst()
+				wg.Wait()
+			})
 			select {
 			case <-locked:
 			case err := <-firstErr:
@@ -179,7 +226,9 @@ func TestOptionRowLockSerializesConcurrentWriters(t *testing.T) {
 			checked := make(chan struct{})
 			observed := make(chan string, 1)
 			secondErr := make(chan error, 1)
+			wg.Add(1)
 			go func() {
+				defer wg.Done()
 				close(started)
 				secondErr <- UpdateOptionWithRowLock(setting.AssetProviderChannelsKey, secondRaw, func(tx *gorm.DB, existing string) error {
 					observed <- existing
