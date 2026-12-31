@@ -42,7 +42,7 @@ type organizationAssetLibraryRequest struct {
 }
 
 type organizationMemberAssetLibrariesRequest struct {
-	LibraryIds []string `json:"library_ids"`
+	LibraryIds *[]string `json:"library_ids"`
 }
 
 // ListOrganizationAssetLibraries 列出组织配置的素材库（凭据只返回掩码）
@@ -154,7 +154,11 @@ func UpdateOrganizationMemberAssetLibraries(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	if err := service.UpdateOrganizationMemberAssetLibraries(c.GetInt("id"), organizationId, organizationAccessMode(c), targetUserId, req.LibraryIds, organizationAuditRequestMetadata(c)); err != nil {
+	if req.LibraryIds == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "library_ids is required"})
+		return
+	}
+	if err := service.UpdateOrganizationMemberAssetLibraries(c.GetInt("id"), organizationId, organizationAccessMode(c), targetUserId, *req.LibraryIds, organizationAuditRequestMetadata(c)); err != nil {
 		writeOrganizationError(c, err)
 		return
 	}

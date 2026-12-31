@@ -245,6 +245,13 @@ func UpdateOrganizationAssetLibrary(operatorUserId, organizationId int, accessMo
 		if err != nil {
 			return err
 		}
+		previousEndpoint := strings.TrimSpace(library.Endpoint)
+		if previousEndpoint == "" {
+			previousEndpoint = setting.DefaultAssetEndpoint
+		}
+		if endpoint != normalizeAssetEndpoint(previousEndpoint) && !credentialsChanged {
+			return errors.New("access key and secret key are required when changing endpoint")
+		}
 		before := organizationAssetLibraryAuditSnapshot(library)
 		before["credentials_changed"] = credentialsChanged
 
@@ -509,7 +516,7 @@ func normalizeOrganizationAssetLibraryFields(projectName, endpoint, region strin
 	}
 	endpoint = normalizeAssetEndpoint(endpoint)
 	parsedEndpoint, err := url.Parse(endpoint)
-	if err != nil || parsedEndpoint.Scheme != "https" || parsedEndpoint.Host == "" {
+	if err != nil || parsedEndpoint.Scheme != "https" || parsedEndpoint.Host == "" || parsedEndpoint.User != nil {
 		return "", "", "", 0, errors.New("asset library endpoint must be a valid https URL")
 	}
 	if utf8.RuneCountInString(endpoint) > 255 {

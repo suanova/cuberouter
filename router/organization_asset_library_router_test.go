@@ -331,6 +331,16 @@ func TestOrganizationMemberAssetLibrariesRouter(t *testing.T) {
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	assert.Contains(t, recorder.Body.String(), `"library_ids":["alpha-ark","zeta-ark"]`)
 
+	// 缺少或 null 的 library_ids 不视为清空，返回 400 且分配保持不变。
+	for _, requestBody := range []string{`{}`, `{"library_ids":null}`} {
+		recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, memberPath, owner, organization.Id, requestBody)
+		require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), `"library_ids is required"`)
+		recorder = organizationAssetLibraryRouterRequest(router, http.MethodGet, memberPath, owner, organization.Id, "")
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), `"library_ids":["alpha-ark","zeta-ark"]`)
+	}
+
 	// 成员分配不受 owner/平级限制：admin 可以给 owner 分配，owner 也可以分配给自己。
 	recorder = organizationAssetLibraryRouterRequest(router, http.MethodPut, ownerPath, admin, organization.Id, `{"library_ids":["alpha-ark"]}`)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
