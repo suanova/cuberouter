@@ -158,8 +158,16 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		var stored model.Midjourney
-		lookupErr := model.DB.WithContext(ctx).Select("id", "user_id", "mj_id", "request_id", "token_id").First(&stored, task.Id).Error
-		if errors.Is(lookupErr, gorm.ErrRecordNotFound) && task.Id > 0 {
+		lookupErr := model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// The original transaction updated this user. Wait for it to
+			// finish before treating an absent task as a rollback.
+			var owner model.User
+			if err := model.LockForUpdate(tx).Select("id").First(&owner, task.UserId).Error; err != nil {
+				return err
+			}
+			return model.LockForUpdate(tx).Select("id", "user_id", "mj_id", "request_id", "token_id").Where("id = ?", task.Id).Limit(1).Find(&stored).Error
+		})
+		if lookupErr == nil && task.Id > 0 && stored.Id == 0 {
 			return err
 		}
 		// The refund worker may already have cleared the quota. Match only

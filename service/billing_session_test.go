@@ -411,21 +411,22 @@ func runPrepaidMidjourneyRefund(t *testing.T) {
 type prepaidCommitPool struct {
 	*sql.DB
 	rollback, failLookup bool
+	attempted            bool
 }
 
-func (p prepaidCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+func (p *prepaidCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	if p.attempted {
+		if p.failLookup {
+			return nil, errors.New("lookup unavailable")
+		}
+		return p.DB.BeginTx(ctx, opts)
+	}
+	p.attempted = true
 	tx, err := p.DB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	return &prepaidCommitTx{tx, p.rollback}, nil
-}
-
-func (p prepaidCommitPool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if p.failLookup {
-		return nil, errors.New("lookup unavailable")
-	}
-	return p.DB.QueryContext(ctx, query, args...)
 }
 
 type prepaidCommitTx struct {
@@ -462,6 +463,7 @@ func TestPrepaidMidjourneyCommit(t *testing.T) {
 				{"committed", false, false},
 				{"rolled back", true, false},
 				{"unknown", false, true},
+				{"cannot confirm absence", true, true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					user := createServiceTestUser(t, common.GetUUID()[:8], common.RoleCommonUser)
@@ -483,7 +485,7 @@ func TestPrepaidMidjourneyCommit(t *testing.T) {
 					require.NoError(t, err)
 					model.WaitForQuotaCacheWorkers()
 					faultDB := db.WithContext(context.Background())
-					faultDB.Statement.ConnPool = prepaidCommitPool{sqlDB, tc.rollback, tc.failLookup}
+					faultDB.Statement.ConnPool = &prepaidCommitPool{DB: sqlDB, rollback: tc.rollback, failLookup: tc.failLookup}
 					defer func() { model.DB = db }()
 					model.DB = faultDB
 					err = InsertMidjourneyTask(info, task, prepared)
@@ -493,17 +495,21 @@ func TestPrepaidMidjourneyCommit(t *testing.T) {
 					} else {
 						assert.NoError(t, err)
 					}
-					assert.Equal(t, tc.rollback, info.Billing.NeedsRefund())
+					assert.Equal(t, tc.rollback && !tc.failLookup, info.Billing.NeedsRefund())
 					info.Billing.Refund(ctx)
 					WaitForBackgroundWork()
 					require.NoError(t, db.First(&user, user.Id).Error)
 					require.NoError(t, db.First(&key, key.Id).Error)
 					charge := 60
-					if tc.rollback {
+					if tc.rollback && !tc.failLookup {
 						charge = 0
 					}
 					assert.Equal(t, 100-charge, user.Quota)
-					assert.Equal(t, charge, user.UsedQuota)
+					if tc.rollback {
+						assert.Zero(t, user.UsedQuota)
+					} else {
+						assert.Equal(t, charge, user.UsedQuota)
+					}
 					assert.Equal(t, 100-charge, key.RemainQuota)
 					assert.Equal(t, charge, key.UsedQuota)
 				})
