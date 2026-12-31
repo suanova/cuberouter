@@ -630,6 +630,27 @@ func TestAudioTranscriptionResponseUsageFallbackAndBounds(t *testing.T) {
 			wantCompleteTokens: textTokens,
 		},
 		{
+			name:               "missing usage with zero estimate still bills response text",
+			body:               `{"text":"你好"}`,
+			estimatePrompt:     0,
+			wantPromptTokens:   0,
+			wantCompleteTokens: textTokens,
+		},
+		{
+			name:               "partial usage keeps prompt and estimates completion from text",
+			body:               `{"text":"你好","usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   10,
+			wantCompleteTokens: textTokens,
+		},
+		{
+			name:               "empty text with reported prompt usage still bills prompt",
+			body:               `{"text":"","usage":{"input_tokens":22,"output_tokens":0,"total_tokens":22}}`,
+			estimatePrompt:     0,
+			wantPromptTokens:   22,
+			wantCompleteTokens: 0,
+		},
+		{
 			name:               "missing usage and empty text keeps request estimate",
 			body:               `{"text":""}`,
 			estimatePrompt:     67,
@@ -686,6 +707,48 @@ func TestAudioTranscriptionResponseMalformedBodyIsServerError(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
 	assert.Empty(t, recorder.Body.String(), "must not write a response for a malformed upstream body")
+}
+
+// TestAudioTranscriptionResponseRejectsUnbillableSuccess 锁定计费底线：
+// 上游缺 usage、响应文本为空、请求也无法估算（如 URL 来源）时，不能按成功
+// 零扣费结算，必须按坏响应拒绝。
+func TestAudioTranscriptionResponseRejectsUnbillableSuccess(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+	info := newASRInfo()
+	info.SetEstimatePromptTokens(0)
+
+	_, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(`{"text":""}`), info)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+	assert.Empty(t, recorder.Body.String(), "must not write a zero-billing success response")
+}
+
+// TestAudioTranscriptionRejectsMultipleFiles 锁定单文件契约：上游只接收一段
+// 音频，多个 file 分片直接 400，与 token 估算只取第一个文件保持一致。
+func TestAudioTranscriptionRejectsMultipleFiles(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.WriteField("model", "qwen-audio-3.1-asr-flash"))
+	for _, name := range []string{"first.wav", "second.wav"} {
+		part, err := writer.CreateFormFile("file", name)
+		require.NoError(t, err)
+		_, err = part.Write([]byte("riff-" + name))
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewReader(body.Bytes()))
+	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+
+	_, err := (&Adaptor{}).ConvertAudioRequest(c, newASRInfo(), dto.AudioRequest{Model: "qwen-audio-3.1-asr-flash"})
+	requireASRBadRequest(t, err)
+	assert.Contains(t, err.Error(), "only one audio file is supported")
 }
 
 // TestAudioTranscriptionRequestParsingAndDoRequest 锁定真实请求链路：宿主的

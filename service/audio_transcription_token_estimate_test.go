@@ -66,15 +66,27 @@ func testTranscriptionWAVWithRate(seconds, sampleRate int) []byte {
 	return buf.Bytes()
 }
 
+type testAudioFile struct {
+	filename string
+	data     []byte
+}
+
 func newTranscriptionMultipartContext(t *testing.T, filename string, data []byte) *gin.Context {
+	t.Helper()
+	return newTranscriptionMultipartContextFiles(t, testAudioFile{filename: filename, data: data})
+}
+
+func newTranscriptionMultipartContextFiles(t *testing.T, files ...testAudioFile) *gin.Context {
 	t.Helper()
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	require.NoError(t, writer.WriteField("model", "qwen-audio-3.1-asr-flash"))
-	part, err := writer.CreateFormFile("file", filename)
-	require.NoError(t, err)
-	_, err = part.Write(data)
-	require.NoError(t, err)
+	for _, file := range files {
+		part, err := writer.CreateFormFile("file", file.filename)
+		require.NoError(t, err)
+		_, err = part.Write(file.data)
+		require.NoError(t, err)
+	}
 	require.NoError(t, writer.Close())
 
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -126,6 +138,17 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 			want: 50,
 		},
 		{
+			name:        "multipart estimates only the first file",
+			channelType: constant.ChannelTypeAstraFlow,
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartContextFiles(t,
+					testAudioFile{filename: "first.wav", data: testTranscriptionWAV(3)},
+					testAudioFile{filename: "second.wav", data: testTranscriptionWAV(3)},
+				)
+			},
+			want: 50,
+		},
+		{
 			name:        "multipart unsupported format falls back to zero for fallback channel",
 			channelType: constant.ChannelTypeAstraFlow,
 			ctx: func(t *testing.T) *gin.Context {
@@ -136,6 +159,14 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 		{
 			name:        "multipart unsupported format preserves error for estimate-dependent channel",
 			channelType: constant.ChannelTypeOpenAI,
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartContext(t, "sample.amr", []byte("amr-bytes"))
+			},
+			wantErr: true,
+		},
+		{
+			name:        "multipart unsupported format preserves error for cloudflare",
+			channelType: constant.ChannelCloudflare,
 			ctx: func(t *testing.T) *gin.Context {
 				return newTranscriptionMultipartContext(t, "sample.amr", []byte("amr-bytes"))
 			},

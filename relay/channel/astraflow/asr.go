@@ -179,6 +179,9 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		if len(fileHeaders) == 0 {
 			return nil, asrBadRequestError(errors.New("file is required"))
 		}
+		if len(fileHeaders) > 1 {
+			return nil, asrBadRequestError(errors.New("only one audio file is supported"))
+		}
 		fileHeader := fileHeaders[0]
 		file, err := fileHeader.Open()
 		if err != nil {
@@ -561,6 +564,15 @@ func handleAudioTranscriptionResponse(c *gin.Context, resp *http.Response, info 
 
 	rawUsage := parsed.resolveUsage()
 	usage := asrQuotaUsage(c, rawUsage, text, info)
+	if usage.TotalTokens == 0 {
+		// 上游既没给用量、响应文本为空、请求也无法估算（如 URL 来源）：
+		// 不能按成功零扣费结算，按上游坏响应处理。
+		return nil, types.NewErrorWithStatusCode(
+			errors.New("astraflow transcription response has no billable usage"),
+			types.ErrorCodeBadResponse,
+			http.StatusInternalServerError,
+		)
+	}
 	tokenUsage := asrTokenUsagePayload(rawUsage, usage)
 
 	responseFormat := c.GetString(contextKeyASRResponseFormat)
@@ -619,8 +631,9 @@ func writeASRJSON(c *gin.Context, payload any) *types.NewAPIError {
 }
 
 // asrQuotaUsage 把上游 usage 映射成计费 usage。上游 token 数来自响应，负数
-// 钳到 0、超大值饱和到 int32 边界；上游缺失用量时按响应文本估算 completion
-// token（ResponseText2Usage 口径），避免成功转写整单免费。
+// 钳到 0、超大值饱和到 int32 边界；缺失或全零用量时按请求估算 + 响应文本
+// 估算（ResponseText2Usage 口径）；只报了输入、输出为 0 时保留 prompt 并按
+// 响应文本补估 completion，避免部分用量响应少计输出。
 func asrQuotaUsage(c *gin.Context, raw *asrUsagePayload, text string, info *relaycommon.RelayInfo) *dto.Usage {
 	usage := &dto.Usage{}
 	if raw != nil {
@@ -630,14 +643,18 @@ func asrQuotaUsage(c *gin.Context, raw *asrUsagePayload, text string, info *rela
 			usage.PromptTokens = clampASRTokenCount(raw.TotalTokens)
 		}
 	}
+	modelName := ""
+	if info != nil {
+		modelName = info.UpstreamModelName
+	}
 	if usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
 		promptTokens := 0
-		modelName := ""
 		if info != nil {
 			promptTokens = clampASRTokenCount(info.GetEstimatePromptTokens())
-			modelName = info.UpstreamModelName
 		}
 		usage = service.ResponseText2Usage(c, text, modelName, promptTokens)
+	} else if usage.CompletionTokens == 0 && text != "" {
+		usage.CompletionTokens = service.EstimateTokenByModel(modelName, text)
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	return usage

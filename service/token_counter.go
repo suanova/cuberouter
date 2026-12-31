@@ -222,41 +222,43 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		// ReadForm 会把超过内存阈值的大分片写到临时文件，请求结束后必须清理。
 		defer multiForm.RemoveAll()
 		fileHeaders := multiForm.File["file"]
-		totalAudioToken := 0
-		for _, fileHeader := range fileHeaders {
-			file, err := fileHeader.Open()
-			if err != nil {
-				return 0, fmt.Errorf("error opening audio file: %v", err)
-			}
-			// get ext and io.seeker；解析器按小写后缀分派，.WAV 也要能识别
-			ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
-			duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
-			_ = file.Close()
-			if err != nil {
-				if !allowBestEffort {
-					// 结算依赖时长估算的渠道（如走 OpenaiSTTHandler 的渠道）保持
-					// 原行为：估不出时长就拒绝，避免上游缺 usage 时零扣费。
-					return 0, fmt.Errorf("error getting audio duration: %v", err)
-				}
-				// 有响应文本兜底的渠道（AstraFlow / Cloudflare）：本地解析器不
-				// 支持的格式（如 amr/pcm）或损坏文件不做时长估算，交给上游校验并
-				// 以实际 usage 结算，避免把合法格式挡在预扣阶段。
-				logger.LogWarn(c, fmt.Sprintf("failed to estimate audio duration for transcription: %v", err))
-				continue
-			}
-			// duration 来自用户上传文件的元数据，可被伪造成负数或天文数字；
-			// estimateTranscriptionTokens 把不可信时长判为不可估算。
-			tokens, ok := estimateTranscriptionTokens(duration)
-			if !ok {
-				if !allowBestEffort {
-					return 0, fmt.Errorf("error getting audio duration: duration %.0fs out of range", duration)
-				}
-				logger.LogWarn(c, fmt.Sprintf("audio duration out of range for transcription estimate: %.0fs", duration))
-				continue
-			}
-			totalAudioToken += tokens
+		if len(fileHeaders) == 0 {
+			return 0, nil
 		}
-		return totalAudioToken, nil
+		// 适配器只使用第一个 file 分片，估算同样只按第一个文件计，避免额外
+		// file 分片把预扣估算放大甚至提前触发余额不足。
+		fileHeader := fileHeaders[0]
+		file, err := fileHeader.Open()
+		if err != nil {
+			return 0, fmt.Errorf("error opening audio file: %v", err)
+		}
+		// get ext and io.seeker；解析器按小写后缀分派，.WAV 也要能识别
+		ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
+		duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
+		_ = file.Close()
+		if err != nil {
+			if !allowBestEffort {
+				// 结算依赖时长估算的渠道（如走 OpenaiSTTHandler 的渠道）保持
+				// 原行为：估不出时长就拒绝，避免上游缺 usage 时零扣费。
+				return 0, fmt.Errorf("error getting audio duration: %v", err)
+			}
+			// 有响应文本兜底的渠道（AstraFlow）：本地解析器不支持的格式
+			// （如 amr/pcm）或损坏文件不做时长估算，交给上游校验并以实际
+			// usage 结算，避免把合法格式挡在预扣阶段。
+			logger.LogWarn(c, fmt.Sprintf("failed to estimate audio duration for transcription: %v", err))
+			return 0, nil
+		}
+		// duration 来自用户上传文件的元数据，可被伪造成负数或天文数字；
+		// estimateTranscriptionTokens 把不可信时长判为不可估算。
+		tokens, ok := estimateTranscriptionTokens(duration)
+		if !ok {
+			if !allowBestEffort {
+				return 0, fmt.Errorf("error getting audio duration: duration %.0fs out of range", duration)
+			}
+			logger.LogWarn(c, fmt.Sprintf("audio duration out of range for transcription estimate: %.0fs", duration))
+			return 0, nil
+		}
+		return tokens, nil
 	}
 
 	model := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
@@ -366,12 +368,12 @@ const maxAudioDataURIEncodedBytes = 36 << 20
 const maxAudioJSONOverheadBytes = 64 << 10
 
 // transcriptionFallbackChannels 是转写结算有可靠兜底的渠道类型：上游缺失
-// usage 时处理器会按响应文本估算 completion token。只有这些渠道允许在本地
-// 时长解析失败或 JSON 直传无法估算时放行（按 0 估算）；依赖时长估算结算的
-// 渠道保持原有报错行为，避免估不出时长时成功转写零扣费。
+// usage 时处理器会按响应文本估算 completion token，且无用量+空文本的响应会
+// 按坏响应拒绝而不是零扣费结算。只有这些渠道允许在本地时长解析失败或 JSON
+// 直传无法估算时放行（按 0 估算）；依赖时长估算结算的渠道保持原有报错行为，
+// 避免估不出时长时成功转写零扣费。
 var transcriptionFallbackChannels = map[int]bool{
 	constant.ChannelTypeAstraFlow: true,
-	constant.ChannelCloudflare:    true,
 }
 
 // maxTranscriptionDurationSeconds 是本地解析出的可信音频时长上限：远高于
