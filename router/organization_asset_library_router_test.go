@@ -107,6 +107,12 @@ func TestOrganizationAssetLibraryRouter(t *testing.T) {
 	assert.NotContains(t, body, rawAccessKey)
 	assert.NotContains(t, body, rawSecretKey)
 
+	// 重复库 ID 返回 409 Conflict
+	duplicateRecorder := organizationAssetLibraryRouterRequest(router, http.MethodPost, orgBase+"/asset-libraries", owner, organization.Id, libraryBody)
+	require.Equal(t, http.StatusConflict, duplicateRecorder.Code, duplicateRecorder.Body.String())
+	assert.Contains(t, duplicateRecorder.Body.String(), `"success":false`)
+	assert.Contains(t, duplicateRecorder.Body.String(), "already exists")
+
 	// 成员面列表
 	recorder = organizationAssetLibraryRouterRequest(router, http.MethodGet, orgBase+"/asset-libraries", owner, organization.Id, "")
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())

@@ -179,6 +179,8 @@ func writeOrganizationAssetLibraryError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": service.ErrOrganizationAssetLibraryNotFound.Error()})
 	case errors.Is(err, service.ErrOrganizationAssetLibraryInUse):
 		c.JSON(http.StatusConflict, gin.H{"success": false, "message": service.ErrOrganizationAssetLibraryInUse.Error()})
+	case errors.Is(err, service.ErrOrganizationAssetLibraryConflict):
+		c.JSON(http.StatusConflict, gin.H{"success": false, "message": err.Error()})
 	default:
 		writeOrganizationError(c, err)
 	}

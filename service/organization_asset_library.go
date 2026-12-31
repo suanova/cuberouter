@@ -38,7 +38,24 @@ import (
 var (
 	ErrOrganizationAssetLibraryNotFound = errors.New("asset library not found")
 	ErrOrganizationAssetLibraryInUse    = errors.New("asset library still has assets")
+	ErrOrganizationAssetLibraryConflict = errors.New("asset library id conflict")
 )
+
+type organizationAssetLibraryConflictError struct {
+	message string
+}
+
+func (e *organizationAssetLibraryConflictError) Error() string {
+	return e.message
+}
+
+func (e *organizationAssetLibraryConflictError) Unwrap() error {
+	return ErrOrganizationAssetLibraryConflict
+}
+
+func newOrganizationAssetLibraryConflictError(format string, args ...any) error {
+	return &organizationAssetLibraryConflictError{message: fmt.Sprintf(format, args...)}
+}
 
 type OrganizationAssetLibraryView struct {
 	Id              int    `json:"id"`
@@ -162,18 +179,18 @@ func CreateOrganizationAssetLibrary(operatorUserId, organizationId int, accessMo
 			return fmt.Errorf("failed to parse platform asset provider channels: %w", err)
 		}
 		if len(organizationAssetLibraryIDConflictsFromIDs(platformChannels, []string{libraryId})) > 0 {
-			return fmt.Errorf("asset library id %q conflicts with platform asset provider channels", libraryId)
+			return newOrganizationAssetLibraryConflictError("asset library id %q conflicts with platform asset provider channels", libraryId)
 		}
 		var existing int64
 		if err := tx.Model(&model.OrganizationAssetLibrary{}).Where("library_id = ?", libraryId).Count(&existing).Error; err != nil {
 			return err
 		}
 		if existing > 0 {
-			return fmt.Errorf("asset library id %q already exists", libraryId)
+			return newOrganizationAssetLibraryConflictError("asset library id %q already exists", libraryId)
 		}
 		if err := tx.Create(library).Error; err != nil {
 			if model.IsDuplicateKeyError(tx, err) {
-				return fmt.Errorf("asset library id %q already exists", libraryId)
+				return newOrganizationAssetLibraryConflictError("asset library id %q already exists", libraryId)
 			}
 			return err
 		}

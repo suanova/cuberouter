@@ -22,6 +22,7 @@ package model
 import (
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +33,23 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func setOptionLockTestDatabaseType(t *testing.T, dialect string) {
+	t.Helper()
+	previousMainType := common.MainDatabaseType()
+	previousLogType := common.LogDatabaseType()
+	switch dialect {
+	case "mysql":
+		common.SetDatabaseTypes(common.DatabaseTypeMySQL, common.DatabaseTypeMySQL)
+	case "postgres":
+		common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+	default:
+		common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	}
+	t.Cleanup(func() {
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+	})
+}
 
 func TestOptionRowLockHelpers(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
@@ -47,6 +65,7 @@ func TestOptionRowLockHelpers(t *testing.T) {
 			} else {
 				db = openOrganizationNameMigrationConfiguredDB(t, dialect)
 			}
+			setOptionLockTestDatabaseType(t, dialect)
 			require.NoError(t, db.Migrator().DropTable(&Option{}))
 			require.NoError(t, db.AutoMigrate(&Option{}))
 
@@ -105,8 +124,13 @@ func TestOptionRowLockSerializesConcurrentWriters(t *testing.T) {
 	for _, dialect := range []string{"mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			db := openOrganizationNameMigrationConfiguredDB(t, dialect)
+			setOptionLockTestDatabaseType(t, dialect)
 			require.NoError(t, db.Migrator().DropTable(&Option{}))
 			require.NoError(t, db.AutoMigrate(&Option{}))
+			require.NoError(t, db.Create(&Option{
+				Key:   setting.AssetProviderChannelsKey,
+				Value: setting.AssetProviderChannels2JsonString(),
+			}).Error)
 
 			previousDB := DB
 			DB = db
@@ -125,21 +149,31 @@ func TestOptionRowLockSerializesConcurrentWriters(t *testing.T) {
 			secondRaw := `{"second":{"channel_id":54}}`
 			locked := make(chan struct{})
 			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseFirst := func() {
+				releaseOnce.Do(func() { close(release) })
+			}
+			t.Cleanup(releaseFirst)
 			firstErr := make(chan error, 1)
 			go func() {
 				firstErr <- db.Transaction(func(tx *gorm.DB) error {
 					if _, err := LockOptionValue(tx, setting.AssetProviderChannelsKey); err != nil {
 						return err
 					}
-					if err := tx.Model(&Option{}).Where(&Option{Key: setting.AssetProviderChannelsKey}).Update("value", firstRaw).Error; err != nil {
-						return err
-					}
 					close(locked)
 					<-release
-					return nil
+					return tx.Model(&Option{}).
+						Where(&Option{Key: setting.AssetProviderChannelsKey}).
+						Update("value", firstRaw).Error
 				})
 			}()
-			<-locked
+			select {
+			case <-locked:
+			case err := <-firstErr:
+				t.Fatalf("first transaction failed before locking the option row: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the first transaction to lock the option row")
+			}
 
 			started := make(chan struct{})
 			checked := make(chan struct{})
@@ -157,9 +191,11 @@ func TestOptionRowLockSerializesConcurrentWriters(t *testing.T) {
 			select {
 			case <-checked:
 				t.Fatal("second writer entered the check before the first transaction committed")
+			case err := <-secondErr:
+				t.Fatalf("second writer returned before the first transaction committed: %v", err)
 			case <-time.After(150 * time.Millisecond):
 			}
-			close(release)
+			releaseFirst()
 			require.NoError(t, <-firstErr)
 			require.NoError(t, <-secondErr)
 			assert.Equal(t, firstRaw, <-observed)

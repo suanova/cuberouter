@@ -576,6 +576,14 @@ func parseAssetProviderChannelsForStorage(raw string) (map[string]setting.AssetP
 	return channels, nil
 }
 
+func parseAssetProviderChannels(raw string) (map[string]setting.AssetProviderChannel, error) {
+	channels, err := setting.ParseAssetProviderChannels(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid AssetProviderChannels: %w", err)
+	}
+	return channels, nil
+}
+
 func ValidateAssetProviderChannelsForStorage(raw string) error {
 	channels, err := parseAssetProviderChannelsForStorage(raw)
 	if err != nil {
@@ -594,13 +602,29 @@ func ValidateAssetProviderChannelsForStorage(raw string) error {
 // SaveAssetProviderChannels persists a validated platform asset library map
 // while holding the AssetProviderChannels option row lock, so concurrent
 // organization library creation (which locks the same row) cannot reserve a
-// conflicting id on another instance.
+// conflicting id on another instance. Platform ids that already exist in the
+// persisted configuration keep their legacy spelling; only newly added ids must
+// use the canonical lowercase format.
 func SaveAssetProviderChannels(raw string) error {
-	channels, err := parseAssetProviderChannelsForStorage(raw)
+	channels, err := parseAssetProviderChannels(raw)
 	if err != nil {
 		return err
 	}
-	return model.UpdateOptionWithRowLock(setting.AssetProviderChannelsKey, raw, func(tx *gorm.DB, _ string) error {
+	return model.UpdateOptionWithRowLock(setting.AssetProviderChannelsKey, raw, func(tx *gorm.DB, currentValue string) error {
+		persistedChannels, err := setting.ParseAssetProviderChannels(currentValue)
+		if err != nil {
+			// A corrupt legacy value must not prevent the administrator from
+			// replacing it; treat it as having no preserved ids.
+			persistedChannels = map[string]setting.AssetProviderChannel{}
+		}
+		for libraryID := range channels {
+			if _, existed := persistedChannels[libraryID]; existed {
+				continue
+			}
+			if err := setting.ValidateAssetProviderChannelID(libraryID); err != nil {
+				return fmt.Errorf("invalid AssetProviderChannels: %w", err)
+			}
+		}
 		organizationLibraryIDs, err := model.ListOrganizationAssetLibraryIDsAnyStateWithTx(tx)
 		if err != nil {
 			return fmt.Errorf("failed to check organization asset library id conflicts: %w", err)

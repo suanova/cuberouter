@@ -202,7 +202,7 @@ func TestSaveAssetProviderChannels(t *testing.T) {
 		assert.False(t, updated)
 	})
 
-	t.Run("rejects a non-canonical platform library id", func(t *testing.T) {
+	t.Run("rejects a non-canonical newly added platform library id", func(t *testing.T) {
 		db := setupAssetLibraryConflictTest(t)
 
 		err := SaveAssetProviderChannels(`{"WUMI-ARK":{"channel_id":54}}`)
@@ -212,6 +212,40 @@ func TestSaveAssetProviderChannels(t *testing.T) {
 		var count int64
 		require.NoError(t, db.Model(&model.Option{}).Count(&count).Error)
 		assert.Zero(t, count)
+	})
+
+	t.Run("preserves legacy platform library ids on update", func(t *testing.T) {
+		db := setupAssetLibraryConflictTest(t)
+		legacy := `{"lib.v1":{"channel_id":54,"project_name":"legacy","qps":8}}`
+		require.NoError(t, db.Create(&model.Option{Key: setting.AssetProviderChannelsKey, Value: legacy}).Error)
+		updated := `{"lib.v1":{"channel_id":54,"project_name":"legacy","qps":16}}`
+
+		require.NoError(t, SaveAssetProviderChannels(updated))
+
+		var stored model.Option
+		require.NoError(t, db.Where(&model.Option{Key: setting.AssetProviderChannelsKey}).First(&stored).Error)
+		assert.Equal(t, updated, stored.Value)
+		common.OptionMapRWMutex.RLock()
+		assert.Equal(t, updated, common.OptionMap[setting.AssetProviderChannelsKey])
+		common.OptionMapRWMutex.RUnlock()
+	})
+
+	t.Run("validates newly added ids while keeping legacy conflicts enforced", func(t *testing.T) {
+		db := setupAssetLibraryConflictTest(t)
+		require.NoError(t, db.Create(&model.Option{
+			Key:   setting.AssetProviderChannelsKey,
+			Value: `{"WUMI-ARK":{"channel_id":54}}`,
+		}).Error)
+		seedOrganizationAssetLibrary(t, db, "wumi-ark", 0)
+
+		err := SaveAssetProviderChannels(`{"WUMI-ARK":{"channel_id":54,"qps":9}}`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "organization asset library")
+		assert.Contains(t, err.Error(), "wumi-ark")
+
+		err = SaveAssetProviderChannels(`{"WUMI-ARK":{"channel_id":54},"lib.v2":{"channel_id":54}}`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid AssetProviderChannels")
 	})
 }
 

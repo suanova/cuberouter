@@ -220,16 +220,19 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 		require.NoError(t, err)
 		_, err = CreateOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, organizationAssetLibraryTestInput("dup-lib"))
 		require.ErrorContains(t, err, "already exists")
+		require.ErrorIs(t, err, ErrOrganizationAssetLibraryConflict)
 
 		otherOwner := createServiceTestUser(t, "asset-library-other-owner", common.RoleCommonUser)
 		otherOrganization, err := CreateOrganization(otherOwner.Id, CreateOrganizationRequest{Name: "Other Asset Library Org"})
 		require.NoError(t, err)
 		_, err = CreateOrganizationAssetLibrary(otherOwner.Id, otherOrganization.Id, OrganizationAccessModeManagement, organizationAssetLibraryTestInput("dup-lib"))
 		require.ErrorContains(t, err, "already exists")
+		require.ErrorIs(t, err, ErrOrganizationAssetLibraryConflict)
 
 		configurePersistedPlatformAssetLibraries(t, `{"platform-lib":{"channel_id":54}}`)
 		_, err = CreateOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, organizationAssetLibraryTestInput("platform-lib"))
 		require.ErrorContains(t, err, "platform")
+		require.ErrorIs(t, err, ErrOrganizationAssetLibraryConflict)
 	})
 
 	t.Run("rejects platform library id persisted by another instance", func(t *testing.T) {
@@ -387,6 +390,14 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 			DeletedAt:       now,
 		}).Error)
 		require.NoError(t, DeleteOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, "soft-only-lib", false))
+
+		_, err = CreateOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, organizationAssetLibraryTestInput("assigned-empty-lib"))
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Model(&model.OrganizationMember{}).Where("organization_id = ? AND user_id = ?", organization.Id, member.Id).
+			Update("asset_libraries", model.MarshalMemberAssetLibraries([]string{"assigned-empty-lib", "keep-lib"})).Error)
+		require.NoError(t, DeleteOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, "assigned-empty-lib", false))
+		assert.Greater(t, storedOrganizationAssetLibrary(t, "assigned-empty-lib").DeletedAt, int64(0))
+		assert.Equal(t, []string{"keep-lib"}, model.ParseMemberAssetLibraries(storedOrganizationMemberAssetLibraries(t, organization.Id, member.Id)))
 
 		_, err = CreateOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, OrganizationAssetLibraryInput{
 			LibraryId: "force-lib",
