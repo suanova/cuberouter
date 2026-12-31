@@ -527,6 +527,25 @@ export interface OrganizationAssetLibraryInput {
   qps?: number
 }
 
+/** The summary of one library offered in the member assignment picker. */
+export interface OrganizationAssetLibrarySummary {
+  library_id: string
+  project_name: string
+}
+
+/**
+ * One member's asset library assignment and the libraries it may draw from.
+ *
+ * `library_ids` holds only the assigned libraries that still exist;
+ * `available` is every live library of the organization. The write replaces
+ * the assignment completely, so an empty `library_ids` means the member may
+ * use no organization asset library at all.
+ */
+export interface OrganizationMemberAssetLibraries {
+  library_ids: string[]
+  available: OrganizationAssetLibrarySummary[]
+}
+
 // ============================================================================
 // Logs
 // ============================================================================

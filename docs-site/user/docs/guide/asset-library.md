@@ -2,17 +2,34 @@
 
 > 上传并管理用于视频生成的私域素材（图像、视频、音频），在生成请求中通过 `asset://<id>` 引用，由 CubeRouter 完成跨账号隔离与引用校验。
 
-素材库是 CubeRouter 为私域虚拟人像等素材提供的统一入口：使用个人 API 密钥上传一次素材，入库审核通过后即可在支持的视频生成接口中通过 `asset://` 引用，无需自行对接上游控制台，也无需长期维护素材 URL。
+素材库是 CubeRouter 为私域虚拟人像等素材提供的统一入口：使用个人 API 密钥（或组织管理员已分配组织素材库的组织 API 密钥）上传一次素材，入库审核通过后即可在支持的视频生成接口中通过 `asset://` 引用，无需自行对接上游控制台，也无需长期维护素材 URL。
 
 - 地址前缀：`https://<base_url>/doubao/api/v3/assets`
-- 鉴权方式：`Authorization: Bearer sk-xxxxxxxx`（与其它接口相同的**个人 API 密钥**）
+- 鉴权方式：`Authorization: Bearer sk-xxxxxxxx`（与其它接口相同的**个人 API 密钥**；组织 API 密钥在分配组织素材库后也可使用，见下方「组织素材库」）
 - 计费：创建素材组、提交/查询/删除素材均**不收费**，不生成任务，也不写消费日志；后续视频生成请求按所选模型正常计费。
 - 归属：素材归属于**账号（用户）**，同一账号下的多个个人 API 密钥共享素材与素材组；不同账号之间互相不可见、不可引用、不可删除。
-- 组织 Key：**不支持**。使用组织 API 密钥调用素材库或引用素材均返回 403 `AccessDenied`。
+- 组织 Key：可使用组织管理员分配的组织素材库（私有与共享组织 Key 均按责任成员判定）；未分配任何组织素材库时调用返回 403 `AccessDenied`。组织 Key 不使用平台全局素材库，个人 Key 也看不到组织素材库中的素材。
 
 ::: tip 开通条件
-素材库按 API 密钥所属分组开通。如果密钥分组未开通该功能，调用时会返回 403 `AccessDenied`（`asset library is not available for this group`）。请确认密钥所属分组，或联系管理员开通。
+个人 API 密钥按密钥所属分组开通素材库。如果密钥分组未开通该功能，调用时会返回 403 `AccessDenied`（`asset library is not available for this group`）。请确认密钥所属分组，或联系管理员开通。组织 API 密钥不受分组白名单限制，以组织管理员分配为准。
 :::
+
+## 组织素材库
+
+组织可以配置自己的火山方舟素材库，由组织管理员分配给成员，成员通过**组织 API 密钥**（私有或共享）使用；个人 API 密钥仍使用平台全局素材库，两类素材互不可见。
+
+**使用前提**
+
+- 组织素材库的 AK/SK 必须与组织成员视频生成所用的火山方舟账号一致；`ProjectName` 必须与上游 API Key 可访问的项目一致。
+- 不匹配时表现为**素材上传成功，但视频生成时报素材不存在**。系统不做自动校验，请配置前自行核对。
+
+**组织管理员配置与分配**
+
+1. 进入组织详情页的「素材库」tab，点击「添加素材库」，填写库 ID、AK/SK、ProjectName、Endpoint、Region、QPS（Endpoint、Region、QPS 有默认值）并保存。库 ID 创建后不可修改，删除后不可复用。编辑素材库时，AK/SK 留空表示保留原凭据；若修改 Endpoint，必须同时重新填写 AK/SK。自定义 Endpoint 必须是公网 https 地址，不允许回环、内网或链路本地地址。
+2. 在「成员」页的成员行操作菜单中打开「素材库」，勾选该成员可用的素材库（可多选）；不分配或清空即无权限，变更立即生效。
+3. 成员使用组织 API 密钥时，可用库即责任成员被分配的素材库：未分配返回 403 `AccessDenied`；分配 1 个库时可省略 `library_id`；分配多个库时须在创建素材组或提交素材时显式传入 `library_id`（否则 400 `InvalidParameter`）；传入未分配的库返回 403 `AccessDenied`，不存在或不属于本组织的库返回 404 `AssetLibraryNotFound`。
+4. 共享组织 API 密钥创建的素材组与素材归责任成员（`responsible_user_id`），其他成员用自己的密钥不可见、不可引用、不可删除；成员之间素材仍相互隔离。
+5. 组织素材库下仍有素材时默认不能删除（409 `asset library still has assets`）；确认后可使用「强制删除」，库下素材将不可再访问且无法恢复，库 ID 也无法复用。
 
 ## 使用流程
 
@@ -39,7 +56,7 @@ Authorization: Bearer sk-xxxxxxxx
 Content-Type: application/json
 ```
 
-> **多素材库说明**：站点可能为你开通了多个素材库。通常无需传入 `library_id`，系统会按调用者分组自动匹配；如果返回 400 `InvalidParameter` 且提示 `multiple asset libraries match this group; specify library_id`，请向管理员确认素材库 ID 后在创建素材组或提交素材时传入 `library_id`。
+> **多素材库说明**：站点可能为你开通了多个素材库。通常无需传入 `library_id`，系统会按调用者分组（个人密钥）或责任成员分配（组织密钥）自动匹配；如果返回 400 `InvalidParameter` 且提示 `multiple asset libraries match this group; specify library_id`，请向管理员（或组织管理员）确认素材库 ID 后在创建素材组或提交素材时传入 `library_id`。
 
 ### 1. 创建素材组
 
@@ -267,9 +284,9 @@ curl -X DELETE https://<base_url>/doubao/api/v3/assets/asset-20261221000000-xxxx
 
 引用规则：
 
-- 只能引用**自己的**素材（同一账号下任意个人 API 密钥均可）；引用他人素材与引用不存在素材一样返回 404 `AssetNotFound`。
+- 只能引用**自己的**素材（同一账号下任意个人 API 密钥均可；组织 API 密钥为责任成员本人且所属库在分配范围内的素材）；引用他人素材与引用不存在素材一样返回 404 `AssetNotFound`。
 - 素材必须已处于 `active`，否则返回 400 `AssetNotReady`。
-- 调用密钥的分组必须可以使用该素材所属素材库，否则返回 403 `AccessDenied`。
+- 调用密钥必须可以使用该素材所属素材库（个人密钥按分组白名单，组织密钥按责任成员分配），否则返回 403 `AccessDenied`。
 - `asset://` 只能放在媒体 URL 字段；写在 `prompt` 或文本内容中会返回 400 `AssetReferenceInPrompt`。描述素材时请使用“图片1”“参考图”等指代。
 - 通过校验的请求中 `asset://` 会原样传给上游，网关不会改写请求体。
 
@@ -307,15 +324,15 @@ curl https://<base_url>/v1/video/generations \
 
 | HTTP | `code` | 场景 |
 | --- | --- | --- |
-| 400 | `InvalidParameter` | 参数不合法：`url` 非 http(s)、`asset_type` 非法、`group_id` 格式错误、多个素材库命中且未指定 `library_id`、`name` 超长、`max_results` 非法、请求体不是合法 JSON 等 |
+| 400 | `InvalidParameter` | 参数不合法：`url` 非 http(s)、`asset_type` 非法、`group_id` 格式错误、可用素材库多于一个且未指定 `library_id`、`name` 超长、`max_results` 非法、请求体不是合法 JSON 等 |
 | 400 | `AssetNotReady` | 生成请求引用了尚未 `active` 的素材 |
 | 400 | `AssetReferenceInPrompt` | `prompt` 或文本字段中出现 `asset://` |
 | 400 | `UnsupportedMedia` | `HEAD` 预检发现 `Content-Type` 或 `Content-Length` 不符合要求 |
 | 401 | `Unauthorized` | 缺少或无效的 API 密钥 |
-| 403 | `AccessDenied` | API 密钥分组未开通素材库、密钥受限（IP/分组）、使用组织 Key 调用或引用素材、用户被封禁 |
+| 403 | `AccessDenied` | 个人密钥分组未开通素材库、组织密钥未被分配组织素材库、个人密钥访问组织素材库素材、密钥受限（IP/分组）或用户被封禁 |
 | 404 | `AssetNotFound` | 素材不存在、非本人或已删除（三者返回相同响应） |
 | 404 | `AssetGroupNotFound` | 素材组不存在或非本人 |
-| 404 | `AssetLibraryNotFound` | 显式指定的 `library_id` 不存在 |
+| 404 | `AssetLibraryNotFound` | 显式指定的 `library_id` 不存在（组织密钥场景还包含平台库或其他组织的库） |
 | 409 | `InvalidAction.RunningTaskDeletion` | 素材正被运行中的生成任务引用，无法删除 |
 | 429 | `RateLimitExceeded` | 素材管控面排队超时，请稍后重试 |
 | 500 | `InternalError` | 网关内部错误 |
@@ -351,8 +368,8 @@ curl https://<base_url>/v1/video/generations \
 
 常见原因：
 
-1. 使用的是**组织 Key**。素材库仅支持个人 API 密钥，请在「API 密钥」页面创建个人密钥。
-2. 当前密钥的分组未开通素材库。请确认分组或联系管理员。
+1. 使用的是**组织 Key**，但责任成员未被组织管理员分配组织素材库，或组织已禁用/成员非 active。请联系组织管理员在组织详情页「素材库」配置并分配。
+2. 个人密钥的分组未开通素材库。请确认分组或联系管理员。
 3. 密钥设置了 IP 白名单等限制，或账号被禁用。
 
 ### Q2: 查询或引用素材返回 404 `AssetNotFound`？

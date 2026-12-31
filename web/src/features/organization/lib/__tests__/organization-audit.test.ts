@@ -25,6 +25,8 @@ import zh from '../../../../i18n/locales/zh.json'
 import {
   organizationAuditActionLabelKey,
   organizationAuditActionOptions,
+  organizationAuditActionTone,
+  organizationAuditTargetTone,
   organizationAuditTargetTypeLabelKey,
   organizationAuditTargetTypeOptions,
   type Translate,
@@ -55,6 +57,10 @@ const BACKEND_ACTION_TYPES = [
   'organization.member.model_discounts.update',
   'organization.member.model_access.update',
   'organization.member.quota.update',
+  'organization.asset_library.create',
+  'organization.asset_library.update',
+  'organization.asset_library.delete',
+  'organization.member.asset_libraries.update',
   'organization.exchange_rate.update',
   'organization.owner.transfer',
   'organization.token.create',
@@ -82,6 +88,7 @@ const BACKEND_TARGET_TYPES = [
   'quota_adjustment',
   'billing_session',
   'join_rule',
+  'asset_library',
 ]
 
 const identityTranslate: Translate = (key) => key
@@ -135,5 +142,46 @@ describe('organizationAuditTargetTypeLabelKey', () => {
     )
 
     expect(new Set(values)).toEqual(new Set(BACKEND_TARGET_TYPES))
+  })
+})
+
+describe('organizationAudit asset library labels', () => {
+  it('labels the asset library actions and the member assignment update', () => {
+    expect(
+      organizationAuditActionLabelKey('organization.asset_library.create')
+    ).toBe('Asset Library Created')
+    expect(
+      organizationAuditActionLabelKey('organization.asset_library.update')
+    ).toBe('Asset Library Updated')
+    expect(
+      organizationAuditActionLabelKey('organization.asset_library.delete')
+    ).toBe('Asset Library Deleted')
+    expect(
+      organizationAuditActionLabelKey(
+        'organization.member.asset_libraries.update'
+      )
+    ).toBe('Member Asset Libraries Updated')
+  })
+
+  it('tones asset library actions by what they do', () => {
+    expect(
+      organizationAuditActionTone('organization.asset_library.create')
+    ).toBe('green')
+    expect(
+      organizationAuditActionTone('organization.asset_library.update')
+    ).toBe('orange')
+    expect(
+      organizationAuditActionTone('organization.asset_library.delete')
+    ).toBe('red')
+    expect(
+      organizationAuditActionTone('organization.member.asset_libraries.update')
+    ).toBe('orange')
+  })
+
+  it('labels and tones the asset_library target type', () => {
+    expect(organizationAuditTargetTypeLabelKey('asset_library')).toBe(
+      'Asset Library'
+    )
+    expect(organizationAuditTargetTone('asset_library')).toBe('purple')
   })
 })

@@ -2,17 +2,34 @@
 
 > Upload and manage private assets (images, videos, and audio) for video generation, reference them with `asset://<id>`, and let CubeRouter handle cross-account isolation and reference validation.
 
-The asset library is CubeRouter's unified entry point for private assets such as virtual-human portraits. Upload an asset once with your personal API key; once ingestion and review succeed, reference it with `asset://` in supported video generation endpoints—no need to integrate with the upstream console directly or maintain asset URLs long-term.
+The asset library is CubeRouter's unified entry point for private assets such as virtual-human portraits. Upload an asset once with your personal API key (or an organization API key once your organization administrator assigns you an organization asset library); once ingestion and review succeed, reference it with `asset://` in supported video generation endpoints—no need to integrate with the upstream console directly or maintain asset URLs long-term.
 
 - Base path: `https://<base_url>/doubao/api/v3/assets`
-- Authentication: `Authorization: Bearer sk-xxxxxxxx` (the same **personal API key** used by other endpoints)
+- Authentication: `Authorization: Bearer sk-xxxxxxxx` (the same **personal API key** used by other endpoints; organization API keys also work once an organization asset library is assigned—see "Organization asset libraries" below)
 - Billing: creating asset groups and submitting/querying/deleting assets are **free**, do not create tasks, and do not write usage logs; subsequent video generation requests are billed by the selected model as usual.
 - Ownership: assets belong to the **account (user)**. Multiple personal API keys under the same account share assets and asset groups; different accounts cannot see, reference, or delete each other's assets.
-- Organization keys: **not supported**. Using an organization API key to call the asset library or reference assets returns 403 `AccessDenied`.
+- Organization keys: work with the organization asset libraries assigned by the organization administrator (both private and shared organization keys are evaluated by the responsible member). Calling with an organization key that has no assigned library returns 403 `AccessDenied`. Organization keys do not use platform global asset libraries, and personal keys cannot see assets in organization asset libraries.
 
 ::: tip Eligibility
-The asset library is enabled per API key group. If your key's group does not have this feature enabled, calling it returns 403 `AccessDenied` (`asset library is not available for this group`). Check the key's group or contact an administrator to enable it.
+Personal API keys are enabled per key group. If your key's group does not have this feature enabled, calling it returns 403 `AccessDenied` (`asset library is not available for this group`). Check the key's group or contact an administrator to enable it. Organization API keys are not restricted by the group allowlist; their access is determined by the organization administrator's assignment.
 :::
+
+## Organization asset libraries
+
+Organizations can configure their own Volcengine Ark asset libraries. An organization administrator assigns them to members, and members use **organization API keys** (private or shared). Personal API keys keep using platform global asset libraries; the two namespaces cannot see each other's assets.
+
+**Prerequisites**
+
+- The organization library's Access Key and Secret Key must belong to the same Volcengine Ark account that organization members use for video generation; `ProjectName` must match a project the upstream API key can access.
+- On a mismatch, **uploads still succeed, but video generation reports that the asset does not exist**. The system does not validate this automatically; verify before saving.
+
+**Organization administrator setup and assignment**
+
+1. Open the organization detail page's "Asset Libraries" tab, click "Add asset library", fill in the library ID, AK/SK, ProjectName, Endpoint, Region, and QPS (Endpoint, Region, and QPS have defaults), and save. The library ID cannot be changed after creation and cannot be reused after deletion. When editing a library, leave AK/SK blank to keep the stored credentials; changing Endpoint requires re-entering both AK/SK. A custom Endpoint must be a public https address; loopback, private, and link-local addresses are not allowed.
+2. On the "Members" page, open the row actions menu for a member and choose "Asset Libraries" to check the libraries that member may use (multiple selections allowed). No assignment or clearing the selection revokes all access; changes take effect immediately.
+3. When a member calls the asset library with an organization API key, the available libraries are those assigned to the responsible member. With no library assigned, calls return 403 `AccessDenied`. With one library assigned, `library_id` may be omitted. With multiple libraries assigned, pass `library_id` explicitly when creating an asset group or submitting an asset (otherwise 400 `InvalidParameter`). Passing an unassigned library returns 403 `AccessDenied`; passing a library that does not exist or belongs to another organization returns 404 `AssetLibraryNotFound`.
+4. Asset groups and assets created with a shared organization API key belong to the responsible member (`responsible_user_id`). Other members cannot see, reference, or delete them with their own keys; member isolation still applies.
+5. A library that still has assets cannot be deleted by default (409 `asset library still has assets`). After confirmation, "Force delete" can be used: assets under the library become unreachable and cannot be restored, and the library ID cannot be reused.
 
 ## Workflow
 
@@ -39,7 +56,7 @@ Authorization: Bearer sk-xxxxxxxx
 Content-Type: application/json
 ```
 
-> **Multiple asset libraries**: your site may enable multiple asset libraries. Usually you do not need to pass `library_id`; the library is selected automatically from the caller's group. If you receive 400 `InvalidParameter` with `multiple asset libraries match this group; specify library_id`, ask your administrator for the library ID and pass `library_id` when creating an asset group or submitting an asset.
+> **Multiple asset libraries**: your site may enable multiple asset libraries. Usually you do not need to pass `library_id`; the library is selected automatically from the caller's group (personal keys) or the responsible member's assignment (organization keys). If you receive 400 `InvalidParameter` with `multiple asset libraries match this group; specify library_id`, ask your administrator (or organization administrator) for the library ID and pass `library_id` when creating an asset group or submitting an asset.
 
 ### 1. Create an asset group
 
@@ -267,9 +284,9 @@ Supported reference positions:
 
 Reference rules:
 
-- You can only reference **your own** assets (any personal API key under the same account works). Referencing another account's asset returns 404 `AssetNotFound`, the same as a nonexistent asset.
+- You can only reference **your own** assets (any personal API key under the same account works; for an organization API key, the asset must belong to the responsible member and its library must be in that member's assignment). Referencing another account's asset returns 404 `AssetNotFound`, the same as a nonexistent asset.
 - The asset must already be `active`; otherwise 400 `AssetNotReady` is returned.
-- The calling key's group must be allowed to use the asset's asset library; otherwise 403 `AccessDenied` is returned.
+- The calling key must be allowed to use the asset's asset library (personal keys by group allowlist, organization keys by responsible-member assignment); otherwise 403 `AccessDenied` is returned.
 - `asset://` is only allowed in media URL fields; if it appears in `prompt` or text content, 400 `AssetReferenceInPrompt` is returned. Refer to assets as "image 1" or "reference image" in prompting.
 - For requests that pass validation, `asset://` is forwarded to upstream unchanged; the gateway does not rewrite the request body.
 
@@ -307,15 +324,15 @@ All errors use the OpenAI-style four-field structure:
 
 | HTTP | `code` | Scenario |
 | --- | --- | --- |
-| 400 | `InvalidParameter` | Invalid parameters: `url` is not http(s), invalid `asset_type`, malformed `group_id`, multiple libraries matched without `library_id`, `name` too long, invalid `max_results`, malformed JSON, etc. |
+| 400 | `InvalidParameter` | Invalid parameters: `url` is not http(s), invalid `asset_type`, malformed `group_id`, more than one available asset library without `library_id`, `name` too long, invalid `max_results`, malformed JSON, etc. |
 | 400 | `AssetNotReady` | Generation request references an asset that is not `active` yet |
 | 400 | `AssetReferenceInPrompt` | `asset://` appears in `prompt` or text fields |
 | 400 | `UnsupportedMedia` | `HEAD` preflight found a disallowed `Content-Type` or `Content-Length` |
 | 401 | `Unauthorized` | Missing or invalid API key |
-| 403 | `AccessDenied` | Key group has no access to the asset library, key restrictions (IP/group), organization key used for assets or references, or user banned |
+| 403 | `AccessDenied` | Personal key group has no access to the asset library, organization key has no assigned organization asset library, personal key accesses an organization asset library asset, key restrictions (IP/group), or user banned |
 | 404 | `AssetNotFound` | Asset does not exist, belongs to another account, or was deleted (same response for all three) |
 | 404 | `AssetGroupNotFound` | Asset group does not exist or belongs to another account |
-| 404 | `AssetLibraryNotFound` | Explicit `library_id` does not exist |
+| 404 | `AssetLibraryNotFound` | Explicit `library_id` does not exist (for organization keys this also covers platform libraries and other organizations' libraries) |
 | 409 | `InvalidAction.RunningTaskDeletion` | Asset is referenced by a running generation task and cannot be deleted |
 | 429 | `RateLimitExceeded` | Asset control-plane queue timed out; retry later |
 | 500 | `InternalError` | Gateway internal error |
@@ -351,8 +368,8 @@ Unlisted `fail_code` values are passed through as-is; treat them as strings.
 
 Common causes:
 
-1. You are using an **organization key**. The asset library only supports personal API keys; create a personal key on the API Keys page.
-2. Your key's group does not have the asset library enabled. Check the group or contact an administrator.
+1. You are using an **organization key**, but the responsible member has no organization asset library assigned, or the organization is disabled / the member is not active. Ask your organization administrator to configure and assign libraries on the organization page's "Asset Libraries" and member settings.
+2. Your personal key's group does not have the asset library enabled. Check the group or contact an administrator.
 3. The key has restrictions such as an IP allowlist, or the account is disabled.
 
 ### Q2: Why does querying or referencing an asset return 404 `AssetNotFound`?

@@ -56,6 +56,10 @@ const ORGANIZATION_AUDIT_ACTION_LABELS: Record<string, string> = {
   'member.model_discounts.update': 'Member Model Discounts Updated',
   'member.model_access.update': 'Member Model Access Updated',
   'member.quota.update': 'Member Quota Updated',
+  'asset_library.create': 'Asset Library Created',
+  'asset_library.update': 'Asset Library Updated',
+  'asset_library.delete': 'Asset Library Deleted',
+  'member.asset_libraries.update': 'Member Asset Libraries Updated',
   'exchange_rate.update': 'Exchange Rate Updated',
   'owner.transfer': 'Ownership Transferred',
   'token.create': 'API Key Created',
@@ -178,6 +182,7 @@ const ORGANIZATION_AUDIT_TARGET_TYPE_LABELS: Record<string, string> = {
   quota_adjustment: 'Quota Adjustment',
   billing_session: 'Billing Session',
   join_rule: 'Join Rule',
+  asset_library: 'Asset Library',
 }
 
 const ORGANIZATION_AUDIT_TARGET_TONES: Record<string, OrganizationAuditTone> = {
@@ -187,6 +192,7 @@ const ORGANIZATION_AUDIT_TARGET_TONES: Record<string, OrganizationAuditTone> = {
   quota_adjustment: 'orange',
   organization: 'blue',
   billing_session: 'grey',
+  asset_library: 'purple',
 }
 
 /** Unknown types are shown as the backend spelled them, never as "Unknown". */
