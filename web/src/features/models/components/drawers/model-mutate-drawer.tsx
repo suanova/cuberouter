@@ -98,6 +98,8 @@ import {
   type ModelPricingSettings,
 } from '@/features/system-settings/models/model-pricing-store'
 import type { ModelSettings } from '@/features/system-settings/types'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { createModel, updateModel, getModel, getVendors } from '../../api'
 import { getNameRuleOptions } from '../../constants'
@@ -172,11 +174,14 @@ export function ModelMutateDrawer({
   })
 
   // Fetch system options for the shared pricing editor
-  const { data: systemOptionsData } = useSystemOptions()
+  const canPrice = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
+  const { data: systemOptionsData } = useSystemOptions(open && canPrice)
 
   // Get model settings from system options
   const modelSettings = useMemo<ModelSettingsWithPricing | null>(() => {
-    if (!systemOptionsData?.data) return null
+    if (!canPrice || !systemOptionsData?.data) return null
     const defaultModelSettings: ModelSettingsWithPricing = {
       'global.pass_through_request_enabled': false,
       'global.thinking_model_blacklist': '[]',
@@ -240,7 +245,7 @@ export function ModelMutateDrawer({
       'model_deployment.ionet.enabled': false,
     }
     return getOptionValue(systemOptionsData.data, defaultModelSettings)
-  }, [systemOptionsData])
+  }, [canPrice, systemOptionsData])
 
   const waitingForModel = isEditing && !modelData?.data
   const form = useForm<ExtendedModelFormValues>({
@@ -686,55 +691,57 @@ export function ModelMutateDrawer({
               </SideDrawerSection>
 
               {/* Model Pricing */}
-              <SideDrawerSection>
-                <div className='flex items-start justify-between gap-3'>
-                  <div className='space-y-1'>
-                    <h3 className='text-sm font-semibold'>
-                      {t('Model Pricing')}
-                    </h3>
-                    <p className='text-muted-foreground text-xs leading-5'>
-                      {t(
-                        'Global pricing applies to all channels using this model.'
-                      )}
-                    </p>
-                  </div>
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    disabled={!modelSettings || !watchedModelName.trim()}
-                    onClick={() => setPricingSheetOpen(true)}
-                  >
-                    {pricingSnapshot ? t('Edit pricing') : t('Set pricing')}
-                  </Button>
-                </div>
-                <div className='rounded-lg border p-3'>
-                  {pricingSnapshot ? (
-                    <div className='space-y-1.5'>
-                      <div className='flex flex-wrap items-center gap-2'>
-                        <Badge variant='outline'>
-                          {isUsageVideo ? t('Video pricing') : priceMode}
-                        </Badge>
-                        <span className='text-sm font-medium'>
-                          {pricingSummary}
-                        </span>
-                      </div>
-                      <p className='text-muted-foreground text-xs'>
-                        {pricingDetail}
+              {canPrice && (
+                <SideDrawerSection>
+                  <div className='flex items-start justify-between gap-3'>
+                    <div className='space-y-1'>
+                      <h3 className='text-sm font-semibold'>
+                        {t('Model Pricing')}
+                      </h3>
+                      <p className='text-muted-foreground text-xs leading-5'>
+                        {t(
+                          'Global pricing applies to all channels using this model.'
+                        )}
                       </p>
                     </div>
-                  ) : (
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      disabled={!modelSettings || !watchedModelName.trim()}
+                      onClick={() => setPricingSheetOpen(true)}
+                    >
+                      {pricingSnapshot ? t('Edit pricing') : t('Set pricing')}
+                    </Button>
+                  </div>
+                  <div className='rounded-lg border p-3'>
+                    {pricingSnapshot ? (
+                      <div className='space-y-1.5'>
+                        <div className='flex flex-wrap items-center gap-2'>
+                          <Badge variant='outline'>
+                            {isUsageVideo ? t('Video pricing') : priceMode}
+                          </Badge>
+                          <span className='text-sm font-medium'>
+                            {pricingSummary}
+                          </span>
+                        </div>
+                        <p className='text-muted-foreground text-xs'>
+                          {pricingDetail}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className='text-muted-foreground text-xs'>
+                        {t('No pricing configured yet.')}
+                      </p>
+                    )}
+                  </div>
+                  {!watchedModelName.trim() && (
                     <p className='text-muted-foreground text-xs'>
-                      {t('No pricing configured yet.')}
+                      {t('Enter a model name first.')}
                     </p>
                   )}
-                </div>
-                {!watchedModelName.trim() && (
-                  <p className='text-muted-foreground text-xs'>
-                    {t('Enter a model name first.')}
-                  </p>
-                )}
-              </SideDrawerSection>
+                </SideDrawerSection>
+              )}
 
               {/* Status & Sync */}
               <SideDrawerSection>
@@ -827,15 +834,17 @@ export function ModelMutateDrawer({
           </SheetFooter>
         </SheetContent>
       </Sheet>
-      <ModelPricingSheet
-        ref={pricingSheetRef}
-        open={pricingSheetOpen}
-        onOpenChange={setPricingSheetOpen}
-        editData={pricingEditData}
-        onSave={handlePricingSave}
-        isSaving={pricingSaving}
-        simplePricingOnly
-      />
+      {canPrice && (
+        <ModelPricingSheet
+          ref={pricingSheetRef}
+          open={pricingSheetOpen}
+          onOpenChange={setPricingSheetOpen}
+          editData={pricingEditData}
+          onSave={handlePricingSave}
+          isSaving={pricingSaving}
+          simplePricingOnly
+        />
+      )}
     </>
   )
 }

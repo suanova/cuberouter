@@ -117,3 +117,14 @@ test('switching to a model with no vendor clears the old selection and submits a
     )
   )
 })
+
+test('a metadata editor without root access never loads global pricing options', async () => {
+  renderDrawer()
+  await screen.findByDisplayValue('chat-mini')
+  expect(
+    screen.queryByRole('button', { name: /Set pricing|Edit pricing/ })
+  ).not.toBeInTheDocument()
+  expect(vi.mocked(api.get).mock.calls.map(([url]) => url)).not.toContain(
+    '/api/option/'
+  )
+})
