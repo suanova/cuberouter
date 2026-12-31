@@ -41,7 +41,11 @@ import (
 
 // testTranscriptionWAV 生成指定秒数的 16kHz 单声道 16bit PCM WAV。
 func testTranscriptionWAV(seconds int) []byte {
-	const sampleRate = 16000
+	return testTranscriptionWAVWithRate(seconds, 16000)
+}
+
+// testTranscriptionWAVWithRate 生成指定采样率（可由伪造 WAV 头放大时长）与秒数的 WAV。
+func testTranscriptionWAVWithRate(seconds, sampleRate int) []byte {
 	dataSize := sampleRate * seconds * 2
 	var buf bytes.Buffer
 	buf.WriteString("RIFF")
@@ -119,6 +123,16 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"wav"}}`, dataURI))
 			},
 			want: 50,
+		},
+		{
+			name: "json implausibly long duration is capped",
+			ctx: func(t *testing.T) *gin.Context {
+				longURI := "data:audio/wav;base64," +
+					base64.StdEncoding.EncodeToString(testTranscriptionWAVWithRate(7200, 8))
+				return newJSONContext(t, fmt.Sprintf(
+					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"wav"}}`, longURI))
+			},
+			want: 60000, // 7200s 伪造头 → 钳到 MaxTaskDurationSeconds(3600s) 口径
 		},
 		{
 			name: "json unsupported format falls back to zero",

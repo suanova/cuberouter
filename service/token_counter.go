@@ -229,13 +229,9 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 				logger.LogWarn(c, fmt.Sprintf("failed to estimate audio duration for transcription: %v", err))
 				continue
 			}
-			// duration 来自用户上传文件的元数据，可被伪造成天文数字或负数。
-			// 负值会让 token 估算变成负数（低估预扣费），先钳到 0 再转换。
-			if duration < 0 {
-				duration = 0
-			}
-			// 一分钟 1000 token，与 $price / minute 对齐。
-			totalAudioToken += common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
+			// duration 来自用户上传文件的元数据，可被伪造成天文数字或负数；
+			// estimateTranscriptionTokens 负责钳制范围后折算。
+			totalAudioToken += estimateTranscriptionTokens(duration)
 		}
 		return totalAudioToken, nil
 	}
@@ -343,12 +339,28 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 // 估算（适配器会按上传上限拒绝），避免预估阶段再放大一份音频内存。
 const maxAudioDataURIEncodedBytes = 36 << 20
 
+// maxAudioJSONOverheadBytes 给 JSON 外层字段（model / metadata 等）留出余量。
+const maxAudioJSONOverheadBytes = 64 << 10
+
+// estimateTranscriptionTokens 把本地解析出的音频时长折算成 whisper-1 口径的
+// token（1000 token/分钟，与 $price / minute 对齐）。时长来自文件头等可控
+// 元数据：负值钳到 0，超过任务时长上限的钳到上限，避免伪造音频头放大预扣估算。
+func estimateTranscriptionTokens(duration float64) int {
+	if duration < 0 {
+		duration = 0
+	}
+	if duration > relaycommon.MaxTaskDurationSeconds {
+		duration = relaycommon.MaxTaskDurationSeconds
+	}
+	return common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
+}
+
 // estimateDataURIJSONAudioTokens 对 JSON 直传的转写请求尽力按音频时长估算
 // token：仅当 audio_data 是 data URI 且本地能解析时长时按 1000 token/分钟
 // 折算；url 来源或解析不了的格式返回 0（结算仍以响应 usage 为准）。
 func estimateDataURIJSONAudioTokens(c *gin.Context) int {
 	storage, err := common.GetBodyStorage(c)
-	if err != nil {
+	if err != nil || storage.Size() > maxAudioDataURIEncodedBytes+maxAudioJSONOverheadBytes {
 		return 0
 	}
 	body, err := storage.Bytes()
@@ -384,7 +396,7 @@ func estimateDataURIJSONAudioTokens(c *gin.Context) int {
 	if err != nil || duration <= 0 {
 		return 0
 	}
-	return common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
+	return estimateTranscriptionTokens(duration)
 }
 
 func CountTokenRealtime(info *relaycommon.RelayInfo, request dto.RealtimeEvent, model string) (int, int, error) {

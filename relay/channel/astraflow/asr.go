@@ -180,7 +180,8 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		if err != nil {
 			return nil, asrBadRequestError(fmt.Errorf("failed to open audio file: %w", err))
 		}
-		data, readErr := io.ReadAll(file)
+		// 只读到上限 +1 字节，超限文件不整体读入内存。
+		data, readErr := io.ReadAll(io.LimitReader(file, maxASRUploadBytes+1))
 		_ = file.Close()
 		if readErr != nil {
 			return nil, asrBadRequestError(fmt.Errorf("failed to read audio file: %w", readErr))
@@ -218,9 +219,13 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		}
 		payload.AudioData = "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(fileData)
 	}
-	// JSON 直传的 data URI 同样限制体量，防止单体请求放大成数倍内存占用。
-	if payload.AudioData != "" && asrDataURIDecodedSize(payload.AudioData) > maxASRUploadBytes {
-		return nil, asrBadRequestError(fmt.Errorf("audio data exceeds %d MB limit", maxASRUploadBytes>>20))
+	// JSON 直传的 data URI 同样限制体量，防止单体请求放大成数倍内存占用；
+	// 同时检查编码后长度，缺逗号的畸形 data URI 也不能绕过上限。
+	if payload.AudioData != "" {
+		if asrDataURIDecodedSize(payload.AudioData) > maxASRUploadBytes ||
+			len(payload.AudioData) > base64.StdEncoding.EncodedLen(maxASRUploadBytes)+128 {
+			return nil, asrBadRequestError(fmt.Errorf("audio data exceeds %d MB limit", maxASRUploadBytes>>20))
+		}
 	}
 	formatJSON, err := common.Marshal(format)
 	if err != nil {
