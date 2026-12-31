@@ -62,7 +62,14 @@ func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
 	}{
 		{"pcm duration estimated locally", true, false, "pcm data", nil},
 		{"speech stream missing usage", true, true, "data: [DONE]\n\n", nil},
+		{"speech stream empty usage", true, true, "data: " + `{"usage":{}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"speech stream zero report", true, true, "data: " + `{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(0)},
 		{"speech stream with provider usage", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(7)},
+		{"transcript empty usage", false, false, `{"text":"hello","usage":{}}`, nil},
+		{"transcript zero report", false, false, `{"text":"hello","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, common.GetPointer(0)},
+		{"audio breakdown without total", false, false, `{"usage":{"input_tokens":4,"output_tokens":0,"prompt_tokens_details":{"audio_tokens":4}}}`, common.GetPointer(4)},
+		{"audio contradicts zero total", false, false, `{"usage":{"input_tokens":4,"output_tokens":0,"prompt_tokens_details":{"audio_tokens":4},"total_tokens":0}}`, nil},
+		{"audio detail contradicts zero", false, false, `{"usage":{"input_tokens":0,"output_tokens":0,"prompt_tokens_details":{"audio_tokens":4},"total_tokens":0}}`, nil},
 		{"transcript without usage", false, false, `{"text":"hello"}`, nil},
 		{"reported audio seconds", false, false, `{"usage":{"type":"duration","seconds":3},"text":"hello"}`, common.GetPointer(50)},
 		{"reported transcript usage", false, false, `{"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5},"text":"hello"}`, common.GetPointer(5)},
@@ -79,7 +86,11 @@ func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
 				usage = transcribed
 			}
 			require.NotNil(t, usage)
-			require.Positive(t, usage.TotalTokens)
+			if tc.expected != nil && *tc.expected == 0 {
+				require.Zero(t, usage.TotalTokens)
+			} else {
+				require.Positive(t, usage.TotalTokens)
+			}
 			// Match AudioHelper's routing, including text settlement for STT.
 			if usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0 {
 				service.PostAudioConsumeQuota(c, info, usage, "")

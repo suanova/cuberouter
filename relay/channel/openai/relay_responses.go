@@ -39,7 +39,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, responsesResponse.Usage == nil)
+	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, responsesResponse.Usage == nil || !hasReportedTokenCounts(string(responseBody), "usage", "input_tokens", "output_tokens"))
 	usage := relayconvert.NormalizeResponsesUsage(responsesResponse.Usage)
 	// Count actual tool invocations from Output (not tool declarations).
 	for _, output := range responsesResponse.Output {
@@ -94,7 +94,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sawCompleted = true
 			if streamResponse.Response != nil {
 				if streamResponse.Response.Usage != nil {
-					sawUsage = true
+					sawUsage = sawUsage || hasReportedTokenCounts(data, "response.usage", "input_tokens", "output_tokens")
 					incomingUsage := relayconvert.NormalizeResponsesUsage(streamResponse.Response.Usage)
 					usage = dto.MergeUsageNonZero(usage, incomingUsage)
 				}

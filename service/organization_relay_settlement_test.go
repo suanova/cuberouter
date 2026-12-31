@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -263,7 +264,7 @@ func TestOrganizationRelayUsageEvidence(t *testing.T) {
 		expected *int
 	}{
 		{"missing usage", nil, false, nil},
-		{"zero usage", &dto.Usage{}, false, common.GetPointer(0)},
+		{"empty usage without upstream fields", &dto.Usage{}, false, nil},
 		{"interrupted without usage", &dto.Usage{}, true, nil},
 		{"interrupted with usage", &dto.Usage{PromptTokens: 6, TotalTokens: 6}, true, common.GetPointer(6)},
 	} {
@@ -290,6 +291,42 @@ func TestOrganizationRelayUsageEvidence(t *testing.T) {
 			} else {
 				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
 				assert.Equal(t, *tc.expected, session.SettledQuota)
+			}
+		})
+	}
+}
+
+func TestOrganizationRelayAudioZeroEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		usage    *dto.Usage
+		missing  *bool
+		verified bool
+	}{
+		{"no payload", nil, nil, false},
+		{"empty placeholder", &dto.Usage{}, nil, false},
+		{"missing report", &dto.Usage{}, common.GetPointer(true), false},
+		{"reported zero", &dto.Usage{}, common.GetPointer(false), true},
+		{"inconsistent audio detail", &dto.Usage{PromptTokensDetails: dto.InputTokenDetails{AudioTokens: 5}}, common.GetPointer(false), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, member := newOrganizationRelayFixture(t)
+			ctx, base := newSettleLogTestContext(t, member)
+			info.ChannelMeta, info.PriceData, info.StartTime = base.ChannelMeta, base.PriceData, base.StartTime
+			if tc.missing != nil {
+				common.SetContextKey(ctx, constant.ContextKeyUpstreamUsageMissing, *tc.missing)
+			}
+			PostAudioConsumeQuota(ctx, info, tc.usage, "")
+			WaitForBackgroundWork()
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			if tc.verified {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+				assert.Equal(t, common.GetPointer(0), session.SyncActualQuota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Nil(t, session.SyncActualQuota)
+				assert.Zero(t, session.RefundedQuota)
 			}
 		})
 	}

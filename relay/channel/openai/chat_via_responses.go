@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -41,7 +42,8 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
-	responseValue, usage, err := convertResponsesResponseForClient(c, info, &responsesResp)
+	reported := responsesResp.Usage != nil && hasReportedTokenCounts(string(body), "usage", "input_tokens", "output_tokens")
+	responseValue, usage, err := convertResponsesResponseForClient(c, info, &responsesResp, reported)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -62,6 +64,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 
 	accumulator := relayconvert.NewResponsesBufferedAccumulator()
 	var finalResponse *dto.OpenAIResponsesResponse
+	var reported bool
 	var streamErr *types.NewAPIError
 
 	scanner := helper.NewStreamScanner(resp.Body)
@@ -90,6 +93,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		switch streamResp.Type {
 		case "response.completed", "response.done", "response.incomplete":
 			finalResponse = streamResp.Response
+			reported = finalResponse != nil && finalResponse.Usage != nil && hasReportedTokenCounts(data, "response.usage", "input_tokens", "output_tokens")
 			if streamResp.Type == "response.incomplete" {
 				if finalResponse == nil {
 					finalResponse = &dto.OpenAIResponsesResponse{}
@@ -127,7 +131,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 	}
 	accumulator.SupplementResponseOutput(finalResponse)
 
-	responseValue, usage, err := convertResponsesResponseForClient(c, info, finalResponse)
+	responseValue, usage, err := convertResponsesResponseForClient(c, info, finalResponse, reported)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -140,13 +144,14 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 	return usage, nil
 }
 
-func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayInfo, response *dto.OpenAIResponsesResponse) (any, *dto.Usage, error) {
+func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayInfo, response *dto.OpenAIResponsesResponse, reported bool) (any, *dto.Usage, error) {
 	if responseID := helper.GetResponseID(c); responseID != "" {
 		response.ID = responseID
 	}
 
+	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
 	usage := relayconvert.UsageFromResponsesUsage(response.Usage)
-	if (usage == nil || usage.TotalTokens == 0) && !(info.OrganizationSyncAttempt && response.Usage != nil) {
+	if (usage == nil || usage.TotalTokens == 0) && !(info.OrganizationSyncAttempt && reported) {
 		text := service.ExtractOutputTextFromResponses(response)
 		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
 		response.Usage = relayconvert.UsageFromChatUsage(usage)
@@ -260,9 +265,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
-		if streamResp.Type == "response.completed" {
+		if streamResp.Type == "response.completed" || streamResp.Type == "response.done" {
 			sawCompleted = true
-			if streamResp.Response != nil && streamResp.Response.Usage != nil {
+			if streamResp.Response != nil && streamResp.Response.Usage != nil && hasReportedTokenCounts(data, "response.usage", "input_tokens", "output_tokens") {
 				reported = streamResp.Response.Usage
 			}
 		}
@@ -298,6 +303,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, streamErr
 	}
 
+	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, reported == nil)
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
 		if info.OrganizationSyncAttempt && reported != nil {

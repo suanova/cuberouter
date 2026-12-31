@@ -466,7 +466,8 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
 	localCount := common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens)
-	reported := originUsage != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyUpstreamUsageMissing) && !localCount
+	missing, inspected := common.GetContextKeyType[bool](ctx, constant.ContextKeyUpstreamUsageMissing)
+	reported := originUsage != nil && !missing && !localCount
 	unverified := relayInfo.OrganizationSyncAttempt && !reported
 	billingUsage := effectiveBillingUsage(usage)
 	if unverified {
@@ -521,8 +522,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, fmt.Sprintf("Audio Input 花费 %s", logger.LogQuota(common.QuotaFromDecimal(q))))
 	}
 
-	evidence := !summary.ToolCallSurchargeQuota.IsZero() ||
-		(reported && (!relayInfo.AbnormalStreamSettled || summary.TotalTokens > 0))
+	// A normalized empty object cannot establish zero by itself, even
+	// when the stream ended normally. A wire report can, even after EOF.
+	evidence := !summary.ToolCallSurchargeQuota.IsZero() || (reported && (inspected || summary.TotalTokens > 0))
 	if relayInfo.OrganizationSyncAttempt && !evidence {
 		// Do not include the estimate in channel spend or the consume log.
 		summary.Quota, summary.ExactQuota, summary.QuotaFloorApplied = 0, decimal.Zero, false

@@ -51,6 +51,10 @@ func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {
 		{"responses", `{"id":"resp_1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"delivered"}]}]}`, nil},
 		{"responses zero", `{"id":"resp_2","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, common.GetPointer(0)},
 		{"compact", `{"id":"resp_3","output":[],"usage":null}`, nil},
+		{"responses empty usage", `{"usage":{}}`, nil},
+		{"compact empty", `{"usage":{}}`, nil},
+		{"chat stream interrupted zero", "data: " + `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}` + "\n\n", common.GetPointer(0)},
+		{"chat stream interrupted empty usage", "data: " + `{"choices":[],"usage":{}}` + "\n\n", nil},
 		{"chat stream empty", "", nil},
 		{"chat stream text", abnormalSettleContentChunk, nil},
 		{"chat stream prompt", "data: " + `{"id":"abc","choices":[],"usage":{"prompt_tokens":5,"total_tokens":5}}` + "\n\n", common.GetPointer(5)},
@@ -67,7 +71,7 @@ func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 				var usage *dto.Usage
 				var apiErr *types.NewAPIError
-				if tc.name == "compact" {
+				if strings.HasPrefix(tc.name, "compact") {
 					usage, apiErr = OaiResponsesCompactionHandler(c, resp)
 				} else {
 					usage, apiErr = OaiResponsesHandler(c, info, resp)
@@ -101,18 +105,29 @@ func TestOrganizationRelayReportedTextUsage(t *testing.T) {
 		handler  func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
 		expected *int
 	}{
+		{"chat via responses missing", `{"status":"completed","usage":null}`, false, OaiResponsesToChatHandler, nil},
+		{"chat via responses empty", `{"status":"completed","usage":{}}`, false, OaiResponsesToChatHandler, nil},
+		{"chat via responses buffered missing", text + "data: " + `{"type":"response.completed","response":{"status":"completed"}}` + done, false, OaiResponsesToChatBufferedStreamHandler, nil},
+		{"chat via responses buffered zero", text + "data: " + `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}` + done, false, OaiResponsesToChatBufferedStreamHandler, common.GetPointer(0)},
+		{"chat via responses stream missing", text + "data: " + `{"type":"response.completed","response":{"status":"completed"}}` + done, true, OaiResponsesToChatStreamHandler, nil},
+		{"chat via responses stream empty", text + "data: " + `{"type":"response.completed","response":{"status":"completed","usage":{}}}` + done, true, OaiResponsesToChatStreamHandler, nil},
+		{"responses via chat stream missing", abnormalSettleContentChunk + "data: [DONE]\n\n", true, OaiChatToResponsesStreamHandler, nil},
+		{"responses via chat stream empty", abnormalSettleContentChunk + "data: " + `{"choices":[],"usage":{}}` + done, true, OaiChatToResponsesStreamHandler, nil},
 		{"responses via chat missing", `{"choices":[{"message":{"role":"assistant","content":"delivered"}}]}`, false, OaiChatToResponsesHandler, nil},
 		{"responses via chat zero", `{"choices":[{"message":{"role":"assistant","content":"delivered"}}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`, false, OaiChatToResponsesHandler, common.GetPointer(0)},
 		{"responses via chat stream zero", abnormalSettleContentChunk + "data: " + `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}` + done, true, OaiChatToResponsesStreamHandler, common.GetPointer(0)},
 		{"chat via responses zero", `{"status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, false, OaiResponsesToChatHandler, common.GetPointer(0)},
 		{"chat via responses stream zero", text + "data: " + `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}` + done, true, OaiResponsesToChatStreamHandler, common.GetPointer(0)},
 		{"chat missing", `{"choices":[{"message":{"content":"delivered"}}]}`, false, OpenaiHandler, nil},
+		{"chat contradictory total", `{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":0}}`, false, OpenaiHandler, nil},
 		{"chat explicit zero", `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`, false, OpenaiHandler, common.GetPointer(0)},
 		{"chat output only", `{"choices":[{"message":{"content":"hello"}}],"usage":{"completion_tokens":7,"total_tokens":7}}`, false, OpenaiHandler, common.GetPointer(7)},
 		{"chat stream missing", abnormalSettleContentChunk + "data: [DONE]\n\n", true, OaiStreamHandler, nil},
 		{"chat stream zero", "data: " + `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}` + done, true, OaiStreamHandler, common.GetPointer(0)},
+		{"responses stream empty", text + "data: " + `{"type":"response.completed","response":{"usage":{}}}` + done, true, OaiResponsesStreamHandler, nil},
 		{"responses stream missing", text + "data: " + `{"type":"response.completed","response":{}}` + done, true, OaiResponsesStreamHandler, nil},
 		{"responses stream input only", text + "data: " + `{"type":"response.completed","response":{"usage":{"input_tokens":4,"total_tokens":4}}}` + done, true, OaiResponsesStreamHandler, common.GetPointer(4)},
+		{"responses stream contradictory total", text + "data: " + `{"type":"response.completed","response":{"usage":{"input_tokens":4,"output_tokens":0,"total_tokens":0}}}` + done, true, OaiResponsesStreamHandler, nil},
 		{"responses stream explicit zero", text + "data: " + `{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}` + done, true, OaiResponsesStreamHandler, common.GetPointer(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

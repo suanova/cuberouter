@@ -248,9 +248,13 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
-	if info.OrganizationSyncAttempt && !containStreamUsage && (hasChatTokenCounts(lastStreamData) || hasChatTokenCounts(secondLastStreamData)) {
-		// An explicit zero is different from a missing usage frame.
-		containStreamUsage = true
+	if info.OrganizationSyncAttempt {
+		reported := hasChatTokenCounts(usageFrame)
+		if !containStreamUsage {
+			reported = reported || hasChatTokenCounts(secondLastStreamData)
+			containStreamUsage = reported
+		}
+		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
 	}
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
@@ -337,8 +341,43 @@ func collectStreamFunctionCallNames(data string, seen map[string]struct{}, names
 // Chat DTOs store usage by value. Check the wire data when zero counts
 // could mean either missing usage or an explicit report of zero tokens.
 func hasChatTokenCounts(data string) bool {
-	usage := gjson.Get(data, "usage")
-	return usage.Get("prompt_tokens").Type == gjson.Number || usage.Get("completion_tokens").Type == gjson.Number
+	return hasReportedTokenCounts(data, "usage", "prompt_tokens", "completion_tokens")
+}
+
+// A decoded usage object can be empty, null, or carry unrelated metadata.
+// A positive total without a usable breakdown cannot establish a zero bill.
+func hasReportedTokenCounts(data, path string, fields ...string) bool {
+	usage := gjson.Get(data, path)
+	total := usage.Get("total_tokens")
+	zero := total.Type == gjson.Number && total.Int() == 0
+	positive := false
+	for _, field := range fields {
+		v := usage.Get(field)
+		if v.Type == gjson.Number {
+			if v.Int() < 0 {
+				return false
+			}
+			positive = positive || v.Int() > 0
+			zero = zero || v.Int() == 0
+		}
+	}
+	if positive {
+		return !total.Exists() || total.Int() > 0
+	}
+	if !zero || total.Int() != 0 {
+		return false
+	}
+	// An explicit zero cannot override a positive detail or alternate counter.
+	for _, name := range []string{"prompt_tokens", "completion_tokens", "input_tokens", "output_tokens"} {
+		if usage.Get(name).Int() != 0 {
+			return false
+		}
+		details := usage.Get(name + "_details")
+		if details.Get("audio_tokens").Int() != 0 || details.Get("text_tokens").Int() != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -396,9 +435,8 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	usageModified := false
 	if info.OrganizationSyncAttempt {
 		// Never fill a missing prompt with an estimate alongside real output.
-		if simpleResponse.Usage.PromptTokens == 0 && simpleResponse.Usage.CompletionTokens == 0 {
-			common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !hasChatTokenCounts(string(responseBody)))
-		}
+		reported := hasChatTokenCounts(string(responseBody))
+		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
 	} else if simpleResponse.Usage.PromptTokens == 0 {
 		completionTokens := simpleResponse.Usage.CompletionTokens
 		if completionTokens == 0 {

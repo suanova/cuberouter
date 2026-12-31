@@ -45,7 +45,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 				if err := common.Unmarshal([]byte(data), &simpleResponse); err != nil {
 					logger.LogError(c, err.Error())
 					sr.Error(err)
-				} else if simpleResponse.Usage.TotalTokens > 0 {
+				} else if (info.OrganizationSyncAttempt && hasReportedTokenCounts(data, "usage", "input_tokens", "output_tokens")) || (!info.OrganizationSyncAttempt && simpleResponse.Usage.TotalTokens > 0) {
 					reported = true
 					usage.PromptTokens = simpleResponse.Usage.InputTokens
 					usage.CompletionTokens = simpleResponse.OutputTokens
@@ -56,6 +56,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 				sr.Error(err)
 			}
 		})
+		common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !reported)
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, !reported)
 	} else {
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
@@ -169,7 +170,8 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		if durationUsage := durationBilledSTTUsage(responseData.Usage); durationUsage != nil {
 			return nil, durationUsage
 		}
-		if responseData.Usage.TotalTokens > 0 {
+		if (info.OrganizationSyncAttempt && hasReportedTokenCounts(string(responseBody), "usage", "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens")) || (!info.OrganizationSyncAttempt && responseData.Usage.TotalTokens > 0) {
+			common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, false)
 			usage := responseData.Usage
 			if usage.PromptTokens == 0 {
 				usage.PromptTokens = usage.InputTokens
@@ -177,10 +179,20 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			if usage.CompletionTokens == 0 {
 				usage.CompletionTokens = usage.OutputTokens
 			}
+			// A provider can omit the total while reporting a usable breakdown.
+			// An explicit contradictory zero was rejected by hasReportedTokenCounts.
+			if info.OrganizationSyncAttempt && usage.TotalTokens == 0 {
+				if usage.PromptTokens < 0 || usage.CompletionTokens < 0 || usage.PromptTokens > math.MaxInt-usage.CompletionTokens {
+					common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, true)
+					return nil, &dto.Usage{}
+				}
+				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			}
 			return nil, &usage.Usage
 		}
 	}
 
+	common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, true)
 	common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 	usage := &dto.Usage{}
 	usage.PromptTokens = info.GetEstimatePromptTokens()

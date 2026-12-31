@@ -335,6 +335,17 @@ func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData)
 }
 
 func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent string) {
+	missing, inspected := common.GetContextKeyType[bool](ctx, constant.ContextKeyUpstreamUsageMissing)
+	reported := usage != nil && !missing && !common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) &&
+		(usage.TotalTokens > 0 || inspected)
+	if usage == nil {
+		usage = &dto.Usage{}
+	}
+	if usage.TotalTokens == 0 && (usage.PromptTokens != 0 || usage.CompletionTokens != 0 ||
+		usage.PromptTokensDetails.AudioTokens != 0 || usage.CompletionTokenDetails.AudioTokens != 0 ||
+		usage.PromptTokensDetails.TextTokens != 0 || usage.CompletionTokenDetails.TextTokens != 0) {
+		reported = false
+	}
 
 	var tieredUsedVars map[string]bool
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
@@ -402,16 +413,14 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	}
 
 	// Locally measured or estimated audio is not a provider usage report.
-	reported := totalTokens > 0 && !common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) &&
-		!common.GetContextKeyBool(ctx, constant.ContextKeyUpstreamUsageMissing)
 	if totalTokens == 0 || (relayInfo.OrganizationSyncAttempt && !reported) {
 		quota = 0
 		exact = decimal.Zero
 		exactAvailable = true
 		floorApplied = false
-		if relayInfo.OrganizationSyncAttempt {
+		if relayInfo.OrganizationSyncAttempt && !reported {
 			logContent += "（用量待核对）"
-		} else {
+		} else if !reported {
 			logContent += "（可能是上游超时）"
 			logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, "+
 				"tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
