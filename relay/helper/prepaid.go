@@ -387,7 +387,7 @@ func supportedGenerationControl(key string, depth int) bool {
 
 // Providers can disagree about key casing and whether the first or last
 // duplicate wins. Inspect the original keys before accepting decoded limits.
-func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bool) bool {
+func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bool, format types.RelayFormat) bool {
 	if depth > 2 || !object.IsObject() {
 		return false
 	}
@@ -405,10 +405,20 @@ func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bo
 			return false
 		}
 		switch name {
+		case "previousresponseid", "conversation", "prompt", "cachedcontent":
+			// Channel overrides can introduce stored input after admission.
+			// Completions uses prompt for ordinary inline text.
+			if depth == 0 && checkGeneration && value.Type != gjson.Null && value.String() != "" {
+				if name == "cachedcontent" {
+					valid = format != types.RelayFormatGemini
+				} else {
+					valid = format != types.RelayFormatOpenAIResponses
+				}
+			}
 		case "generationconfig":
-			valid = depth == 0 && key.String() == "generationConfig" && unambiguousPrepaidFields(value, depth+1, checkGeneration)
+			valid = depth == 0 && key.String() == "generationConfig" && unambiguousPrepaidFields(value, depth+1, checkGeneration, format)
 		case "function", "custom":
-			valid = depth == 1 && key.String() == name && unambiguousPrepaidFields(value, depth+1, false)
+			valid = depth == 1 && key.String() == name && unambiguousPrepaidFields(value, depth+1, false, format)
 		case "tools", "functions", "functiondeclarations":
 			declarations := key.String() == "functionDeclarations" || key.String() == "function_declarations"
 			topLevel := depth == 0 && key.String() == name && name != "functiondeclarations"
@@ -417,7 +427,7 @@ func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bo
 				return false
 			}
 			value.ForEach(func(_, tool gjson.Result) bool {
-				valid = unambiguousPrepaidFields(tool, depth+1, false)
+				valid = unambiguousPrepaidFields(tool, depth+1, false, format)
 				return valid
 			})
 		case "name", "maxoutputtokens", "candidatecount", "googlesearch", "googlesearchretrieval", "maxtokens", "maxcompletiontokens", "maxtoolcalls", "maxuses", "n", "type":
@@ -481,10 +491,14 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 		ExtraBody  json.RawMessage `json:"extra_body"`
 	}
 	payload, err := io.ReadAll(reader)
-	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), 0, budget.MaxTokens > 0) || (budget.MaxTokens > 0 && (wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0)) {
+	format := info.GetFinalRequestRelayFormat()
+	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), 0, budget.MaxTokens > 0, format) {
 		return invalid
 	}
 	if budget.MaxTokens > 0 {
+		if wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0 {
+			return invalid
+		}
 		maxTokens, n := wire.MaxTokens, wire.N
 		limitCount := 0
 		for _, v := range []*int{wire.MaxTokens, wire.MaxOutput, wire.MaxCompletion} {
@@ -498,7 +512,7 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 		if limitCount != 1 {
 			return invalid
 		}
-		switch info.GetFinalRequestRelayFormat() {
+		switch format {
 		case types.RelayFormatGemini:
 			if wire.N != nil || wire.Generation.MaxOutputTokens == nil || *wire.Generation.MaxOutputTokens > maxTokensLimit {
 				return invalid
@@ -518,7 +532,7 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 		default:
 			return invalid
 		}
-		if (info.GetFinalRequestRelayFormat() != types.RelayFormatGemini && wire.Generation.CandidateCount != nil) || maxTokens == nil || *maxTokens != budget.MaxTokens || (n == nil && budget.Candidates != 1) || (n != nil && *n != budget.Candidates) {
+		if (format != types.RelayFormatGemini && wire.Generation.CandidateCount != nil) || maxTokens == nil || *maxTokens != budget.MaxTokens || (n == nil && budget.Candidates != 1) || (n != nil && *n != budget.Candidates) {
 			return invalid
 		}
 	}

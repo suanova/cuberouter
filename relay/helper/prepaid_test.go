@@ -491,6 +491,39 @@ func TestPrepaidOverlappingCacheCharges(t *testing.T) {
 	assert.Equal(t, max(1200, common.PreConsumedQuota)*(8+5)+2, info.PriceData.QuotaToPreConsume)
 }
 
+func TestPrepaidStoredContextAfterConversion(t *testing.T) {
+	for _, tc := range []struct {
+		format types.RelayFormat
+		body   string
+		reject bool
+	}{
+		{types.RelayFormatOpenAIResponses, `{"max_output_tokens":10,"previous_response_id":"resp_1"}`, true},
+		{types.RelayFormatOpenAIResponses, `{"max_output_tokens":10,"conversation":{"id":"conv_1"}}`, true},
+		{types.RelayFormatOpenAIResponses, `{"max_output_tokens":10,"prompt":{"id":"pmpt_1"}}`, true},
+		{types.RelayFormatGemini, `{"generationConfig":{"maxOutputTokens":10},"cachedContent":"cachedContents/1"}`, true},
+		{types.RelayFormatGemini, `{"generationConfig":{"maxOutputTokens":10},"cached_content":"cachedContents/1"}`, true},
+		{types.RelayFormatOpenAI, `{"max_tokens":10,"prompt":"complete this"}`, false},
+		{types.RelayFormatOpenAIResponses, `{"max_output_tokens":10,"previous_response_id":"","conversation":null}`, false},
+	} {
+		body, closer, err := relaycommon.NewOutboundJSONBody([]byte(tc.body))
+		require.NoError(t, err)
+		defer closer.Close()
+		info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI, FinalRequestRelayFormat: tc.format, Request: &dto.GeneralOpenAIRequest{MaxTokens: common.GetPointer(uint(10))}}
+		info.PriceData.GroupRatioInfo.GroupRatio = 1
+		info.PriceData.ModelRatio = 1
+		require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+		assert.Equal(t, tc.reject, ValidatePrepaidBody(info, body) != nil, tc.body)
+		info.Prepaid = nil
+		info.PriceData.ModelRatio = 0
+		require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+		assert.Nil(t, ValidatePrepaidBody(info, body), tc.body)
+		info.PriceData.UsePrice = true
+		info.PriceData.ModelPrice = 1
+		require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+		assert.Nil(t, ValidatePrepaidBody(info, body), tc.body)
+	}
+}
+
 func TestPrepaidComponentPriceCeiling(t *testing.T) {
 	for _, tc := range []struct {
 		name                                                     string
