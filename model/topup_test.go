@@ -6,8 +6,114 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func insertCreemTopUp(t *testing.T, userID int, tradeNo string, amount int64) {
+	t.Helper()
+	require.NoError(t, DB.Create(&TopUp{
+		UserId:          userID,
+		TradeNo:         tradeNo,
+		Amount:          amount,
+		Money:           10,
+		PaymentMethod:   PaymentMethodCreem,
+		PaymentProvider: PaymentProviderCreem,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+}
+
+func TestCreemTopUpCreditsProductQuotaOnce(t *testing.T) {
+	origType, origUnit := operation_setting.GetQuotaDisplayType(), common.QuotaPerUnit
+	t.Cleanup(func() {
+		operation_setting.SetQuotaDisplayTypeForTest(origType)
+		common.QuotaPerUnit = origUnit
+	})
+	common.QuotaPerUnit = 500_000
+
+	for _, tc := range []struct {
+		display string
+		quota   int
+	}{
+		{operation_setting.QuotaDisplayTypeUSD, 1_000},
+		{operation_setting.QuotaDisplayTypeCNY, 1_000},
+		{operation_setting.QuotaDisplayTypeCustom, 1_000},
+		{operation_setting.QuotaDisplayTypeTokens, 3_000_000_000},
+	} {
+		t.Run(tc.display, func(t *testing.T) {
+			truncateTables(t)
+			operation_setting.SetQuotaDisplayTypeForTest(operation_setting.QuotaDisplayTypeUSD)
+			user := insertUserForPaymentGuardTest(t, 71, 0)
+			insertCreemTopUp(t, user.Id, "callback", int64(tc.quota))
+			insertCreemTopUp(t, user.Id, "manual", int64(tc.quota))
+
+			// 下单后切换展示单位，不能改变商品约定的到账额度。
+			operation_setting.SetQuotaDisplayTypeForTest(tc.display)
+			const ip = "127.0.0.1"
+			require.NoError(t, RechargeCreem("callback", "", "", ip))
+			assert.Equal(t, tc.quota, getUserQuotaForPaymentGuardTest(t, user.Id))
+			require.NoError(t, ManualCompleteTopUp("manual", ip))
+			assert.Equal(t, 2*tc.quota, getUserQuotaForPaymentGuardTest(t, user.Id))
+
+			for _, tradeNo := range []string{"callback", "manual"} {
+				assert.Equal(t, common.TopUpStatusSuccess, getTopUpStatusForPaymentGuardTest(t, tradeNo))
+				require.NoError(t, ManualCompleteTopUp(tradeNo, ip))
+			}
+			require.NoError(t, DB.First(user, user.Id).Error)
+			assert.Equal(t, 2*tc.quota, user.Quota)
+			var logs []Log
+			require.NoError(t, LOG_DB.Where("type = ?", LogTypeTopup).Find(&logs).Error)
+			require.Len(t, logs, 2)
+			for _, log := range logs {
+				assert.Equal(t, user.Id, log.UserId)
+				assert.NotEmpty(t, log.Content)
+			}
+
+			FillUserTopUpBreakdown(user)
+			require.NotNil(t, user.CashTopUpTotal)
+			require.NotNil(t, user.GiftTopUpTotal)
+			assert.Equal(t, 2*tc.quota, *user.CashTopUpTotal)
+			assert.Zero(t, *user.GiftTopUpTotal)
+		})
+	}
+}
+
+func TestManualCompleteCreemTopUpWalletLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		balance int
+		amount  int64
+		wantErr error
+	}{
+		{"zero", 0, 0, ErrInvalidTopUpQuota},
+		{"negative", 0, -1, ErrInvalidTopUpQuota},
+		{"oversized", 0, common.MaxWalletQuota + 1, ErrInvalidTopUpQuota},
+		{"over limit", common.MaxWalletQuota - 999, 1_000, ErrTopUpQuotaLimitExceeded},
+		{"exact limit", common.MaxWalletQuota - 1_000, 1_000, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncateTables(t)
+			user := insertUserForPaymentGuardTest(t, 71, tc.balance)
+			insertCreemTopUp(t, user.Id, "manual-limit", tc.amount)
+			err := ManualCompleteTopUp("manual-limit", "127.0.0.1")
+			order := GetTopUpByTradeNo("manual-limit")
+			require.NotNil(t, order)
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				assert.Equal(t, common.MaxWalletQuota, getUserQuotaForPaymentGuardTest(t, user.Id))
+				assert.Equal(t, common.TopUpStatusSuccess, order.Status)
+				return
+			}
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.balance, getUserQuotaForPaymentGuardTest(t, user.Id))
+			assert.Equal(t, common.TopUpStatusPending, order.Status)
+			assert.Zero(t, order.CompleteTime)
+			var count int64
+			require.NoError(t, LOG_DB.Model(&Log{}).Where("type = ?", LogTypeTopup).Count(&count).Error)
+			assert.Zero(t, count)
+		})
+	}
+}
 
 func TestTopupAmountToQuotaDecimalByDisplayType(t *testing.T) {
 	origType := operation_setting.GetQuotaDisplayType()
