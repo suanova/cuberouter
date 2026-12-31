@@ -130,7 +130,7 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
           <span className='text-muted-foreground text-xs'>{t('Inferred')}</span>
         )}
         {selected.map((key) => {
-          const label = protocolLabel(key)
+          const label = protocolLabel(key, t)
           const entry = entries[key]
           const detail =
             typeof entry === 'string'
@@ -182,7 +182,7 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
                   key={key}
                   onClick={() => change({ ...entries, [key]: options[key] })}
                 >
-                  <span className='truncate'>{protocolLabel(key)}</span>
+                  <span className='truncate'>{protocolLabel(key, t)}</span>
                 </DropdownMenuItem>
               ))}
               {available.length > 0 && <DropdownMenuSeparator />}
@@ -230,6 +230,7 @@ function CustomEndpoint({
   const [method, setMethod] = useState('POST')
   const key = name.trim()
   const duplicate = Object.hasOwn(entries, key)
+  const duplicateId = useId()
   const valid = key && !duplicate && /^\/(?!\/)[^\s]*$/.test(path.trim())
   return (
     <Dialog
@@ -256,13 +257,19 @@ function CustomEndpoint({
             {t('Protocol name')}
             <Input
               value={name}
+              aria-invalid={duplicate}
+              aria-describedby={duplicate ? duplicateId : undefined}
               onChange={(event) => setName(event.target.value)}
               placeholder='custom-api'
               required
             />
           </Label>
           {duplicate && (
-            <p className='text-destructive text-xs' role='alert'>
+            <p
+              id={duplicateId}
+              className='text-destructive text-xs'
+              role='alert'
+            >
               {t('This protocol is already selected.')}
             </p>
           )}

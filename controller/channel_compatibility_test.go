@@ -20,9 +20,11 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,6 +38,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"gorm.io/gorm"
 )
 
 func TestChannelCompatibilitySavedModel(t *testing.T) {
@@ -180,6 +183,12 @@ func TestCompatibilityRequiresProtocolSpecificStreamCompletion(t *testing.T) {
 		{"Chat delta without an ending", constant.EndpointTypeOpenAI, []string{`{"choices":[{"delta":{"content":"hi"}}]}`}, true, ""},
 		{"Chat delta and DONE", constant.EndpointTypeOpenAI, []string{`{"choices":[{"delta":{"content":"hi"}}]}`, "[DONE]"}, true, "[DONE]"},
 		{"Responses completion", constant.EndpointTypeOpenAIResponse, []string{`{"type":"response.completed","response":{"output":[]}}`}, true, "response.completed"},
+		{"Responses done", constant.EndpointTypeOpenAIResponse, []string{`{"type":"response.done","response":{"output":[]}}`}, true, "response.done"},
+		{"Responses completed status", constant.EndpointTypeOpenAIResponse, []string{`{"type":"response.completed","response":{"output":[],"status":"completed","error":null}}`}, true, "response.completed"},
+		{"Responses failed done", constant.EndpointTypeOpenAIResponse, []string{`{"type":"response.output_text.delta","delta":"partial"}`, `{"type":"response.done","response":{"status":"failed","output":[]}}`}, false, ""},
+		{"Responses incomplete completion", constant.EndpointTypeOpenAIResponse, []string{`{"type":"response.completed","response":{"status":"incomplete","output":[]}}`}, false, ""},
+		{"Responses cancelled done", constant.EndpointTypeOpenAIResponse, []string{`{"type":"response.done","response":{"status":"cancelled","output":[]}}`}, false, ""},
+		{"Responses error despite completion", constant.EndpointTypeOpenAIResponse, []string{`{"type":"response.completed","response":{"status":"completed","output":[],"error":{"code":"server_error"}}}`}, false, ""},
 		{"Messages ending", constant.EndpointTypeAnthropic, []string{`{"type":"message_start","message":{}}`, `{"type":"message_stop"}`}, true, "message_stop"},
 		{"Gemini finish reason", constant.EndpointTypeGemini, []string{`{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}`}, true, "finishReason"},
 		{"late SSE errors override a valid prefix", constant.EndpointTypeOpenAI, []string{`{"choices":[{"delta":{"content":"hi"}}]}`, `{"error":{"message":"failed"}}`}, false, ""},
@@ -249,6 +258,97 @@ func TestChannelCompatibilityCubeStackModels(t *testing.T) {
 			res := gjson.ParseBytes(w.Body.Bytes())
 			assert.Equal(t, tc.reason == "", res.Get("success").Bool(), w.Body.String())
 			assert.Equal(t, tc.reason, res.Get("data.reason").String(), w.Body.String())
+		})
+	}
+}
+
+func TestChannelCompatibilityLookupFailures(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"missing", http.StatusNotFound},
+		{"storage failure", http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.status == http.StatusInternalServerError {
+				require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:compatibility-failure", func(tx *gorm.DB) {
+					tx.AddError(errors.New("private backend error"))
+				}))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Query().Remove("test:compatibility-failure")) })
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/test/31", strings.NewReader(`{"model":"sample","endpoint_type":"openai"}`))
+			c.Params = gin.Params{{Key: "id", Value: "31"}}
+			TestChannelCompatibility(c)
+			assert.Equal(t, tc.status, w.Code)
+			assert.JSONEq(t, `{"success":false,"reason":"channel"}`, w.Body.String())
+		})
+	}
+}
+
+func TestChannelCompatibilityRejectsSyntheticDoneOnBrokenGeminiStream(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	oldPrice := ratio_setting.ModelPrice2JSONString()
+	oldLogging, oldTimeout, oldSelfUse := common.LogConsumeEnabled, constant.StreamingTimeout, operation_setting.SelfUseModeEnabled
+	t.Cleanup(func() {
+		common.LogConsumeEnabled, constant.StreamingTimeout, operation_setting.SelfUseModeEnabled = oldLogging, oldTimeout, oldSelfUse
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrice))
+	})
+	common.LogConsumeEnabled, constant.StreamingTimeout, operation_setting.SelfUseModeEnabled = false, 30, false
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gemini-sample":0.01}`))
+	require.NoError(t, db.Create(&model.User{Id: 8137, Username: "stream-admin", Group: "default", Quota: 100000, Status: common.UserStatusEnabled}).Error)
+	const partial = "data: " + `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}` + "\n\n"
+	const finish = "data: " + `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":" done"}]},"finishReason":"STOP"}]}` + "\n\n"
+	for _, tc := range []struct {
+		name     string
+		truncate bool
+		finish   bool
+		padding  string
+	}{
+		{name: "broken transport", truncate: true},
+		{name: "EOF without finishReason"},
+		{name: "complete stream", finish: true},
+		{name: "terminal frame beyond the usage sample", finish: true, padding: ": " + strings.Repeat("p", 256<<10) + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				if tc.truncate {
+					w.Header().Set("Content-Length", "2048")
+				}
+				_, _ = io.WriteString(w, partial+tc.padding)
+				if tc.finish {
+					_, _ = io.WriteString(w, finish)
+				}
+			}))
+			defer upstream.Close()
+			channel := &model.Channel{
+				Name: "partial-stream", Type: constant.ChannelTypeGemini,
+				Key: "test", Models: "gemini-sample", BaseURL: &upstream.URL,
+				Group: "default", Status: common.ChannelStatusEnabled,
+			}
+			require.NoError(t, db.Create(channel).Error)
+			id := strconv.Itoa(channel.Id)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/test/"+id, strings.NewReader(`{"model":"gemini-sample","endpoint_type":"openai","stream":true}`))
+			c.Params = gin.Params{{Key: "id", Value: id}}
+			c.Set("id", 8137)
+			TestChannelCompatibility(c)
+			require.Equal(t, int32(1), calls.Load())
+			require.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, tc.finish, gjson.GetBytes(w.Body.Bytes(), "success").Bool(), w.Body.String())
+			if tc.finish {
+				assert.Equal(t, "[DONE]", gjson.GetBytes(w.Body.Bytes(), "data.end_event").String())
+			} else {
+				assert.Equal(t, "incomplete", gjson.GetBytes(w.Body.Bytes(), "data.reason").String(), w.Body.String())
+				assert.Empty(t, gjson.GetBytes(w.Body.Bytes(), "data.end_event").String())
+			}
 		})
 	}
 }

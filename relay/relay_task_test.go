@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -344,6 +345,73 @@ func TestRelayTaskSubmitAliasBillingIdentityAndExprFallback(t *testing.T) {
 				assert.Nil(t, info.TieredBillingSnapshot)
 				assert.Equal(t, "model_price_error", taskErr.Code)
 			}
+		})
+	}
+}
+
+func TestRelayTaskSubmitAliasExplicitPricingOverridesUpstreamExpression(t *testing.T) {
+	saveBillingConfig(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1"}`))
+	}))
+	t.Cleanup(server.Close)
+	oldGroups := ratio_setting.GroupRatio2JSONString()
+	oldPrices := ratio_setting.ModelPrice2JSONString()
+	oldRatios := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroups))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios))
+		require.NoError(t, ratio_setting.UpdateVideoPriceByJSONString("{}"))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"fixed-alias":0.5,"free-alias":0,"legacy-alias":0.5}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"ratio-alias":0.5}`))
+	require.NoError(t, ratio_setting.UpdateVideoPriceByJSONString(`{"video-alias":{"rows":[{"resolution":"720p","normal_price":1,"off_peak_price":1}]}}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": `{"declared-model":"tiered_expr","fixed-alias":"ratio","free-alias":"ratio","ratio-alias":"ratio","video-alias":"ratio"}`,
+		"billing_setting.billing_expr": `{"declared-model":"3"}`,
+	}))
+	for _, tc := range []struct {
+		name     string
+		cost     float64
+		inherits bool
+	}{
+		{"fixed-alias", 0.5, false},
+		{"free-alias", 0, false},
+		{"ratio-alias", 0.25, false},
+		{"video-alias", 5, false},
+		// An existing fallback price without an explicit mode must not
+		// turn off inherited task billing when this change is deployed.
+		{"legacy-alias", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapping, err := common.Marshal(map[string]string{tc.name: "declared-model"})
+			require.NoError(t, err)
+			c, info := newTaskSubmitContext(t, tc.name, string(mapping))
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+			c.Set("group", "default")
+			info.OriginModelName = tc.name
+			info.UserGroup = "default"
+			info.UsingGroup = "default"
+			info.Billing = &service.BillingSession{}
+			if tc.name == "video-alias" {
+				// CubeStack has no expression meter. A retry switching to the
+				// ordinary rate must clear the prior snapshot and bill all 5s.
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{TaskUsageBilling: true, ExprString: "3"}
+				common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeCubeStack)
+				c.Set("platform", string(cubeStackTaskPlatform()))
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"prompt":"p","model":"video-alias","duration":5,"size":"720p"}`))
+				c.Request.Header.Set("Content-Type", "application/json")
+			} else {
+				pinMappingOrderPlugin(t, c, billingFallbackPlugin)
+			}
+			result, taskErr := RelayTaskSubmit(c, info)
+			require.Nil(t, taskErr)
+			require.NotNil(t, result)
+			assert.Equal(t, tc.inherits, info.TieredBillingSnapshot != nil)
+			assert.Equal(t, tc.cost*common.QuotaPerUnit, float64(result.Quota))
 		})
 	}
 }

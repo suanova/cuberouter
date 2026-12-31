@@ -32,12 +32,18 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { channelSchema } from '../../types'
+import { ChannelsProvider } from '../../components/channels-provider'
+import { CHANNEL_TYPE_ADVANCED_CUSTOM } from '../../lib/advanced-custom'
+import { channelSchema, type Channel } from '../../types'
 import { OnboardingWorkspace } from '../workspace'
 
 const api = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
-vi.mock('@lobehub/icons', () => ({}))
-vi.mock('@/lib/api', () => ({ api, getStatus: async () => null }))
+vi.mock('@/lib/lobe-icon', () => ({ getLobeIcon: () => null }))
+vi.mock('@/lib/api', () => ({
+  api,
+  getStatus: async () => null,
+  get2FAStatus: async () => null,
+}))
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-router')>()),
   useNavigate: () => vi.fn(),
@@ -51,7 +57,8 @@ const initialUser = useAuthStore.getState().auth.user
 
 function workspace(
   access: 'write' | 'read' | 'root' | 'operator' = 'write',
-  endpoints = ''
+  endpoints = '',
+  overrides: Partial<Channel> = {}
 ) {
   useAuthStore.getState().auth.setUser({
     id: 15,
@@ -83,9 +90,11 @@ function workspace(
     balance_updated_time: 1,
     setting: '{"force_format":true}',
     settings: '{"allow_service_tier":true}',
+    ...overrides,
   })
   let metadataVersion = 'original'
   let live = channel
+  let failReadAfterWrite = false
   let concurrentMapping: string | undefined
   api.get.mockImplementation(
     async (
@@ -94,6 +103,15 @@ function workspace(
     ) => {
       if (path === channelPath + channel.id) {
         return { data: { success: true, data: live } }
+      }
+      if (path === '/api/user/passkey') {
+        return { data: { success: true, data: { enabled: false } } }
+      }
+      if (path === '/api/group/') {
+        return { data: { success: true, data: ['default'] } }
+      }
+      if (path === '/api/channel/models' || path === '/api/prefill_group') {
+        return { data: { success: true, data: [] } }
       }
       if (path === '/api/vendors/') {
         return { data: { success: true, data: { total: 0, items: [] } } }
@@ -143,7 +161,23 @@ function workspace(
     async (path: string, payload: Record<string, unknown>) => {
       if (path === channelPath) {
         live = channelSchema.parse({ ...live, ...payload })
+        if (failReadAfterWrite) {
+          api.get.mockRejectedValueOnce(new Error('read failed'))
+        }
         return { data: { success: true, data: live } }
+      }
+      if (path === pricingPath) {
+        return {
+          data: {
+            success: true,
+            data: {
+              name: payload.name,
+              billingKey: payload.name,
+              values: payload.values,
+              version: 'updated-price',
+            },
+          },
+        }
       }
       if (path === metadataPath) {
         if (concurrentMapping) {
@@ -177,7 +211,9 @@ function workspace(
   })
   render(
     <QueryClientProvider client={client}>
-      <OnboardingWorkspace initial={channel} />
+      <ChannelsProvider>
+        <OnboardingWorkspace initial={channel} />
+      </ChannelsProvider>
     </QueryClientProvider>
   )
   return {
@@ -192,6 +228,16 @@ function workspace(
         })
       )
     },
+    failChannelReadAfterWrite() {
+      failReadAfterWrite = true
+    },
+    removeFirstModelElsewhere() {
+      live = {
+        ...live,
+        models: 'chat-two',
+        model_mapping: '{"chat-two":"vendor-two"}',
+      }
+    },
     disableChannelElsewhere() {
       live = { ...live, status: 2 }
     },
@@ -203,6 +249,17 @@ function workspace(
       live = channel
     },
   }
+}
+
+async function stagePrice() {
+  const editPrice = screen.getByRole('button', { name: /^Model pricing/ })
+  await waitFor(() => expect(editPrice).toBeEnabled())
+  fireEvent.click(editPrice)
+  fireEvent.change(await screen.findByDisplayValue('2'), {
+    target: { value: '3' },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply to draft' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
 }
 
 async function editMappingAndDescription() {
@@ -235,6 +292,172 @@ afterEach(() => {
 })
 
 describe('Model onboarding workspace', () => {
+  test('draft mode restores edits, applies locally and discards only the cancelled edit', async () => {
+    workspace('root', '', {
+      type: CHANNEL_TYPE_ADVANCED_CUSTOM,
+      base_url: 'https://old.example',
+      settings: JSON.stringify({
+        advanced_custom: {
+          advanced_routes: [
+            { incoming_path: '/v1/models', upstream_path: '/v1/models' },
+            { incoming_path: '/v1/messages', upstream_path: '/v1/messages' },
+          ],
+        },
+      }),
+    })
+    const fetch = () =>
+      screen.getByRole('button', { name: 'Fetch from Upstream' })
+    const configure = () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Configure channel' }))
+    expect(fetch()).toBeEnabled()
+    configure()
+    const url = await screen.findByDisplayValue('https://old.example')
+    fireEvent.change(url, { target: { value: 'https://draft.example' } })
+    fireEvent.change(screen.getByDisplayValue('Live channel'), {
+      target: { value: 'Draft channel' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply to draft' }))
+    await screen.findByText('Draft channel')
+    configure()
+    await screen.findByDisplayValue('https://draft.example')
+    fireEvent.change(screen.getByDisplayValue('Draft channel'), {
+      target: { value: 'Discarded channel' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await screen.findByText('Draft channel')
+    expect(
+      screen.queryByDisplayValue('Discarded channel')
+    ).not.toBeInTheDocument()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(fetch()).toBeDisabled()
+    expect(
+      screen.getByText('Save connection changes before fetching models.')
+    ).toBeVisible()
+  }, 20000)
+
+  test('a committed channel is reloaded without resubmitting or dropping pending pricing and metadata', async () => {
+    const { failChannelReadAfterWrite } = workspace('root', '', { status: 2 })
+    failChannelReadAfterWrite()
+    await stagePrice()
+    await editMappingAndDescription()
+    expect(
+      screen.getByRole('button', { name: 'Fetch from Upstream' })
+    ).toBeEnabled()
+    await confirmChanges()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Channel saved.')
+    expect(
+      screen.getByRole('button', { name: 'Review changes' })
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Configure channel' })
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('textbox', { name: 'Upstream model' })
+    ).toBeDisabled()
+    expect(api.put.mock.calls.map(([path]) => path)).toEqual([channelPath])
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    const review = screen.getByRole('button', { name: 'Review changes' })
+    await waitFor(() => expect(review).toBeEnabled())
+    expect(screen.getByRole('textbox', { name: 'Description' })).toHaveValue(
+      'Revised'
+    )
+    expect(screen.getByRole('textbox', { name: 'Upstream model' })).toHaveValue(
+      'vendor-new'
+    )
+    fireEvent.click(review)
+    const preview = await screen.findByRole('alertdialog')
+    expect(preview).not.toHaveTextContent('Changed fields')
+    fireEvent.click(
+      within(preview).getByRole('button', { name: 'Save changes' })
+    )
+    await screen.findByText(/Model metadata · Saved/)
+    expect(api.put.mock.calls.map(([path]) => path)).toEqual([
+      channelPath,
+      pricingPath,
+      metadataPath,
+    ])
+    expect(api.put.mock.calls[1][1]).toMatchObject({
+      name: 'chat-one',
+      values: { ModelPrice: 3 },
+    })
+    expect(api.put.mock.calls[2][1]).toMatchObject({
+      model_name: 'chat-one',
+      changes: { description: 'Revised' },
+    })
+  })
+
+  test('a retry cannot evict a local draft if the model was removed elsewhere', async () => {
+    const { failChannelReadAfterWrite, removeFirstModelElsewhere } = workspace(
+      'root',
+      '',
+      { status: 2 }
+    )
+    failChannelReadAfterWrite()
+    await editMappingAndDescription()
+    await confirmChanges()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Channel saved.')
+    removeFirstModelElsewhere()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText(/Channel changed elsewhere/)).toBeVisible()
+    expect(screen.getByRole('textbox', { name: 'Description' })).toHaveValue(
+      'Revised'
+    )
+    expect(
+      screen.getByRole('button', { name: 'Review changes' })
+    ).toBeDisabled()
+    expect(api.put).toHaveBeenCalledTimes(1)
+  })
+
+  test('an acknowledged status toggle retries only the channel read', async () => {
+    const { disableChannelElsewhere } = workspace()
+    api.post.mockImplementationOnce(async () => {
+      disableChannelElsewhere()
+      api.get.mockRejectedValueOnce(new Error('read failed'))
+      return { data: { success: true, data: true } }
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Disable Channel' }))
+    const preview = await screen.findByRole('alertdialog')
+    fireEvent.click(
+      within(preview).getByRole('button', { name: 'Disable Channel' })
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent('Channel saved.')
+    expect(
+      screen.getByRole('button', { name: 'Enable Channel' })
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Test compatibility' })
+    ).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Enable Channel' })
+      ).toBeEnabled()
+    )
+    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  test('a status request that changed nothing is verified before reporting success', async () => {
+    workspace()
+    api.post.mockImplementationOnce(async () => {
+      api.get.mockRejectedValueOnce(new Error('read failed'))
+      return { data: { success: true, data: false } }
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Disable Channel' }))
+    const preview = await screen.findByRole('alertdialog')
+    fireEvent.click(
+      within(preview).getByRole('button', { name: 'Disable Channel' })
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent('Loading failed')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await screen.findByText('Failed to update channel')
+    expect(
+      screen.getByRole('button', { name: 'Disable Channel' })
+    ).toBeEnabled()
+    expect(api.post).toHaveBeenCalledTimes(1)
+  })
+
   test('a remote save updates tags and the version without discarding the local description', async () => {
     const { saveEndpointsElsewhere } = workspace(
       'write',
@@ -609,14 +832,7 @@ describe('Model onboarding workspace', () => {
     api.put.mockResolvedValueOnce({
       data: { success: false, message: 'Price rejected' },
     })
-    const editPrice = screen.getByRole('button', { name: /^Model pricing/ })
-    await waitFor(() => expect(editPrice).toBeEnabled())
-    fireEvent.click(editPrice)
-    fireEvent.change(await screen.findByDisplayValue('2'), {
-      target: { value: '3' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: 'Apply to draft' }))
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await stagePrice()
     fireEvent.change(screen.getByRole('textbox', { name: 'Upstream model' }), {
       target: { value: 'vendor-new' },
     })

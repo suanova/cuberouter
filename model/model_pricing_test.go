@@ -55,6 +55,21 @@ func TestModelPricingTransaction(t *testing.T) {
 				require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(originalCache))
 			})
 
+			originalModes, err := common.Marshal(billing_setting.GetBillingModeCopy())
+			require.NoError(t, err)
+			originalExprs, err := common.Marshal(billing_setting.GetBillingExprCopy())
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, updateOptionMap("billing_setting.billing_expr", string(originalExprs)))
+				require.NoError(t, updateOptionMap("billing_setting.billing_mode", string(originalModes)))
+			})
+
+			// Older global settings may contain the JSON literal null. A corrupt
+			// map must still fail closed, never erase other models on a write.
+			require.NoError(t, db.Save(&Option{Key: "ModelPrice", Value: "[]"}).Error)
+			_, err = GetModelPricing("alpha")
+			require.Error(t, err)
+			require.NoError(t, db.Save(&Option{Key: "ModelPrice", Value: " null "}).Error)
 			a, err := GetModelPricing("alpha")
 			require.NoError(t, err)
 			b, err := GetModelPricing("beta")
@@ -88,20 +103,21 @@ func TestModelPricingTransaction(t *testing.T) {
 			reloaded, err := GetModelPricing("alpha")
 			require.NoError(t, err)
 			assert.Equal(t, current.Values, reloaded.Values)
+			assert.Equal(t, billing_setting.BillingModeRatio, billing_setting.GetBillingModeCopy()["alpha"])
 			assert.NotContains(t, ratio_setting.GetModelRatioCopy(), "alpha")
 			assert.NotContains(t, ratio_setting.GetCompletionRatioCopy(), "alpha")
 			assert.Equal(t, 1.5, ratio_setting.GetModelRatioCopy()["beta"])
 
-			// Switching back from an expression must remove the old mode
-			// and expression, including after a periodic option refresh.
-			originalModes, err := common.Marshal(billing_setting.GetBillingModeCopy())
+			// A peer can re-enable inheritance without changing the price.
+			// An old form must not silently undo that decision on save.
+			require.NoError(t, db.Save(&Option{Key: "billing_setting.billing_mode", Value: `{"beta":"ratio"}`}).Error)
+			_, err = UpdateModelPricing(reloaded)
+			require.ErrorIs(t, err, ErrPricingConflict)
+			reloaded, err = GetModelPricing("alpha")
 			require.NoError(t, err)
-			originalExprs, err := common.Marshal(billing_setting.GetBillingExprCopy())
-			require.NoError(t, err)
-			t.Cleanup(func() {
-				require.NoError(t, updateOptionMap("billing_setting.billing_expr", string(originalExprs)))
-				require.NoError(t, updateOptionMap("billing_setting.billing_mode", string(originalModes)))
-			})
+
+			// Removing an expression must preserve an explicit ordinary mode
+			// even after a periodic refresh, so aliases do not inherit again.
 			reloaded.Values = map[string]json.RawMessage{
 				"billing_setting.billing_mode": json.RawMessage(`"tiered_expr"`),
 				"billing_setting.billing_expr": json.RawMessage(`"p*2+c"`),
@@ -114,7 +130,7 @@ func TestModelPricingTransaction(t *testing.T) {
 			_, err = UpdateModelPricing(tiered)
 			require.NoError(t, err)
 			loadOptionsFromDatabase()
-			assert.Equal(t, billing_setting.BillingModeRatio, billing_setting.GetBillingMode("alpha"))
+			assert.Equal(t, billing_setting.BillingModeRatio, billing_setting.GetBillingModeCopy()["alpha"])
 			_, found := billing_setting.GetBillingExpr("alpha")
 			assert.False(t, found)
 			_, fixed := ratio_setting.GetModelPrice("alpha", false)
@@ -168,6 +184,7 @@ func TestModelPricingTransaction(t *testing.T) {
 				saved, err := UpdateModelPricing(media)
 				require.NoError(t, err)
 				assert.Contains(t, saved.Values, table.key)
+				assert.Equal(t, billing_setting.BillingModeRatio, billing_setting.GetBillingModeCopy()[wildcard.Name])
 				live, err := GetModelPricing(sibling.Name)
 				require.NoError(t, err)
 				assert.Equal(t, sibling, live)

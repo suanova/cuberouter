@@ -18,16 +18,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Plus, Trash2 } from 'lucide-react'
+import { nanoid } from 'nanoid'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { useBillingCurrency } from '@/lib/currency'
 
 import { numericDraftRegex, usdPriceToDisplay } from './model-pricing-core'
-import { PriceInput } from './model-pricing-inputs'
+import { LabeledPriceInput } from './model-pricing-inputs'
 import type { SimpleTokenTier } from './model-pricing-simple'
 
 type SimpleTieredPricingEditorProps = {
@@ -35,7 +35,7 @@ type SimpleTieredPricingEditorProps = {
   onChange: (tiers: SimpleTokenTier[]) => void
 }
 
-type TierPriceField = Exclude<keyof SimpleTokenTier, 'label' | 'maxLen'>
+type TierPriceField = Exclude<keyof SimpleTokenTier, 'id' | 'label' | 'maxLen'>
 
 const PRICE_FIELDS: Array<{
   field: TierPriceField
@@ -82,9 +82,13 @@ export function SimpleTieredPricingEditor(
     const nextLimit = String(
       previousLimit > 0 ? previousLimit + 128000 : 128000
     )
+    const labels = new Set(props.tiers.map((tier) => tier.label))
+    let suffix = props.tiers.length
+    while (labels.has(`tier_${suffix}`)) suffix++
     const nextTier: SimpleTokenTier = {
       ...last,
-      label: `tier_${props.tiers.length}`,
+      id: nanoid(),
+      label: `tier_${suffix}`,
       maxLen: nextLimit,
     }
     const nextTiers = [...props.tiers]
@@ -121,7 +125,7 @@ export function SimpleTieredPricingEditor(
       {props.tiers.map((tier, index) => {
         const isLast = index === props.tiers.length - 1
         return (
-          <div key={tier.label} className='space-y-3 rounded-lg border p-3'>
+          <div key={tier.id} className='space-y-3 rounded-lg border p-3'>
             <div className='flex flex-wrap items-center justify-between gap-2'>
               <div className='flex flex-wrap items-center gap-2'>
                 <Badge variant='outline'>
@@ -171,18 +175,17 @@ export function SimpleTieredPricingEditor(
 
             <div className='grid gap-3 sm:grid-cols-2'>
               {PRICE_FIELDS.map((item) => (
-                <Field key={item.field} className='gap-1.5'>
-                  <FieldLabel>{t(item.labelKey)}</FieldLabel>
-                  <PriceInput
-                    value={tier[item.field]}
-                    placeholder={usdPriceToDisplay(item.placeholderUsd)}
-                    onChange={(value) => {
-                      if (numericDraftRegex.test(value)) {
-                        updateTier(index, { [item.field]: value })
-                      }
-                    }}
-                  />
-                </Field>
+                <LabeledPriceInput
+                  key={item.field}
+                  label={t(item.labelKey)}
+                  value={tier[item.field]}
+                  placeholder={usdPriceToDisplay(item.placeholderUsd)}
+                  onChange={(value) => {
+                    if (numericDraftRegex.test(value)) {
+                      updateTier(index, { [item.field]: value })
+                    }
+                  }}
+                />
               ))}
             </div>
           </div>

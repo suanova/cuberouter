@@ -965,4 +965,14 @@ export const STATIC_I18N_KEYS = [
   // Image jobs, drawing tools and official samples.
   'This job runs on the server. You may refresh and reconnect without generating again.',
   'Use 256–1664 pixels per side, multiples of 32, and at most 2,097,152 pixels in total.',
+  // Protocol labels are selected by key at runtime.
+  'Chat Completions',
+  'Responses',
+  'Anthropic Messages',
+  'Responses Compact',
+  'Images',
+  'Alpha Search',
+  'OpenAI Video',
+  'Ark Video',
+  'Video Generation',
 ] as const

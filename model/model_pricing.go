@@ -31,6 +31,7 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
 )
@@ -47,6 +48,8 @@ type ModelPricing struct {
 
 var ErrPricingConflict = errors.New("model pricing changed")
 var pricingWriteMu sync.Mutex
+
+const explicitRatioModeJSON = `"` + billing_setting.BillingModeRatio + `"`
 
 var pricingKeys = []string{
 	"ModelPrice", "ModelRatio", "CompletionRatio", "CacheRatio", "CreateCacheRatio",
@@ -97,11 +100,15 @@ func loadPricingMaps(db *gorm.DB) (pricingMaps, error) {
 	}
 	tables := make(pricingMaps, len(pricingKeys))
 	for key, value := range raw {
-		entries := make(map[string]json.RawMessage)
+		var entries map[string]json.RawMessage
 		if value != "" {
-			if err := common.UnmarshalJsonStr(value, &entries); err != nil || entries == nil {
+			if err := common.UnmarshalJsonStr(value, &entries); err != nil {
 				return nil, fmt.Errorf("invalid pricing map: %s", key)
 			}
+		}
+		// Legacy options may store an empty table as JSON null.
+		if entries == nil {
+			entries = make(map[string]json.RawMessage)
 		}
 		tables[key] = entries
 	}
@@ -125,6 +132,11 @@ func (tables pricingMaps) snapshot(name string) (ModelPricing, error) {
 		return ModelPricing{}, err
 	}
 	p.Version = fmt.Sprintf("%x", sha256.Sum256(data))
+	// Explicit ordinary pricing affects alias inheritance and therefore the
+	// version. Keep the API payload resubmittable without a second mode field.
+	if string(p.Values["billing_setting.billing_mode"]) == explicitRatioModeJSON {
+		delete(p.Values, "billing_setting.billing_mode")
+	}
 	return p, nil
 }
 
@@ -157,6 +169,7 @@ func UpdateModelPricing(change ModelPricing) (ModelPricing, error) {
 		}
 
 		media := change.Values["ImagePrice"] != nil || change.Values["VideoPrice"] != nil
+		ordinary := media || change.Values["ModelPrice"] != nil || change.Values["ModelRatio"] != nil
 		for _, key := range pricingKeys {
 			// Exact media tables take precedence over a shared rate. Removing
 			// the latter would also remove pricing for the sibling variants.
@@ -166,8 +179,15 @@ func UpdateModelPricing(change ModelPricing) (ModelPricing, error) {
 			if key == "CompletionRatio" && current.LockedCompletionRatio != nil && change.Values["ModelRatio"] != nil {
 				continue
 			}
-			previous, exists := current.Values[key]
+			entries := tables[key]
+			name := current.entryName(key)
+			previous, exists := entries[name]
 			value, set := change.Values[key]
+			// An ordinary price (including zero) explicitly overrides a mapped
+			// task's expression. Old aliases with no mode keep inheriting it.
+			if key == "billing_setting.billing_mode" && !set && ordinary {
+				value, set = json.RawMessage(explicitRatioModeJSON), true
+			}
 			if !set && !exists || set && exists && slices.Equal(value, previous) {
 				continue
 			}
@@ -175,8 +195,6 @@ func UpdateModelPricing(change ModelPricing) (ModelPricing, error) {
 			if change.Values["billing_setting.billing_expr"] != nil && key != "VideoPrice" && key != "ImagePrice" && !set {
 				continue
 			}
-			entries := tables[key]
-			name := current.entryName(key)
 			if set {
 				entries[name] = value
 			} else {

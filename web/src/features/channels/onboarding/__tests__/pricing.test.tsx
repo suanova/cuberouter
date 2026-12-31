@@ -21,17 +21,34 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { createRef } from 'react'
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { toast } from 'sonner'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { PricingSection, type PricingSectionHandle } from '../pricing'
 
 const api = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn() }))
 vi.mock('@/lib/api', () => ({ api }))
-vi.mock('@/features/pricing/hooks/use-pricing-data', () => ({
-  usePricingData: () => ({ models: [] }),
-}))
+const loadModelPrice = vi.fn()
 
-afterEach(() => vi.resetAllMocks())
+beforeEach(() => {
+  api.get.mockImplementation((url: string) => {
+    if (url === '/api/pricing') {
+      return Promise.resolve({
+        data: { success: true, data: { pricings: [] }, vendors: [] },
+      })
+    }
+    if (url === '/api/status') {
+      return Promise.resolve({ data: { success: true, data: {} } })
+    }
+    if (url === '/api/option/model-pricing') return loadModelPrice()
+    throw new Error(`Unexpected pricing endpoint ${url}`)
+  })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.resetAllMocks()
+})
 
 function snapshot(values: Record<string, unknown>, version = 'original') {
   return {
@@ -79,7 +96,7 @@ async function apply() {
 
 describe('single-model pricing', () => {
   test('a price load failure allows retry and does not create an editable blank price', async () => {
-    api.get
+    loadModelPrice
       .mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce(snapshot({}))
     const { ref } = openSection()
@@ -90,7 +107,7 @@ describe('single-model pricing', () => {
   })
 
   test('switching from a token rate to a free fixed price sends only the new mode and original version', async () => {
-    api.get.mockResolvedValue(snapshot({ ModelRatio: 1, CacheRatio: 0 }))
+    loadModelPrice.mockResolvedValue(snapshot({ ModelRatio: 1, CacheRatio: 0 }))
     api.put.mockResolvedValue(snapshot({ ModelPrice: 0 }, 'saved'))
     const { ref, onDirty, onSaved } = openSection()
     expect(await screen.findByDisplayValue('public-name')).toBeDisabled()
@@ -115,7 +132,7 @@ describe('single-model pricing', () => {
   })
 
   test('displaying an expression with noncanonical whitespace never stages a price change', async () => {
-    api.get.mockResolvedValue(
+    loadModelPrice.mockResolvedValue(
       snapshot({
         'billing_setting.billing_expr': 'tier("base",p*3+c*12)',
         'billing_setting.billing_mode': 'tiered_expr',
@@ -136,7 +153,7 @@ describe('single-model pricing', () => {
         'tier("base", p * 1 + c * 2 + cr * 0.1 + cc * 0.2 + cc1h * 0.3)',
       'billing_setting.billing_mode': 'tiered_expr',
     }
-    api.get.mockResolvedValue(snapshot(values))
+    loadModelPrice.mockResolvedValue(snapshot(values))
     const { ref } = openSection()
     fireEvent.change(await screen.findByDisplayValue('0.3'), {
       target: { value: '0.5' },
@@ -149,7 +166,7 @@ describe('single-model pricing', () => {
   })
 
   test('a fixed price can be replaced with token pricing without retaining its higher priority', async () => {
-    api.get.mockResolvedValue(snapshot({ ModelPrice: 2 }))
+    loadModelPrice.mockResolvedValue(snapshot({ ModelPrice: 2 }))
     api.put.mockResolvedValue(snapshot({ ModelRatio: 1.5 }, 'tokens'))
     const { ref } = openSection()
     fireEvent.click(await screen.findByRole('tab', { name: 'Per-token' }))
@@ -166,7 +183,7 @@ describe('single-model pricing', () => {
   })
 
   test('discarding a pricing draft restores the last saved price without a write', async () => {
-    api.get.mockResolvedValue(snapshot({ ModelPrice: 2 }))
+    loadModelPrice.mockResolvedValue(snapshot({ ModelPrice: 2 }))
     const { ref, onDirty } = openSection()
     fireEvent.change(await screen.findByDisplayValue('2'), {
       target: { value: '3' },
@@ -181,23 +198,58 @@ describe('single-model pricing', () => {
     expect(api.put).not.toHaveBeenCalled()
   })
 
+  test('keeps nonzero completion pricing when the prompt becomes free', async () => {
+    loadModelPrice.mockResolvedValue(
+      snapshot({ ModelRatio: 1, CompletionRatio: 3 })
+    )
+    const values = {
+      'billing_setting.billing_mode': 'tiered_expr',
+      'billing_setting.billing_expr': 'tier("base", p * 0 + c * 6)',
+    }
+    api.put.mockResolvedValue(snapshot(values, 'saved'))
+    const { ref } = openSection()
+    fireEvent.change(await screen.findByDisplayValue('2'), {
+      target: { value: '0' },
+    })
+    await apply()
+    await act(async () => ref.current?.save())
+    expect(api.put).toHaveBeenCalledWith(
+      '/api/option/model-pricing',
+      { name: 'public-name', version: 'original', values },
+      expect.anything()
+    )
+  })
+
   test('an unset token price, an explicit zero and clearing input are distinct in the summary', async () => {
-    api.get.mockResolvedValue(snapshot({}))
-    const { onState, onDirty } = openSection()
+    loadModelPrice.mockResolvedValue(snapshot({}))
+    api.put.mockResolvedValue(snapshot({ ModelRatio: 0 }, 'saved'))
+    const error = vi.spyOn(toast, 'error')
+    const { ref, onState, onDirty } = openSection()
     const input = await screen.findByPlaceholderText('3')
     expect(onState).toHaveBeenLastCalledWith('Unset price')
     fireEvent.change(input, { target: { value: '0' } })
     await apply()
     expect(onState).toHaveBeenLastCalledWith(expect.stringContaining('0'))
     expect(onDirty).toHaveBeenLastCalledWith(true)
+    const zeroPreview = ref.current?.preview()
+    expect(zeroPreview?.join(' ')).toContain('public-name')
+    onDirty.mockClear()
     fireEvent.change(input, { target: { value: '' } })
     await apply()
-    expect(onDirty).toHaveBeenLastCalledWith(true)
+    expect(error).toHaveBeenCalledWith('Invalid model pricing')
+    expect(onDirty).not.toHaveBeenCalled()
+    expect(ref.current?.preview()).toEqual(zeroPreview)
+    await act(async () => ref.current?.save())
+    expect(api.put).toHaveBeenCalledWith(
+      '/api/option/model-pricing',
+      { name: 'public-name', version: 'original', values: { ModelRatio: 0 } },
+      expect.anything()
+    )
   })
 
   test('a fixed completion multiplier stays locked and follows the edited input price', async () => {
     const current = snapshot({ ModelRatio: 1, CompletionRatio: 2 })
-    api.get.mockResolvedValue({
+    loadModelPrice.mockResolvedValue({
       ...current,
       data: {
         ...current.data,
@@ -213,7 +265,7 @@ describe('single-model pricing', () => {
     expect(screen.getByPlaceholderText('15')).toHaveValue('')
   })
   test('clearing an existing price cannot delete it or publish other fields', async () => {
-    api.get.mockResolvedValue(snapshot({ ModelPrice: 2 }))
+    loadModelPrice.mockResolvedValue(snapshot({ ModelPrice: 2 }))
     const { ref, onSaved } = openSection()
     fireEvent.change(await screen.findByDisplayValue('2'), {
       target: { value: '' },
@@ -225,7 +277,7 @@ describe('single-model pricing', () => {
   })
 
   test('a concurrent edit keeps the unsaved value until the operator discards it', async () => {
-    api.get
+    loadModelPrice
       .mockResolvedValueOnce(snapshot({ ModelPrice: 2 }))
       .mockResolvedValueOnce(snapshot({ ModelPrice: 4 }, 'concurrent'))
     api.put.mockRejectedValueOnce({

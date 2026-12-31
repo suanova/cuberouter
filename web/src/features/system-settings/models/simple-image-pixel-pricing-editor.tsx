@@ -18,6 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Plus, Trash2 } from 'lucide-react'
+import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
@@ -43,6 +44,7 @@ export function SimpleImagePixelPricingEditor(
   props: SimpleImagePixelPricingEditorProps
 ) {
   const { t } = useTranslation()
+  const id = useId()
   const { symbol: currencySymbol } = useBillingCurrency()
 
   const updateTier = (index: number, patch: Partial<SimpleImagePixelTier>) => {
@@ -142,10 +144,14 @@ export function SimpleImagePixelPricingEditor(
               </div>
               {!single && !isLast && (
                 <Field className='gap-1'>
-                  <FieldLabel className='text-xs'>
+                  <FieldLabel
+                    htmlFor={`${id}-limit-${tier.id}`}
+                    className='text-xs'
+                  >
                     {t('Output size limit (MP)')}
                   </FieldLabel>
                   <Input
+                    id={`${id}-limit-${tier.id}`}
                     value={tier.maxMp}
                     inputMode='decimal'
                     placeholder='2.61'
@@ -156,20 +162,23 @@ export function SimpleImagePixelPricingEditor(
                         updateTier(index, { maxMp: value })
                       }
                     }}
-                    aria-label={t('Output size limit (MP)')}
                   />
                 </Field>
               )}
             </div>
 
             <Field className='w-44 gap-1'>
-              <FieldLabel className='text-xs'>
+              <FieldLabel
+                htmlFor={`${id}-price-${tier.id}`}
+                className='text-xs'
+              >
                 {t('Price per image')}
               </FieldLabel>
               <InputGroup>
                 <InputGroupAddon>{currencySymbol}</InputGroupAddon>
                 <InputGroupInput
                   inputMode='decimal'
+                  id={`${id}-price-${tier.id}`}
                   value={tier.price}
                   placeholder={usdPriceToDisplay(0.02)}
                   onChange={(event) => {

@@ -674,6 +674,17 @@ const ModelRatioVisualEditorComponent = forwardRef<
           setIfPresent(audioMap, name, data.audioRatio)
           setIfPresent(audioCompletionMap, name, data.audioCompletionRatio)
         }
+        // Match the single-model API. Explicit prices, including zero,
+        // override a mapped task's expression. Empty tables restore inheritance.
+        if (
+          data.billingMode !== 'tiered_expr' &&
+          (Object.hasOwn(priceMap, name) ||
+            Object.hasOwn(ratioMap, name) ||
+            Object.hasOwn(videoPriceMap, name) ||
+            Object.hasOwn(imagePriceMap, name))
+        ) {
+          billingModeMap[name] = 'ratio'
+        }
       })
 
       onChange('ModelPrice', JSON.stringify(priceMap, null, 2))

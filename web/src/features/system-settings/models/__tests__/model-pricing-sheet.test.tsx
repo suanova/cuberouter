@@ -38,6 +38,7 @@ import {
   ModelPricingEditorPanel,
   type ModelPricingEditorPanelHandle,
 } from '../model-pricing-sheet'
+import { parseSimplePeakPricing } from '../model-pricing-simple'
 
 const pricingData = vi.hoisted(() => ({
   models: [] as Array<{
@@ -219,7 +220,9 @@ describe('simple pricing mode (admin metadata editor)', () => {
       screen.queryByRole('tab', { name: 'Expression' })
     ).not.toBeInTheDocument()
     expect(screen.getByDisplayValue('200000')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('2.19')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('2.19')).toHaveAccessibleName(
+      '1h cache write price'
+    )
 
     const data = await act(async () => ref.current?.commitDraft())
     expect(data?.billingMode).toBe('tiered_expr')
@@ -252,7 +255,9 @@ describe('simple pricing mode (admin metadata editor)', () => {
       'true'
     )
     expect(screen.getByDisplayValue('7.3')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('2.19')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('2.19')).toHaveAccessibleName(
+      '1h cache write price'
+    )
 
     const data = await act(async () => ref.current?.commitDraft())
     expect(data?.billingMode).toBe('tiered_expr')
@@ -279,6 +284,9 @@ describe('simple pricing mode (admin metadata editor)', () => {
     expect(
       screen.queryByRole('tab', { name: 'Expression' })
     ).not.toBeInTheDocument()
+    expect(
+      screen.getAllByRole('textbox', { name: 'Input price' })
+    ).toHaveLength(2)
     expect(screen.getByDisplayValue('9')).toBeInTheDocument()
     expect(screen.getByDisplayValue('18')).toBeInTheDocument()
 
@@ -312,6 +320,7 @@ describe('simple pricing mode (admin metadata editor)', () => {
     expect(
       screen.getByRole('tab', { name: 'Image per image' })
     ).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByLabelText('Image output price')).toBeInTheDocument()
     expect(screen.getAllByText('Image token pricing').length).toBeGreaterThan(0)
 
     const data = await act(async () => ref.current?.commitDraft())
@@ -340,7 +349,12 @@ describe('simple pricing mode (admin metadata editor)', () => {
       screen.getByRole('tab', { name: 'Image per image' })
     ).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByDisplayValue('2.60992')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('0.13')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('0.13')).toHaveAccessibleName(
+      'Price per image'
+    )
+    expect(screen.getByDisplayValue('0.23')).toHaveAccessibleName(
+      'Price per image'
+    )
     expect(screen.getByDisplayValue('0.23')).toBeInTheDocument()
 
     const data = await act(async () => ref.current?.commitDraft())
@@ -469,16 +483,172 @@ describe('simple pricing mode (admin metadata editor)', () => {
       screen.getByRole('radio', { name: 'Usage-based pricing' })
     ).toBeChecked()
     expect(screen.getAllByDisplayValue('0.05').length).toBeGreaterThan(0)
-    expect(screen.getByDisplayValue('0.2')).toBeInTheDocument()
+    fireEvent.change(screen.getByDisplayValue('0.2'), {
+      target: { value: '0.3' },
+    })
+    act(() => setDisplay('CNY', 7.3))
+    expect(screen.getByDisplayValue('2.19')).toBeInTheDocument()
 
     const data = await act(async () => ref.current?.commitDraft())
     expect(data?.billingMode).toBe('tiered_expr')
+    expect(data?.billingExpr).toContain('u("seconds") * 0.3')
     expect(data?.billingExpr).toContain(
       'u("mode") == "std" && u("sound") == "on" ? tier("std·on", u("seconds") * 0.05)'
     )
     expect(data?.billingExpr).toContain(': tier("pro·off", u("seconds") * 0.1)')
     expect(data?.billingExpr).not.toContain('? (')
   })
+
+  test.each([
+    ['p * 0 + c * 2', 'c'],
+    ['p * 0 + c * 0 + cr * 2', 'cr'],
+    ['p * 1 + c * 0 + ai * 0 + ao * 2', 'ao'],
+  ])('a free base cannot erase paid prices in %s', async (body, lane) => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'free-prompt',
+          billingMode: 'tiered_expr',
+          billingExpr: `tier("base", ${body})`,
+        }}
+      />
+    )
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('tiered_expr')
+    expect(data?.billingExpr).toContain(`${lane} * 2`)
+    fireEvent.change(screen.getByDisplayValue('2'), { target: { value: '3' } })
+    const edited = await act(async () => ref.current?.commitDraft())
+    expect(edited?.billingExpr).toContain(`${lane} * 3`)
+  })
+
+  test.each([
+    '(weekday("UTC") >= 1 && weekday("UTC") <= 5) || (hour("UTC") >= 9 && hour("UTC") < 12)',
+    '(hour("UTC") >= 9 && hour("UTC") < 12) && (hour("UTC") >= 14 && hour("UTC") < 16)',
+    'weekday("UTC") >= 1 && weekday("UTC") <= 5 && (hour("UTC") >= 9 && hour("UTC") < 12) || (hour("UTC") >= 14 && hour("UTC") < 16)',
+  ])(
+    'keeps unsupported peak logic out of the simple editor: %s',
+    (condition) => {
+      expect(
+        parseSimplePeakPricing({
+          name: 'peak',
+          billingMode: 'tiered_expr',
+          billingExpr: `${
+            condition
+          } ? tier("peak", p * 2 + c * 4) : tier("off", p * 1 + c * 2)`,
+        })
+      ).toBeNull()
+    }
+  )
+
+  test('adding tiers after removing an earlier tier keeps rows distinct', async () => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'tiers',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            'len <= 100 ? tier("short", p * 1 + c * 2) : tier("long", p * 2 + c * 4)',
+        }}
+      />
+    )
+    const add = screen.getByRole('button', { name: 'Add tier' })
+    fireEvent.click(add)
+    fireEvent.click(add)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Remove tier' })[0])
+    fireEvent.click(add)
+    const data = await act(async () => ref.current?.commitDraft())
+    const labels = Array.from(
+      data?.billingExpr?.matchAll(/tier\("([^"]+)"/g) ?? [],
+      (match) => match[1]
+    )
+    expect(labels).toHaveLength(4)
+    expect(new Set(labels).size).toBe(4)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Remove tier' })[1])
+    expect(screen.getAllByRole('button', { name: 'Remove tier' })).toHaveLength(
+      3
+    )
+  })
+
+  test('adjacent whole-token image tiers remain distinct after validation', async () => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'pixels',
+          billingMode: 'tiered_expr',
+          billingExpr:
+            'c <= 248 ? tier("a", 10000) : c <= 249 ? tier("b", 20000) : tier("c", 30000)',
+        }}
+      />
+    )
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingExpr).toContain('c <= 248 ?')
+    expect(data?.billingExpr).toContain('c <= 249 ?')
+  })
+
+  test('rebuilding an exact pixel threshold never rounds 249 tokens down', async () => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{
+          name: 'pixels',
+          billingMode: 'tiered_expr',
+          billingExpr: 'c <= 249 ? tier("a", 10000) : tier("b", 20000)',
+        }}
+      />
+    )
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingExpr).toContain('c <= 249 ?')
+    fireEvent.change(screen.getByDisplayValue('0.063744'), {
+      target: { value: '0.06374399' },
+    })
+    const edited = await act(async () => ref.current?.commitDraft())
+    expect(edited?.billingExpr).toContain('c <= 248 ?')
+  })
+
+  test.each([
+    ['tier("base", p * 1 + c * 2 + cc1h * 3)', 'cc1h * 4'],
+    [
+      'len <= 100 ? tier("short", p * 1 + c * 3) : tier("long", p * 2 + c * 5)',
+      'c * 4',
+    ],
+    [
+      '(hour("UTC") >= 9 && hour("UTC") < 12) ? tier("peak", p * 3 + c * 5) : tier("off", p * 1 + c * 2)',
+      'p * 4',
+    ],
+    ['tier("base", p * 1 + c * 0 + img * 2 + img_o * 3)', 'img_o * 4'],
+    ['c <= 249 ? tier("a", 3000000) : tier("b", 2000000)', '4000000'],
+  ])(
+    'a rate change preserves edited USD prices in %s',
+    async (billingExpr, expected) => {
+      setDisplay('CNY', 7.3)
+      const ref = createRef<ModelPricingEditorPanelHandle>()
+      render(
+        <ModelPricingEditorPanel
+          ref={ref}
+          simplePricingOnly
+          editData={{ name: 'edit', billingMode: 'tiered_expr', billingExpr }}
+        />
+      )
+      fireEvent.change(screen.getByDisplayValue('21.9'), {
+        target: { value: '29.2' },
+      })
+      act(() => setDisplay('USD', 1))
+      expect(screen.getByDisplayValue('4')).toBeInTheDocument()
+      const data = await act(async () => ref.current?.commitDraft())
+      expect(data?.billingExpr).toContain(expected)
+    }
+  )
 
   test('locks complex expressions instead of exposing the expression editor', () => {
     const onSave = vi.fn()

@@ -21,8 +21,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { createInstance } from 'i18next'
 import { beforeEach, expect, test, vi } from 'vitest'
 
+import { protocolLabel } from '@/features/models/lib/endpoints'
 import { api } from '@/lib/api'
 
 import { ModelMutateDrawer } from '../model-mutate-drawer'
@@ -206,4 +208,175 @@ test('recovering unsupported endpoints lets the user choose tags before saving t
       (vi.mocked(api.put).mock.calls[0][1] as { endpoints: string }).endpoints
     )
   ).toEqual({ 'openai-response': { path: '/v1/responses', method: 'POST' } })
+})
+
+test('a failed cross-tab detail refresh blocks full updates until retry merges the latest endpoints', async () => {
+  const user = renderDrawer('{"gemini":"/gemini"}')
+  await screen.findByRole('button', { name: 'Remove Gemini' })
+  const description = screen.getByRole('textbox', { name: 'Description' })
+  const submit = screen.getByRole('button', { name: 'Update Model' })
+  fireEvent.change(description, { target: { value: 'Local note' } })
+  let release!: () => void
+  const pending = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  vi.mocked(api.get).mockImplementationOnce(async () => {
+    await pending
+    throw new Error('offline')
+  })
+  window.dispatchEvent(
+    new StorageEvent('storage', {
+      key: 'cuberouter:model-metadata-saved',
+      newValue: 'chat-mini',
+    })
+  )
+  // A click queued before React shows the loading state must also be safe.
+  fireEvent.click(submit)
+  await waitFor(() => expect(submit).toBeDisabled())
+  expect(api.put).not.toHaveBeenCalled()
+  expect(description).toHaveValue('Local note')
+  release()
+  const retry = await screen.findByRole('button', { name: 'Retry' })
+  expect(submit).toBeDisabled()
+  expect(description).toHaveValue('Local note')
+  await user.click(submit)
+  expect(api.put).not.toHaveBeenCalled()
+  const endpoints = '{"openai":"/chat"}'
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        id: 42,
+        model_name: 'chat-mini',
+        name_rule: 0,
+        status: 1,
+        sync_official: 1,
+        endpoints,
+      },
+    },
+  })
+  await user.click(retry)
+  await screen.findByRole('button', { name: 'Remove Chat Completions' })
+  expect(description).toHaveValue('Local note')
+  expect(submit).toBeEnabled()
+  await user.click(submit)
+  await waitFor(() =>
+    expect(api.put).toHaveBeenCalledWith(
+      '/api/models/',
+      expect.objectContaining({ id: 42, description: 'Local note', endpoints })
+    )
+  )
+})
+
+test('overlapping description updates require resolution without discarding independent icon edits', async () => {
+  const user = renderDrawer('{}')
+  const description = await screen.findByRole('textbox', {
+    name: 'Description',
+  })
+  await screen.findByDisplayValue('chat-mini')
+  const icon = screen.getByRole('textbox', { name: 'Icon' })
+  fireEvent.change(description, { target: { value: 'draft' } })
+  fireEvent.change(icon, { target: { value: 'my-icon' } })
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        id: 42,
+        model_name: 'chat-mini',
+        description: 'remote',
+        name_rule: 0,
+        status: 1,
+        sync_official: 1,
+        endpoints: '{}',
+      },
+    },
+  })
+  window.dispatchEvent(
+    new StorageEvent('storage', {
+      key: 'cuberouter:model-metadata-saved',
+      newValue: 'chat-mini',
+    })
+  )
+  const discard = await screen.findByRole('button', {
+    name: 'Discard draft and reload',
+  })
+  expect(screen.getByRole('button', { name: 'Update Model' })).toBeDisabled()
+  expect(description).toHaveValue('draft')
+  await user.click(discard)
+  expect(description).toHaveValue('remote')
+  expect(icon).toHaveValue('my-icon')
+  expect(screen.getByRole('button', { name: 'Update Model' })).toBeEnabled()
+})
+
+test('switching a refreshed rule back to exact match notifies all model names', async () => {
+  const user = renderDrawer('{}')
+  await screen.findByDisplayValue('chat-mini')
+  const storage = vi.spyOn(Storage.prototype, 'setItem')
+  try {
+    vi.mocked(api.get).mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          id: 42,
+          model_name: 'chat-mini',
+          name_rule: 1,
+          status: 1,
+          sync_official: 1,
+          endpoints: '{}',
+        },
+      },
+    })
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: 'cuberouter:model-metadata-saved',
+        newValue: 'chat-mini',
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: 'Prefix Match' })).toBeChecked()
+    )
+    await user.click(screen.getByRole('radio', { name: 'Exact Match' }))
+    await user.click(screen.getByRole('button', { name: 'Update Model' }))
+    await waitFor(() =>
+      expect(storage).toHaveBeenCalledWith(
+        'cuberouter:model-metadata-saved',
+        ''
+      )
+    )
+  } finally {
+    storage.mockRestore()
+  }
+})
+
+test('a duplicate custom protocol identifies the invalid control and clears its error when renamed', async () => {
+  const user = renderDrawer('{"extra":"/custom"}')
+  await screen.findByTitle('POST /custom')
+  await user.click(screen.getByRole('button', { name: 'Add protocol' }))
+  await user.click(
+    await screen.findByRole('menuitem', { name: 'Custom protocol' })
+  )
+  const input = await screen.findByRole('textbox', { name: 'Protocol name' })
+  fireEvent.change(screen.getByRole('textbox', { name: 'Path' }), {
+    target: { value: '/other' },
+  })
+  fireEvent.change(input, { target: { value: 'extra' } })
+  expect(input).toBeInvalid()
+  expect(input).toHaveAccessibleDescription(
+    'This protocol is already selected.'
+  )
+  expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+  fireEvent.change(input, { target: { value: 'different' } })
+  expect(input).toBeValid()
+  expect(input).not.toHaveAttribute('aria-describedby')
+  expect(screen.getByRole('button', { name: 'Add' })).toBeEnabled()
+})
+
+test('only built-in protocol labels use translations', async () => {
+  const i18n = createInstance()
+  await i18n.init({
+    lng: 'zh',
+    resources: { zh: { translation: { Images: '图片', custom: 'unchanged' } } },
+  })
+  expect(protocolLabel('image-generation', i18n.t)).toBe('图片')
+  expect(protocolLabel('custom', i18n.t)).toBe('custom')
 })

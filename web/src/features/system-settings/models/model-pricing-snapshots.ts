@@ -128,7 +128,7 @@ export const getModeVariant = (
 export const isTaskUsageVideoExpression = (expr?: string) =>
   Boolean(
     expr &&
-    /u\("(?:seconds|input_seconds|input_video_seconds|output_seconds|input_images)"\)/.test(
+    /u\(\s*"(?:seconds|input_seconds|input_video_seconds|output_seconds|input_images)"\s*\)/.test(
       expr
     )
   )

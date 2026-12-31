@@ -98,7 +98,11 @@ import {
   type ModelRatioData,
   type PricingMode,
 } from './model-pricing-core'
-import { CompactPriceLane, PriceInput } from './model-pricing-inputs'
+import {
+  CompactPriceLane,
+  LabeledPriceInput,
+  PriceInput,
+} from './model-pricing-inputs'
 import {
   buildSimpleImagePixelExpression,
   buildSimpleImageTokenExpression,
@@ -109,6 +113,7 @@ import {
   buildSimpleVideoUsageExpression,
   canUseSimpleVideoUsagePricing,
   createDefaultSimpleVideoUsagePricing,
+  imageTokensForMegapixels,
   parseSimpleImagePixelPricing,
   parseSimpleImageTokenPricing,
   parseSimplePeakPricing,
@@ -663,15 +668,57 @@ export const ModelPricingEditorPanel = forwardRef<
     }
     if (prevRate === nextRate) return
     draftRateRef.current = nextRate
-    setPromptPrice((prev) => rebaseDisplayPriceDraft(prev, prevRate, nextRate))
+    const rebase = (price: string) =>
+      rebaseDisplayPriceDraft(price, prevRate, nextRate)
+    const rebaseTokenPrices = <T extends SimpleTokenPrices>(prices: T) => ({
+      ...prices,
+      inputPrice: rebase(prices.inputPrice),
+      outputPrice: rebase(prices.outputPrice),
+      cacheReadPrice: rebase(prices.cacheReadPrice),
+      cacheWritePrice: rebase(prices.cacheWritePrice),
+      cacheWrite1hPrice: rebase(prices.cacheWrite1hPrice),
+    })
+    setPromptPrice(rebase)
+    setCreateCache1hPrice(rebase)
+    setSimpleTiers((prev) => prev.map(rebaseTokenPrices))
+    setSimplePeak(
+      (prev) =>
+        prev && {
+          ...prev,
+          peakPrices: rebaseTokenPrices(prev.peakPrices),
+          offPeakPrices: rebaseTokenPrices(prev.offPeakPrices),
+        }
+    )
+    setSimpleImageToken(
+      (prev) =>
+        prev && {
+          ...rebaseTokenPrices(prev),
+          imageInputPrice: rebase(prev.imageInputPrice),
+          imageOutputPrice: rebase(prev.imageOutputPrice),
+        }
+    )
+    setSimpleImagePixelTiers((prev) =>
+      prev.map((tier) => ({ ...tier, price: rebase(tier.price) }))
+    )
+    setSimpleVideoUsage(
+      (prev) =>
+        prev && {
+          ...prev,
+          tiers: prev.tiers.map((tier) => ({
+            ...tier,
+            prices: Object.fromEntries(
+              Object.entries(tier.prices).map(([field, price]) => [
+                field,
+                rebase(price),
+              ])
+            ),
+          })),
+        }
+    )
     setLanePrices((prev) => {
       let next = prev
       for (const lane of laneConfigs) {
-        const rebased = rebaseDisplayPriceDraft(
-          prev[lane.key],
-          prevRate,
-          nextRate
-        )
+        const rebased = rebase(prev[lane.key])
         if (rebased !== prev[lane.key]) {
           next = next === prev ? { ...prev } : next
           next[lane.key] = rebased
@@ -679,10 +726,7 @@ export const ModelPricingEditorPanel = forwardRef<
       }
       return next
     })
-    form.setValue(
-      'price',
-      rebaseDisplayPriceDraft(form.getValues('price') ?? '', prevRate, nextRate)
-    )
+    form.setValue('price', rebase(form.getValues('price') ?? ''))
   }, [editData, exchangeRate, form])
 
   useEffect(() => {
@@ -889,8 +933,8 @@ export const ModelPricingEditorPanel = forwardRef<
       setSimpleTiers((current) => {
         if (current.length >= 2) return current
         return [
-          { ...basePrices, label: 'short', maxLen: '200000' },
-          { ...basePrices, label: 'long', maxLen: '' },
+          { ...basePrices, id: 'short', label: 'short', maxLen: '200000' },
+          { ...basePrices, id: 'long', label: 'long', maxLen: '' },
         ]
       })
       return
@@ -1079,11 +1123,10 @@ export const ModelPricingEditorPanel = forwardRef<
         if (!/^\d+(\.\d+)?$/.test(tier.maxMp.trim())) {
           return t('Enter valid output size limits in MP.')
         }
-        const mp = Number(tier.maxMp)
-        if (!Number.isFinite(mp) || mp <= 0) {
+        const tokens = imageTokensForMegapixels(tier.maxMp)
+        if (!Number.isFinite(tokens) || tokens <= 0) {
           return t('Enter valid output size limits in MP.')
         }
-        const tokens = Math.floor((mp * 1_000_000) / 256)
         if (tokens <= previousTokens) {
           return t('Image tier limits must increase.')
         }
@@ -1424,8 +1467,17 @@ export const ModelPricingEditorPanel = forwardRef<
       if (
         simplePricingOnly &&
         pricingMode === 'per-token' &&
-        createCache1hEnabled &&
-        hasValue(createCache1hPrice)
+        simplePricingKind === 'flat' &&
+        ((createCache1hEnabled && hasValue(createCache1hPrice)) ||
+          // A positive dependent price cannot be recovered from a zero base ratio.
+          laneConfigs.some(
+            ({ key }) =>
+              laneEnabled[key] &&
+              Number(lanePrices[key]) > 0 &&
+              toNumberOrNull(
+                key === 'audioOutput' ? lanePrices.audioInput : promptPrice
+              ) === 0
+          ))
       ) {
         return {
           ...data,
@@ -1696,14 +1748,13 @@ export const ModelPricingEditorPanel = forwardRef<
                               </span>
                             </div>
                             <div className='grid gap-4 sm:grid-cols-2'>
-                              <Field className='gap-1.5'>
-                                <FieldLabel>{t('Input price')}</FieldLabel>
-                                <PriceInput
-                                  value={promptPrice}
-                                  placeholder={usdPriceToDisplay(3)}
-                                  onChange={handlePromptPriceChange}
-                                />
-                              </Field>
+                              <LabeledPriceInput
+                                label={t('Input price')}
+                                value={promptPrice}
+                                placeholder={usdPriceToDisplay(3)}
+                                onChange={handlePromptPriceChange}
+                              />
+
                               {laneConfigs
                                 .filter((lane) =>
                                   [
@@ -1755,6 +1806,7 @@ export const ModelPricingEditorPanel = forwardRef<
                                     {t('1h cache write price')}
                                   </FieldLabel>
                                   <PriceInput
+                                    aria-label={t('1h cache write price')}
                                     value={derivedCreateCache1hPrice}
                                     placeholder='—'
                                     disabled

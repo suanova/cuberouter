@@ -18,6 +18,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
+import type { TFunction } from 'i18next'
+
 import { ENDPOINT_TEMPLATES } from '../constants'
 
 export const protocolNames = {
@@ -39,8 +41,8 @@ const manualNames: Record<string, string> = {
   'video-generation': 'Video Generation',
 }
 
-export function protocolLabel(key: string) {
-  return Object.hasOwn(manualNames, key) ? manualNames[key] : key
+export function protocolLabel(key: string, t: TFunction) {
+  return Object.hasOwn(manualNames, key) ? t(manualNames[key]) : key
 }
 
 export const endpointOptions: Record<string, { path: string; method: string }> =

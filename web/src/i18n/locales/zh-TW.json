@@ -6909,6 +6909,18 @@
     "The name and matching rule are locked because this model has channels or pricing.": "此模型已綁定渠道或設定價格，名稱和比對規則已鎖定。",
     "Save the new model name before editing pricing.": "請先儲存新名稱，再編輯價格。",
     "Model updated successfully": "模型更新成功",
-    "Model created successfully": "模型建立成功"
+    "Model created successfully": "模型建立成功",
+    "Alpha Search": "Alpha 搜尋",
+    "Anthropic Messages": "Anthropic Messages",
+    "Ark Video": "方舟影片",
+    "Channel saved. Reload the channel to continue without resubmitting it.": "渠道已儲存。請重新載入渠道後繼續，無需重複提交。",
+    "Chat Completions": "Chat Completions",
+    "Model metadata supports names up to 128 characters. Shorten the channel alias to edit metadata.": "模型中繼資料的名稱最多為 128 個字元。請縮短渠道中的模型別名後再編輯中繼資料。",
+    "Name too long": "名稱過長",
+    "OpenAI Video": "OpenAI 影片",
+    "Responses": "Responses",
+    "Responses Compact": "Responses Compact",
+    "Save connection changes before fetching models.": "請先儲存連線設定，再取得模型清單。",
+    "Video Generation": "影片生成"
   }
 }

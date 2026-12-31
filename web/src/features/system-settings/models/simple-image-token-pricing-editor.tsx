@@ -19,11 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useTranslation } from 'react-i18next'
 
-import { Field, FieldLabel } from '@/components/ui/field'
 import { useBillingCurrency } from '@/lib/currency'
 
 import { numericDraftRegex, usdPriceToDisplay } from './model-pricing-core'
-import { PriceInput } from './model-pricing-inputs'
+import { LabeledPriceInput } from './model-pricing-inputs'
 import type { SimpleImageTokenPricing } from './model-pricing-simple'
 
 type PriceField = keyof Omit<SimpleImageTokenPricing, 'label'>
@@ -90,18 +89,17 @@ export function SimpleImageTokenPricingEditor(
       </div>
       <div className='grid gap-3 sm:grid-cols-2'>
         {PRICE_FIELDS.map((item) => (
-          <Field key={item.field} className='gap-1.5'>
-            <FieldLabel>{t(item.labelKey)}</FieldLabel>
-            <PriceInput
-              value={props.value[item.field]}
-              placeholder={usdPriceToDisplay(item.placeholderUsd)}
-              onChange={(value) => {
-                if (numericDraftRegex.test(value)) {
-                  props.onChange({ ...props.value, [item.field]: value })
-                }
-              }}
-            />
-          </Field>
+          <LabeledPriceInput
+            key={item.field}
+            label={t(item.labelKey)}
+            value={props.value[item.field]}
+            placeholder={usdPriceToDisplay(item.placeholderUsd)}
+            onChange={(value) => {
+              if (numericDraftRegex.test(value)) {
+                props.onChange({ ...props.value, [item.field]: value })
+              }
+            }}
+          />
         ))}
       </div>
     </div>

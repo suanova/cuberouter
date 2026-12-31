@@ -75,7 +75,12 @@ const emptyChannel = {
 
 type ConfirmAction = 'save' | 'toggle'
 type Editors = Partial<Record<'price' | 'metadata', SectionHandle>>
-type Job = { label: string; preview: string[]; run: () => Promise<void> }
+type PendingRefresh = { id: number; status?: number; changed?: boolean }
+type Job = {
+  label: string
+  preview: string[]
+  run: () => Promise<void | PendingRefresh>
+}
 
 export function OnboardingWorkspace({
   initial,
@@ -104,6 +109,7 @@ export function OnboardingWorkspace({
   const [report, setReport] = useState<string[]>([])
   const [failed, setFailed] = useState(false)
   const [uncertain, setUncertain] = useState(false)
+  const [pendingRefresh, setPendingRefresh] = useState<PendingRefresh>()
   const canWrite = hasPermission(
     user,
     resources.CHANNEL,
@@ -123,9 +129,20 @@ export function OnboardingWorkspace({
   const patch = saved ? channelChanges(saved, draft) : {}
   const changed = saved ? Object.keys(patch).length > 0 : draft !== emptyChannel
   const enabled = saved?.status === CHANNEL_STATUS.ENABLED
-  const unsaved =
-    changed ||
-    [...statuses.values()].some((s) => s.priceDirty || s.metadataDirty)
+  const editorDirty = [...statuses.values()].some(
+    (s) => s.priceDirty || s.metadataDirty
+  )
+  const unsaved = changed || editorDirty
+  const connectionChanged = [
+    'type',
+    'base_url',
+    'key',
+    'setting',
+    'settings',
+    'header_override',
+    'other',
+    'openai_organization',
+  ].some((field) => Object.hasOwn(patch, field))
 
   function updateStatus(name: string, update: EditorStatus) {
     setStatuses((prev) => {
@@ -178,6 +195,39 @@ export function OnboardingWorkspace({
     }
   }
 
+  function acceptChannel(live: Channel) {
+    setSaved(live)
+    setDraft(transformChannelToFormDefaults(live))
+  }
+
+  // The write has already succeeded. A failed read must only retry the GET,
+  // especially when the write created a channel or appended credentials.
+  async function reloadSavedChannel(write: PendingRefresh) {
+    let live: Channel
+    try {
+      live = await refresh(write.id)
+    } catch {
+      return write
+    }
+    // A second administrator may have removed a model since our write.
+    // Do not unmount the only copy of its pending price or metadata draft.
+    const liveModels = parseModelsString(live.models)
+    for (const [name, state] of statuses) {
+      if (
+        (state.priceDirty || state.metadataDirty) &&
+        !liveModels.includes(name)
+      ) {
+        setPendingRefresh(write)
+        throw new Error(t('Channel changed elsewhere. Reload before saving.'))
+      }
+    }
+    setPendingRefresh(undefined)
+    acceptChannel(live)
+    if (write.status !== undefined && live.status !== write.status) {
+      throw new Error(t('Failed to update channel'))
+    }
+  }
+
   async function saveChannel() {
     let id = saved?.id
     if (saved) {
@@ -186,6 +236,7 @@ export function OnboardingWorkspace({
       if (!response.success) {
         throw new Error(response.message || t('Failed to update channel'))
       }
+      if (response.data) acceptChannel(response.data)
     } else {
       setUncertain(true)
       const response = await createChannel(
@@ -202,10 +253,8 @@ export function OnboardingWorkspace({
       createdId.current = id
     }
     if (!id) throw new Error(t('Check the channel list before retrying.'))
-    const live = await refresh(id)
     setUncertain(false)
-    setSaved(live)
-    setDraft(transformChannelToFormDefaults(live))
+    return reloadSavedChannel({ id })
   }
 
   function jobs(): Job[] {
@@ -256,7 +305,11 @@ export function OnboardingWorkspace({
 
   const [plan, setPlan] = useState<Job[]>([])
   const submit = useMutation({
-    mutationFn: async (action: ConfirmAction) => {
+    mutationFn: async (action: ConfirmAction | 'reload') => {
+      if (action === 'reload') {
+        if (pendingRefresh) return reloadSavedChannel(pendingRefresh)
+        return
+      }
       if (action === 'toggle' && saved) {
         await checkChannelVersion(saved)
         const status = enabled
@@ -266,13 +319,13 @@ export function OnboardingWorkspace({
         if (!response.success) {
           throw new Error(response.message || t('Failed to update channel'))
         }
-        const live = await refresh(saved.id)
-        if (live.status !== status) {
-          throw new Error(t('Failed to update channel'))
-        }
-        setSaved(live)
-        setDraft(transformChannelToFormDefaults(live))
-        return
+        // This endpoint reports whether a status change was persisted separately.
+        if (response.data) acceptChannel({ ...saved, status })
+        return reloadSavedChannel({
+          id: saved.id,
+          status,
+          changed: response.data,
+        })
       }
       // Recheck before the first shared write and again before publication.
       if (saved && enabled && changed && plan.length > 1) {
@@ -281,8 +334,12 @@ export function OnboardingWorkspace({
       const results: string[] = []
       for (const job of plan) {
         try {
-          await job.run()
+          const pending = await job.run()
           results.push(`${job.label} · ${t('Saved')}`)
+          if (pending) {
+            setReport(results)
+            return pending
+          }
         } catch (error) {
           setReport(results)
           throw new Error(
@@ -294,11 +351,15 @@ export function OnboardingWorkspace({
       }
       setReport(results)
     },
-    onSuccess: () => {
+    onSuccess: (pending, action) => {
       setFailed(false)
-      toast.success(t('Saved'))
       setConfirm(undefined)
-      if (createdId.current) {
+      if (pending) {
+        setPendingRefresh(pending)
+        return
+      }
+      toast.success(t('Saved'))
+      if (createdId.current && !(action === 'reload' && editorDirty)) {
         void navigate({
           to: '/channels/onboarding',
           search: { channelId: createdId.current, model: active },
@@ -315,6 +376,7 @@ export function OnboardingWorkspace({
     onSettled: () => setPlan([]),
   })
   const busy = submit.isPending
+  const channelLocked = busy || !!pendingRefresh
   const toggle = confirm === 'toggle'
   const toggleLabel = enabled ? t('Disable Channel') : t('Enable Channel')
   function review(action: ConfirmAction) {
@@ -348,7 +410,7 @@ export function OnboardingWorkspace({
           <Button
             variant={saved || draft.name ? 'outline' : 'default'}
             size='sm'
-            disabled={!canWrite || busy}
+            disabled={!canWrite || channelLocked}
             onClick={() => setEditing(true)}
           >
             <Pencil />
@@ -358,7 +420,7 @@ export function OnboardingWorkspace({
             <Button
               size='sm'
               variant='outline'
-              disabled={busy || unsaved}
+              disabled={channelLocked || unsaved}
               onClick={() => review('toggle')}
             >
               <Power />
@@ -389,7 +451,8 @@ export function OnboardingWorkspace({
           onSelect={setSelected}
           onDraft={applyDraft}
           statuses={statuses}
-          canWrite={canWrite}
+          canWrite={canWrite && !channelLocked}
+          connectionChanged={connectionChanged}
           channelId={saved?.id}
           canOperate={canOperate}
         />
@@ -405,7 +468,7 @@ export function OnboardingWorkspace({
               name={active}
               draft={draft}
               onDraft={applyDraft}
-              canWrite={canWrite}
+              canWrite={canWrite && !channelLocked}
             />
           )}
           {invalid && (
@@ -429,7 +492,7 @@ export function OnboardingWorkspace({
                   canPrice={canPrice}
                   canEditMetadata={canEditMetadata}
                   canOperate={canOperate}
-                  disabled={changed || invalid || busy}
+                  disabled={changed || invalid || channelLocked}
                   status={statuses.get(name) ?? {}}
                   onChange={(patch) => updateStatus(name, patch)}
                   register={(key, handle) => {
@@ -464,8 +527,26 @@ export function OnboardingWorkspace({
               {t('Check the channel list before retrying.')}
             </Button>
           )}
-          {!uncertain && unsaved && <span>{t('Unsaved changes')}</span>}
-          {saved && !unsaved && (
+          {pendingRefresh && (
+            <div role='alert'>
+              {pendingRefresh.changed === false
+                ? t('Loading failed')
+                : t(
+                    'Channel saved. Reload the channel to continue without resubmitting it.'
+                  )}
+              <Button
+                variant='link'
+                disabled={busy}
+                onClick={() => submit.mutate('reload')}
+              >
+                {t('Retry')}
+              </Button>
+            </div>
+          )}
+          {!pendingRefresh && !uncertain && unsaved && (
+            <span>{t('Unsaved changes')}</span>
+          )}
+          {saved && !pendingRefresh && !unsaved && (
             <span className='text-muted-foreground'>
               #{saved.id} · {saved.name}
             </span>
@@ -473,7 +554,7 @@ export function OnboardingWorkspace({
         </div>
         <Button
           disabled={
-            busy ||
+            channelLocked ||
             !unsaved ||
             uncertain ||
             !active ||

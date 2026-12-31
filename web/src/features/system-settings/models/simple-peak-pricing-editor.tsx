@@ -37,7 +37,7 @@ import { COMMON_TIMEZONES } from '@/features/pricing/lib/billing-expr'
 import { useBillingCurrency } from '@/lib/currency'
 
 import { numericDraftRegex, usdPriceToDisplay } from './model-pricing-core'
-import { PriceInput } from './model-pricing-inputs'
+import { LabeledPriceInput } from './model-pricing-inputs'
 import type {
   PeakTimeWindow,
   SimplePeakPricing,
@@ -82,18 +82,17 @@ function PriceCard(props: PriceCardProps) {
       <h5 className='text-sm font-medium'>{props.title}</h5>
       <div className='grid gap-3 sm:grid-cols-2'>
         {PRICE_FIELDS.map((item) => (
-          <Field key={item.field} className='gap-1.5'>
-            <FieldLabel>{t(item.labelKey)}</FieldLabel>
-            <PriceInput
-              value={props.prices[item.field]}
-              placeholder={usdPriceToDisplay(item.placeholderUsd)}
-              onChange={(value) => {
-                if (numericDraftRegex.test(value)) {
-                  props.onChange({ ...props.prices, [item.field]: value })
-                }
-              }}
-            />
-          </Field>
+          <LabeledPriceInput
+            key={item.field}
+            label={t(item.labelKey)}
+            value={props.prices[item.field]}
+            placeholder={usdPriceToDisplay(item.placeholderUsd)}
+            onChange={(value) => {
+              if (numericDraftRegex.test(value)) {
+                props.onChange({ ...props.prices, [item.field]: value })
+              }
+            }}
+          />
         ))}
       </div>
     </div>

@@ -32,6 +32,7 @@ import {
   createDefaultSimpleVideoUsagePricing,
   parseSimpleVideoUsagePricing,
 } from '../model-pricing-simple'
+import { getPriceSummary } from '../model-pricing-snapshots'
 
 function setDisplay(type: CurrencyDisplayType, rate: number): void {
   useSystemConfigStore.setState((state) => ({
@@ -60,6 +61,23 @@ const klingSchema: BillingUsageSchema = {
 }
 
 describe('simple video usage pricing', () => {
+  test.each(['u("seconds")', 'u( "seconds" )'])(
+    'summarizes %s as usage pricing',
+    (unit) => {
+      const row = {
+        name: 'video',
+        hasConflict: false,
+        billingMode: 'tiered_expr' as const,
+        billingExpr: `tier("price", ${unit} * 0.5)`,
+      }
+      expect(getPriceSummary(row, (key) => key, true)).toBe(
+        'Usage-based pricing'
+      )
+      expect(
+        parseSimpleVideoUsagePricing(row, { seconds: klingSchema.seconds })
+      ).not.toBeNull()
+    }
+  )
   test('parses nested video usage ternaries into full combination rows and rebuilds a flat expression', () => {
     setDisplay('CNY', 7.3)
     const parsed = parseSimpleVideoUsagePricing(

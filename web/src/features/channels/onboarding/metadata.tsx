@@ -109,16 +109,28 @@ export const MetadataSection = forwardRef<
   MetadataSectionProps
 >(function MetadataSection(props, ref) {
   const { t } = useTranslation()
+  const client = useQueryClient()
+  // The metadata table allows 128 Unicode code points, shorter than channel aliases.
+  const tooLong = [...props.modelName.trim()].length > 128
   const queryKey = ['channel-model-metadata', props.modelName, props.channelId]
   const result = useQuery({
     queryKey,
-    enabled: Boolean(props.modelName),
+    enabled: !tooLong && Boolean(props.modelName),
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     retry: false,
     gcTime: 0,
-    placeholderData: (previous, previousQuery) =>
-      previousQuery?.queryKey[1] === props.modelName ? previous : undefined,
+    // When creation assigns an ID, keep the mounted draft through a failed
+    // first read. The channel-specific snapshot still needs to be fetched.
+    initialData: () =>
+      props.channelId
+        ? client.getQueryData<MetadataSnapshot>([
+            'channel-model-metadata',
+            props.modelName,
+            0,
+          ])
+        : undefined,
+    initialDataUpdatedAt: 0,
     queryFn: async () => {
       const { data } = await api.get<MetadataResponse>(endpoint, {
         skipErrorHandler: true,
@@ -131,49 +143,67 @@ export const MetadataSection = forwardRef<
     },
   })
   const reportLoad = useEffectEvent((label: string) => props.onState(label))
+  const blockDetection = useEffectEvent(() =>
+    props.onDetectionHandled?.('blocked')
+  )
   useEffect(() => {
-    if (!result.data) {
+    if (tooLong) {
+      reportLoad(t('Name too long'))
+      if (props.detected) blockDetection()
+    } else if (!result.data) {
       reportLoad(result.isError ? t('Load failed') : t('Loading...'))
     }
-  }, [result.data, result.isError, t])
-  if (!result.data) {
-    if (!result.isError) return <p role='status'>{t('Loading...')}</p>
+  }, [result.data, result.isError, t, tooLong, props.detected])
+  if (tooLong) {
     return (
-      <div role='alert' className='flex flex-wrap items-center gap-2 text-sm'>
-        {isAxiosError(result.error) &&
-        result.error.response?.data?.code === 'duplicate_model_metadata'
-          ? t(
-              'Multiple exact metadata entries use this name. Resolve duplicates in Models before editing.'
-            )
-          : t('Failed to load model metadata')}
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          onClick={() => void result.refetch()}
-        >
-          {t('Retry')}
-        </Button>
-      </div>
+      <p role='alert' className='text-muted-foreground text-sm'>
+        {t(
+          'Model metadata supports names up to 128 characters. Shorten the channel alias to edit metadata.'
+        )}
+      </p>
     )
   }
+  const loadError = result.isError && (
+    <div role='alert' className='flex flex-wrap items-center gap-2 text-sm'>
+      {isAxiosError(result.error) &&
+      result.error.response?.data?.code === 'duplicate_model_metadata'
+        ? t(
+            'Multiple exact metadata entries use this name. Resolve duplicates in Models before editing.'
+          )
+        : t('Failed to load model metadata')}
+      <Button
+        type='button'
+        variant='outline'
+        size='sm'
+        onClick={() => void result.refetch()}
+      >
+        {t('Retry')}
+      </Button>
+    </div>
+  )
+  if (!result.data) return loadError || <p role='status'>{t('Loading...')}</p>
   return (
-    <MetadataEditor
-      key={props.modelName}
-      {...props}
-      editorRef={ref}
-      source={result.data}
-      queryKey={queryKey}
-      reload={async () => {
-        const response = await result.refetch()
-        return response.isError ? undefined : response.data
-      }}
-    />
+    <>
+      {loadError}
+      <MetadataEditor
+        key={props.modelName}
+        {...props}
+        editorRef={ref}
+        source={result.data}
+        unavailable={result.isError || result.isFetching}
+        queryKey={queryKey}
+        reload={async () => {
+          const response = await result.refetch()
+          return response.isError ? undefined : response.data
+        }}
+      />
+    </>
   )
 })
 
 type MetadataEditorProps = MetadataSectionProps & {
   editorRef: Ref<MetadataSectionHandle>
+  unavailable: boolean
   source: MetadataSnapshot
   queryKey: (string | number)[]
   reload: () => Promise<MetadataSnapshot | undefined>
@@ -321,13 +351,10 @@ function MetadataEditor(props: MetadataEditorProps) {
       }
       return data.data
     },
-    onSuccess: (saved) => {
-      reset(saved)
-      client.setQueryData(props.queryKey, saved)
+    onSuccess: () => {
       notifyModelMetadataSaved(props.modelName)
       void client.invalidateQueries({ queryKey: modelsQueryKeys.all })
       void client.invalidateQueries({ queryKey: ['pricing'] })
-      props.onSaved()
     },
   })
 
@@ -354,7 +381,9 @@ function MetadataEditor(props: MetadataEditorProps) {
       if (dirtyFields.endpoints) {
         const endpoints = parseEndpoints(form.getValues('endpoints'))
         if (!endpoints) throw new Error(t('Invalid endpoint configuration'))
-        const protocols = Object.keys(endpoints).map(protocolLabel)
+        const protocols = Object.keys(endpoints).map((key) =>
+          protocolLabel(key, t)
+        )
         preview.push(
           protocols.length
             ? protocols.join(' · ')
@@ -367,6 +396,7 @@ function MetadataEditor(props: MetadataEditorProps) {
     },
     save: async () => {
       if (!dirty) return
+      if (props.unavailable) throw new Error(t('Failed to load model metadata'))
       if (props.readOnly) {
         throw new Error(t('No permission to perform this action'))
       }
@@ -377,7 +407,21 @@ function MetadataEditor(props: MetadataEditorProps) {
         throw new Error(t('Invalid endpoint configuration'))
       }
       try {
-        await save.mutateAsync(form.getValues())
+        const saved = await save.mutateAsync(form.getValues())
+        // If another tab already observed a newer version, keep its cache
+        // and stop the save plan before it publishes a channel.
+        const latest = client.getQueryData<MetadataSnapshot>(props.queryKey)
+        if (
+          latest &&
+          latest.version !== base.version &&
+          latest.version !== saved.version
+        ) {
+          setConflict(true)
+          throw new Error(t('Model metadata changed. Reload before saving.'))
+        }
+        reset(saved)
+        client.setQueryData(props.queryKey, saved)
+        props.onSaved()
       } catch (error) {
         if (isAxiosError(error) && error.response?.status === 409) {
           setConflict(true)

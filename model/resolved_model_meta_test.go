@@ -133,6 +133,32 @@ func TestResolvedModelMetaConfiguredDatabases(t *testing.T) {
 			})
 			require.NoError(t, db.AutoMigrate(&Model{}, &Ability{}, &Vendor{}))
 
+			t.Run("legacy and onboarding creates cannot both commit", func(t *testing.T) {
+				const target = "create-race"
+				empty, err := ResolveModelMeta(target, 0)
+				require.NoError(t, err)
+				start := make(chan struct{})
+				results := make(chan error, 2)
+				go func() {
+					<-start
+					row := Model{ModelName: target, Description: "legacy"}
+					results <- row.Insert()
+				}()
+				go func() {
+					<-start
+					description := "workspace"
+					_, err := SaveResolvedModelMeta(target, 0, empty.Version, ModelMetaChanges{Description: &description})
+					results <- err
+				}()
+				close(start)
+				first, second := <-results, <-results
+				require.NotEqual(t, first == nil, second == nil, "exactly one writer must win: %v / %v", first, second)
+				stored, err := ResolveModelMeta(target, 0)
+				require.NoError(t, err)
+				assert.NotZero(t, stored.Model.Id)
+				assert.Contains(t, []string{"legacy", "workspace"}, stored.Model.Description)
+			})
+
 			const name = "gpt-demo-mini"
 			vendor := Vendor{Name: "OpenAI", PriceAnchor: VendorPriceAnchorUSD}
 			require.NoError(t, vendor.Insert())
@@ -210,7 +236,9 @@ func TestResolvedModelMetaConfiguredDatabases(t *testing.T) {
 
 			// Nullable deleted_at permits duplicate legacy rows in all three engines.
 			extra := Model{ModelName: name, Description: "other", Status: 1}
-			require.NoError(t, extra.Insert())
+			require.Error(t, extra.Insert(), "the legacy creator must recheck the name at write time")
+			// Seed an already-duplicated database without using the protected writer.
+			require.NoError(t, db.Create(&extra).Error)
 			_, err = ResolveModelMeta(name, 1)
 			require.ErrorContains(t, err, "Multiple exact metadata entries")
 			_, err = SaveResolvedModelMeta(name, 1, updated.Version, changes)

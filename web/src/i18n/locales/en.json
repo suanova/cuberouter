@@ -6909,6 +6909,18 @@
     "The name and matching rule are locked because this model has channels or pricing.": "The name and matching rule are locked because this model has channels or pricing.",
     "Save the new model name before editing pricing.": "Save the new model name before editing pricing.",
     "Model updated successfully": "Model updated successfully",
-    "Model created successfully": "Model created successfully"
+    "Model created successfully": "Model created successfully",
+    "Alpha Search": "Alpha Search",
+    "Anthropic Messages": "Anthropic Messages",
+    "Ark Video": "Ark Video",
+    "Channel saved. Reload the channel to continue without resubmitting it.": "Channel saved. Reload the channel to continue without resubmitting it.",
+    "Chat Completions": "Chat Completions",
+    "Model metadata supports names up to 128 characters. Shorten the channel alias to edit metadata.": "Model metadata supports names up to 128 characters. Shorten the channel alias to edit metadata.",
+    "Name too long": "Name too long",
+    "OpenAI Video": "OpenAI Video",
+    "Responses": "Responses",
+    "Responses Compact": "Responses Compact",
+    "Save connection changes before fetching models.": "Save connection changes before fetching models.",
+    "Video Generation": "Video Generation"
   }
 }

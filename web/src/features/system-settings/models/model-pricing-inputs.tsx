@@ -16,8 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Field, FieldLabel } from '@/components/ui/field'
 import {
   InputGroup,
   InputGroupAddon,
@@ -32,20 +34,39 @@ import {
   SettingsSwitchField,
 } from '../components/settings-form-layout'
 
-export function PriceInput(props: {
+type PriceInputProps = {
+  id?: string
+  'aria-label'?: string
   value: string
   placeholder?: string
   disabled?: boolean
   /** Unit shown in the suffix, e.g. 1M or 1K; defaults to 1M. */
   unit?: string
   onChange: (value: string) => void
-}) {
+}
+
+export function LabeledPriceInput({
+  label,
+  ...props
+}: PriceInputProps & { label: string }) {
+  const id = useId()
+  return (
+    <Field className='gap-1.5'>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <PriceInput {...props} id={id} />
+    </Field>
+  )
+}
+
+export function PriceInput(props: PriceInputProps) {
   const symbol = getBillingCurrency().symbol
   const unit = props.unit ?? '1M'
   return (
     <InputGroup>
       <InputGroupAddon>{symbol}</InputGroupAddon>
       <InputGroupInput
+        id={props.id}
+        aria-label={props['aria-label']}
         inputMode='decimal'
         value={props.value}
         placeholder={props.placeholder}
@@ -85,6 +106,7 @@ export function PriceLane(props: {
         aria-label={props.title}
       />
       <PriceInput
+        aria-label={props.title}
         value={props.value}
         placeholder={props.placeholder}
         disabled={effectiveDisabled}
@@ -109,12 +131,15 @@ export function CompactPriceLane(props: {
   onEnabledChange: (checked: boolean) => void
   onChange: (value: string) => void
 }) {
+  const id = useId()
   const effectiveDisabled = props.disabled || !props.enabled
 
   return (
     <div className='space-y-1.5'>
       <div className='flex items-center justify-between gap-2'>
-        <span className='text-sm font-medium'>{props.title}</span>
+        <label htmlFor={id} className='text-sm font-medium'>
+          {props.title}
+        </label>
         <Switch
           checked={props.enabled}
           disabled={props.disabled}
@@ -123,6 +148,7 @@ export function CompactPriceLane(props: {
         />
       </div>
       <PriceInput
+        id={id}
         value={props.value}
         placeholder={props.placeholder}
         disabled={effectiveDisabled}

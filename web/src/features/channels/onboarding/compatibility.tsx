@@ -25,7 +25,10 @@ import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { protocolNames } from '@/features/models/lib/endpoints'
+import {
+  type protocolNames,
+  protocolLabel,
+} from '@/features/models/lib/endpoints'
 import { api } from '@/lib/api'
 
 import {
@@ -332,7 +335,7 @@ export function CompatibilitySection(props: Props) {
               variant='secondary'
               className='whitespace-normal'
             >
-              {protocolNames[endpoint]}
+              {protocolLabel(endpoint, t)}
               {textProtocols.has(endpoint) &&
                 modes.length === 1 &&
                 (modes[0].stream ? t('Streaming') : t('Non-streaming'))}

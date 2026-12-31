@@ -46,7 +46,12 @@ function response(
 ) {
   return { data: { success: true, data: { model, version, shared_count: 3 } } }
 }
-function renderSection(detected?: string[], readOnly = false) {
+function renderSection(
+  detected?: string[],
+  readOnly = false,
+  name = 'chat-mini',
+  initialChannelId = 7
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -54,13 +59,13 @@ function renderSection(detected?: string[], readOnly = false) {
   const onDirty = vi.fn()
   const onSaved = vi.fn()
   const onShared = vi.fn()
-  render(
+  const section = (channelId: number) => (
     <QueryClientProvider client={client}>
       <MetadataSection
         ref={ref}
         readOnly={readOnly}
-        channelId={7}
-        modelName='chat-mini'
+        channelId={channelId}
+        modelName={name}
         detected={detected}
         onDirty={onDirty}
         onState={vi.fn()}
@@ -69,7 +74,16 @@ function renderSection(detected?: string[], readOnly = false) {
       />
     </QueryClientProvider>
   )
-  return { ref, onDirty, onSaved, onShared, user: userEvent.setup() }
+  const { rerender } = render(section(initialChannelId))
+  return {
+    client,
+    ref,
+    onDirty,
+    onSaved,
+    onShared,
+    user: userEvent.setup(),
+    setChannel: (id: number) => rerender(section(id)),
+  }
 }
 beforeEach(() => {
   read.mockReset()
@@ -361,4 +375,99 @@ describe('Onboarding metadata', () => {
       await screen.findByRole('textbox', { name: 'Description' })
     ).toHaveValue('Current description')
   })
+})
+
+test('a 129-character name explains the metadata limit before editing or probing the resolver', async () => {
+  renderSection(undefined, false, '界'.repeat(129))
+  expect(await screen.findByRole('alert')).toHaveTextContent(/128/)
+  expect(screen.queryByRole('textbox', { name: 'Description' })).toBeNull()
+  expect(read).not.toHaveBeenCalled()
+})
+
+test('the 128-character metadata limit counts Unicode code points', async () => {
+  renderSection(undefined, false, '🌿'.repeat(128))
+  expect(
+    await screen.findByRole('textbox', { name: 'Description' })
+  ).toBeEnabled()
+})
+
+test('a delayed write acknowledgement never restores the older snapshot after another tab saves', async () => {
+  const { client, ref, user, onSaved } = renderSection()
+  const field = await screen.findByRole('textbox', { name: 'Description' })
+  await user.clear(field)
+  await user.type(field, 'mine')
+  const key = ['channel-model-metadata', 'chat-mini', 7]
+  const newer = response({ ...exact, description: 'other' }, 'remote')
+  let release!: () => void
+  const pending = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  write.mockImplementationOnce(async () => {
+    await pending
+    return response({ ...exact, description: 'mine' }, 'my-save')
+  })
+  let save: Promise<void> | undefined
+  act(() => {
+    save = ref.current?.save()
+  })
+  await waitFor(() => expect(write).toHaveBeenCalledTimes(1))
+  read.mockResolvedValue(newer)
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: key })
+  })
+  expect(
+    await screen.findByRole('button', { name: 'Discard draft and reload' })
+  ).toBeVisible()
+  await act(async () => {
+    release()
+    await expect(save).rejects.toThrow(/Reload/)
+  })
+  expect(onSaved).not.toHaveBeenCalled()
+  expect(client.getQueryData(key)).toMatchObject({ version: 'remote' })
+  expect(field).toHaveValue('mine')
+  await user.click(
+    screen.getByRole('button', { name: 'Discard draft and reload' })
+  )
+  await waitFor(() => expect(field).toHaveValue('other'))
+})
+
+test('assigning a newly created channel ID keeps the draft when metadata refresh fails', async () => {
+  const { ref, setChannel, user } = renderSection(
+    undefined,
+    false,
+    'chat-mini',
+    0
+  )
+  const field = await screen.findByRole('textbox', { name: 'Description' })
+  await user.clear(field)
+  await user.type(field, 'Draft')
+  read.mockRejectedValueOnce(new Error('Offline'))
+  setChannel(18)
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Failed to load model metadata'
+  )
+  expect(screen.getByRole('textbox', { name: 'Description' })).toHaveValue(
+    'Draft'
+  )
+  await act(async () => {
+    await expect(ref.current?.save()).rejects.toThrow()
+  })
+  expect(write).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Retry' }))
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  expect(screen.getByRole('textbox', { name: 'Description' })).toHaveValue(
+    'Draft'
+  )
+  write.mockResolvedValue(response({ ...exact, description: 'Draft' }, 'saved'))
+  await act(async () => {
+    await ref.current?.save()
+  })
+  expect(write).toHaveBeenCalledWith(
+    '/api/models/resolve',
+    expect.objectContaining({
+      channel_id: 18,
+      changes: { description: 'Draft' },
+    }),
+    expect.anything()
+  )
 })

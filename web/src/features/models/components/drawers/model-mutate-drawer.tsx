@@ -126,7 +126,10 @@ export function ModelMutateDrawer({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   useModelMetadataSync()
-  const [endpointConflict, setEndpointConflict] = useState(false)
+  const [conflictingFields, setConflictingFields] = useState<
+    (keyof ExtendedModelFormValues)[]
+  >([])
+  const hasConflict = conflictingFields.length > 0
   const currentModelId = currentRow?.id
   const isEditing = Boolean(currentModelId)
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -166,6 +169,11 @@ export function ModelMutateDrawer({
   )
   const model = detail.data
   const waitingForModel = isEditing && !model
+  // This endpoint replaces the whole model. Keep local edits visible, but
+  // never send the cached snapshot during or after a failed detail refresh.
+  const detailBlocked =
+    waitingForModel ||
+    (isEditing && (detail.fetchStatus !== 'idle' || detail.isError))
   const nameLocked = Boolean(model?.name_locked)
   const form = useForm<ExtendedModelFormValues>({
     disabled: waitingForModel,
@@ -243,34 +251,43 @@ export function ModelMutateDrawer({
   const { dirtyFields, defaultValues } = form.formState
   const loadModel = useEffectEvent((model: Model) => {
     const sameModel = defaultValues?.id === model.id
-    if (
-      sameModel &&
-      dirtyFields.endpoints &&
-      (model.endpoints ?? '') !== defaultValues?.endpoints
-    ) {
-      setEndpointConflict(true)
+    const next: ExtendedModelFormValues = {
+      id: model.id,
+      model_name: model.model_name,
+      description: model.description || '',
+      icon: model.icon || '',
+      tags: parseModelTags(model.tags),
+      vendor_id: model.vendor_id,
+      endpoints: model.endpoints || '',
+      name_rule: model.name_rule || 0,
+      status: model.status === 1,
+      sync_official: model.sync_official === 1,
     }
-    form.reset(
-      {
-        id: model.id,
-        model_name: model.model_name,
-        description: model.description || '',
-        icon: model.icon || '',
-        tags: parseModelTags(model.tags),
-        vendor_id: model.vendor_id,
-        endpoints: model.endpoints || '',
-        name_rule: model.name_rule || 0,
-        status: model.status === 1,
-        sync_official: model.sync_official === 1,
-      },
-      { keepDirtyValues: sameModel }
-    )
+    if (sameModel) {
+      const draft = form.getValues()
+      const touched = Object.keys(
+        dirtyFields
+      ) as (keyof ExtendedModelFormValues)[]
+      setConflictingFields((previous) =>
+        touched.filter((key) => {
+          const incoming = JSON.stringify(next[key])
+          return (
+            (previous.includes(key) ||
+              incoming !== JSON.stringify(defaultValues?.[key])) &&
+            incoming !== JSON.stringify(draft[key])
+          )
+        })
+      )
+    } else {
+      setConflictingFields([])
+    }
+    form.reset(next, { keepDirtyValues: sameModel })
   })
 
   useEffect(() => {
     if (!open) {
       form.reset()
-      setEndpointConflict(false)
+      setConflictingFields([])
       setPricingSheetOpen(false)
       setPriceConflict(false)
     } else if (isEditing && model) {
@@ -294,7 +311,20 @@ export function ModelMutateDrawer({
 
   const onSubmit = useCallback(
     async (values: ExtendedModelFormValues): Promise<void> => {
-      if (endpointConflict || waitingForModel) return
+      if (hasConflict || detailBlocked) return
+      // The storage event can invalidate the query before React disables submit.
+      if (currentModelId) {
+        const latest = queryClient.getQueryState(
+          modelsQueryKeys.detail(currentModelId)
+        )
+        if (
+          latest?.status !== 'success' ||
+          latest.fetchStatus !== 'idle' ||
+          latest.data !== model
+        ) {
+          return
+        }
+      }
       setIsSubmitting(true)
       try {
         const submitData = {
@@ -317,7 +347,7 @@ export function ModelMutateDrawer({
         if (response.success) {
           const finalModelName = values.model_name
           const affectsRules =
-            values.name_rule !== 0 || Boolean(currentRow?.name_rule)
+            values.name_rule !== 0 || Boolean(model?.name_rule)
           notifyModelMetadataSaved(
             affectsRules || (isEditing && model?.model_name !== finalModelName)
               ? ''
@@ -362,13 +392,12 @@ export function ModelMutateDrawer({
     },
     [
       isEditing,
-      endpointConflict,
-      currentRow?.name_rule,
+      hasConflict,
+      model,
       currentModelId,
       queryClient,
       onOpenChange,
-      model?.model_name,
-      waitingForModel,
+      detailBlocked,
       form,
       t,
     ]
@@ -393,7 +422,7 @@ export function ModelMutateDrawer({
             </SheetDescription>
           </SheetHeader>
 
-          {waitingForModel && (
+          {detailBlocked && (
             <div
               className='flex items-center gap-3 px-6 py-4'
               role={detail.isError ? 'alert' : 'status'}
@@ -611,9 +640,7 @@ export function ModelMutateDrawer({
                     <EndpointTags
                       value={field.value}
                       original={formState.defaultValues?.endpoints ?? ''}
-                      disabled={
-                        isSubmitting || waitingForModel || endpointConflict
-                      }
+                      disabled={isSubmitting || waitingForModel || hasConflict}
                       onChange={field.onChange}
                     />
                   )}
@@ -764,7 +791,7 @@ export function ModelMutateDrawer({
             >
               {t('Cancel')}
             </SheetClose>
-            {endpointConflict && (
+            {hasConflict && (
               <div role='alert' className='text-destructive text-sm'>
                 {t('Model metadata changed. Reload before saving.')}
                 <Button
@@ -772,11 +799,8 @@ export function ModelMutateDrawer({
                   variant='link'
                   size='sm'
                   onClick={() => {
-                    if (!model) return
-                    form.resetField('endpoints', {
-                      defaultValue: model.endpoints ?? '',
-                    })
-                    setEndpointConflict(false)
+                    for (const key of conflictingFields) form.resetField(key)
+                    setConflictingFields([])
                   }}
                 >
                   {t('Discard draft and reload')}
@@ -786,7 +810,7 @@ export function ModelMutateDrawer({
             <Button
               form='model-form'
               type='submit'
-              disabled={waitingForModel || isSubmitting || endpointConflict}
+              disabled={detailBlocked || isSubmitting || hasConflict}
             >
               {isSubmitting && (
                 <Loader2 className='mr-2 h-4 w-4 animate-spin' />

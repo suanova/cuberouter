@@ -499,18 +499,30 @@ func runChannelTest(ctx context.Context, channel *model.Channel, testUserID int,
 	var sample compatibilitySample
 	if evidence != nil && httpResp != nil && httpResp.Body != nil {
 		sample.ReadCloser = httpResp.Body
+		if isStream && evidence.ConvertedTo == types.RelayFormatGemini {
+			sample.pendingGeminiLine = &bytes.Buffer{}
+		}
 		httpResp.Body = &sample
 	}
 	usageA, respErr := adaptor.DoResponse(c, httpResp, info)
-	if evidence != nil {
-		evidence.inspectResponse(w.Body.Bytes(), constant.EndpointType(endpointType), isStream)
-	}
 	if respErr != nil {
 		return testResult{
 			context:     c,
 			localErr:    respErr,
 			newAPIError: respErr,
 		}
+	}
+	if evidence != nil {
+		// Adaptors can synthesize [DONE] even when the upstream stream failed.
+		if isStream && (!info.StreamStatus.IsNormalEnd() || sample.missingGeminiFinish()) {
+			code := types.ErrorCodeStreamIncomplete
+			if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout {
+				code = types.ErrorCodeStreamIdleTimeout
+			}
+			err := errors.New("channel test stream ended abnormally")
+			return testResult{context: c, localErr: err, newAPIError: types.NewError(err, code)}
+		}
+		evidence.inspectResponse(w.Body.Bytes(), constant.EndpointType(endpointType), isStream)
 	}
 	usage, usageErr := coerceTestUsage(usageA, isStream, info.GetEstimatePromptTokens())
 	if usageErr != nil {

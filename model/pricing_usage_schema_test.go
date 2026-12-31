@@ -1,15 +1,18 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -92,13 +95,17 @@ func TestPricingAliasCarriesPluginUsageSchemaAndTailExpr(t *testing.T) {
 		saved[key] = value
 		return nil
 	}))
+	originalOptions, originalPrice := common.OptionMap, ratio_setting.ModelPrice2JSONString()
 	t.Cleanup(func() {
+		common.OptionMap = originalOptions
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(originalPrice))
 		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
 	})
-	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+	common.OptionMap = map[string]string{
 		"billing_setting.billing_mode": `{"pricing-usage-model":"tiered_expr","alias-own-expr":"tiered_expr"}`,
 		"billing_setting.billing_expr": `{"pricing-usage-model":"u(\"seconds\")","alias-own-expr":"u(\"seconds\") * 2"}`,
-	}))
+	}
+	require.NoError(t, config.GlobalConfig.LoadFromDB(common.OptionMap))
 	InvalidatePricingCache()
 
 	pricing := pricingByModel(GetPricing())
@@ -129,6 +136,27 @@ func TestPricingAliasCarriesPluginUsageSchemaAndTailExpr(t *testing.T) {
 	refreshed := pricingByModel(GetPricing())
 	assert.Equal(t, `u("seconds") * 2`, refreshed["alias-own-expr"].BillingExpr)
 	assert.Equal(t, "second", refreshed["alias-own-expr"].BillingUsageSchema["seconds"].Unit)
+
+	// Switch the alias from its own expression to a fixed price. Saving
+	// should invalidate the public cache without losing the usage schema
+	// or changing the price of the upstream or its other aliases.
+	change, err := GetModelPricing("alias-own-expr")
+	require.NoError(t, err)
+	change.Values = map[string]json.RawMessage{"ModelPrice": json.RawMessage("0.5")}
+	savedPrice, err := UpdateModelPricing(change)
+	require.NoError(t, err)
+	reloaded, err := GetModelPricing(change.Name)
+	require.NoError(t, err)
+	assert.Equal(t, savedPrice, reloaded)
+	assert.Equal(t, change.Values, reloaded.Values)
+	ordinary := pricingByModel(GetPricing())
+	require.Contains(t, ordinary, "alias-own-expr")
+	assert.Empty(t, ordinary["alias-own-expr"].BillingExpr)
+	assert.Empty(t, ordinary["alias-own-expr"].BillingMode)
+	assert.Equal(t, 0.5, ordinary["alias-own-expr"].ModelPrice)
+	assert.Equal(t, "second", ordinary["alias-own-expr"].BillingUsageSchema["seconds"].Unit)
+	assert.Equal(t, `u("seconds")`, ordinary["pricing-usage-model"].BillingExpr)
+	assert.Equal(t, `u("seconds")`, ordinary["alias-model"].BillingExpr)
 }
 
 func pricingByModel(pricings []Pricing) map[string]Pricing {

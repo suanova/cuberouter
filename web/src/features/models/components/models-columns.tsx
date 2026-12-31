@@ -313,7 +313,7 @@ export function useModelsColumns(vendors: Vendor[] = []): ColumnDef<Model>[] {
             items={endpointArray.map((ep) => (
               <StatusBadge
                 key={ep}
-                label={protocolLabel(ep)}
+                label={protocolLabel(ep, t)}
                 autoColor={ep}
                 size='sm'
               />

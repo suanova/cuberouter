@@ -47,8 +47,17 @@ type Model struct {
 	MatchedCount  int      `json:"matched_count,omitempty" gorm:"-"`
 }
 
+var ErrModelNameExists = errors.New("模型名称已存在")
+
 func (mi *Model) Insert() error {
-	return mi.insert(DB)
+	// Both creation paths must check the name inside serializable transactions.
+	// The nullable soft-delete column allows multiple active rows in a unique index.
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := checkModelNameAvailable(tx, 0, mi.ModelName); err != nil {
+			return err
+		}
+		return mi.insert(tx)
+	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
 }
 
 func (mi *Model) insert(tx *gorm.DB) error {
@@ -72,13 +81,15 @@ func (mi *Model) insert(tx *gorm.DB) error {
 	}).Error
 }
 
-func IsModelNameDuplicated(id int, name string) (bool, error) {
-	if name == "" {
-		return false, nil
+func checkModelNameAvailable(tx *gorm.DB, id int, name string) error {
+	var count int64
+	if err := tx.Model(&Model{}).Where("model_name = ? AND id <> ?", name, id).Count(&count).Error; err != nil {
+		return err
 	}
-	var cnt int64
-	err := DB.Model(&Model{}).Where("model_name = ? AND id <> ?", name, id).Count(&cnt).Error
-	return cnt > 0, err
+	if count > 0 {
+		return ErrModelNameExists
+	}
+	return nil
 }
 
 var ErrModelNameInUse = errors.New("An exact model with a channel or pricing cannot be renamed or reassigned.")
@@ -118,6 +129,9 @@ func (mi *Model) Update() error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var current Model
 		if err := lockForUpdate(tx).Select("model_name", "name_rule").First(&current, mi.Id).Error; err != nil {
+			return err
+		}
+		if err := checkModelNameAvailable(tx, mi.Id, mi.ModelName); err != nil {
 			return err
 		}
 		if current.ModelName == mi.ModelName && current.NameRule == mi.NameRule {

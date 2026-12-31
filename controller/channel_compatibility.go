@@ -35,9 +35,11 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"gorm.io/gorm"
 )
 
 // Only return controlled values. Upstream errors, bodies, headers, resolved URLs
@@ -82,7 +84,11 @@ func TestChannelCompatibility(c *gin.Context) {
 	}
 	channel, err := model.GetChannelById(id, true)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"success": false, "reason": "channel"})
+		status := http.StatusInternalServerError
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			status = http.StatusNotFound
+		}
+		c.JSON(status, gin.H{"success": false, "reason": "channel"})
 		return
 	}
 	if !slices.Contains(channel.GetModels(), req.Model) {
@@ -202,6 +208,10 @@ type compatibilitySample struct {
 	io.ReadCloser
 	mu   sync.Mutex
 	body bytes.Buffer
+
+	// Non-nil only while waiting for the upstream Gemini finishReason.
+	// The adaptor can synthesize [DONE] even on plain EOF.
+	pendingGeminiLine *bytes.Buffer
 }
 
 func (s *compatibilitySample) Read(p []byte) (int, error) {
@@ -212,7 +222,33 @@ func (s *compatibilitySample) Read(p []byte) (int, error) {
 	if remaining := maxBytes - s.body.Len(); remaining > 0 {
 		s.body.Write(p[:min(n, remaining)])
 	}
+	// A terminal event can arrive after the bounded usage sample. Keep at
+	// most one bounded SSE line across reads and stop once it is confirmed.
+	if pending := s.pendingGeminiLine; pending != nil {
+		for part := range bytes.Lines(p[:n]) {
+			pending.Write(part[:min(len(part), maxBytes-pending.Len())])
+			if part[len(part)-1] != '\n' {
+				break
+			}
+			if geminiFinishLine(pending.Bytes()) {
+				s.pendingGeminiLine = nil
+				break
+			}
+			pending.Reset()
+		}
+	}
 	return n, err
+}
+
+func geminiFinishLine(line []byte) bool {
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	return ok && gjson.ValidBytes(payload) && gjson.GetBytes(payload, "candidates.0.finishReason").Str != ""
+}
+
+func (s *compatibilitySample) missingGeminiFinish() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingGeminiLine != nil && !geminiFinishLine(s.pendingGeminiLine.Bytes())
 }
 
 // OpenAI's non-streaming handler fills in missing completion tokens locally
@@ -323,8 +359,14 @@ func (e *compatibilityEvidence) inspectResponse(body []byte, endpoint constant.E
 				e.EndEvent = "finish_reason"
 			}
 		case constant.EndpointTypeOpenAIResponse:
-			e.ShapeOK = e.ShapeOK || (event == "response.output_text.delta" && root.Get("delta").Type == gjson.String) || (event == "response.completed" && root.Get("response.output").IsArray())
-			if event == "response.completed" && e.ShapeOK {
+			completed := event == "response.completed" || event == "response.done"
+			if completed && (relaycommon.IsNonBillableResponsesStatus([]byte(root.Get("response.status").Raw)) || root.Get("response.error").String() != "") {
+				e.ShapeOK = false
+				e.EndEvent = ""
+				return
+			}
+			e.ShapeOK = e.ShapeOK || (event == "response.output_text.delta" && root.Get("delta").Type == gjson.String) || (completed && root.Get("response.output").IsArray())
+			if completed && e.ShapeOK {
 				e.EndEvent = event
 			}
 		case constant.EndpointTypeAnthropic:

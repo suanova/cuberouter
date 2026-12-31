@@ -49,6 +49,7 @@ type ListProps = DraftProps & {
   active?: string
   statuses: Map<string, EditorStatus>
   channelId?: number
+  connectionChanged: boolean
   canOperate: boolean
   onSelect: (name: string) => void
 }
@@ -139,11 +140,17 @@ export function ModelList(props: ListProps) {
           size='sm'
           variant='outline'
           className='w-full'
+          disabled={props.connectionChanged}
           onClick={() => setOpen(true)}
         >
           <Download />
           {t('Fetch from Upstream')}
         </Button>
+      )}
+      {canFetch && props.connectionChanged && (
+        <p className='text-muted-foreground text-xs'>
+          {t('Save connection changes before fetching models.')}
+        </p>
       )}
       {props.names.length > 0 && (
         <select

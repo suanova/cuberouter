@@ -110,15 +110,6 @@ func CreateModelMeta(c *gin.Context) {
 		common.ApiErrorMsg(c, "模型名称不能为空")
 		return
 	}
-	// 名称冲突检查
-	if dup, err := model.IsModelNameDuplicated(0, m.ModelName); err != nil {
-		common.ApiError(c, err)
-		return
-	} else if dup {
-		common.ApiErrorMsg(c, "模型名称已存在")
-		return
-	}
-
 	if err := m.Insert(); err != nil {
 		common.ApiError(c, err)
 		return
@@ -148,15 +139,6 @@ func UpdateModelMeta(c *gin.Context) {
 			return
 		}
 	} else {
-		// 名称冲突检查
-		if dup, err := model.IsModelNameDuplicated(m.Id, m.ModelName); err != nil {
-			common.ApiError(c, err)
-			return
-		} else if dup {
-			common.ApiErrorMsg(c, "模型名称已存在")
-			return
-		}
-
 		if err := m.Update(); errors.Is(err, model.ErrModelNameInUse) {
 			c.JSON(http.StatusConflict, gin.H{"success": false, "reason": "model_name_in_use", "message": err.Error()})
 			return

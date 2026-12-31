@@ -127,9 +127,13 @@ export function parseSimpleTokenPricing(
   if ((tier.conditions?.length ?? 0) > 0) return null
   if (Number(tier.image_output_unit_cost) > 0) return null
 
-  const audioInputCost = Number(tier.audio_input_unit_cost) || 0
-  const audioOutputCost = Number(tier.audio_output_unit_cost) || 0
-  if (audioOutputCost > 0 && audioInputCost <= 0) return null
+  // Explicit zero audio input is editable; a missing audio input is not.
+  if (
+    Number(tier.audio_output_unit_cost) > 0 &&
+    !expressionUsesVar(expr, 'ai')
+  ) {
+    return null
+  }
 
   const lanePrices = { ...EMPTY_LANE_PRICES }
   const laneEnabled = { ...EMPTY_LANE_ENABLED }
@@ -198,6 +202,7 @@ export type SimpleTokenPrices = {
 }
 
 export type SimpleTokenTier = SimpleTokenPrices & {
+  id: string
   label: string
   maxLen: string
 }
@@ -277,6 +282,7 @@ export function parseSimpleTieredPricing(
     }
 
     tiers.push({
+      id: `tier-${index}`,
       label: tier.label || `tier_${index + 1}`,
       maxLen,
       inputPrice: usdPriceToDisplay(Number(tier.input_unit_cost) || 0),
@@ -339,11 +345,12 @@ function parseTextPriceBody(body: string): SimpleTokenPrices | null {
   }
 }
 
-export function buildSimplePeakExpression(input: SimplePeakPricing) {
-  const timezone = input.timezone.trim()
-  if (!timezone || input.windows.length === 0) return ''
-
-  const windowExprs = input.windows.map(
+function peakCondition({
+  timezone,
+  weekdaysOnly,
+  windows,
+}: Pick<SimplePeakPricing, 'timezone' | 'weekdaysOnly' | 'windows'>) {
+  const windowExprs = windows.map(
     (window) =>
       `hour("${timezone}") >= ${window.start.trim()} && hour("${timezone}") < ${window.end.trim()}`
   )
@@ -351,9 +358,15 @@ export function buildSimplePeakExpression(input: SimplePeakPricing) {
     windowExprs.length === 1
       ? `(${windowExprs[0]})`
       : `(${windowExprs.map((expr) => `(${expr})`).join(' || ')})`
-  const condition = input.weekdaysOnly
+  return weekdaysOnly
     ? `(weekday("${timezone}") >= 1 && weekday("${timezone}") <= 5 && ${timeCondition})`
     : timeCondition
+}
+
+export function buildSimplePeakExpression(input: SimplePeakPricing) {
+  const timezone = input.timezone.trim()
+  if (!timezone || input.windows.length === 0) return ''
+  const condition = peakCondition({ ...input, timezone })
   const peakLabel = (input.peakLabel || '高峰').replaceAll('"', '')
   const offPeakLabel = (input.offPeakLabel || '空闲').replaceAll('"', '')
 
@@ -380,7 +393,7 @@ export function parseSimplePeakPricing(
   const offPeakPrices = parseTextPriceBody(offPeakBody)
   if (!peakPrices || !offPeakPrices) return null
 
-  let condition = rawCondition.trim()
+  const condition = rawCondition.trim()
   let timezone = ''
   let weekdaysOnly = false
 
@@ -391,13 +404,11 @@ export function parseSimplePeakPricing(
     if (!weekdayMatch || weekdayMatch[1] !== weekdayMatch[2]) return null
     timezone = weekdayMatch[1]
     weekdaysOnly = true
-    condition = condition.replace(weekdayMatch[0], '')
   }
 
   const hourRe =
     /hour\("([^"]+)"\)\s*>=\s*(\d+)\s*&&\s*hour\("([^"]+)"\)\s*<\s*(\d+)/g
   const windows: PeakTimeWindow[] = []
-  let leftover = condition
   let windowMatch: RegExpExecArray | null
   while ((windowMatch = hourRe.exec(condition)) !== null) {
     if (windowMatch[1] !== windowMatch[3]) return null
@@ -419,11 +430,17 @@ export function parseSimplePeakPricing(
       start: String(start),
       end: String(end),
     })
-    leftover = leftover.replace(windowMatch[0], '')
   }
 
   if (!timezone || windows.length === 0) return null
-  if (leftover.replaceAll(/[\s()|&]/g, '') !== '') return null
+  // Only expose conditions whose operators and grouping survive a round trip.
+  const expected = peakCondition({ timezone, weekdaysOnly, windows })
+  if (
+    stripOuterParens(condition).replaceAll(/\s/g, '') !==
+    stripOuterParens(expected).replaceAll(/\s/g, '')
+  ) {
+    return null
+  }
 
   return {
     timezone,
@@ -521,6 +538,15 @@ export type SimpleImagePixelTier = {
   price: string
 }
 
+export function imageTokensForMegapixels(megapixels: string) {
+  // Parse whole pixels before flooring. Floating-point MP multiplication can
+  // put an exact boundary such as 0.063744 MP just below its 249th token.
+  const [whole, fraction = ''] = megapixels.trim().split('.')
+  const pixels =
+    Number(whole) * 1_000_000 + Number(fraction.padEnd(6, '0').slice(0, 6))
+  return Number.isSafeInteger(pixels) ? Math.floor(pixels / 256) : Number.NaN
+}
+
 export function buildSimpleImagePixelExpression(tiers: SimpleImagePixelTier[]) {
   if (tiers.length === 0) return ''
 
@@ -540,7 +566,7 @@ export function buildSimpleImagePixelExpression(tiers: SimpleImagePixelTier[]) {
     }
     const body = `tier("${label.replaceAll('"', '')}", ${constant})`
     if (index < tiers.length - 1) {
-      const tokens = Math.floor((Number(tier.maxMp) * 1_000_000) / 256)
+      const tokens = imageTokensForMegapixels(tier.maxMp)
       parts.push(`c <= ${tokens} ? ${body}`)
     } else {
       parts.push(body)
@@ -579,7 +605,7 @@ export function parseSimpleImagePixelPricing(
 
     if (threshold !== null) {
       if (
-        !Number.isInteger(threshold) ||
+        !Number.isSafeInteger(threshold * 256) ||
         threshold <= 0 ||
         threshold <= previousThreshold
       ) {
