@@ -44,7 +44,16 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
-	return policy.SetupRequestHeader(c, req, info)
+	if err := policy.SetupRequestHeader(c, req, info); err != nil {
+		return err
+	}
+	// 转写请求的上游报文是网关重建的 JSON（音频经 url/audio_url/audio_data 传入）；
+	// SetupApiRequestHeader 对转写模式故意不转发客户端 Content-Type（客户端多为
+	// multipart/form-data），这里补上 JSON 类型。
+	if info.RelayMode == constant.RelayModeAudioTranscription {
+		req.Set("Content-Type", "application/json")
+	}
+	return nil
 }
 
 func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) (any, error) {
@@ -63,6 +72,9 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 }
 
 func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
+	if info.RelayMode == constant.RelayModeAudioTranscription {
+		return buildASRRequest(c, info, request)
+	}
 	if info.RelayMode != constant.RelayModeAudioSpeech {
 		return nil, fmt.Errorf("astraflow: unsupported audio relay mode %d", info.RelayMode)
 	}
@@ -116,8 +128,11 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
-	if info.RelayMode == constant.RelayModeAudioSpeech {
+	switch info.RelayMode {
+	case constant.RelayModeAudioSpeech:
 		return handleAudioSpeechResponse(c, resp, info)
+	case constant.RelayModeAudioTranscription:
+		return handleAudioTranscriptionResponse(c, resp, info)
 	}
 	return policy.DoResponse(c, resp, info)
 }

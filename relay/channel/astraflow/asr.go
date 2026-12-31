@@ -1,0 +1,718 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package astraflow
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+
+	"github.com/gin-gonic/gin"
+)
+
+// 转写会话的请求态（response_format / language / 字级时间戳开关）在
+// ConvertAudioRequest 里解析，供 DoResponse 按客户端要求的形状回写。
+const (
+	contextKeyASRResponseFormat = "astraflow_asr_response_format"
+	contextKeyASRLanguage       = "astraflow_asr_language"
+	contextKeyASRWantWords      = "astraflow_asr_want_words"
+	defaultASRResponseFormat    = "json"
+)
+
+// asrResponseFormats 是网关对外承诺的 response_format 取值（与 OpenAI
+// /v1/audio/transcriptions 契约一致）。上游始终只返回 JSON，形状转换由网关完成。
+var asrResponseFormats = map[string]struct{}{
+	"json":         {},
+	"text":         {},
+	"verbose_json": {},
+	"srt":          {},
+	"vtt":          {},
+}
+
+// asrFormatMIME 把 metadata.format 映射为 audio_data data URI 的 MIME 类型，
+// 上游要求 MIME 与实际编码一致并与 format 对应。
+var asrFormatMIME = map[string]string{
+	"wav":  "audio/wav",
+	"mp3":  "audio/mpeg",
+	"opus": "audio/opus",
+	"pcm":  "audio/pcm",
+	"aac":  "audio/aac",
+	"amr":  "audio/amr",
+}
+
+// asrExtensionFormats 把上传文件后缀归一到上游 metadata.format 的取值。
+var asrExtensionFormats = map[string]string{
+	".wav":  "wav",
+	".wave": "wav",
+	".mp3":  "mp3",
+	".opus": "opus",
+	".ogg":  "opus",
+	".oga":  "opus",
+	".pcm":  "pcm",
+	".aac":  "aac",
+	".amr":  "amr",
+}
+
+var asrContentTypeFormats = map[string]string{
+	"audio/wav":   "wav",
+	"audio/x-wav": "wav",
+	"audio/wave":  "wav",
+	"audio/mpeg":  "mp3",
+	"audio/mp3":   "mp3",
+	"audio/opus":  "opus",
+	"audio/ogg":   "opus",
+	"audio/pcm":   "pcm",
+	"audio/l16":   "pcm",
+	"audio/aac":   "aac",
+	"audio/amr":   "amr",
+}
+
+// asrUpstreamRequest 是 ModelVerse /v1/audio/transcriptions 的 JSON 报文。
+// 上游 additionalProperties=false：只发送白名单字段（OpenAI 表单里的 temperature
+// 等参数不得透传，否则上游会以 "invalid audio_transcriptions request parameters" 拒绝）。
+type asrUpstreamRequest struct {
+	Model     string                     `json:"model"`
+	URL       string                     `json:"url,omitempty"`
+	AudioURL  string                     `json:"audio_url,omitempty"`
+	AudioData string                     `json:"audio_data,omitempty"`
+	Language  string                     `json:"language,omitempty"`
+	Prompt    string                     `json:"prompt,omitempty"`
+	Metadata  map[string]json.RawMessage `json:"metadata"`
+}
+
+// buildASRRequest 把 OpenAI 风格的 /v1/audio/transcriptions 请求（multipart 上传
+// file，或 JSON 直传 url/audio_url/audio_data）成形为 ModelVerse 的 JSON 报文。
+func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
+	responseFormat := strings.ToLower(strings.TrimSpace(request.ResponseFormat))
+	if responseFormat == "" {
+		responseFormat = defaultASRResponseFormat
+	}
+	if _, ok := asrResponseFormats[responseFormat]; !ok {
+		return nil, asrBadRequestError(fmt.Errorf("unsupported response_format %q", request.ResponseFormat))
+	}
+	if asrStreamRequested(request.Stream) {
+		return nil, asrBadRequestError(errors.New("streaming transcription is not supported"))
+	}
+
+	metadata, err := parseASRMetadata(request.Metadata)
+	if err != nil {
+		return nil, asrBadRequestError(fmt.Errorf("invalid metadata: %w", err))
+	}
+	language, err := parseASRStringField(request.Language, "language")
+	if err != nil {
+		return nil, asrBadRequestError(err)
+	}
+
+	var form *multipart.Form
+	if strings.Contains(strings.ToLower(c.Request.Header.Get("Content-Type")), "multipart/form-data") {
+		parsed, err := common.ParseMultipartFormReusable(c)
+		if err != nil {
+			return nil, asrBadRequestError(fmt.Errorf("failed to parse multipart form: %w", err))
+		}
+		form = parsed
+	}
+
+	payload := asrUpstreamRequest{
+		Model:     info.UpstreamModelName,
+		URL:       request.URL,
+		AudioURL:  request.AudioURL,
+		AudioData: request.AudioData,
+		Language:  language,
+		Prompt:    request.Prompt,
+	}
+	if payload.Model == "" {
+		payload.Model = request.Model
+	}
+	if payload.Prompt == "" {
+		payload.Prompt = request.Instructions
+	}
+
+	var fileData []byte
+	inferredFormat := ""
+	if payload.URL == "" && payload.AudioURL == "" && payload.AudioData == "" {
+		if form == nil {
+			return nil, asrBadRequestError(errors.New("audio source is required: url, audio_url, audio_data or file"))
+		}
+		fileHeaders := form.File["file"]
+		if len(fileHeaders) == 0 {
+			return nil, asrBadRequestError(errors.New("file is required"))
+		}
+		fileHeader := fileHeaders[0]
+		file, err := fileHeader.Open()
+		if err != nil {
+			return nil, asrBadRequestError(fmt.Errorf("failed to open audio file: %w", err))
+		}
+		data, readErr := io.ReadAll(file)
+		_ = file.Close()
+		if readErr != nil {
+			return nil, asrBadRequestError(fmt.Errorf("failed to read audio file: %w", readErr))
+		}
+		if len(data) == 0 {
+			return nil, asrBadRequestError(errors.New("audio file is empty"))
+		}
+		fileData = data
+		inferredFormat = asrFormatFromFilename(fileHeader.Filename)
+		if inferredFormat == "" {
+			inferredFormat = asrFormatFromContentType(fileHeader.Header.Get("Content-Type"))
+		}
+	}
+
+	format, err := asrMetadataFormat(metadata)
+	if err != nil {
+		return nil, asrBadRequestError(err)
+	}
+	if format == "" {
+		format = inferredFormat
+	}
+	if format == "" {
+		if fileData != nil {
+			return nil, asrBadRequestError(errors.New("cannot determine audio format: use a .wav/.mp3/.opus/.pcm/.aac/.amr file or set metadata.format"))
+		}
+		return nil, asrBadRequestError(errors.New("metadata.format is required"))
+	}
+	if fileData != nil {
+		mimeType := asrFormatMIME[strings.ToLower(format)]
+		if mimeType == "" {
+			return nil, asrBadRequestError(fmt.Errorf("unsupported audio format %q", format))
+		}
+		payload.AudioData = "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(fileData)
+	}
+	formatJSON, err := common.Marshal(format)
+	if err != nil {
+		return nil, asrBadRequestError(fmt.Errorf("failed to encode metadata.format: %w", err))
+	}
+	metadata["format"] = json.RawMessage(formatJSON)
+	payload.Metadata = metadata
+
+	var granularities []string
+	if form != nil {
+		granularities = append(granularities, form.Value["timestamp_granularities[]"]...)
+		granularities = append(granularities, form.Value["timestamp_granularities"]...)
+	} else if storage, err := common.GetBodyStorage(c); err == nil {
+		if body, err := storage.Bytes(); err == nil {
+			var extra struct {
+				TimestampGranularities []string `json:"timestamp_granularities"`
+				BracketGranularities   []string `json:"timestamp_granularities[]"`
+			}
+			if common.Unmarshal(body, &extra) == nil {
+				granularities = append(granularities, extra.TimestampGranularities...)
+				granularities = append(granularities, extra.BracketGranularities...)
+			}
+		}
+	}
+	wantWords := false
+	for _, granularity := range granularities {
+		if strings.EqualFold(strings.TrimSpace(granularity), "word") {
+			wantWords = true
+			break
+		}
+	}
+
+	jsonData, err := common.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("error marshalling astraflow asr request: %w", err)
+	}
+	c.Set(contextKeyASRResponseFormat, responseFormat)
+	c.Set(contextKeyASRLanguage, language)
+	c.Set(contextKeyASRWantWords, wantWords)
+	return bytes.NewReader(jsonData), nil
+}
+
+func asrBadRequestError(err error) error {
+	return types.NewOpenAIError(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest)
+}
+
+func asrFormatFromFilename(name string) string {
+	return asrExtensionFormats[strings.ToLower(filepath.Ext(name))]
+}
+
+func asrFormatFromContentType(contentType string) string {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mediaType = contentType
+	}
+	return asrContentTypeFormats[strings.ToLower(strings.TrimSpace(mediaType))]
+}
+
+func parseASRMetadata(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return map[string]json.RawMessage{}, nil
+	}
+	if trimmed[0] == '"' {
+		// multipart 表单的 metadata 字段会被 processFormMap 序列化成 JSON 字符串。
+		var encoded string
+		if err := common.Unmarshal(trimmed, &encoded); err != nil {
+			return nil, err
+		}
+		trimmed = bytes.TrimSpace([]byte(encoded))
+		if len(trimmed) == 0 {
+			return map[string]json.RawMessage{}, nil
+		}
+	}
+	var metadata map[string]json.RawMessage
+	if err := common.Unmarshal(trimmed, &metadata); err != nil {
+		return nil, err
+	}
+	if metadata == nil {
+		metadata = map[string]json.RawMessage{}
+	}
+	return metadata, nil
+}
+
+func asrMetadataFormat(metadata map[string]json.RawMessage) (string, error) {
+	raw, ok := metadata["format"]
+	if !ok {
+		return "", nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	var format string
+	if err := common.Unmarshal(trimmed, &format); err != nil {
+		return "", errors.New("metadata.format must be a string")
+	}
+	return strings.TrimSpace(format), nil
+}
+
+func parseASRStringField(raw json.RawMessage, field string) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	var value string
+	if err := common.Unmarshal(trimmed, &value); err != nil {
+		return "", fmt.Errorf("invalid %s: %w", field, err)
+	}
+	return strings.TrimSpace(value), nil
+}
+
+func asrStreamRequested(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if trimmed[0] == '"' {
+		var encoded string
+		if err := common.Unmarshal(trimmed, &encoded); err != nil {
+			return false
+		}
+		trimmed = []byte(strings.TrimSpace(encoded))
+	}
+	requested, err := strconv.ParseBool(string(trimmed))
+	return err == nil && requested
+}
+
+// asrSentence / asrWord 是 ModelVerse 转写响应里的句级与字级时间轴。
+type asrSentence struct {
+	SentenceID int       `json:"sentence_id"`
+	BeginTime  *float64  `json:"begin_time"`
+	EndTime    *float64  `json:"end_time"`
+	Text       string    `json:"text"`
+	SpeakerID  *int      `json:"speaker_id"`
+	Words      []asrWord `json:"words"`
+}
+
+type asrWord struct {
+	Text        string   `json:"text"`
+	BeginTime   *float64 `json:"begin_time"`
+	EndTime     *float64 `json:"end_time"`
+	Punctuation string   `json:"punctuation"`
+	SpeakerID   *int     `json:"speaker_id"`
+}
+
+type asrUsagePayload struct {
+	Duration     float64 `json:"duration"`
+	InputTokens  int     `json:"input_tokens"`
+	OutputTokens int     `json:"output_tokens"`
+	TotalTokens  int     `json:"total_tokens"`
+}
+
+type asrOutput struct {
+	Text      *string          `json:"text"`
+	Sentence  *asrSentence     `json:"sentence"`
+	Sentences []asrSentence    `json:"sentences"`
+	Usage     *asrUsagePayload `json:"usage"`
+	Output    *asrOutput       `json:"output"`
+}
+
+type asrResponse struct {
+	Text      *string          `json:"text"`
+	Sentence  *asrSentence     `json:"sentence"`
+	Sentences []asrSentence    `json:"sentences"`
+	Output    *asrOutput       `json:"output"`
+	Usage     *asrUsagePayload `json:"usage"`
+}
+
+// resolveText 按上游文档约定以 output.text 为准，兼容顶层 text 与嵌套 output.output。
+func (r *asrResponse) resolveText() string {
+	if r == nil {
+		return ""
+	}
+	if r.Output != nil {
+		if r.Output.Text != nil {
+			return *r.Output.Text
+		}
+		if r.Output.Output != nil && r.Output.Output.Text != nil {
+			return *r.Output.Output.Text
+		}
+	}
+	if r.Text != nil {
+		return *r.Text
+	}
+	return ""
+}
+
+func (r *asrResponse) resolveSentences() []asrSentence {
+	if r == nil {
+		return nil
+	}
+	if r.Output != nil {
+		if len(r.Output.Sentences) > 0 {
+			return r.Output.Sentences
+		}
+		if r.Output.Sentence != nil {
+			return []asrSentence{*r.Output.Sentence}
+		}
+		if r.Output.Output != nil {
+			if len(r.Output.Output.Sentences) > 0 {
+				return r.Output.Output.Sentences
+			}
+			if r.Output.Output.Sentence != nil {
+				return []asrSentence{*r.Output.Output.Sentence}
+			}
+		}
+	}
+	if len(r.Sentences) > 0 {
+		return r.Sentences
+	}
+	if r.Sentence != nil {
+		return []asrSentence{*r.Sentence}
+	}
+	return nil
+}
+
+func (r *asrResponse) resolveUsage() *asrUsagePayload {
+	if r == nil {
+		return nil
+	}
+	if r.Usage != nil {
+		return r.Usage
+	}
+	if r.Output != nil {
+		if r.Output.Usage != nil {
+			return r.Output.Usage
+		}
+		if r.Output.Output != nil {
+			return r.Output.Output.Usage
+		}
+	}
+	return nil
+}
+
+type asrJSONResponse struct {
+	Text  string         `json:"text"`
+	Usage *asrTokenUsage `json:"usage,omitempty"`
+}
+
+type asrTokenUsage struct {
+	Type         string `json:"type"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	TotalTokens  int    `json:"total_tokens"`
+}
+
+type asrVerboseWord struct {
+	Word  string  `json:"word"`
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
+type asrVerboseResponse struct {
+	Task     string           `json:"task"`
+	Language string           `json:"language,omitempty"`
+	Duration float64          `json:"duration"`
+	Text     string           `json:"text"`
+	Segments []dto.Segment    `json:"segments"`
+	Words    []asrVerboseWord `json:"words,omitempty"`
+	Usage    *asrTokenUsage   `json:"usage,omitempty"`
+}
+
+type asrSubtitleEntry struct {
+	startMs float64
+	endMs   float64
+	text    string
+}
+
+// handleAudioTranscriptionResponse 解析 ModelVerse 转写响应，按客户端的
+// response_format 回写 OpenAI 兼容形状，并把上游 input_tokens/output_tokens
+// 原样作为 prompt/completion token 结算（模型按输入/输出 token 分别计价）。
+func handleAudioTranscriptionResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (any, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("failed to read astraflow transcription response: %w", err),
+			types.ErrorCodeReadResponseBodyFailed,
+			http.StatusInternalServerError,
+		)
+	}
+	var parsed asrResponse
+	if err := common.Unmarshal(body, &parsed); err != nil {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("failed to parse astraflow transcription response: %w", err),
+			types.ErrorCodeBadResponse,
+			http.StatusInternalServerError,
+		)
+	}
+
+	text := parsed.resolveText()
+	sentences := parsed.resolveSentences()
+	if text == "" && len(sentences) > 0 {
+		var builder strings.Builder
+		for _, sentence := range sentences {
+			builder.WriteString(sentence.Text)
+		}
+		text = builder.String()
+	}
+
+	rawUsage := parsed.resolveUsage()
+	usage := asrQuotaUsage(rawUsage, info)
+	tokenUsage := asrTokenUsagePayload(rawUsage, usage)
+
+	responseFormat := c.GetString(contextKeyASRResponseFormat)
+	if responseFormat == "" {
+		if request, ok := info.Request.(*dto.AudioRequest); ok {
+			responseFormat = strings.ToLower(strings.TrimSpace(request.ResponseFormat))
+		}
+	}
+	if responseFormat == "" {
+		responseFormat = defaultASRResponseFormat
+	}
+	language := c.GetString(contextKeyASRLanguage)
+	duration := asrDurationSeconds(rawUsage, sentences)
+
+	switch responseFormat {
+	case "text":
+		c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(text))
+		return usage, nil
+	case "verbose_json":
+		payload := asrVerboseResponse{
+			Task:     "transcribe",
+			Language: language,
+			Duration: duration,
+			Text:     text,
+			Segments: asrVerboseSegments(sentences),
+			Usage:    tokenUsage,
+		}
+		if c.GetBool(contextKeyASRWantWords) {
+			payload.Words = asrVerboseWords(sentences)
+		}
+		return usage, writeASRJSON(c, payload)
+	case "srt":
+		entries := asrSubtitleEntries(sentences, text, duration)
+		c.Data(http.StatusOK, "application/x-subrip; charset=utf-8", []byte(buildASRSubtitle(entries, false)))
+		return usage, nil
+	case "vtt":
+		entries := asrSubtitleEntries(sentences, text, duration)
+		c.Data(http.StatusOK, "text/vtt; charset=utf-8", []byte(buildASRSubtitle(entries, true)))
+		return usage, nil
+	default:
+		return usage, writeASRJSON(c, asrJSONResponse{Text: text, Usage: tokenUsage})
+	}
+}
+
+func writeASRJSON(c *gin.Context, payload any) *types.NewAPIError {
+	data, err := common.Marshal(payload)
+	if err != nil {
+		return types.NewErrorWithStatusCode(
+			fmt.Errorf("failed to marshal astraflow transcription response: %w", err),
+			types.ErrorCodeBadResponse,
+			http.StatusInternalServerError,
+		)
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", data)
+	return nil
+}
+
+// asrQuotaUsage 把上游 usage 映射成计费 usage。上游 token 数来自响应，负数
+// 钳到 0、超大值饱和到 int32 边界；缺失用量时回退到请求估算（与 STT 既有兜底一致）。
+func asrQuotaUsage(raw *asrUsagePayload, info *relaycommon.RelayInfo) *dto.Usage {
+	usage := &dto.Usage{}
+	if raw != nil {
+		usage.PromptTokens = clampASRTokenCount(raw.InputTokens)
+		usage.CompletionTokens = clampASRTokenCount(raw.OutputTokens)
+		if usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
+			usage.PromptTokens = clampASRTokenCount(raw.TotalTokens)
+		}
+	}
+	if usage.PromptTokens == 0 && usage.CompletionTokens == 0 && info != nil {
+		usage.PromptTokens = clampASRTokenCount(info.GetEstimatePromptTokens())
+	}
+	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	return usage
+}
+
+func clampASRTokenCount(n int) int {
+	if n < 0 {
+		return 0
+	}
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return n
+}
+
+func asrTokenUsagePayload(raw *asrUsagePayload, usage *dto.Usage) *asrTokenUsage {
+	if raw == nil {
+		return nil
+	}
+	return &asrTokenUsage{
+		Type:         "tokens",
+		InputTokens:  usage.PromptTokens,
+		OutputTokens: usage.CompletionTokens,
+		TotalTokens:  usage.TotalTokens,
+	}
+}
+
+func asrDurationSeconds(raw *asrUsagePayload, sentences []asrSentence) float64 {
+	if raw != nil && raw.Duration > 0 {
+		return raw.Duration
+	}
+	var maxEnd float64
+	for _, sentence := range sentences {
+		if sentence.EndTime != nil && *sentence.EndTime > maxEnd {
+			maxEnd = *sentence.EndTime
+		}
+	}
+	return maxEnd / 1000
+}
+
+func asrMilliseconds(value *float64) float64 {
+	if value == nil {
+		return 0
+	}
+	return *value
+}
+
+func asrVerboseSegments(sentences []asrSentence) []dto.Segment {
+	segments := make([]dto.Segment, 0, len(sentences))
+	for i, sentence := range sentences {
+		id := sentence.SentenceID
+		if id == 0 {
+			id = i + 1
+		}
+		segments = append(segments, dto.Segment{
+			Id:     id,
+			Start:  asrMilliseconds(sentence.BeginTime) / 1000,
+			End:    asrMilliseconds(sentence.EndTime) / 1000,
+			Text:   sentence.Text,
+			Tokens: []int{},
+		})
+	}
+	return segments
+}
+
+func asrVerboseWords(sentences []asrSentence) []asrVerboseWord {
+	var words []asrVerboseWord
+	for _, sentence := range sentences {
+		for _, word := range sentence.Words {
+			words = append(words, asrVerboseWord{
+				Word:  word.Text + word.Punctuation,
+				Start: asrMilliseconds(word.BeginTime) / 1000,
+				End:   asrMilliseconds(word.EndTime) / 1000,
+			})
+		}
+	}
+	return words
+}
+
+func asrSubtitleEntries(sentences []asrSentence, text string, duration float64) []asrSubtitleEntry {
+	if len(sentences) == 0 {
+		if text == "" {
+			return nil
+		}
+		return []asrSubtitleEntry{{startMs: 0, endMs: duration * 1000, text: text}}
+	}
+	entries := make([]asrSubtitleEntry, 0, len(sentences))
+	for _, sentence := range sentences {
+		endMs := asrMilliseconds(sentence.EndTime)
+		if sentence.EndTime == nil {
+			endMs = duration * 1000
+		}
+		entries = append(entries, asrSubtitleEntry{
+			startMs: asrMilliseconds(sentence.BeginTime),
+			endMs:   endMs,
+			text:    sentence.Text,
+		})
+	}
+	return entries
+}
+
+func formatASRTimestamp(ms float64, separator string) string {
+	if math.IsNaN(ms) || ms < 0 {
+		ms = 0
+	}
+	// 时间轴来自上游，异常大值钳到 ~3 万年后避免 float→int64 溢出。
+	if ms > 1e15 {
+		ms = 1e15
+	}
+	total := int64(math.Round(ms))
+	hours := total / 3600000
+	minutes := (total % 3600000) / 60000
+	seconds := (total % 60000) / 1000
+	millis := total % 1000
+	return fmt.Sprintf("%02d:%02d:%02d%s%03d", hours, minutes, seconds, separator, millis)
+}
+
+func buildASRSubtitle(entries []asrSubtitleEntry, vtt bool) string {
+	var builder strings.Builder
+	separator := ","
+	if vtt {
+		builder.WriteString("WEBVTT\n\n")
+		separator = "."
+	}
+	for idx, entry := range entries {
+		if !vtt {
+			fmt.Fprintf(&builder, "%d\n", idx+1)
+		}
+		start := formatASRTimestamp(entry.startMs, separator)
+		end := formatASRTimestamp(entry.endMs, separator)
+		fmt.Fprintf(&builder, "%s --> %s\n%s\n\n", start, end, entry.text)
+	}
+	return builder.String()
+}

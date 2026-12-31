@@ -17,6 +17,14 @@ type AudioRequest struct {
 	Speed          *float64        `json:"speed,omitempty"`
 	StreamFormat   string          `json:"stream_format,omitempty"`
 	Metadata       json.RawMessage `json:"metadata,omitempty"`
+	// 语音转写（/v1/audio/transcriptions）：音频来源与通用参数。
+	// 上游支持 url / audio_url / audio_data 三种来源；Stream 用 RawMessage 兼容
+	// JSON 布尔值与传统表单里的字符串 "true"/"false"。
+	URL       string          `json:"url,omitempty"`
+	AudioURL  string          `json:"audio_url,omitempty"`
+	AudioData string          `json:"audio_data,omitempty"`
+	Prompt    string          `json:"prompt,omitempty"`
+	Stream    json.RawMessage `json:"stream,omitempty"`
 	// vllm-omini
 	TaskType                json.RawMessage `json:"task_type,omitempty"`
 	Language                json.RawMessage `json:"language,omitempty"`

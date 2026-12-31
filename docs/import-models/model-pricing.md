@@ -70,6 +70,23 @@ MiniMax t2a_v2 这类按字符计费的上游,`astraflow` 适配器把 `usage_ch
   结算以 `usage_characters` 为准;预扣按输入 rune 数估算,汉字场景会略低于实际,
   结算时补差。
 
+## 2.2 语音转写(ASR,按输入/输出 token)
+
+上游回显 `usage.input_tokens` / `output_tokens` 的转写模型(如 ModelVerse 的
+`qwen-audio-3.1-asr-flash`)走普通的按 token 倍率模式:
+
+| 上游报价(元/1M token) | 配置 |
+|---|---|
+| 输入 0.8 / 输出 2.7 | `ModelRatio = 0.8 / 14.6 = 0.05479452054794521`,`CompletionRatio = 2.7 / 0.8 = 3.375` |
+
+- 网关把 OpenAI 风格 `/v1/audio/transcriptions`(multipart 上传 `file`)转成上游的
+  JSON 报文(文件编码为 `audio_data` data URI + `metadata.format`);JSON 直传
+  `url` / `audio_url` / `audio_data` 也可用。
+- 结算用响应 `usage` 的 `input_tokens` / `output_tokens` 作为 prompt/completion
+  token;预扣按上传文件时长以 1000 token/分钟估算(解析不了时长的格式退回 0)。
+- `response_format` 由网关按上游 JSON 结果转换(json / text / verbose_json /
+  srt / vtt);仅支持同步非流式。
+
 ## 3. 表达式 tiered_expr(分时/阶梯/缓存写入 1h)
 
 详细语法见本文下半部分与 `pkg/billingexpr/expr.md`。核心:

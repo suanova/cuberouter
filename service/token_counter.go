@@ -14,8 +14,8 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	constant2 "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -197,6 +197,12 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		return 0, nil
 	}
 	if info.RelayMode == constant2.RelayModeAudioTranscription || info.RelayMode == constant2.RelayModeAudioTranslation {
+		// JSON 转写请求（音频走 data URI / URL）没有 multipart 上传文件，无法按
+		// 时长预扣估算；跳过估算，由结算时的响应 usage 兜底。
+		contentType := strings.ToLower(c.Request.Header.Get("Content-Type"))
+		if !strings.Contains(contentType, gin.MIMEMultipartPOSTForm) {
+			return 0, nil
+		}
 		multiForm, err := common.ParseMultipartFormReusable(c)
 		if err != nil {
 			return 0, fmt.Errorf("error parsing multipart form: %v", err)
@@ -213,7 +219,10 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 			ext := filepath.Ext(fileHeader.Filename)
 			duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
 			if err != nil {
-				return 0, fmt.Errorf("error getting audio duration: %v", err)
+				// 本地解析器不支持的格式（如 amr/pcm）或损坏文件不做时长估算，
+				// 交给上游校验并以实际 usage 结算，避免把合法格式挡在预扣阶段。
+				logger.LogWarn(c, fmt.Sprintf("failed to estimate audio duration for transcription: %v", err))
+				continue
 			}
 			// duration 来自用户上传文件的元数据，可被伪造成天文数字或负数。
 			// 负值会让 token 估算变成负数（低估预扣费），先钳到 0 再转换。
