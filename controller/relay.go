@@ -1031,7 +1031,13 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 
 func RelayTaskFetch(c *gin.Context) {
 	// A lookup may poll a provider, but it never starts another generation.
-	if !middleware.BindRatePolicy(c) || !middleware.RequestLimits(c, c.GetString("original_model")).AdmitCountOnly(c) {
+	if !middleware.BindRatePolicy(c) {
+		return
+	}
+	// Keep user-only admission ahead of database access. With model RPM
+	// rules, reserve all matching scopes together after the ownership check.
+	needsModel := middleware.TaskFetchNeedsModel(c)
+	if !needsModel && !middleware.RequestLimits(c, "").AdmitCountOnly(c) {
 		return
 	}
 	defer middleware.CloseRateLease(c)
@@ -1044,7 +1050,19 @@ func RelayTaskFetch(c *gin.Context) {
 		})
 		return
 	}
-	if taskErr := relay.RelayTaskFetch(c, relayInfo.RelayMode); taskErr != nil {
+	task, taskErr := relay.LoadTaskForFetch(c, relayInfo.RelayMode)
+	if taskErr != nil {
+		respondTaskError(c, taskErr)
+		return
+	}
+	if needsModel {
+		name := task.Properties.OriginModelName
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, name)
+		if !middleware.RequestLimits(c, name).AdmitCountOnly(c) {
+			return
+		}
+	}
+	if taskErr := relay.RelayTaskFetch(c, task); taskErr != nil {
 		respondTaskError(c, taskErr)
 	}
 }

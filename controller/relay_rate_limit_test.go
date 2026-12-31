@@ -413,6 +413,110 @@ export function parseTaskResult(){return {status:"SUCCESS"}}
 	assert.Equal(t, "/tasks/job", <-received)
 }
 
+func TestRateLimitHTTPTaskFetchUsesOwnedPublicModel(t *testing.T) {
+	db := setupRelayUsageFailureTestDB(t)
+	conn, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		service.WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		require.NoError(t, conn.Close())
+	})
+	for _, item := range []struct {
+		id, name string
+		owner    int
+	}{{"job", "public", 7}, {"other", "different", 7}, {"foreign", "public", 8}} {
+		task := model.Task{TaskID: item.id, UserId: item.owner, ChannelId: 99,
+			ScopeType: model.AccountContextTypePersonal, ScopeId: item.owner,
+			BillingAccountType: model.AccountContextTypePersonal, BillingAccountId: item.owner,
+			Properties:  model.Properties{OriginModelName: item.name, UpstreamModelName: "vendor"},
+			PrivateData: model.TaskPrivateData{UpstreamTaskID: "remote-" + item.id}}
+		require.NoError(t, db.Create(&task).Error)
+	}
+	const policy = `{"mode":"rules","output_budget":20,"rules":[
+		{"id":11,"model":"public","metric":"requests","window_seconds":60,"limit":1,"enabled":true},
+		{"id":12,"model":"public","user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true},
+		{"id":13,"model":"public","metric":"tokens","window_seconds":60,"limit":1,"enabled":true},
+		{"id":14,"user_id":7,"metric":"requests","window_seconds":60,"limit":2,"enabled":true}]}`
+	r := rateLimitRouter(t, policy, func(c *gin.Context) {
+		if middleware.RequestLimits(c, "public").Admit(c, nil, 0, 1) {
+			service.MarkRateLimitSent(c)
+		}
+	})
+	r.GET("/v1/video/generations/:task_id", func(c *gin.Context) {
+		c.Set("id", 7)
+		common.SetContextKey(c, constant.ContextKeyActorUserId, 7)
+		common.SetContextKey(c, constant.ContextKeyScopeType, model.AccountContextTypePersonal)
+		common.SetContextKey(c, constant.ContextKeyBillingAccountType, model.AccountContextTypePersonal)
+		common.SetContextKey(c, constant.ContextKeyScopeId, 7)
+		common.SetContextKey(c, constant.ContextKeyBillingAccountId, 7)
+		c.Set("relay_mode", relayconstant.RelayModeVideoFetchByID)
+	}, RelayTaskFetch)
+	poll := func(id string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/video/generations/"+id, nil))
+		return rec
+	}
+	// Serving a local snapshot does not spend RPM or reserve generation tokens.
+	require.Equal(t, http.StatusOK, poll("job").Code)
+	require.Equal(t, http.StatusOK, limitRequest(r, "").Code)
+	for _, id := range []string{"job", "remote-job"} {
+		got := poll(id)
+		assert.Equal(t, http.StatusTooManyRequests, got.Code, id)
+		assert.Contains(t, got.Body.String(), "model/RPM #11")
+		assert.Contains(t, got.Body.String(), "user_model/RPM #12")
+		assert.NotContains(t, got.Body.String(), "TPM")
+	}
+	assert.Equal(t, http.StatusOK, poll("other").Code)
+	for _, id := range []string{"foreign", "remote-foreign"} {
+		got := poll(id)
+		assert.Equal(t, http.StatusBadRequest, got.Code)
+		assert.Contains(t, got.Body.String(), "task_not_exist")
+	}
+}
+
+func TestRateLimitHTTPClaudeErrors(t *testing.T) {
+	const policy = `{"mode":"rules","rules":[{"id":33,"model":"public","metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`
+	r := rateLimitRouter(t, policy, func(c *gin.Context) {
+		if middleware.RequestLimits(c, "public").AdmitCountOnly(c) {
+			service.MarkRateLimitSent(c)
+		}
+	})
+	require.Equal(t, http.StatusOK, limitRequest(r, "").Code)
+	openAI := limitRequest(r, "")
+	require.Equal(t, http.StatusTooManyRequests, openAI.Code)
+	assert.Equal(t, "rate_limit_exceeded", gjson.Get(openAI.Body.String(), "error.code").String())
+	assert.False(t, gjson.Get(openAI.Body.String(), "type").Exists())
+	group := r.Group("/v1", middleware.ModelRequestRateLimit(), func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "public")
+	})
+	group.POST("/messages", func(c *gin.Context) {
+		defer common.CleanupBodyStorage(c)
+		Relay(c, types.RelayFormatClaude)
+	})
+	group.POST("/messages/count_tokens", CountClaudeTokens)
+	post := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"public","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+		res := post(path)
+		require.Equal(t, http.StatusTooManyRequests, res.Code, res.Body.String())
+		assert.Equal(t, "1", res.Header().Get("Retry-After"))
+		assert.Equal(t, "error", gjson.Get(res.Body.String(), "type").String())
+		assert.Equal(t, "rate_limit_error", gjson.Get(res.Body.String(), "error.type").String())
+		assert.Contains(t, gjson.Get(res.Body.String(), "error.message").String(), "model/RPM #33")
+	}
+	r.clock.SetError("ERR unavailable")
+	failed := post("/v1/messages")
+	require.Equal(t, http.StatusServiceUnavailable, failed.Code)
+	assert.Equal(t, "error", gjson.Get(failed.Body.String(), "type").String())
+	assert.Equal(t, "api_error", gjson.Get(failed.Body.String(), "error.type").String())
+}
+
 func TestRateLimitHTTPTaskFetchChecksExistingUserBucket(t *testing.T) {
 	r := rateLimitRouter(t, `{"mode":"rules","rules":[{"id":42,"user_id":7,"metric":"requests","window_seconds":60,"limit":1,"enabled":true}]}`, func(c *gin.Context) {
 		if middleware.RequestLimits(c, "public").Admit(c, nil, 0, 0) {

@@ -51,6 +51,7 @@ type RateLimitPolicy struct {
 	raw          string
 	Rules        *ratelimit.RuleSet
 	OutputBudget int64
+	HasModelRPM  bool
 }
 
 var cachedPolicy atomic.Pointer[RateLimitPolicy]
@@ -67,6 +68,7 @@ func ParseRateLimitPolicy(raw string) (*RateLimitPolicy, error) {
 		(cfg.Mode != "rules" && cfg.Mode != "legacy") || cfg.OutputBudget < 0 || cfg.OutputBudget > ratelimit.MaxOutputTokens {
 		return nil, errors.New("invalid model rate limit policy")
 	}
+	hasModelRPM := false
 	rules := make([]ratelimit.Rule, 0, len(cfg.Rules))
 	for i, data := range cfg.Rules {
 		var row map[string]json.RawMessage
@@ -106,6 +108,9 @@ func ParseRateLimitPolicy(raw string) (*RateLimitPolicy, error) {
 		}
 		if input.Model != "" {
 			rule.Resource = ratelimit.Resource{Type: ratelimit.Model, ID: input.Model}
+			if rule.Enabled && rule.Metric == ratelimit.Requests {
+				hasModelRPM = true
+			}
 		}
 		rules = append(rules, rule)
 	}
@@ -116,7 +121,7 @@ func ParseRateLimitPolicy(raw string) (*RateLimitPolicy, error) {
 	if cfg.Mode == "legacy" {
 		set = nil
 	}
-	return &RateLimitPolicy{raw: raw, Rules: set, OutputBudget: cfg.OutputBudget}, nil
+	return &RateLimitPolicy{raw: raw, Rules: set, OutputBudget: cfg.OutputBudget, HasModelRPM: set != nil && hasModelRPM}, nil
 }
 
 // Fence concurrent saves before committing the durable option. Until the

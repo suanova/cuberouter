@@ -206,6 +206,11 @@ func BindRatePolicy(c *gin.Context) bool {
 	return true
 }
 
+func TaskFetchNeedsModel(c *gin.Context) bool {
+	policy, _ := c.MustGet(policyContextKey).(*service.RateLimitPolicy)
+	return policy != nil && policy.HasModelRPM
+}
+
 func CloseRateLease(c *gin.Context) {
 	if lease := service.RateLease(c); lease != nil {
 		if err := lease.Close(); err != nil {
@@ -573,7 +578,7 @@ func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) b
 		}
 		if input < 0 || int64(input) > ratelimit.MaxCount || budget < 0 || candidates < 1 ||
 			budget > (ratelimit.MaxCount-int64(input))/int64(candidates)/int64(prompts) {
-			abortWithOpenAiMessage(c, http.StatusBadRequest, "invalid token reservation")
+			abortRuleRequest(c, http.StatusBadRequest, "invalid token reservation", nil)
 			return false
 		}
 		tokens = int64(input) + budget*int64(candidates)*int64(prompts)
@@ -593,17 +598,39 @@ func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) b
 	return true
 }
 
+// A policy lookup may fail before the relay has a parsed request or a
+// RelayInfo. The route already identifies both Messages endpoints.
+func abortRuleRequest(c *gin.Context, status int, message string, details []string) {
+	switch c.Request.URL.Path {
+	case "/v1/messages", "/v1/messages/count_tokens":
+		kind := "api_error"
+		switch status {
+		case http.StatusTooManyRequests:
+			kind = "rate_limit_error"
+		case http.StatusBadRequest:
+			kind = "invalid_request_error"
+		}
+		c.AbortWithStatusJSON(status, gin.H{"type": "error", "error": gin.H{"type": kind, "message": message}})
+	default:
+		if status == http.StatusTooManyRequests {
+			c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": message, "limits": details}})
+			return
+		}
+		abortWithOpenAiMessage(c, status, message)
+	}
+}
+
 func RateLimitResult(c *gin.Context, deny *ratelimit.Denial, err error) bool {
 	if err != nil {
 		logger.LogWarn(c, "rate limit check failed: "+err.Error())
-		abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "rate_limit_check_failed")
+		abortRuleRequest(c, http.StatusServiceUnavailable, "rate_limit_check_failed", nil)
 		return false
 	}
 	if deny == nil {
 		return true
 	}
 	message, details := RecordLimitDenial(c, deny)
-	c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": message, "limits": details}})
+	abortRuleRequest(c, http.StatusTooManyRequests, message, details)
 	return false
 }
 
