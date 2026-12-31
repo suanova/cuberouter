@@ -278,6 +278,12 @@ func TestConvertAudioRequestTranscriptionRejectsInvalidRequests(t *testing.T) {
 			errContains: "streaming transcription is not supported",
 		},
 		{
+			name:        "stream_format sse is rejected",
+			jsonBody:    `{"model":"qwen-audio-3.1-asr-flash","url":"https://example.com/a.mp3","metadata":{"format":"mp3"},"stream_format":"sse"}`,
+			request:     dto.AudioRequest{Model: "qwen-audio-3.1-asr-flash", URL: "https://example.com/a.mp3", Metadata: []byte(`{"format":"mp3"}`), StreamFormat: "sse"},
+			errContains: "streaming transcription is not supported",
+		},
+		{
 			name:        "json request without audio source",
 			jsonBody:    `{"model":"qwen-audio-3.1-asr-flash"}`,
 			request:     dto.AudioRequest{Model: "qwen-audio-3.1-asr-flash"},
@@ -315,6 +321,27 @@ func TestConvertAudioRequestTranscriptionRejectsInvalidRequests(t *testing.T) {
 			_, err := (&Adaptor{}).ConvertAudioRequest(c, newASRInfo(), tt.request)
 			requireASRBadRequest(t, err)
 			assert.Contains(t, err.Error(), tt.errContains)
+		})
+	}
+}
+
+// TestASRDataURIDecodedSize 锁定 data URI 解码体量计算扣除 base64 填充：
+// 恰好 25MiB 的上传编码后不能被多算成超限。
+func TestASRDataURIDecodedSize(t *testing.T) {
+	tests := []struct {
+		name    string
+		dataURI string
+		want    int
+	}{
+		{name: "one byte with padding", dataURI: "data:audio/wav;base64," + base64.StdEncoding.EncodeToString([]byte{1}), want: 1},
+		{name: "two bytes with padding", dataURI: "data:audio/wav;base64," + base64.StdEncoding.EncodeToString([]byte{1, 2}), want: 2},
+		{name: "three bytes without padding", dataURI: "data:audio/wav;base64," + base64.StdEncoding.EncodeToString([]byte{1, 2, 3}), want: 3},
+		{name: "twelve bytes", dataURI: "data:audio/mpeg;base64," + base64.StdEncoding.EncodeToString(make([]byte, 12)), want: 12},
+		{name: "malformed without comma", dataURI: "data:audio/wav;base64", want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, asrDataURIDecodedSize(tt.dataURI))
 		})
 	}
 }

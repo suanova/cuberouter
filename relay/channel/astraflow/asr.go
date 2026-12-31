@@ -128,7 +128,9 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 	if _, ok := asrResponseFormats[responseFormat]; !ok {
 		return nil, asrBadRequestError(fmt.Errorf("unsupported response_format %q", request.ResponseFormat))
 	}
-	if asrStreamRequested(request.Stream) {
+	if asrStreamRequested(request.Stream) ||
+		strings.EqualFold(strings.TrimSpace(request.StreamFormat), "sse") ||
+		(info != nil && info.IsStream) {
 		return nil, asrBadRequestError(errors.New("streaming transcription is not supported"))
 	}
 
@@ -291,7 +293,20 @@ func asrDataURIDecodedSize(dataURI string) int {
 	if comma < 0 {
 		return 0
 	}
-	return base64.StdEncoding.DecodedLen(len(dataURI) - comma - 1)
+	encoded := dataURI[comma+1:]
+	// DecodedLen 返回不扣填充的上界；精确扣除末尾的 "=" / "==" 才能让恰好
+	// 等于上限的音频通过（25MiB 整的 base64 会多算 2 字节）。
+	size := base64.StdEncoding.DecodedLen(len(encoded))
+	switch {
+	case strings.HasSuffix(encoded, "=="):
+		size -= 2
+	case strings.HasSuffix(encoded, "="):
+		size -= 1
+	}
+	if size < 0 {
+		return 0
+	}
+	return size
 }
 
 func parseASRMetadata(raw json.RawMessage) (map[string]json.RawMessage, error) {

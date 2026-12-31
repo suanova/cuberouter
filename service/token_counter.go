@@ -201,9 +201,18 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 	if info.RelayMode == constant2.RelayModeAudioTranscription || info.RelayMode == constant2.RelayModeAudioTranslation {
 		// JSON 转写请求（音频走 data URI / URL）没有 multipart 上传文件：
 		// data URI 尝试按本地解析出的时长估算，URL 等无法估算的来源返回 0，
-		// 结算以响应 usage 为准。
+		// 结算以响应 usage 为准。只有结算有响应文本兜底的渠道才允许这种
+		// best-effort 放行，其它依赖时长估算结算的渠道保持原有报错行为。
+		channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
+		allowBestEffort := transcriptionFallbackChannels[channelType]
 		contentType := strings.ToLower(c.Request.Header.Get("Content-Type"))
 		if !strings.Contains(contentType, gin.MIMEMultipartPOSTForm) {
+			if !allowBestEffort {
+				if _, err := common.ParseMultipartFormReusable(c); err != nil {
+					return 0, fmt.Errorf("error parsing multipart form: %v", err)
+				}
+				return 0, nil
+			}
 			return estimateDataURIJSONAudioTokens(c), nil
 		}
 		multiForm, err := common.ParseMultipartFormReusable(c)
@@ -219,13 +228,19 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 			if err != nil {
 				return 0, fmt.Errorf("error opening audio file: %v", err)
 			}
-			// get ext and io.seeker
-			ext := filepath.Ext(fileHeader.Filename)
+			// get ext and io.seeker；解析器按小写后缀分派，.WAV 也要能识别
+			ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
 			duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
 			_ = file.Close()
 			if err != nil {
-				// 本地解析器不支持的格式（如 amr/pcm）或损坏文件不做时长估算，
-				// 交给上游校验并以实际 usage 结算，避免把合法格式挡在预扣阶段。
+				if !allowBestEffort {
+					// 结算依赖时长估算的渠道（如走 OpenaiSTTHandler 的渠道）保持
+					// 原行为：估不出时长就拒绝，避免上游缺 usage 时零扣费。
+					return 0, fmt.Errorf("error getting audio duration: %v", err)
+				}
+				// 有响应文本兜底的渠道（AstraFlow / Cloudflare）：本地解析器不
+				// 支持的格式（如 amr/pcm）或损坏文件不做时长估算，交给上游校验并
+				// 以实际 usage 结算，避免把合法格式挡在预扣阶段。
 				logger.LogWarn(c, fmt.Sprintf("failed to estimate audio duration for transcription: %v", err))
 				continue
 			}
@@ -342,15 +357,30 @@ const maxAudioDataURIEncodedBytes = 36 << 20
 // maxAudioJSONOverheadBytes 给 JSON 外层字段（model / metadata 等）留出余量。
 const maxAudioJSONOverheadBytes = 64 << 10
 
+// transcriptionFallbackChannels 是转写结算有可靠兜底的渠道类型：上游缺失
+// usage 时处理器会按响应文本估算 completion token。只有这些渠道允许在本地
+// 时长解析失败或 JSON 直传无法估算时放行（按 0 估算）；依赖时长估算结算的
+// 渠道保持原有报错行为，避免估不出时长时成功转写零扣费。
+var transcriptionFallbackChannels = map[int]bool{
+	constant.ChannelTypeAstraFlow: true,
+	constant.ChannelCloudflare:    true,
+}
+
+// maxTranscriptionDurationSeconds 是本地解析出的音频时长上限：远高于 25MB
+// 上传在常见编码下可达的时长（最低码率 AMR 约 11.7 小时），用于拦截伪造
+// 音频头/异常值把预扣估算放大成天文数字；不沿用任务视频的 1 小时上限，避免
+// 合法的长音频（如 2 小时会议录音）在缺失 usage 时被少算。
+const maxTranscriptionDurationSeconds = 24 * 60 * 60
+
 // estimateTranscriptionTokens 把本地解析出的音频时长折算成 whisper-1 口径的
 // token（1000 token/分钟，与 $price / minute 对齐）。时长来自文件头等可控
-// 元数据：负值钳到 0，超过任务时长上限的钳到上限，避免伪造音频头放大预扣估算。
+// 元数据：负值钳到 0，异常超长值钳到 maxTranscriptionDurationSeconds。
 func estimateTranscriptionTokens(duration float64) int {
 	if duration < 0 {
 		duration = 0
 	}
-	if duration > relaycommon.MaxTaskDurationSeconds {
-		duration = relaycommon.MaxTaskDurationSeconds
+	if duration > maxTranscriptionDurationSeconds {
+		duration = maxTranscriptionDurationSeconds
 	}
 	return common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
 }
