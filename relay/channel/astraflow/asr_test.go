@@ -644,6 +644,13 @@ func TestAudioTranscriptionResponseUsageFallbackAndBounds(t *testing.T) {
 			wantCompleteTokens: textTokens,
 		},
 		{
+			name:               "total-only usage keeps total as prompt without double counting",
+			body:               `{"text":"你好","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":27}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   27,
+			wantCompleteTokens: 0,
+		},
+		{
 			name:               "empty text with reported prompt usage still bills prompt",
 			body:               `{"text":"","usage":{"input_tokens":22,"output_tokens":0,"total_tokens":22}}`,
 			estimatePrompt:     0,

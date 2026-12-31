@@ -653,7 +653,9 @@ func asrQuotaUsage(c *gin.Context, raw *asrUsagePayload, text string, info *rela
 			promptTokens = clampASRTokenCount(info.GetEstimatePromptTokens())
 		}
 		usage = service.ResponseText2Usage(c, text, modelName, promptTokens)
-	} else if usage.CompletionTokens == 0 && text != "" {
+	} else if usage.CompletionTokens == 0 && text != "" && (raw == nil || raw.InputTokens > 0) {
+		// 上游只报了输入 token：保留 prompt，按响应文本补估 completion。
+		// 只报 total_tokens 时上方已把 total 记为 prompt，不再额外叠加 completion。
 		usage.CompletionTokens = service.EstimateTokenByModel(modelName, text)
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
