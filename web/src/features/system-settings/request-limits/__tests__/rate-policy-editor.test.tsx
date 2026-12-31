@@ -17,22 +17,48 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, it, expect, vi } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 
 import { RateLimitSection } from '../rate-limit-section'
 import { RatePolicyEditor } from '../rate-policy-editor'
 
-const query = vi.hoisted(() => vi.fn())
-vi.mock('../../hooks/use-system-options', () => ({ useSystemOptions: query }))
-vi.mock('../../hooks/use-update-option', () => ({
-  useUpdateOption: () => ({ isPending: false }),
-}))
+const http = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn() }))
+vi.mock('@/lib/api', () => ({ api: http }))
 
-describe('RatePolicyEditor', () => {
-  it('keeps the policy unavailable on loading and option query errors', () => {
-    const section = (
+const original = {
+  mode: 'rules',
+  output_budget: 40,
+  rules: [
+    {
+      id: 1,
+      user_id: 0,
+      model: 'chat',
+      metric: 'requests',
+      window_seconds: 60,
+      limit: 10,
+      enabled: true,
+    },
+  ],
+}
+const rawPolicy = JSON.stringify(original)
+function options(raw?: string, supported = true) {
+  return {
+    data: {
+      success: true,
+      ...(supported && { supports_model_rate_limit_policy: true }),
+      data: raw ? [{ key: 'ModelRateLimitPolicy', value: raw }] : [],
+    },
+  }
+}
+function renderSection() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  })
+  render(
+    <QueryClientProvider client={client}>
       <RateLimitSection
         defaultValues={{
           ModelRequestRateLimitEnabled: false,
@@ -41,19 +67,212 @@ describe('RatePolicyEditor', () => {
           ModelRequestRateLimitSuccessCount: 1,
         }}
       />
-    )
-    query.mockReturnValue({ isPending: true })
-    const { rerender } = render(section)
+    </QueryClientProvider>
+  )
+  return client
+}
+
+afterEach(() => {
+  vi.resetAllMocks()
+  vi.restoreAllMocks()
+})
+
+describe('RateLimitSection', () => {
+  it('blocks editing on initial load and after an unsuccessful response', async () => {
+    const pending = Promise.withResolvers<unknown>()
+    http.get.mockReturnValueOnce(pending.promise)
+    renderSection()
     expect(screen.getByRole('status')).toBeVisible()
     expect(screen.queryByRole('switch')).not.toBeInTheDocument()
-    query.mockReturnValue({ isSuccess: false })
-    rerender(<RateLimitSection {...section.props} />)
-    expect(screen.getByRole('alert')).toBeVisible()
+    pending.resolve({ data: { success: false } })
+    expect(await screen.findByRole('alert')).toBeVisible()
     expect(screen.queryByRole('switch')).not.toBeInTheDocument()
-    query.mockReturnValue({ isSuccess: true, data: { success: false } })
-    rerender(<RateLimitSection {...section.props} />)
-    expect(screen.getByRole('alert')).toBeVisible()
-    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+  })
+
+  it('offers only legacy settings on a server that stores a policy but cannot enforce it', async () => {
+    http.get.mockResolvedValue(options(rawPolicy, false))
+    renderSection()
+    expect(await screen.findByText(/Upgrade the server/)).toBeVisible()
+    expect(
+      screen.queryByRole('switch', { name: 'Use user and model limits' })
+    ).not.toBeInTheDocument()
+    expect(screen.getByText('Enable rate limiting')).toBeVisible()
+  })
+
+  it('writes a first policy via the option API, locks pending edits, and reloads it', async () => {
+    const user = userEvent.setup()
+    const pending = Promise.withResolvers<unknown>()
+    http.get.mockResolvedValueOnce(options())
+    http.put.mockReturnValueOnce(pending.promise)
+    renderSection()
+    await user.click(
+      await screen.findByRole('switch', { name: 'Use user and model limits' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Add rate limit rule' })
+    )
+    const input = screen.getByLabelText('Public model name')
+    await user.type(input, 'chat')
+    const submit = screen.getByRole('button', {
+      name: 'Save rate limit policy',
+    })
+    await user.click(submit)
+    await waitFor(() =>
+      expect(http.put).toHaveBeenCalledWith('/api/option/', {
+        key: 'ModelRateLimitPolicy',
+        value: expect.any(String),
+      })
+    )
+    const raw = http.put.mock.calls[0][1].value
+    expect(JSON.parse(raw)).toMatchObject({
+      mode: 'rules',
+      rules: [{ model: 'chat', enabled: true, limit: 1 }],
+    })
+    expect(submit).toBeDisabled()
+    expect(input).toBeDisabled()
+    http.get.mockResolvedValue(options(raw))
+    pending.resolve({ data: { success: true } })
+    await waitFor(() => expect(http.get).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(screen.getByLabelText('Public model name')).toBeEnabled()
+    )
+    expect(screen.getByLabelText('Public model name')).toHaveValue('chat')
+    expect(
+      screen.getByRole('button', { name: 'Save rate limit policy' })
+    ).toBeDisabled()
+  })
+
+  it('keeps edited values available for retry after a rejected save', async () => {
+    const user = userEvent.setup()
+    http.get.mockResolvedValue(options(rawPolicy))
+    http.put.mockResolvedValue({
+      data: { success: false, message: 'Rejected' },
+    })
+    renderSection()
+    await user.type(await screen.findByLabelText('Public model name'), '-draft')
+    const submit = screen.getByRole('button', {
+      name: 'Save rate limit policy',
+    })
+    await user.click(submit)
+    await waitFor(() => expect(http.put).toHaveBeenCalledOnce())
+    await waitFor(() => expect(submit).toBeEnabled())
+    expect(screen.getByLabelText('Public model name')).toHaveValue('chat-draft')
+  })
+
+  it.each(['offline', 'invalid response'])(
+    'retains a dirty draft during %s refresh and recovery',
+    async (failure) => {
+      const user = userEvent.setup()
+      http.get.mockResolvedValueOnce(options(rawPolicy))
+      if (failure === 'offline') {
+        http.get.mockRejectedValueOnce(new Error('Offline'))
+      } else http.get.mockResolvedValueOnce({ data: { success: false } })
+      http.get.mockResolvedValue(options(rawPolicy))
+      const client = renderSection()
+      await user.type(
+        await screen.findByLabelText('Public model name'),
+        '-draft'
+      )
+      await act(() =>
+        client.invalidateQueries({ queryKey: ['system-options'] })
+      )
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        /Refresh failed/
+      )
+      expect(screen.getByLabelText('Public model name')).toHaveValue(
+        'chat-draft'
+      )
+      const submit = screen.getByRole('button', {
+        name: 'Save rate limit policy',
+      })
+      expect(submit).toBeDisabled()
+      await user.click(screen.getByRole('button', { name: 'Retry' }))
+      await waitFor(() => expect(submit).toBeEnabled())
+      expect(screen.getByLabelText('Public model name')).toHaveValue(
+        'chat-draft'
+      )
+    }
+  )
+})
+
+describe('RatePolicyEditor', () => {
+  it.each(['Keep my draft', 'Load saved policy'])(
+    'waits for %s when the server policy changes during editing',
+    async (choice) => {
+      const user = userEvent.setup()
+      const save = vi.fn()
+      const editor = (raw: string) => (
+        <RatePolicyEditor raw={raw} save={save} pending={false}>
+          Legacy controls
+        </RatePolicyEditor>
+      )
+      const view = render(editor(rawPolicy))
+      await user.type(screen.getByLabelText('Public model name'), '-draft')
+      view.rerender(editor(rawPolicy.replace('chat', 'new-model')))
+      expect(screen.getByLabelText('Public model name')).toHaveValue(
+        'chat-draft'
+      )
+      const submit = screen.getByRole('button', {
+        name: 'Save rate limit policy',
+      })
+      expect(submit).toBeDisabled()
+      await user.click(screen.getByRole('button', { name: choice }))
+      const keep = choice === 'Keep my draft'
+      expect(screen.getByLabelText('Public model name')).toHaveValue(
+        keep ? 'chat-draft' : 'new-model'
+      )
+      if (keep) expect(submit).toBeEnabled()
+      else expect(submit).toBeDisabled()
+      expect(save).not.toHaveBeenCalled()
+    }
+  )
+
+  it('keeps the focused model input visible while it stops matching the filter', async () => {
+    const user = userEvent.setup()
+    render(
+      <RatePolicyEditor raw={rawPolicy} save={vi.fn()} pending={false}>
+        Legacy controls
+      </RatePolicyEditor>
+    )
+    await user.type(screen.getByLabelText('Filter by public model'), 'chat')
+    const input = screen.getByLabelText('Public model name')
+    await user.clear(input)
+    await user.type(input, 'other')
+    expect(input).toHaveFocus()
+    expect(input).toBeVisible()
+    expect(input).toHaveValue('other')
+    await user.tab()
+    expect(input).not.toBeVisible()
+  })
+
+  it('discards invalid edits only after confirming a return to saved legacy limits', async () => {
+    const user = userEvent.setup()
+    const save = vi.fn()
+    vi.spyOn(window, 'confirm')
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true)
+    render(
+      <RatePolicyEditor raw={rawPolicy} save={save} pending={false}>
+        Legacy controls
+      </RatePolicyEditor>
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Add rate limit rule' })
+    )
+    await user.click(
+      screen.getByRole('switch', { name: 'Use user and model limits' })
+    )
+    const submit = screen.getByRole('button', {
+      name: 'Save rate limit policy',
+    })
+    await user.click(submit)
+    expect(save).not.toHaveBeenCalled()
+    await user.click(submit)
+    await waitFor(() => expect(save).toHaveBeenCalledOnce())
+    expect(JSON.parse(save.mock.calls[0][0])).toEqual({
+      ...original,
+      mode: 'legacy',
+    })
   })
   it('submits the legacy form independently of the policy form', async () => {
     const user = userEvent.setup()
@@ -108,6 +327,7 @@ describe('RatePolicyEditor', () => {
       screen.getByRole('button', { name: 'Save rate limit policy' })
     )
     expect(save).not.toHaveBeenCalled()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/output limit/i)
     await user.clear(
       screen.getByLabelText(
         'Default output limit for TPM (tokens per candidate)'
@@ -149,9 +369,12 @@ describe('RatePolicyEditor', () => {
     })
     const name = '模'.repeat(85)
     await user.click(model)
-    await user.paste(name + '1')
+    await user.paste(`${name}1`)
     await user.click(submit)
-    expect(await screen.findByRole('alert')).toBeVisible()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /255 UTF-8 bytes/
+    )
+    expect(model).toHaveAttribute('aria-invalid', 'true')
     expect(save).not.toHaveBeenCalled()
     await user.clear(model)
     await user.paste(name)
@@ -183,8 +406,17 @@ describe('RatePolicyEditor', () => {
         Legacy controls
       </RatePolicyEditor>
     )
-    await user.type(screen.getByLabelText('Filter by user ID'), '7')
+    const userFilter = screen.getByLabelText('Filter by user ID')
+    await user.type(userFilter, '7')
+    const partial = within(screen.getByRole('status'))
+    expect(partial.getByText('Related rules')).toBeVisible()
+    expect(partial.getAllByRole('listitem')).toHaveLength(2)
+    await user.clear(userFilter)
     await user.type(screen.getByLabelText('Filter by public model'), 'chat')
+    expect(
+      within(screen.getByRole('status')).getAllByRole('listitem')
+    ).toHaveLength(2)
+    await user.type(userFilter, '7')
     const preview = within(screen.getByRole('status'))
     expect(preview.getAllByRole('listitem')).toHaveLength(3)
     await user.click(screen.getAllByRole('switch', { name: 'Enabled' })[0])

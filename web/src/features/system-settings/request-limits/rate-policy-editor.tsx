@@ -18,7 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useFieldArray, useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
@@ -49,17 +49,23 @@ const schema = z
           enabled: z.boolean(),
         })
         .strict()
-        .refine((r) => r.user_id > 0 || r.model.length > 0)
+        .refine((r) => r.user_id > 0 || r.model.length > 0, {
+          path: ['user_id'],
+        })
     ),
   })
   .refine(
-    (v) => v.output_budget > 0 || !v.rules.some((r) => r.metric === 'tokens')
+    (v) => v.output_budget > 0 || !v.rules.some((r) => r.metric === 'tokens'),
+    { path: ['output_budget'] }
   )
 
 type Policy = z.output<typeof schema>
 
 type Props = {
   raw?: string
+  supported?: boolean
+  refreshFailed?: boolean
+  retry?: () => void
   pending: boolean
   save: (raw: string) => void
   children: ReactNode
@@ -77,7 +83,9 @@ function readPolicy(raw?: string): Policy | null {
 
 export function RatePolicyEditor(props: Props) {
   const { t } = useTranslation()
-  const saved = readPolicy(props.raw)
+  const saved = useMemo(() => readPolicy(props.raw), [props.raw])
+  const [baseline, setBaseline] = useState(props.raw)
+  const [activeRow, setActiveRow] = useState<string>()
   const form = useForm<z.input<typeof schema>, unknown, Policy>({
     resolver: zodResolver(schema),
     defaultValues: saved ?? undefined,
@@ -91,6 +99,36 @@ export function RatePolicyEditor(props: Props) {
   const rules = useWatch({ control: form.control, name: 'rules' }) ?? []
   const [user, setUser] = useState('')
   const [model, setModel] = useState('')
+  const { isDirty, errors } = form.formState
+  const changed = baseline !== props.raw
+  const conflict = changed && isDirty
+  const { reset, getValues } = form
+  useEffect(() => {
+    if (!changed || !saved) return
+    // A successful PUT invalidates the query. A matching snapshot confirms
+    // our own draft, while a different policy needs an explicit choice.
+    const draft = schema.safeParse(getValues())
+    if (
+      isDirty &&
+      (!draft.success || JSON.stringify(draft.data) !== JSON.stringify(saved))
+    ) {
+      return
+    }
+    reset(saved)
+    setBaseline(props.raw)
+  }, [changed, saved, props.raw, isDirty, reset, getValues])
+  if (props.supported === false) {
+    return (
+      <SettingsSection title={t('Rate Limiting')}>
+        <p role='alert'>
+          {t(
+            'Upgrade the server to enable user and model limits. Only group settings are available.'
+          )}
+        </p>
+        {props.children}
+      </SettingsSection>
+    )
+  }
   if (!saved) {
     return (
       <SettingsSection title={t('Rate Limiting')}>
@@ -103,32 +141,99 @@ export function RatePolicyEditor(props: Props) {
       </SettingsSection>
     )
   }
-  const preview = Boolean(user && model.trim())
+  const preview = Boolean(user || model.trim())
+  const complete = Boolean(user && model.trim())
   const saving = props.pending || form.formState.isSubmitting
-  const matches = rules.filter(
-    (r) =>
-      r.enabled &&
-      (!r.user_id || r.user_id === Number(user)) &&
-      (!r.model?.trim() || r.model.trim() === model.trim())
-  )
+  const blocked = saving || conflict || props.refreshFailed
+  const matches = rules.filter((r) => {
+    if (!r.enabled) return false
+    const name = r.model?.trim()
+    if (complete) {
+      return (
+        (!r.user_id || r.user_id === Number(user)) &&
+        (!name || name === model.trim())
+      )
+    }
+    return user ? r.user_id === Number(user) : name === model.trim()
+  })
   return (
     <SettingsSection title={t('Rate Limiting')}>
+      {props.refreshFailed && (
+        <div role='alert' className='flex flex-wrap items-center gap-2'>
+          {t('Refresh failed. Retry before saving your draft.')}
+          <Button type='button' variant='outline' onClick={props.retry}>
+            {t('Retry')}
+          </Button>
+        </div>
+      )}
+      {conflict && !props.refreshFailed && (
+        <div role='alert' className='flex flex-wrap items-center gap-2'>
+          {t(
+            'The saved policy changed. Keeping your draft lets you overwrite the newer policy on your next save.'
+          )}
+          <Button
+            type='button'
+            variant='outline'
+            onClick={() => {
+              reset(saved)
+              setBaseline(props.raw)
+            }}
+          >
+            {t('Load saved policy')}
+          </Button>
+          <Button
+            type='button'
+            variant='outline'
+            onClick={() => {
+              const draft = getValues()
+              reset(saved)
+              reset(draft, { keepDefaultValues: true })
+              setBaseline(props.raw)
+            }}
+          >
+            {t('Keep my draft')}
+          </Button>
+        </div>
+      )}
       <form
+        noValidate
         className='space-y-4'
-        onSubmit={form.handleSubmit((value) => {
-          if (
-            value.mode === 'rules' &&
-            !value.rules.some((rule) => rule.enabled) &&
-            !window.confirm(
-              t(
-                'No rules are enabled. Save without user, model or group limits?'
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (blocked || !isDirty) return
+          if (mode === 'legacy') {
+            const draft = getValues()
+            const edited =
+              draft.output_budget !== saved.output_budget ||
+              JSON.stringify(draft.rules) !== JSON.stringify(saved.rules)
+            if (
+              edited &&
+              !window.confirm(
+                t('Discard unsaved rule changes and switch to group limits?')
               )
-            )
-          ) {
+            ) {
+              return
+            }
+            const legacy = { ...saved, mode: 'legacy' } as const
+            if (edited) reset(legacy, { keepDefaultValues: true })
+            props.save(JSON.stringify(legacy))
             return
           }
-          props.save(JSON.stringify(value))
-        })}
+          void form.handleSubmit((value) => {
+            if (
+              value.mode === 'rules' &&
+              !value.rules.some((rule) => rule.enabled) &&
+              !window.confirm(
+                t(
+                  'No rules are enabled. Save without user, model or group limits?'
+                )
+              )
+            ) {
+              return
+            }
+            props.save(JSON.stringify(value))
+          })()
+        }}
       >
         <fieldset disabled={saving} className='space-y-4'>
           <label className='flex items-center gap-3 font-medium'>
@@ -150,14 +255,33 @@ export function RatePolicyEditor(props: Props) {
           {mode === 'rules' && (
             <>
               <div className='grid gap-3 sm:grid-cols-3'>
-                <label>
-                  {t('Default output limit for TPM (tokens per candidate)')}
-                  <Input
-                    type='number'
-                    min={0}
-                    {...form.register('output_budget', { valueAsNumber: true })}
-                  />
-                </label>
+                <div>
+                  <label>
+                    {t('Default output limit for TPM (tokens per candidate)')}
+                    <Input
+                      aria-invalid={!!errors.output_budget}
+                      aria-describedby={
+                        errors.output_budget ? 'policy-output-error' : undefined
+                      }
+                      type='number'
+                      min={0}
+                      {...form.register('output_budget', {
+                        valueAsNumber: true,
+                      })}
+                    />
+                  </label>
+                  {errors.output_budget && (
+                    <span
+                      role='alert'
+                      id='policy-output-error'
+                      className='text-destructive block text-sm'
+                    >
+                      {t(
+                        'Set an output limit from 1 to 1073741823 for TPM, or 0 to 1073741823 without TPM.'
+                      )}
+                    </span>
+                  )}
+                </div>
                 <label>
                   {t('Filter by user ID')}
                   <Input
@@ -187,9 +311,13 @@ export function RatePolicyEditor(props: Props) {
               </p>
               {preview && (
                 <div role='status' className='rounded-md border p-3 text-sm'>
-                  <strong>{t('Effective limits after saving')}</strong>
+                  <strong>
+                    {complete
+                      ? t('Effective limits after saving')
+                      : t('Related rules')}
+                  </strong>
                   {matches.length === 0 ? (
-                    <p>{t('Unlimited')}</p>
+                    <p>{complete ? t('Unlimited') : t('No related rules')}</p>
                   ) : (
                     <ul>
                       {matches.map((r) => (
@@ -205,6 +333,7 @@ export function RatePolicyEditor(props: Props) {
               )}
               {rows.fields.map((row, index) => {
                 const rule = rules[index] ?? row
+                const error = errors.rules?.[index]
                 const visible =
                   (!user || !rule.user_id || rule.user_id === Number(user)) &&
                   (!model.trim() ||
@@ -213,35 +342,80 @@ export function RatePolicyEditor(props: Props) {
                 return (
                   <fieldset
                     key={row.rowKey}
-                    hidden={!visible}
+                    hidden={!visible && !error && activeRow !== row.rowKey}
                     className='rounded-md border p-3'
                   >
                     <legend className='px-1 text-sm'>
                       {t('Rate limit rule')} #{row.id}
                     </legend>
                     <div className='grid items-end gap-3 text-sm sm:grid-cols-2 xl:grid-cols-5'>
-                      <label>
-                        {t('User ID')}
-                        <Input
-                          type='number'
-                          min={1}
-                          value={rule.user_id || ''}
-                          onChange={(e) =>
-                            form.setValue(
-                              `rules.${index}.user_id`,
-                              Number(e.target.value),
-                              { shouldDirty: true }
-                            )
-                          }
-                        />
-                      </label>
-                      <label>
-                        {t('Public model name')}
-                        <Input
-                          maxLength={255}
-                          {...form.register(`rules.${index}.model`)}
-                        />
-                      </label>
+                      <div>
+                        <label>
+                          {t('User ID')}
+                          <Input
+                            aria-invalid={!!error?.user_id}
+                            aria-describedby={
+                              error?.user_id
+                                ? `policy-${row.id}-user_id-error`
+                                : undefined
+                            }
+                            onFocus={() => setActiveRow(row.rowKey)}
+                            onBlurCapture={() => setActiveRow(undefined)}
+                            type='number'
+                            min={1}
+                            value={rule.user_id || ''}
+                            onChange={(e) =>
+                              form.setValue(
+                                `rules.${index}.user_id`,
+                                Number(e.target.value),
+                                {
+                                  shouldDirty: true,
+                                  shouldValidate: !!error?.user_id,
+                                }
+                              )
+                            }
+                          />
+                        </label>
+                        {error?.user_id && (
+                          <span
+                            role='alert'
+                            id={`policy-${row.id}-user_id-error`}
+                            className='text-destructive block text-sm'
+                          >
+                            {t(
+                              'Enter a positive integer user ID or specify a model.'
+                            )}
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <label>
+                          {t('Public model name')}
+                          <Input
+                            aria-invalid={!!error?.model}
+                            aria-describedby={
+                              error?.model
+                                ? `policy-${row.id}-model-error`
+                                : undefined
+                            }
+                            onFocus={() => setActiveRow(row.rowKey)}
+                            onBlurCapture={() => setActiveRow(undefined)}
+                            maxLength={255}
+                            {...form.register(`rules.${index}.model`, {
+                              deps: [`rules.${index}.user_id`],
+                            })}
+                          />
+                        </label>
+                        {error?.model && (
+                          <span
+                            role='alert'
+                            id={`policy-${row.id}-model-error`}
+                            className='text-destructive block text-sm'
+                          >
+                            {t('Model names cannot exceed 255 UTF-8 bytes.')}
+                          </span>
+                        )}
+                      </div>
                       <label>
                         {t('Metric')}
                         <select
@@ -252,27 +426,61 @@ export function RatePolicyEditor(props: Props) {
                           <option value='tokens'>TPM</option>
                         </select>
                       </label>
-                      <label>
-                        {t('Window (seconds)')}
-                        <Input
-                          type='number'
-                          min={1}
-                          max={86400}
-                          {...form.register(`rules.${index}.window_seconds`, {
-                            valueAsNumber: true,
-                          })}
-                        />
-                      </label>
-                      <label>
-                        {t('Limit')}
-                        <Input
-                          type='number'
-                          min={1}
-                          {...form.register(`rules.${index}.limit`, {
-                            valueAsNumber: true,
-                          })}
-                        />
-                      </label>
+                      <div>
+                        <label>
+                          {t('Window (seconds)')}
+                          <Input
+                            aria-invalid={!!error?.window_seconds}
+                            aria-describedby={
+                              error?.window_seconds
+                                ? `policy-${row.id}-window_seconds-error`
+                                : undefined
+                            }
+                            type='number'
+                            min={1}
+                            max={86400}
+                            {...form.register(`rules.${index}.window_seconds`, {
+                              valueAsNumber: true,
+                            })}
+                          />
+                        </label>
+                        {error?.window_seconds && (
+                          <span
+                            role='alert'
+                            id={`policy-${row.id}-window_seconds-error`}
+                            className='text-destructive block text-sm'
+                          >
+                            {t('Enter a whole number from 1 to 86400 seconds.')}
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <label>
+                          {t('Limit')}
+                          <Input
+                            aria-invalid={!!error?.limit}
+                            aria-describedby={
+                              error?.limit
+                                ? `policy-${row.id}-limit-error`
+                                : undefined
+                            }
+                            type='number'
+                            min={1}
+                            {...form.register(`rules.${index}.limit`, {
+                              valueAsNumber: true,
+                            })}
+                          />
+                        </label>
+                        {error?.limit && (
+                          <span
+                            role='alert'
+                            id={`policy-${row.id}-limit-error`}
+                            className='text-destructive block text-sm'
+                          >
+                            {t('Enter a whole number from 1 to 1099511627776.')}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className='mt-3 flex items-center justify-between'>
                       <label className='flex items-center gap-2'>
@@ -316,15 +524,9 @@ export function RatePolicyEditor(props: Props) {
               </Button>
             </>
           )}
-          {Object.keys(form.formState.errors).length > 0 && (
-            <p role='alert' className='text-destructive text-sm'>
-              {t(
-                'Set a user or model, a positive limit and window, and a default output limit for TPM.'
-              )}
-            </p>
-          )}
+
           <div>
-            <Button type='submit' disabled={saving || !form.formState.isDirty}>
+            <Button type='submit' disabled={blocked || !isDirty}>
               {t('Save rate limit policy')}
             </Button>
           </div>

@@ -116,28 +116,45 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
     }
   }
 
-  if (options.isPending) return <p role='status'>{t('Loading...')}</p>
-  if (
-    !options.isSuccess ||
-    !options.data?.success ||
-    !Array.isArray(options.data.data)
-  ) {
+  // React Query keeps data on transport errors. Also retain the last valid
+  // response when the server returns a failed application-level response.
+  const current =
+    options.data?.success && Array.isArray(options.data.data)
+      ? options.data
+      : undefined
+  const [lastValid, setLastValid] = useState(current)
+  useEffect(() => {
+    if (current) setLastValid(current)
+  }, [current])
+  const snapshot = current ?? lastValid
+  const refreshFailed = options.isError || !current
+  if (options.isPending && !snapshot) {
+    return <p role='status'>{t('Loading...')}</p>
+  }
+  if (!snapshot) {
     return (
       <p role='alert'>
         {t('Cannot read the rate limit policy. Check the saved configuration.')}
       </p>
     )
   }
-  const policy = options.data.data.find(
+  const supported =
+    'supports_model_rate_limit_policy' in snapshot &&
+    snapshot.supports_model_rate_limit_policy === true
+  const policy = snapshot.data.find(
     (item) => item.key === 'ModelRateLimitPolicy'
   )?.value
   return (
     <RatePolicyEditor
-      key={policy}
+      supported={supported}
       raw={policy}
+      refreshFailed={refreshFailed}
+      retry={() => void options.refetch()}
       pending={updateOption.isPending}
       save={(value) => {
-        updateOption.mutate({ key: 'ModelRateLimitPolicy', value })
+        if (supported && !refreshFailed) {
+          updateOption.mutate({ key: 'ModelRateLimitPolicy', value })
+        }
       }}
     >
       <Form {...form}>
