@@ -128,14 +128,21 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
   }, [current])
   const snapshot = current ?? lastValid
   const refreshFailed = options.isError || !current
-  if (options.isPending && !snapshot) {
-    return <p role='status'>{t('Loading...')}</p>
-  }
   if (!snapshot) {
+    if (options.isPending || options.isFetching) {
+      return <p role='status'>{t('Loading...')}</p>
+    }
     return (
-      <p role='alert'>
+      <div role='alert' className='flex flex-wrap items-center gap-2'>
         {t('Cannot read the rate limit policy. Check the saved configuration.')}
-      </p>
+        <Button
+          type='button'
+          variant='outline'
+          onClick={() => void options.refetch()}
+        >
+          {t('Retry')}
+        </Button>
+      </div>
     )
   }
   const supported =

@@ -78,16 +78,37 @@ afterEach(() => {
 })
 
 describe('RateLimitSection', () => {
-  it('blocks editing on initial load and after an unsuccessful response', async () => {
-    const pending = Promise.withResolvers<unknown>()
-    http.get.mockReturnValueOnce(pending.promise)
-    renderSection()
-    expect(screen.getByRole('status')).toBeVisible()
-    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
-    pending.resolve({ data: { success: false } })
-    expect(await screen.findByRole('alert')).toBeVisible()
-    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
-  })
+  it.each(['network error', 'unsuccessful response'])(
+    'lets administrators retry an initial %s before editing the saved policy',
+    async (failure) => {
+      const user = userEvent.setup()
+      const pending = Promise.withResolvers<unknown>()
+      const retry = Promise.withResolvers<unknown>()
+      http.get
+        .mockReturnValueOnce(pending.promise)
+        .mockReturnValueOnce(retry.promise)
+      renderSection()
+      expect(screen.getByRole('status')).toBeVisible()
+      expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+      if (failure === 'network error') {
+        pending.reject(new Error('Offline'))
+      } else {
+        pending.resolve({ data: { success: false } })
+      }
+      expect(await screen.findByRole('alert')).toBeVisible()
+      expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'Retry' }))
+      expect(await screen.findByRole('status')).toBeVisible()
+      expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+      retry.resolve(options(rawPolicy))
+      expect(await screen.findByLabelText('Public model name')).toHaveValue(
+        'chat'
+      )
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(http.get).toHaveBeenCalledTimes(2)
+      expect(http.put).not.toHaveBeenCalled()
+    }
+  )
 
   it('offers only legacy settings on a server that stores a policy but cannot enforce it', async () => {
     http.get.mockResolvedValue(options(rawPolicy, false))
