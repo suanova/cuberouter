@@ -155,6 +155,7 @@ func setupAssetServiceTest(t *testing.T) *assetServiceFixture {
 	previousRedisClient := common.RDB
 	previousHeadClient := assetHeadHTTPClient
 	previousUpstreamClient := assetUpstreamHTTPClient
+	previousOrganizationUpstreamClient := organizationAssetUpstreamHTTPClient
 	previousQueue := assetQueue
 	previousCache := assetAccessCache
 	model.DB = db
@@ -179,6 +180,7 @@ func setupAssetServiceTest(t *testing.T) *assetServiceFixture {
 		common.RDB = previousRedisClient
 		assetHeadHTTPClient = previousHeadClient
 		assetUpstreamHTTPClient = previousUpstreamClient
+		organizationAssetUpstreamHTTPClient = previousOrganizationUpstreamClient
 		assetQueue = previousQueue
 		assetAccessCache = previousCache
 		_ = sqlDB.Close()
@@ -200,6 +202,7 @@ func setupAssetServiceTest(t *testing.T) *assetServiceFixture {
 
 	ark := newMockArkServer(t)
 	assetUpstreamHTTPClient = ark.server.Client()
+	organizationAssetUpstreamHTTPClient = ark.server.Client()
 	configureAssetProvider(t, ark.server.URL, channel.Id)
 	return &assetServiceFixture{db: db, ark: ark, channel: channel}
 }
@@ -960,7 +963,7 @@ func TestQueueTimeoutMapsToRateLimited(t *testing.T) {
 	}
 	defer releaseWorker()
 	go func() {
-		blockDone <- assetQueue.Run(context.Background(), 54, 10000, func(ctx context.Context) error {
+		blockDone <- assetQueue.Run(context.Background(), "channel:54", 10000, func(ctx context.Context) error {
 			close(blockStarted)
 			<-release
 			return nil
