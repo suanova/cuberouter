@@ -152,10 +152,10 @@ func TestConvertAudioRequestKeepsProtocolFieldsOverMetadata(t *testing.T) {
 	assert.Equal(t, float64(5), voice["pitch"])
 }
 
-func TestConvertAudioRequestRejectsNonSpeechMode(t *testing.T) {
+func TestConvertAudioRequestRejectsUnsupportedMode(t *testing.T) {
 	adaptor := &Adaptor{}
 	info := newAudioSpeechInfo("")
-	info.RelayMode = relayconstant.RelayModeAudioTranscription
+	info.RelayMode = relayconstant.RelayModeAudioTranslation
 
 	_, err := adaptor.ConvertAudioRequest(gin.CreateTestContextOnly(httptest.NewRecorder(), gin.New()), info, *info.Request.(*dto.AudioRequest))
 	require.Error(t, err)

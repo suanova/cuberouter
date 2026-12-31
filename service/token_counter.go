@@ -1,9 +1,15 @@
 package service
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"mime"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -14,8 +20,8 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	constant2 "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -178,6 +184,12 @@ func getImageToken(c *gin.Context, fileMeta *types.FileMeta, model string, strea
 }
 
 func EstimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo) (int, error) {
+	// 转写/翻译的时长估算同时承担预扣与防漏计费闸门：即使 CountToken 关闭，
+	// 也不能跳过估算把不可计费的音频发往上游。
+	if info != nil &&
+		(info.RelayMode == constant2.RelayModeAudioTranscription || info.RelayMode == constant2.RelayModeAudioTranslation) {
+		return CountRequestToken(c, meta, info)
+	}
 	// 是否统计token
 	if !constant.CountToken {
 		return 0, nil
@@ -197,33 +209,57 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		return 0, nil
 	}
 	if info.RelayMode == constant2.RelayModeAudioTranscription || info.RelayMode == constant2.RelayModeAudioTranslation {
+		// 转写请求必须在发往上游前拿到可用于预扣与结算兜底的音频时长估算：
+		// multipart 上传按文件解析，JSON 请求按 audio_data data URI 解析；
+		// 估算不出来（url 来源、未知格式、异常时长）直接 400 拒绝，避免无法
+		// 计费的请求先打上游（上游已计费而网关只能退款）。
+		contentType := strings.ToLower(c.Request.Header.Get("Content-Type"))
+		if !strings.Contains(contentType, gin.MIMEMultipartPOSTForm) {
+			tokens := estimateDataURIJSONAudioTokens(c, info)
+			if tokens <= 0 {
+				return 0, transcriptionEstimateError()
+			}
+			return tokens, nil
+		}
 		multiForm, err := common.ParseMultipartFormReusable(c)
 		if err != nil {
 			return 0, fmt.Errorf("error parsing multipart form: %v", err)
 		}
+		// ReadForm 会把超过内存阈值的大分片写到临时文件，请求结束后必须清理。
+		defer multiForm.RemoveAll()
 		fileHeaders := multiForm.File["file"]
-		totalAudioToken := 0
-		for _, fileHeader := range fileHeaders {
-			file, err := fileHeader.Open()
-			if err != nil {
-				return 0, fmt.Errorf("error opening audio file: %v", err)
-			}
-			defer file.Close()
-			// get ext and io.seeker
-			ext := filepath.Ext(fileHeader.Filename)
-			duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
-			if err != nil {
-				return 0, fmt.Errorf("error getting audio duration: %v", err)
-			}
-			// duration 来自用户上传文件的元数据，可被伪造成天文数字或负数。
-			// 负值会让 token 估算变成负数（低估预扣费），先钳到 0 再转换。
-			if duration < 0 {
-				duration = 0
-			}
-			// 一分钟 1000 token，与 $price / minute 对齐。
-			totalAudioToken += common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
+		if len(fileHeaders) == 0 {
+			// multipart 只支持 file 上传；带 url/audio_data 字段的 multipart
+			// 请求也无法本地估时长，直接拒绝，避免零估算请求打上游。
+			return 0, transcriptionEstimateError()
 		}
-		return totalAudioToken, nil
+		// 适配器只使用第一个 file 分片，估算同样只按第一个文件计，避免额外
+		// file 分片把预扣估算放大甚至提前触发余额不足。
+		fileHeader := fileHeaders[0]
+		file, err := fileHeader.Open()
+		if err != nil {
+			return 0, fmt.Errorf("error opening audio file: %v", err)
+		}
+		// 解析器按小写后缀分派；与适配器一致，metadata.format 优先于文件名
+		// 后缀与 Content-Type；.wave 归一成 .wav 由 audioDurationExtension 处理。
+		ext := audioMetadataFormatExtension(multiForm.Value["metadata"])
+		if ext == "" {
+			ext = audioDurationExtension(fileHeader.Filename, fileHeader.Header.Get("Content-Type"))
+		}
+		duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
+		_ = file.Close()
+		if err != nil {
+			logger.LogWarn(c, fmt.Sprintf("failed to estimate audio duration for transcription: %v", err))
+			return 0, transcriptionEstimateError()
+		}
+		// duration 来自用户上传文件的元数据，可被伪造成负数或天文数字；
+		// estimateTranscriptionTokens 把不可信时长判为不可估算。
+		tokens, ok := estimateTranscriptionTokens(duration)
+		if !ok || tokens <= 0 {
+			logger.LogWarn(c, fmt.Sprintf("audio duration out of range for transcription estimate: %.0fs", duration))
+			return 0, transcriptionEstimateError()
+		}
+		return tokens, nil
 	}
 
 	model := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
@@ -323,6 +359,207 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 	common.SetContextKey(c, constant.ContextKeyTokenEstimateBreakdown, breakdown)
 	common.SetContextKey(c, constant.ContextKeyPromptTokens, tkm)
 	return tkm, nil
+}
+
+// transcriptionEstimateError 返回转写时长不可估算的客户端错误（400）。
+func transcriptionEstimateError() error {
+	return types.NewErrorWithStatusCode(
+		errors.New("audio duration cannot be estimated: submit a wav/mp3/opus/aac file or audio_data data URI with a supported format (url sources are not supported)"),
+		types.ErrorCodeInvalidRequest,
+		http.StatusBadRequest,
+	)
+}
+
+// audioDurationExtension 把上传文件归一成 common.GetAudioDuration 认识的扩展名：
+// 后缀大小写不敏感、.wave 归一成 .wav，无可用后缀时用分片的 Content-Type 兜底。
+func audioDurationExtension(filename, contentType string) string {
+	ext := strings.ToLower(filepath.Ext(filename))
+	if ext == ".wave" {
+		return ".wav"
+	}
+	switch ext {
+	case ".wav", ".mp3", ".ogg", ".oga", ".opus", ".aac", ".flac", ".m4a", ".mp4", ".aiff", ".aif", ".aifc", ".webm":
+		return ext
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mediaType = contentType
+	}
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return ".wav"
+	case "audio/mpeg", "audio/mp3":
+		return ".mp3"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/opus":
+		return ".opus"
+	case "audio/aac":
+		return ".aac"
+	}
+	return ext
+}
+
+// audioFormatExtension 把 metadata.format 归一成 common.GetAudioDuration 认识
+// 的后缀（大小写不敏感，与适配器一致）。
+func audioFormatExtension(format string) string {
+	format = strings.ToLower(strings.TrimSpace(format))
+	if format == "" {
+		return ""
+	}
+	return "." + format
+}
+
+// audioMetadataFormatFromJSON 从 metadata JSON（对象，或 multipart 表单经序列化
+// 得到的 JSON 字符串）里取出 format 字段。
+func audioMetadataFormatFromJSON(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var encoded string
+		if err := common.Unmarshal(trimmed, &encoded); err != nil {
+			return ""
+		}
+		trimmed = bytes.TrimSpace([]byte(encoded))
+		if len(trimmed) == 0 {
+			return ""
+		}
+	}
+	var metadata struct {
+		Format string `json:"format"`
+	}
+	if err := common.Unmarshal(trimmed, &metadata); err != nil {
+		return ""
+	}
+	return metadata.Format
+}
+
+// audioMetadataFormatExtension 从 multipart 的 metadata 字段读取 format：适配器
+// 允许 metadata.format 覆盖文件名/Content-Type 推断，预扣估算必须按同一有效
+// 格式解析时长，否则合法上传（如 audio.bin + metadata.format=wav）会被误拒。
+func audioMetadataFormatExtension(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return audioFormatExtension(audioMetadataFormatFromJSON([]byte(strings.TrimSpace(values[0]))))
+}
+
+// maxTranscriptionDurationSeconds 是本地解析出的可信音频时长上限：远高于
+// 25MB 上传在常见编码下可达的时长（最低码率 AMR 约 11.7 小时），超过即视为
+// 伪造音频头/异常元数据。不沿用任务视频的 1 小时上限，避免合法的长音频
+// （如 2 小时会议录音）被少算。
+const maxTranscriptionDurationSeconds = 24 * 60 * 60
+
+// estimateTranscriptionTokens 把本地解析出的音频时长折算成 whisper-1 口径的
+// token（1000 token/分钟，与 $price / minute 对齐）。时长来自文件头等可控
+// 元数据：非有限值、负值或超过上限的异常值返回 ok=false，由调用方按解析失败
+// 处理（不做估算，而不是把已接受的时长替换成上限值）。
+func estimateTranscriptionTokens(duration float64) (int, bool) {
+	if math.IsNaN(duration) || math.IsInf(duration, 0) ||
+		duration < 0 || duration > maxTranscriptionDurationSeconds {
+		return 0, false
+	}
+	return common.QuotaRound(math.Ceil(duration) / 60.0 * 1000), true
+}
+
+// estimateDataURIJSONAudioTokens 对 JSON 直传的转写请求尽力按音频时长估算
+// token：仅当 audio_data 是 data URI 且本地能解析时长时按 1000 token/分钟
+// 折算；url 来源或解析不了的格式返回 0（结算仍以响应 usage 为准）。
+// 请求体已由 GetAndValidAudioRequest 解码并保留在 info.Request 中，优先复用
+// 这份数据，避免再次物化整包请求体；base64 流式解码到临时文件而不在堆上分配
+// 整段音频，控制大请求叠加时的内存峰值。
+func estimateDataURIJSONAudioTokens(c *gin.Context, info *relaycommon.RelayInfo) int {
+	var request *dto.AudioRequest
+	if info != nil {
+		request, _ = info.Request.(*dto.AudioRequest)
+	}
+	audioData := ""
+	metadataFormat := ""
+	if request != nil {
+		audioData = request.AudioData
+		metadataFormat = audioMetadataFormatFromJSON(request.Metadata)
+	} else {
+		storage, err := common.GetBodyStorage(c)
+		if err != nil || storage.Size() > int64(dto.MaxAudioTranscriptionRequestBytes) {
+			return 0
+		}
+		reader, err := storage.NewReader()
+		if err != nil {
+			return 0
+		}
+		defer reader.Close()
+		var payload struct {
+			AudioData string `json:"audio_data"`
+			Metadata  struct {
+				Format string `json:"format"`
+			} `json:"metadata"`
+		}
+		if err := common.DecodeJson(reader, &payload); err != nil {
+			return 0
+		}
+		audioData = payload.AudioData
+		metadataFormat = payload.Metadata.Format
+	}
+	comma := strings.IndexByte(audioData, ',')
+	if comma < 0 || !strings.HasPrefix(audioData, "data:") {
+		return 0
+	}
+	encoded := audioData[comma+1:]
+	if len(encoded) == 0 || len(encoded) > base64.StdEncoding.EncodedLen(dto.MaxAudioTranscriptionFileBytes)+128 {
+		return 0
+	}
+	ext := audioFormatExtension(metadataFormat)
+	if ext == "" {
+		return 0
+	}
+	audioFile, err := spoolBase64Audio(encoded)
+	if err != nil {
+		return 0
+	}
+	defer func() {
+		name := audioFile.Name()
+		_ = audioFile.Close()
+		_ = os.Remove(name)
+	}()
+	duration, err := common.GetAudioDuration(c.Request.Context(), audioFile, ext)
+	if err != nil || duration <= 0 {
+		return 0
+	}
+	tokens, ok := estimateTranscriptionTokens(duration)
+	if !ok {
+		return 0
+	}
+	return tokens
+}
+
+// spoolBase64Audio 把 base64 音频流式解码进临时文件，供 GetAudioDuration 按
+// ReadSeeker 解析，避免在堆上分配完整解码后的音频。调用方负责关闭并删除文件。
+func spoolBase64Audio(encoded string) (*os.File, error) {
+	file, err := os.CreateTemp("", "cuberouter-asr-*")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		name := file.Name()
+		_ = file.Close()
+		_ = os.Remove(name)
+	}
+	decoder := base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded))
+	written, copyErr := io.Copy(file, io.LimitReader(decoder, dto.MaxAudioTranscriptionFileBytes+1))
+	if copyErr == nil && (written == 0 || written > dto.MaxAudioTranscriptionFileBytes) {
+		copyErr = errors.New("invalid audio data")
+	}
+	if copyErr != nil {
+		cleanup()
+		return nil, copyErr
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, err
+	}
+	return file, nil
 }
 
 func CountTokenRealtime(info *relaycommon.RelayInfo, request dto.RealtimeEvent, model string) (int, int, error) {

@@ -58,6 +58,17 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 }
 
 func GetAndValidAudioRequest(c *gin.Context, relayMode int) (*dto.AudioRequest, error) {
+	if relayMode == relayconstant.RelayModeAudioTranscription || relayMode == relayconstant.RelayModeAudioTranslation {
+		// 转写请求体可能包含大音频：在 UnmarshalBodyReusable 对 multipart 整包
+		// 物化之前先按请求体大小拦截，避免超大请求先吃下整个 body。
+		storage, err := common.GetBodyStorage(c)
+		if err != nil {
+			return nil, err
+		}
+		if storage.Size() > int64(dto.MaxAudioTranscriptionRequestBytes) {
+			return nil, fmt.Errorf("audio request exceeds %d MB limit: %w", dto.MaxAudioTranscriptionRequestBytes>>20, common.ErrRequestBodyTooLarge)
+		}
+	}
 	audioRequest := &dto.AudioRequest{}
 	err := common.UnmarshalBodyReusable(c, audioRequest)
 	if err != nil {

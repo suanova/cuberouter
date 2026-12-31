@@ -70,6 +70,29 @@ MiniMax t2a_v2 这类按字符计费的上游,`astraflow` 适配器把 `usage_ch
   结算以 `usage_characters` 为准;预扣按输入 rune 数估算,汉字场景会略低于实际,
   结算时补差。
 
+## 2.2 语音转写(ASR,按输入/输出 token)
+
+上游回显 `usage.input_tokens` / `output_tokens` 的转写模型(如 ModelVerse 的
+`qwen-audio-3.1-asr-flash`)走普通的按 token 倍率模式:
+
+| 上游报价(元/1M token) | 配置 |
+|---|---|
+| 输入 0.8 / 输出 2.7 | `ModelRatio = 0.8 / 14.6 = 0.05479452054794521`,`CompletionRatio = 2.7 / 0.8 = 3.375` |
+
+- 网关把 OpenAI 风格 `/v1/audio/transcriptions`(multipart 上传 `file`)转成上游的
+  JSON 报文(文件编码为 `audio_data` data URI + `metadata.format`);JSON 直传
+  `audio_data` data URI 也可用(需 `metadata.format`)。
+- 预扣按本地解析出的音频时长以 1000 token/分钟估算(支持 wav/mp3/opus/aac 等
+  可解析格式);估算不出时长的请求(`url`/`audio_url` 来源、未知格式、异常时长)
+  在发往上游前直接 400 拒绝,避免无法计费的请求产生上游成本。
+- 结算用响应 `usage` 的 `input_tokens` / `output_tokens` 作为 prompt/completion
+  token;只报 `total_tokens` 时按响应文本估算输出占比(不超过 total),分量之和
+  小于 total 时差额补记 output;上游缺 usage 时回退「请求时长估算 + 响应文本
+  估算」,请求也无法估算时按坏响应拒绝。
+- `response_format` 由网关按上游 JSON 结果转换(json / text / verbose_json /
+  srt / vtt);仅支持同步非流式;单次音频上限 25MB、请求体上限 36MB、上游
+  响应体上限 32MB。
+
 ## 3. 表达式 tiered_expr(分时/阶梯/缓存写入 1h)
 
 详细语法见本文下半部分与 `pkg/billingexpr/expr.md`。核心:
