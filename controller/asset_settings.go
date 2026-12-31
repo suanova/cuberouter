@@ -23,7 +23,6 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
@@ -55,13 +54,7 @@ func UpdateAssetLibraryConfig(c *gin.Context) {
 		})
 		return
 	}
-	if err := service.ValidateAssetProviderChannelsForStorage(request.AssetProviderChannels); err != nil {
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	if err := model.UpdateOptionsBulk(map[string]string{
-		setting.AssetProviderChannelsKey: request.AssetProviderChannels,
-	}); err != nil {
+	if err := service.SaveAssetProviderChannels(request.AssetProviderChannels); err != nil {
 		common.ApiErrorMsg(c, err.Error())
 		return
 	}

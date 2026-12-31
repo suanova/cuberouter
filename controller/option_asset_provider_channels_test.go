@@ -33,6 +33,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUpdateOptionSavesAssetProviderChannels(t *testing.T) {
+	db := setupAssetSettingsTest(t)
+	previousLogDB := model.LOG_DB
+	previousRedisEnabled := common.RedisEnabled
+	model.LOG_DB = db
+	common.RedisEnabled = false
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	t.Cleanup(func() {
+		model.LOG_DB = previousLogDB
+		common.RedisEnabled = previousRedisEnabled
+	})
+
+	raw := `{"yiguang":{"channel_id":54,"project_name":"platform"}}`
+	body := strings.NewReader(`{"key":"AssetProviderChannels","value":` + mustJSONString(t, raw) + `}`)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/option/", body)
+
+	UpdateOption(c)
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	var response struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.True(t, response.Success)
+
+	var stored model.Option
+	require.NoError(t, db.Where("`key` = ?", setting.AssetProviderChannelsKey).First(&stored).Error)
+	assert.Equal(t, raw, stored.Value)
+	common.OptionMapRWMutex.RLock()
+	assert.Equal(t, raw, common.OptionMap[setting.AssetProviderChannelsKey])
+	common.OptionMapRWMutex.RUnlock()
+}
+
+func mustJSONString(t *testing.T, value string) string {
+	t.Helper()
+	encoded, err := common.Marshal(value)
+	require.NoError(t, err)
+	return string(encoded)
+}
+
 func TestUpdateOptionRejectsAssetProviderChannelsCollidingWithOrganizationLibrary(t *testing.T) {
 	db := setupAssetSettingsTest(t)
 	previousLogDB := model.LOG_DB

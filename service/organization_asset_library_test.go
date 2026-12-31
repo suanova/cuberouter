@@ -35,7 +35,7 @@ import (
 func setupOrganizationAssetLibraryTest(t *testing.T) (model.User, model.User, model.User, *model.Organization) {
 	t.Helper()
 	setupServiceTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.OrganizationAssetLibrary{}, &model.Asset{}, &model.AssetGroup{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.OrganizationAssetLibrary{}, &model.Asset{}, &model.AssetGroup{}, &model.Option{}))
 	owner := createServiceTestUser(t, "asset-library-owner", common.RoleCommonUser)
 	organization, err := CreateOrganization(owner.Id, CreateOrganizationRequest{Name: "Asset Library Org"})
 	require.NoError(t, err)
@@ -73,6 +73,23 @@ func countOrganizationAssetLibraryAudits(t *testing.T, organizationId int, actio
 	var count int64
 	require.NoError(t, model.DB.Model(&model.OrganizationAuditLog{}).Where("organization_id = ? AND action_type = ?", organizationId, action).Count(&count).Error)
 	return count
+}
+
+func configurePersistedPlatformAssetLibraries(t *testing.T, raw string) {
+	t.Helper()
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{setting.AssetProviderChannelsKey: raw}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+	require.NoError(t, model.DB.Save(&model.Option{
+		Key:   setting.AssetProviderChannelsKey,
+		Value: raw,
+	}).Error)
 }
 
 func TestOrganizationAssetLibraryCRUD(t *testing.T) {
@@ -210,8 +227,31 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 		_, err = CreateOrganizationAssetLibrary(otherOwner.Id, otherOrganization.Id, OrganizationAccessModeManagement, organizationAssetLibraryTestInput("dup-lib"))
 		require.ErrorContains(t, err, "already exists")
 
-		configureAssetLibrariesRaw(t, `{"platform-lib":{"channel_id":54}}`)
+		configurePersistedPlatformAssetLibraries(t, `{"platform-lib":{"channel_id":54}}`)
 		_, err = CreateOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, organizationAssetLibraryTestInput("platform-lib"))
+		require.ErrorContains(t, err, "platform")
+	})
+
+	t.Run("rejects platform library id persisted by another instance", func(t *testing.T) {
+		owner, _, _, organization := setupOrganizationAssetLibraryTest(t)
+
+		// Simulate another instance having saved the platform option: the
+		// local OptionMap is stale/empty, but the persisted row has the id.
+		require.NoError(t, model.DB.Save(&model.Option{
+			Key:   setting.AssetProviderChannelsKey,
+			Value: `{"persisted-lib":{"channel_id":54}}`,
+		}).Error)
+		common.OptionMapRWMutex.Lock()
+		previousOptions := common.OptionMap
+		common.OptionMap = map[string]string{setting.AssetProviderChannelsKey: `{}`}
+		common.OptionMapRWMutex.Unlock()
+		t.Cleanup(func() {
+			common.OptionMapRWMutex.Lock()
+			common.OptionMap = previousOptions
+			common.OptionMapRWMutex.Unlock()
+		})
+
+		_, err := CreateOrganizationAssetLibrary(owner.Id, organization.Id, OrganizationAccessModeManagement, organizationAssetLibraryTestInput("persisted-lib"))
 		require.ErrorContains(t, err, "platform")
 	})
 

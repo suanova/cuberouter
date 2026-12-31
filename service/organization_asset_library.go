@@ -113,9 +113,6 @@ func CreateOrganizationAssetLibrary(operatorUserId, organizationId int, accessMo
 	if err := model.ValidateOrganizationAssetLibraryID(libraryId); err != nil {
 		return nil, err
 	}
-	if _, exists := setting.GetAssetProviderChannels()[libraryId]; exists {
-		return nil, fmt.Errorf("asset library id %q conflicts with platform asset provider channels", libraryId)
-	}
 	accessKey := strings.TrimSpace(input.AccessKey)
 	if accessKey == "" {
 		return nil, errors.New("access key is required")
@@ -133,13 +130,6 @@ func CreateOrganizationAssetLibrary(operatorUserId, organizationId int, accessMo
 	projectName, endpoint, region, qps, err := normalizeOrganizationAssetLibraryFields(input.ProjectName, input.Endpoint, input.Region, input.Qps)
 	if err != nil {
 		return nil, err
-	}
-	exists, err := model.ExistsOrganizationAssetLibraryID(libraryId)
-	if err != nil {
-		return nil, err
-	}
-	if exists {
-		return nil, fmt.Errorf("asset library id %q already exists", libraryId)
 	}
 
 	now := common.GetTimestamp()
@@ -162,6 +152,24 @@ func CreateOrganizationAssetLibrary(operatorUserId, organizationId int, accessMo
 		organization, decision, err := lockedOrganizationManagementDecisionWithTx(tx, operatorUserId, organizationId, accessMode, OrganizationCapabilityManageOrganizationAssetLibraries)
 		if err != nil {
 			return err
+		}
+		platformRaw, err := model.LockOptionValue(tx, setting.AssetProviderChannelsKey)
+		if err != nil {
+			return err
+		}
+		platformChannels, err := setting.ParseAssetProviderChannels(platformRaw)
+		if err != nil {
+			return fmt.Errorf("failed to parse platform asset provider channels: %w", err)
+		}
+		if len(organizationAssetLibraryIDConflictsFromIDs(platformChannels, []string{libraryId})) > 0 {
+			return fmt.Errorf("asset library id %q conflicts with platform asset provider channels", libraryId)
+		}
+		var existing int64
+		if err := tx.Model(&model.OrganizationAssetLibrary{}).Where("library_id = ?", libraryId).Count(&existing).Error; err != nil {
+			return err
+		}
+		if existing > 0 {
+			return fmt.Errorf("asset library id %q already exists", libraryId)
 		}
 		if err := tx.Create(library).Error; err != nil {
 			if model.IsDuplicateKeyError(tx, err) {

@@ -22,7 +22,9 @@ package service
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,11 +35,18 @@ func setupAssetLibraryConflictTest(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/asset-library-conflict.db"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.OrganizationAssetLibrary{}))
+	require.NoError(t, db.AutoMigrate(&model.OrganizationAssetLibrary{}, &model.Option{}))
 	previousDB := model.DB
 	model.DB = db
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
 	t.Cleanup(func() {
 		model.DB = previousDB
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
@@ -64,6 +73,15 @@ func TestValidateAssetProviderChannelsForStorage(t *testing.T) {
 
 		require.NoError(t, ValidateAssetProviderChannelsForStorage(`{"yiguang":{"channel_id":54}}`))
 		require.NoError(t, ValidateAssetProviderChannelsForStorage(""))
+	})
+
+	t.Run("rejects non-canonical platform library ids", func(t *testing.T) {
+		setupAssetLibraryConflictTest(t)
+
+		err := ValidateAssetProviderChannelsForStorage(`{"WUMI-ARK":{"channel_id":54}}`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid AssetProviderChannels")
+		assert.Contains(t, err.Error(), "invalid asset library id")
 	})
 
 	t.Run("rejects live organization library ids", func(t *testing.T) {
@@ -125,6 +143,16 @@ func TestAssetProviderConfigOrganizationWarnings(t *testing.T) {
 		}, warnings)
 	})
 
+	t.Run("compares ids case-insensitively", func(t *testing.T) {
+		db := setupAssetLibraryConflictTest(t)
+		seedOrganizationAssetLibrary(t, db, "wumi-ark", 0)
+
+		warnings := AssetProviderConfigOrganizationWarnings(`{"WUMI-ARK":{"channel_id":54}}`)
+		require.Equal(t, []string{
+			`asset library "wumi-ark" conflicts with an organization asset library`,
+		}, warnings)
+	})
+
 	t.Run("reports one warning when the conflict check fails", func(t *testing.T) {
 		db := setupAssetLibraryConflictTest(t)
 		require.NoError(t, db.Migrator().DropTable(&model.OrganizationAssetLibrary{}))
@@ -138,6 +166,52 @@ func TestAssetProviderConfigOrganizationWarnings(t *testing.T) {
 		setupAssetLibraryConflictTest(t)
 
 		assert.Empty(t, AssetProviderConfigOrganizationWarnings(`{"wumi-ark":`))
+	})
+}
+
+func TestSaveAssetProviderChannels(t *testing.T) {
+	t.Run("persists value and refreshes the option map", func(t *testing.T) {
+		db := setupAssetLibraryConflictTest(t)
+		raw := `{"yiguang":{"channel_id":54}}`
+
+		require.NoError(t, SaveAssetProviderChannels(raw))
+
+		var stored model.Option
+		require.NoError(t, db.Where(&model.Option{Key: setting.AssetProviderChannelsKey}).First(&stored).Error)
+		assert.Equal(t, raw, stored.Value)
+		common.OptionMapRWMutex.RLock()
+		assert.Equal(t, raw, common.OptionMap[setting.AssetProviderChannelsKey])
+		common.OptionMapRWMutex.RUnlock()
+	})
+
+	t.Run("rejects a conflict and leaves storage untouched", func(t *testing.T) {
+		db := setupAssetLibraryConflictTest(t)
+		seedOrganizationAssetLibrary(t, db, "wumi-ark", 0)
+
+		err := SaveAssetProviderChannels(`{"wumi-ark":{"channel_id":54}}`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "organization asset library")
+		assert.Contains(t, err.Error(), "wumi-ark")
+
+		var count int64
+		require.NoError(t, db.Model(&model.Option{}).Count(&count).Error)
+		assert.Zero(t, count)
+		common.OptionMapRWMutex.RLock()
+		_, updated := common.OptionMap[setting.AssetProviderChannelsKey]
+		common.OptionMapRWMutex.RUnlock()
+		assert.False(t, updated)
+	})
+
+	t.Run("rejects a non-canonical platform library id", func(t *testing.T) {
+		db := setupAssetLibraryConflictTest(t)
+
+		err := SaveAssetProviderChannels(`{"WUMI-ARK":{"channel_id":54}}`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid AssetProviderChannels")
+
+		var count int64
+		require.NoError(t, db.Model(&model.Option{}).Count(&count).Error)
+		assert.Zero(t, count)
 	})
 }
 

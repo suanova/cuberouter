@@ -169,6 +169,7 @@ func UpdateOption(c *gin.Context) {
 	default:
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
+	savedByService := false
 	switch option.Key {
 	case "Logo":
 		if err = validateLogoOptionValue(option.Value.(string)); err != nil {
@@ -423,16 +424,19 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	case setting.AssetProviderChannelsKey:
-		err = service.ValidateAssetProviderChannelsForStorage(option.Value.(string))
+		err = service.SaveAssetProviderChannels(option.Value.(string))
 		if err != nil {
 			common.ApiErrorMsg(c, err.Error())
 			return
 		}
+		savedByService = true
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	if !savedByService {
+		err = model.UpdateOption(option.Key, option.Value.(string))
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
 	recordManageAudit(c, "option.update", map[string]interface{}{

@@ -128,8 +128,17 @@ func ExistsOrganizationAssetLibraryID(libraryId string) (bool, error) {
 // ListOrganizationAssetLibraryIDsAnyState returns every library id, including
 // soft-deleted rows, so callers can exclude or reject those ids.
 func ListOrganizationAssetLibraryIDsAnyState() ([]string, error) {
+	return ListOrganizationAssetLibraryIDsAnyStateWithTx(DB)
+}
+
+// ListOrganizationAssetLibraryIDsAnyStateWithTx is the transaction-scoped
+// variant used by write paths that coordinate with platform configuration.
+func ListOrganizationAssetLibraryIDsAnyStateWithTx(tx *gorm.DB) ([]string, error) {
+	if tx == nil {
+		tx = DB
+	}
 	var ids []string
-	if err := DB.Model(&OrganizationAssetLibrary{}).Order("id ASC").Pluck("library_id", &ids).Error; err != nil {
+	if err := tx.Model(&OrganizationAssetLibrary{}).Order("id ASC").Pluck("library_id", &ids).Error; err != nil {
 		return nil, err
 	}
 	return ids, nil

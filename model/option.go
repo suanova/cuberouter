@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/security_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Option struct {
@@ -320,6 +321,58 @@ func normalizeOptionValue(key string, value string) string {
 		return strings.Join(common.ParseEmailDomainList(value), ",")
 	}
 	return value
+}
+
+func optionRowDefaultValue(key string) string {
+	if key == setting.AssetProviderChannelsKey {
+		return setting.AssetProviderChannels2JsonString()
+	}
+	return ""
+}
+
+// LockOptionValue ensures the option row exists and returns its persisted value
+// while holding a row lock on it for the rest of tx. Calls that coordinate
+// through the same option row are serialized on MySQL/PostgreSQL; SQLite has no
+// row locks and serializes writers through its single-writer transaction.
+func LockOptionValue(tx *gorm.DB, key string) (string, error) {
+	if tx == nil {
+		tx = DB
+	}
+	placeholder := Option{Key: key, Value: optionRowDefaultValue(key)}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&placeholder).Error; err != nil {
+		return "", err
+	}
+	var option Option
+	if err := LockForUpdate(tx).Where(&Option{Key: key}).First(&option).Error; err != nil {
+		return "", err
+	}
+	return option.Value, nil
+}
+
+// UpdateOptionWithRowLock validates value, locks the option row, runs check
+// against the current persisted value inside the same transaction, writes the
+// normalized value, and refreshes the in-memory option map after commit.
+func UpdateOptionWithRowLock(key, value string, check func(tx *gorm.DB, currentValue string) error) error {
+	if err := validateOptionValue(key, value); err != nil {
+		return err
+	}
+	value = normalizeOptionValue(key, value)
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		current, err := LockOptionValue(tx, key)
+		if err != nil {
+			return err
+		}
+		if check != nil {
+			if err := check(tx, current); err != nil {
+				return err
+			}
+		}
+		return tx.Model(&Option{}).Where(&Option{Key: key}).Update("value", value).Error
+	})
+	if err != nil {
+		return err
+	}
+	return updateOptionMap(key, value)
 }
 
 func UpdateOption(key string, value string) error {

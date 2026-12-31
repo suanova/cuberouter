@@ -41,7 +41,16 @@ import (
 func setupOrganizationAssetLibraryRouterTest(t *testing.T) *gin.Engine {
 	t.Helper()
 	setupOrganizationPolicyRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.OrganizationAssetLibrary{}, &model.Asset{}, &model.AssetGroup{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.OrganizationAssetLibrary{}, &model.Asset{}, &model.AssetGroup{}, &model.Option{}))
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
 	router := gin.New()
 	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("router-test-secret"))))
 	SetApiRouter(router)

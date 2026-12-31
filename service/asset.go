@@ -563,10 +563,23 @@ func assetProviderConfigWarnings() []string {
 // ValidateAssetProviderChannelsForStorage parses a candidate
 // AssetProviderChannels value and rejects library ids that collide with an
 // organization asset library id, including soft-deleted ones.
-func ValidateAssetProviderChannelsForStorage(raw string) error {
+func parseAssetProviderChannelsForStorage(raw string) (map[string]setting.AssetProviderChannel, error) {
 	channels, err := setting.ParseAssetProviderChannels(raw)
 	if err != nil {
-		return fmt.Errorf("invalid AssetProviderChannels: %w", err)
+		return nil, fmt.Errorf("invalid AssetProviderChannels: %w", err)
+	}
+	for libraryID := range channels {
+		if err := setting.ValidateAssetProviderChannelID(libraryID); err != nil {
+			return nil, fmt.Errorf("invalid AssetProviderChannels: %w", err)
+		}
+	}
+	return channels, nil
+}
+
+func ValidateAssetProviderChannelsForStorage(raw string) error {
+	channels, err := parseAssetProviderChannelsForStorage(raw)
+	if err != nil {
+		return err
 	}
 	conflicts, err := organizationAssetLibraryIDConflicts(channels)
 	if err != nil {
@@ -576,6 +589,28 @@ func ValidateAssetProviderChannelsForStorage(raw string) error {
 		return fmt.Errorf("AssetProviderChannels conflicts with organization asset library ids: %s", strings.Join(conflicts, ", "))
 	}
 	return nil
+}
+
+// SaveAssetProviderChannels persists a validated platform asset library map
+// while holding the AssetProviderChannels option row lock, so concurrent
+// organization library creation (which locks the same row) cannot reserve a
+// conflicting id on another instance.
+func SaveAssetProviderChannels(raw string) error {
+	channels, err := parseAssetProviderChannelsForStorage(raw)
+	if err != nil {
+		return err
+	}
+	return model.UpdateOptionWithRowLock(setting.AssetProviderChannelsKey, raw, func(tx *gorm.DB, _ string) error {
+		organizationLibraryIDs, err := model.ListOrganizationAssetLibraryIDsAnyStateWithTx(tx)
+		if err != nil {
+			return fmt.Errorf("failed to check organization asset library id conflicts: %w", err)
+		}
+		conflicts := organizationAssetLibraryIDConflictsFromIDs(channels, organizationLibraryIDs)
+		if len(conflicts) > 0 {
+			return fmt.Errorf("AssetProviderChannels conflicts with organization asset library ids: %s", strings.Join(conflicts, ", "))
+		}
+		return nil
+	})
 }
 
 // AssetProviderConfigOrganizationWarnings reports platform asset library ids
@@ -610,14 +645,25 @@ func organizationAssetLibraryIDConflicts(channels map[string]setting.AssetProvid
 	if err != nil {
 		return nil, err
 	}
+	return organizationAssetLibraryIDConflictsFromIDs(channels, organizationLibraryIDs), nil
+}
+
+func organizationAssetLibraryIDConflictsFromIDs(channels map[string]setting.AssetProviderChannel, organizationLibraryIDs []string) []string {
+	if len(channels) == 0 || len(organizationLibraryIDs) == 0 {
+		return nil
+	}
+	platformIDs := make(map[string]struct{}, len(channels))
+	for libraryID := range channels {
+		platformIDs[strings.ToLower(libraryID)] = struct{}{}
+	}
 	conflicts := make([]string, 0)
 	for _, libraryID := range organizationLibraryIDs {
-		if _, ok := channels[libraryID]; ok {
+		if _, ok := platformIDs[strings.ToLower(libraryID)]; ok {
 			conflicts = append(conflicts, libraryID)
 		}
 	}
 	sort.Strings(conflicts)
-	return conflicts, nil
+	return conflicts
 }
 
 func assetProviderConfigWarningsForChannels(channels map[string]setting.AssetProviderChannel) []string {
@@ -636,6 +682,9 @@ func assetProviderConfigWarningsForChannels(channels map[string]setting.AssetPro
 		if strings.TrimSpace(libraryID) == "" {
 			warnings = append(warnings, "asset library id must not be empty")
 			continue
+		}
+		if err := setting.ValidateAssetProviderChannelID(libraryID); err != nil {
+			warnings = append(warnings, err.Error())
 		}
 		if channelConfig.Provider != "" && channelConfig.Provider != setting.AssetProviderArk {
 			warnings = append(warnings, fmt.Sprintf("asset library %q has unsupported provider %q", libraryID, channelConfig.Provider))
