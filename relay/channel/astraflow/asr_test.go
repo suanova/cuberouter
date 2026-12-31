@@ -531,6 +531,49 @@ func TestAudioTranscriptionResponseTextAndSubtitles(t *testing.T) {
 	}
 }
 
+// TestAudioTranscriptionResponseSubtitlesRequireTiming 锁定字幕 fallback：
+// 只有文本、没有任何时长信息时不输出 0ms→0ms 的不可用 cue；有 usage.duration
+// 时用总时长铺满整段文本。
+func TestAudioTranscriptionResponseSubtitlesRequireTiming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Run("no timing emits no cues", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		c.Set(contextKeyASRResponseFormat, "srt")
+
+		usageAny, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(`{"text":"你好"}`), newASRInfo())
+		require.Nil(t, apiErr)
+		assert.Empty(t, recorder.Body.String())
+		assert.Equal(t, 0, usageAny.(*dto.Usage).PromptTokens)
+		assert.Greater(t, usageAny.(*dto.Usage).CompletionTokens, 0, "text-only response must still bill completion tokens")
+	})
+
+	t.Run("text only with duration emits full-length cue", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		c.Set(contextKeyASRResponseFormat, "srt")
+
+		_, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(
+			`{"text":"你好","usage":{"duration":2,"input_tokens":0,"output_tokens":0,"total_tokens":0}}`), newASRInfo())
+		require.Nil(t, apiErr)
+		assert.Equal(t, "1\n00:00:00,000 --> 00:00:02,000\n你好\n\n", recorder.Body.String())
+	})
+
+	t.Run("zero-length sentence cue is dropped", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		c.Set(contextKeyASRResponseFormat, "srt")
+
+		_, apiErr := (&Adaptor{}).DoResponse(c, newASRResponse(
+			`{"text":"你好","sentence":{"sentence_id":1,"begin_time":500,"end_time":500,"text":"你好"}}`), newASRInfo())
+		require.Nil(t, apiErr)
+		assert.Empty(t, recorder.Body.String())
+	})
+}
+
 // TestAudioTranscriptionResponseUsageFallbackAndBounds 锁定用量边界：
 // 上游缺 usage 时回退请求估算并按响应文本估算 completion token（避免整单免费）；
 // 负数钳到 0、超大值饱和到 int32 边界。

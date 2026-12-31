@@ -53,6 +53,8 @@ const (
 	// maxASRUploadBytes 限制单次转写音频体量（与 OpenAI whisper 上传上限一致），
 	// 避免 multipart 原文 + 音频字节 + base64/JSON 副本同时驻留内存。
 	maxASRUploadBytes = 25 << 20
+	// maxASRResponseBytes 限制转写响应体大小，防止异常上游返回超大报文耗尽内存。
+	maxASRResponseBytes = 32 << 20
 )
 
 // asrResponseFormats 是网关对外承诺的 response_format 取值（与 OpenAI
@@ -508,7 +510,14 @@ type asrSubtitleEntry struct {
 // 原样作为 prompt/completion token 结算（模型按输入/输出 token 分别计价）。
 func handleAudioTranscriptionResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (any, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxASRResponseBytes+1))
+	if err == nil && len(body) > maxASRResponseBytes {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("astraflow transcription response exceeds %d MB", maxASRResponseBytes>>20),
+			types.ErrorCodeBadResponse,
+			http.StatusInternalServerError,
+		)
+	}
 	if err != nil {
 		return nil, types.NewErrorWithStatusCode(
 			fmt.Errorf("failed to read astraflow transcription response: %w", err),
@@ -695,19 +704,25 @@ func asrVerboseWords(sentences []asrSentence) []asrVerboseWord {
 
 func asrSubtitleEntries(sentences []asrSentence, text string, duration float64) []asrSubtitleEntry {
 	if len(sentences) == 0 {
-		if text == "" {
+		// 没有时间轴信息时宁可不出字幕，也不输出 0ms→0ms 的不可用 cue。
+		if text == "" || duration <= 0 {
 			return nil
 		}
 		return []asrSubtitleEntry{{startMs: 0, endMs: duration * 1000, text: text}}
 	}
 	entries := make([]asrSubtitleEntry, 0, len(sentences))
 	for _, sentence := range sentences {
+		startMs := asrMilliseconds(sentence.BeginTime)
 		endMs := asrMilliseconds(sentence.EndTime)
 		if sentence.EndTime == nil {
 			endMs = duration * 1000
 		}
+		if endMs <= startMs {
+			// 时间轴缺失/为零的句子跳过，避免产生零长度 cue。
+			continue
+		}
 		entries = append(entries, asrSubtitleEntry{
-			startMs: asrMilliseconds(sentence.BeginTime),
+			startMs: startMs,
 			endMs:   endMs,
 			text:    sentence.Text,
 		})
