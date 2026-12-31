@@ -40,6 +40,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/arkasset"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -65,10 +66,11 @@ var (
 const AssetStatusActive = assetStatusActive
 
 var (
-	assetUpstreamHTTPClient = newAssetUpstreamHTTPClient()
-	assetHeadHTTPClient     = newAssetHeadHTTPClient()
-	assetGroupIDPattern     = regexp.MustCompile(`^group-[A-Za-z0-9-]+$`)
-	assetMediaSizeLimit     = map[string]int64{
+	assetUpstreamHTTPClient             = newAssetUpstreamHTTPClient()
+	organizationAssetUpstreamHTTPClient = newOrganizationAssetUpstreamHTTPClient()
+	assetHeadHTTPClient                 = newAssetHeadHTTPClient()
+	assetGroupIDPattern                 = regexp.MustCompile(`^group-[A-Za-z0-9-]+$`)
+	assetMediaSizeLimit                 = map[string]int64{
 		"image": 30 << 20,
 		"video": 200 << 20,
 		"audio": 15 << 20,
@@ -746,7 +748,7 @@ func buildOrganizationAssetUpstream(library *model.OrganizationAssetLibrary, pro
 		projectName,
 		accessKey,
 		secretKey,
-		assetUpstreamHTTPClient,
+		organizationAssetUpstreamHTTPClient,
 	)
 	return &assetUpstream{
 		libraryID:   library.LibraryId,
@@ -793,6 +795,43 @@ func newAssetHeadHTTPClient() *http.Client {
 func newAssetUpstreamHTTPClient() *http.Client {
 	client := newProtectedFetchHTTPClientWithProxy(nil, nil, nil, nil)
 	client.Timeout = 30 * time.Second
+	return client
+}
+
+func organizationAssetUpstreamEndpointProtection() (*common.SSRFProtection, bool, error) {
+	protection := organizationAssetEndpointProtection()
+	fetchSetting := system_setting.GetFetchSetting()
+	protection.AllowPrivateIp = fetchSetting.EnableSSRFProtection && fetchSetting.AllowPrivateIp
+	return protection, true, nil
+}
+
+type organizationAssetEndpointRoundTripper struct {
+	next http.RoundTripper
+}
+
+func (t *organizationAssetEndpointRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("invalid request")
+	}
+	protection, _, err := organizationAssetUpstreamEndpointProtection()
+	if err != nil {
+		return nil, err
+	}
+	if err := protection.ValidateURLContext(req.Context(), req.URL.String()); err != nil {
+		return nil, err
+	}
+	return t.next.RoundTrip(req)
+}
+
+// newOrganizationAssetUpstreamHTTPClient 为组织素材库提供不依赖全局 Fetch 开关的目标校验：
+// 即使全局关闭 SSRF 防护也会校验 URL 与解析后的 IP；仅当平台管理员显式开启 SSRF 防护并
+// 允许私网时放行私网目标（保存接口仍无条件拒绝私网 endpoint）。
+func newOrganizationAssetUpstreamHTTPClient() *http.Client {
+	client := newProtectedFetchHTTPClientWithDialer(nil, nil, organizationAssetUpstreamEndpointProtection)
+	client.Timeout = 30 * time.Second
+	client.Transport = &organizationAssetEndpointRoundTripper{
+		next: client.Transport,
+	}
 	return client
 }
 

@@ -26,6 +26,7 @@ import (
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -60,6 +61,7 @@ func TestBuildOrganizationAssetUpstream(t *testing.T) {
 		assert.Equal(t, "override-project", up.client.ProjectName)
 		assert.Equal(t, "AKWUMI", up.client.AccessKey)
 		assert.Equal(t, "SKWUMI", up.client.SecretKey)
+		assert.Same(t, organizationAssetUpstreamHTTPClient, up.client.HTTP)
 	})
 
 	t.Run("parameters fall back to library values then setting defaults", func(t *testing.T) {
@@ -145,4 +147,46 @@ func TestResolveAssetUpstreamUsesChannelQueueKey(t *testing.T) {
 	require.NotNil(t, groupUp)
 	assert.Equal(t, 54, groupUp.channelID)
 	assert.Equal(t, "channel:54", groupUp.queueKey)
+}
+
+func TestOrganizationAssetEndpointPolicyIsUnconditional(t *testing.T) {
+	fetchSetting := system_setting.GetFetchSetting()
+	original := *fetchSetting
+	t.Cleanup(func() { *fetchSetting = original })
+	fetchSetting.EnableSSRFProtection = false
+	fetchSetting.AllowPrivateIp = true
+
+	client := newOrganizationAssetUpstreamHTTPClient()
+	for _, endpoint := range []string{
+		"https://127.0.0.1/",
+		"https://10.0.0.1/",
+		"https://169.254.169.254/",
+		"https://[::1]/",
+		"https://localhost/",
+	} {
+		t.Run(endpoint, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			assert.Contains(t, err.Error(), "private IP address not allowed")
+		})
+	}
+
+	nextCalled := false
+	roundTripper := &organizationAssetEndpointRoundTripper{
+		next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			nextCalled = true
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+		}),
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://93.184.216.34/", nil)
+	require.NoError(t, err)
+	resp, err := roundTripper.RoundTrip(req)
+	require.NoError(t, err)
+	assert.True(t, nextCalled)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
 }
