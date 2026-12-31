@@ -770,9 +770,14 @@ func AddChannel(c *gin.Context) {
 		"type":  addChannelRequest.Channel.Type,
 		"count": len(channels),
 	})
+	ids := make([]int, len(channels))
+	for i := range channels {
+		ids[i] = channels[i].Id
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
+		"data":    gin.H{"ids": ids},
 	})
 	return
 }

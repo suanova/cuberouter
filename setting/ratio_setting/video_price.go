@@ -39,6 +39,17 @@ func UpdateVideoPriceByJSONString(jsonStr string) error {
 	if err != nil {
 		return err
 	}
+	if err := ValidateVideoPriceMap(m); err != nil {
+		return err
+	}
+	// 校验全部通过后整体替换;失败时保持旧配置不变。
+	// ReplaceAll 单次加锁原子交换,读方不会观察到空表中间态。
+	videoPriceMap.ReplaceAll(m)
+	return nil
+}
+
+// ValidateVideoPriceMap checks and normalizes a candidate without publishing it.
+func ValidateVideoPriceMap(m map[string]*VideoPriceTable) error {
 	for model, table := range m {
 		if table == nil || len(table.Rows) == 0 {
 			return fmt.Errorf("video price table for %s is empty", model)
@@ -51,9 +62,6 @@ func UpdateVideoPriceByJSONString(jsonStr string) error {
 			}
 		}
 	}
-	// 校验全部通过后整体替换;失败时保持旧配置不变。
-	// ReplaceAll 单次加锁原子交换,读方不会观察到空表中间态。
-	videoPriceMap.ReplaceAll(m)
 	return nil
 }
 

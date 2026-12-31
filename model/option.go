@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -243,6 +244,10 @@ func InitOptionMap() {
 }
 
 func loadOptionsFromDatabase() {
+	// Take the lock before reading. A refresh must never install an old
+	// pricing snapshot after this process has published a newer commit.
+	pricingWriteMu.Lock()
+	defer pricingWriteMu.Unlock()
 	options, _ := AllOption()
 	for _, option := range options {
 		err := updateOptionMap(option.Key, option.Value)
@@ -323,6 +328,10 @@ func normalizeOptionValue(key string, value string) string {
 }
 
 func UpdateOption(key string, value string) error {
+	if slices.Contains(pricingKeys, key) {
+		pricingWriteMu.Lock()
+		defer pricingWriteMu.Unlock()
+	}
 	if err := validateOptionValue(key, value); err != nil {
 		return err
 	}
@@ -360,6 +369,13 @@ func UpdateOption(key string, value string) error {
 // is touched — safe for callers that must commit a set of related options
 // atomically (e.g. payment gateway binding).
 func UpdateOptionsBulk(values map[string]string) error {
+	for key := range values {
+		if slices.Contains(pricingKeys, key) {
+			pricingWriteMu.Lock()
+			defer pricingWriteMu.Unlock()
+			break
+		}
+	}
 	if len(values) == 0 {
 		return nil
 	}

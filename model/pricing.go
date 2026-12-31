@@ -149,32 +149,8 @@ func resolveModelPriceAnchorFromMetadata(modelName string) (anchor string, found
 			Find(&rules).Error; err != nil {
 			return "", false, err
 		}
-		matched := false
-		for _, rule := range rules {
-			if rule.NameRule == NameRulePrefix && strings.HasPrefix(modelName, rule.ModelName) {
-				meta = rule
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			for _, rule := range rules {
-				if rule.NameRule == NameRuleSuffix && strings.HasSuffix(modelName, rule.ModelName) {
-					meta = rule
-					matched = true
-					break
-				}
-			}
-		}
-		if !matched {
-			for _, rule := range rules {
-				if rule.NameRule == NameRuleContains && strings.Contains(modelName, rule.ModelName) {
-					meta = rule
-					matched = true
-					break
-				}
-			}
-		}
+		var matched bool
+		meta, matched = matchModelRule(modelName, rules)
 		if !matched {
 			return "", false, nil
 		}

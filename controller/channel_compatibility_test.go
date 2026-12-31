@@ -1,0 +1,205 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package controller
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestChannelCompatibilitySavedModel(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	oldPrice := ratio_setting.ModelPrice2JSONString()
+	oldTimeout, oldLogging, oldSelfUse := constant.StreamingTimeout, common.LogConsumeEnabled, operation_setting.SelfUseModeEnabled
+	t.Cleanup(func() {
+		constant.StreamingTimeout, common.LogConsumeEnabled, operation_setting.SelfUseModeEnabled = oldTimeout, oldLogging, oldSelfUse
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrice))
+	})
+	constant.StreamingTimeout, common.LogConsumeEnabled, operation_setting.SelfUseModeEnabled = 30, false, false
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"public-model":0.01,"stream-model":0.01,"partial-usage":0.01,"estimated-usage":0.01}`))
+	require.NoError(t, db.Create(&model.User{Id: 8123, Username: "compatibility-admin", Group: "default", Quota: 100000, Status: common.UserStatusEnabled}).Error)
+
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		raw, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		if gjson.GetBytes(raw, "model").String() == "stream-model" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+`{"choices":[{"index":0,"delta":{"content":"hello"}}]}`+"\n\ndata: "+`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`+"\n\ndata: [DONE]\n\n")
+			return
+		}
+		if gjson.GetBytes(raw, "model").String() == "estimated-usage" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"a reply without provider usage"}}]}`)
+			return
+		}
+		if gjson.GetBytes(raw, "model").String() == "partial-usage" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"partial usage"}}],"usage":{"prompt_tokens":10}}`)
+			return
+		}
+		assert.Equal(t, "private-model", gjson.GetBytes(raw, "model").String())
+		if r.URL.Path == "/v1/responses" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"secret-key-123","type":"quota"}}`)
+			return
+		}
+		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+		if gjson.GetBytes(raw, "stream").Bool() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+`{"choices":[{"index":0,"delta":{"content":"partial reply"}}],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}`+"\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"private response"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`)
+	}))
+	defer upstream.Close()
+	mapping := `{"public-model":"private-model"}`
+	require.NoError(t, db.Create(&model.Channel{Id: 42, Name: "compatibility", Type: constant.ChannelTypeOpenAI, Key: "secret-key-123", Models: "public-model,unpriced-model,stream-model,partial-usage,estimated-usage", ModelMapping: &mapping, BaseURL: &upstream.URL, Group: "default", Status: common.ChannelStatusManuallyDisabled}).Error)
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		reason     string
+		wantCalls  int32
+	}{
+		{"rejects a model outside the saved list", `{"model":"private-model","endpoint_type":"openai"}`, 400, "model", 0},
+		{"rejects unsupported endpoint", `{"model":"public-model","endpoint_type":"other"}`, 400, "unsupported", 0},
+		{"rejects streaming image tests", `{"model":"public-model","endpoint_type":"image-generation","stream":true}`, 400, "unsupported", 0},
+		{"stops before a call when pricing is missing", `{"model":"unpriced-model","endpoint_type":"openai"}`, 200, "pricing", 0},
+		{"reports rate limiting separately from protocol support", `{"model":"public-model","endpoint_type":"openai-response"}`, 200, "rate_limit", 1},
+		{"uses saved mapping and previews usage without leaking content", `{"model":"public-model","endpoint_type":"openai"}`, 200, "", 1},
+		{"local output estimates do not invent input counts", `{"model":"estimated-usage","endpoint_type":"openai"}`, 200, "", 1},
+		{"partial upstream usage is reported as unverified", `{"model":"partial-usage","endpoint_type":"openai"}`, 200, "", 1},
+		{"records a complete stream and its upstream usage", `{"model":"stream-model","endpoint_type":"openai","stream":true}`, 200, "", 1},
+		{"Messages uses conversion even when the gateway test passes", `{"model":"public-model","endpoint_type":"anthropic"}`, 200, "", 1},
+		{"Gemini uses conversion even when the gateway test passes", `{"model":"public-model","endpoint_type":"gemini"}`, 200, "", 1},
+		{"incomplete streams do not settle a real user charge", `{"model":"public-model","endpoint_type":"openai","stream":true}`, 200, "incomplete", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.Store(0)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/test/42", strings.NewReader(tc.body))
+			c.Params = gin.Params{{Key: "id", Value: "42"}}
+			c.Set("id", 8123)
+			TestChannelCompatibility(c)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			assert.Equal(t, tc.wantCalls, calls.Load())
+			res := gjson.ParseBytes(w.Body.Bytes())
+			assert.Equal(t, tc.reason == "", res.Get("success").Bool(), w.Body.String())
+			assert.NotContains(t, w.Body.String(), "secret-key-123")
+			assert.NotContains(t, w.Body.String(), "private response")
+			assert.NotContains(t, w.Body.String(), upstream.URL)
+			if tc.status == 400 {
+				assert.Equal(t, tc.reason, res.Get("reason").String())
+				return
+			}
+			assert.Equal(t, tc.reason, res.Get("data.reason").String(), w.Body.String())
+			endpoint := gjson.Get(tc.body, "endpoint_type").String()
+			assert.Equal(t, tc.reason == "" && endpoint == "openai", res.Get("data.protocol_direct").Bool())
+			if tc.wantCalls > 0 && gjson.Get(tc.body, "model").String() == "public-model" {
+				assert.Equal(t, "private-model", res.Get("data.upstream_model").String())
+				assert.Contains(t, res.Get("data.request_summary").String(), "POST /v1")
+			}
+			if gjson.Get(tc.body, "model").String() == "estimated-usage" {
+				assert.Equal(t, "estimated", res.Get("data.usage_source").String())
+				assert.False(t, res.Get("data.input_tokens").Exists())
+				assert.Positive(t, res.Get("data.output_tokens").Int())
+			} else if tc.reason == "" {
+				assert.True(t, res.Get("data.shape_ok").Bool())
+				if gjson.Get(tc.body, "model").String() == "partial-usage" {
+					assert.Equal(t, "unverified", res.Get("data.usage_source").String())
+					assert.False(t, res.Get("data.output_tokens").Exists())
+				} else {
+					assert.Equal(t, "upstream", res.Get("data.usage_source").String())
+					assert.Equal(t, int64(2), res.Get("data.output_tokens").Int())
+				}
+				assert.Equal(t, int64(10), res.Get("data.input_tokens").Int())
+				assert.Equal(t, int64(common.QuotaFromFloat(0.01*common.QuotaPerUnit)), res.Get("data.preview_quota").Int())
+				if gjson.Get(tc.body, "stream").Bool() {
+					assert.Equal(t, "[DONE]", res.Get("data.end_event").String())
+				}
+				if gjson.Get(tc.body, "endpoint_type").String() != "openai" {
+					assert.Equal(t, "openai", res.Get("data.converted_to").String())
+				}
+			}
+			var user model.User
+			require.NoError(t, db.First(&user, 8123).Error)
+			assert.Equal(t, 100000, user.Quota)
+			assert.Zero(t, user.UsedQuota)
+			assert.Zero(t, user.RequestCount)
+			var channel model.Channel
+			require.NoError(t, db.First(&channel, 42).Error)
+			assert.Equal(t, common.ChannelStatusManuallyDisabled, channel.Status)
+			assert.Zero(t, channel.UsedQuota)
+		})
+	}
+}
+
+func TestCompatibilityRequiresProtocolSpecificStreamCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		endpoint constant.EndpointType
+		frames   []string
+		ok       bool
+		end      string
+	}{
+		{"Chat requires an event before DONE", constant.EndpointTypeOpenAI, []string{"[DONE]"}, false, ""},
+		{"Chat delta without an ending", constant.EndpointTypeOpenAI, []string{`{"choices":[{"delta":{"content":"hi"}}]}`}, true, ""},
+		{"Chat delta and DONE", constant.EndpointTypeOpenAI, []string{`{"choices":[{"delta":{"content":"hi"}}]}`, "[DONE]"}, true, "[DONE]"},
+		{"Responses completion", constant.EndpointTypeOpenAIResponse, []string{`{"type":"response.completed","response":{"output":[]}}`}, true, "response.completed"},
+		{"Messages ending", constant.EndpointTypeAnthropic, []string{`{"type":"message_start","message":{}}`, `{"type":"message_stop"}`}, true, "message_stop"},
+		{"Gemini finish reason", constant.EndpointTypeGemini, []string{`{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}`}, true, "finishReason"},
+		{"late SSE errors override a valid prefix", constant.EndpointTypeOpenAI, []string{`{"choices":[{"delta":{"content":"hi"}}]}`, `{"error":{"message":"failed"}}`}, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var evidence compatibilityEvidence
+			evidence.inspectResponse([]byte("data: "+strings.Join(tc.frames, "\n\ndata: ")+"\n\n"), tc.endpoint, true)
+			assert.Equal(t, tc.ok, evidence.ShapeOK)
+			assert.Equal(t, tc.end, evidence.EndEvent)
+		})
+	}
+}
+
+func TestCompatibilitySummaryNeverLeaksCredentialsOrAssumesNativeSupport(t *testing.T) {
+	for _, modelName := range []string{"sk-not-a-model", "private-key-123", "alias?token=secret", "https://provider.example", "gpt/secret-model"} {
+		req := httptest.NewRequest(http.MethodPost, "https://provider.example/private/path?key=private-key-123", nil)
+		var evidence compatibilityEvidence
+		evidence.observeRequest(&http.Response{StatusCode: 200, Request: req}, constant.EndpointTypeOpenAI, true, modelName, "private-key-123")
+		assert.False(t, evidence.Direct)
+		assert.Empty(t, evidence.UpstreamModel)
+		assert.Equal(t, "POST /v1/chat/completions · stream=true", evidence.RequestSummary)
+	}
+}

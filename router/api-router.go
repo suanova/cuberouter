@@ -254,6 +254,8 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 		optionRoute.Use(middleware.RootAuth())
 		{
 			optionRoute.GET("/", controller.GetOptions)
+			optionRoute.GET("/model-pricing", controller.GetModelPricing)
+			optionRoute.PUT("/model-pricing", controller.UpdateModelPricing)
 			optionRoute.PUT("/", controller.UpdateOption)
 			optionRoute.GET("/channel_affinity_cache", controller.GetChannelAffinityCacheStats)
 			optionRoute.DELETE("/channel_affinity_cache", controller.ClearChannelAffinityCache)
@@ -516,6 +518,8 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 			modelsRoute.GET("/sync_upstream/preview", controller.SyncUpstreamPreview)
 			modelsRoute.POST("/sync_upstream", controller.SyncUpstreamModels)
 			modelsRoute.GET("/missing", controller.GetMissingModels)
+			modelsRoute.GET("/resolve", controller.ResolveModelMeta)
+			modelsRoute.PUT("/resolve", controller.SaveResolvedModelMeta)
 			modelsRoute.GET("/", controller.GetAllModelsMeta)
 			modelsRoute.GET("/search", controller.SearchModelsMeta)
 			modelsRoute.GET("/:id", controller.GetModelMeta)

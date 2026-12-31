@@ -264,23 +264,7 @@ func UpdateOption(c *gin.Context) {
 		generation := pluginruntime.DefaultRegistry.Generation()
 		for _, modelName := range models {
 			expression := expressions[modelName]
-			if plugin, ok := generation.GetByModel(modelName); ok {
-				err = billing_setting.SmokeTestTaskExpr(expression, plugin.Meta.UsageSchema)
-			} else if target, resolved := model.ResolveTaskModelAlias(generation, modelName); resolved {
-				if plugin, ok := generation.Get(target.PluginKey); ok {
-					err = billing_setting.SmokeTestTaskExpr(expression, plugin.Meta.UsageSchema)
-				} else {
-					err = billing_setting.SmokeTestExpr(expression)
-				}
-			} else if schema, ok := billingexpr.LookupTaskUsageSchema(modelName); ok {
-				// Go 任务适配器注册的计费事实 schema（如星图 kling 家族）。必须放在
-				// 插件别名解析之后：名字命中 Go schema 但经 mapping 别名路由到插件的
-				// 模型（例如 kling-* 域名下的插件别名），运行期事实来自插件，
-				// 校验同样必须用插件 schema，否则会拒掉合法表达式。
-				err = billing_setting.SmokeTestTaskExprWithFacts(expression, schema)
-			} else {
-				err = billing_setting.SmokeTestExpr(expression)
-			}
+			err = validateModelBillingExpression(generation, modelName, expression)
 			if err != nil {
 				common.ApiErrorMsg(c, fmt.Sprintf("模型 %s 的计费表达式无效: %v", modelName, err))
 				return
@@ -435,4 +419,24 @@ func UpdateOption(c *gin.Context) {
 		"success": true,
 		"message": "",
 	})
+}
+
+func validateModelBillingExpression(generation *pluginruntime.RoutingGeneration, modelName, expression string) error {
+	if plugin, ok := generation.GetByModel(modelName); ok {
+		return billing_setting.SmokeTestTaskExpr(expression, plugin.Meta.UsageSchema)
+	}
+	if target, resolved := model.ResolveTaskModelAlias(generation, modelName); resolved {
+		if plugin, ok := generation.Get(target.PluginKey); ok {
+			return billing_setting.SmokeTestTaskExpr(expression, plugin.Meta.UsageSchema)
+		}
+		return billing_setting.SmokeTestExpr(expression)
+	}
+	if schema, ok := billingexpr.LookupTaskUsageSchema(modelName); ok {
+		// Go 任务适配器注册的计费事实 schema（如星图 kling 家族）。必须放在
+		// 插件别名解析之后：名字命中 Go schema 但经 mapping 别名路由到插件的
+		// 模型（例如 kling-* 域名下的插件别名），运行期事实来自插件，
+		// 校验同样必须用插件 schema，否则会拒掉合法表达式。
+		return billing_setting.SmokeTestTaskExprWithFacts(expression, schema)
+	}
+	return billing_setting.SmokeTestExpr(expression)
 }
