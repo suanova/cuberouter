@@ -65,14 +65,13 @@ var asrResponseFormats = map[string]struct{}{
 }
 
 // asrFormatMIME 把 metadata.format 映射为 audio_data data URI 的 MIME 类型，
-// 上游要求 MIME 与实际编码一致并与 format 对应。
+// 上游要求 MIME 与实际编码一致并与 format 对应。只列出网关能本地解析时长
+// （预扣估算依赖）的编码格式。
 var asrFormatMIME = map[string]string{
 	"wav":  "audio/wav",
 	"mp3":  "audio/mpeg",
 	"opus": "audio/opus",
-	"pcm":  "audio/pcm",
 	"aac":  "audio/aac",
-	"amr":  "audio/amr",
 }
 
 // asrExtensionFormats 把上传文件后缀归一到上游 metadata.format 的取值。
@@ -83,9 +82,7 @@ var asrExtensionFormats = map[string]string{
 	".opus": "opus",
 	".ogg":  "opus",
 	".oga":  "opus",
-	".pcm":  "pcm",
 	".aac":  "aac",
-	".amr":  "amr",
 }
 
 var asrContentTypeFormats = map[string]string{
@@ -96,10 +93,7 @@ var asrContentTypeFormats = map[string]string{
 	"audio/mp3":   "mp3",
 	"audio/opus":  "opus",
 	"audio/ogg":   "opus",
-	"audio/pcm":   "pcm",
-	"audio/l16":   "pcm",
 	"audio/aac":   "aac",
-	"audio/amr":   "amr",
 }
 
 // asrUpstreamRequest 是 ModelVerse /v1/audio/transcriptions 的 JSON 报文。
@@ -166,7 +160,7 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		payload.Prompt = request.Instructions
 	}
 
-	var fileData []byte
+	var uploadHeader *multipart.FileHeader
 	inferredFormat := ""
 	if payload.URL == "" && payload.AudioURL == "" && payload.AudioData == "" {
 		if form == nil {
@@ -179,27 +173,16 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		if len(fileHeaders) > 1 {
 			return nil, asrBadRequestError(errors.New("only one audio file is supported"))
 		}
-		fileHeader := fileHeaders[0]
-		file, err := fileHeader.Open()
-		if err != nil {
-			return nil, asrBadRequestError(fmt.Errorf("failed to open audio file: %w", err))
-		}
-		// 只读到上限 +1 字节，超限文件不整体读入内存。
-		data, readErr := io.ReadAll(io.LimitReader(file, dto.MaxAudioTranscriptionFileBytes+1))
-		_ = file.Close()
-		if readErr != nil {
-			return nil, asrBadRequestError(fmt.Errorf("failed to read audio file: %w", readErr))
-		}
-		if len(data) == 0 {
-			return nil, asrBadRequestError(errors.New("audio file is empty"))
-		}
-		if len(data) > dto.MaxAudioTranscriptionFileBytes {
+		uploadHeader = fileHeaders[0]
+		if uploadHeader.Size > dto.MaxAudioTranscriptionFileBytes {
 			return nil, asrBadRequestError(fmt.Errorf("audio file exceeds %d MB limit", dto.MaxAudioTranscriptionFileBytes>>20))
 		}
-		fileData = data
-		inferredFormat = asrFormatFromFilename(fileHeader.Filename)
+		if uploadHeader.Size == 0 {
+			return nil, asrBadRequestError(errors.New("audio file is empty"))
+		}
+		inferredFormat = asrFormatFromFilename(uploadHeader.Filename)
 		if inferredFormat == "" {
-			inferredFormat = asrFormatFromContentType(fileHeader.Header.Get("Content-Type"))
+			inferredFormat = asrFormatFromContentType(uploadHeader.Header.Get("Content-Type"))
 		}
 	}
 
@@ -211,21 +194,20 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		format = inferredFormat
 	}
 	if format == "" {
-		if fileData != nil {
-			return nil, asrBadRequestError(errors.New("cannot determine audio format: use a .wav/.mp3/.opus/.pcm/.aac/.amr file or set metadata.format"))
+		if uploadHeader != nil {
+			return nil, asrBadRequestError(errors.New("cannot determine audio format: use a .wav/.mp3/.opus/.ogg/.aac file or set metadata.format"))
 		}
 		return nil, asrBadRequestError(errors.New("metadata.format is required"))
 	}
-	if fileData != nil {
-		mimeType := asrFormatMIME[strings.ToLower(format)]
-		if mimeType == "" {
+	uploadMIME := ""
+	if uploadHeader != nil {
+		uploadMIME = asrFormatMIME[strings.ToLower(format)]
+		if uploadMIME == "" {
 			return nil, asrBadRequestError(fmt.Errorf("unsupported audio format %q", format))
 		}
-		payload.AudioData = "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(fileData)
-	}
-	// JSON 直传的 data URI 同样限制体量，防止单体请求放大成数倍内存占用；
-	// 同时检查编码后长度，缺逗号的畸形 data URI 也不能绕过上限。
-	if payload.AudioData != "" {
+	} else if payload.AudioData != "" {
+		// JSON 直传的 data URI 同样限制体量，防止单体请求放大成数倍内存占用；
+		// 同时检查编码后长度，缺逗号的畸形 data URI 也不能绕过上限。
 		if asrDataURIDecodedSize(payload.AudioData) > dto.MaxAudioTranscriptionFileBytes ||
 			len(payload.AudioData) > base64.StdEncoding.EncodedLen(dto.MaxAudioTranscriptionFileBytes)+128 {
 			return nil, asrBadRequestError(fmt.Errorf("audio data exceeds %d MB limit", dto.MaxAudioTranscriptionFileBytes>>20))
@@ -262,14 +244,71 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		}
 	}
 
-	jsonData, err := common.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("error marshalling astraflow asr request: %w", err)
+	var jsonData []byte
+	if uploadHeader != nil {
+		file, err := uploadHeader.Open()
+		if err != nil {
+			return nil, asrBadRequestError(fmt.Errorf("failed to open audio file: %w", err))
+		}
+		defer func() { _ = file.Close() }()
+		jsonData, err = buildASRRequestBody(
+			payload,
+			io.LimitReader(file, dto.MaxAudioTranscriptionFileBytes+1),
+			uploadMIME,
+			uploadHeader.Size,
+		)
+		if err != nil {
+			return nil, asrBadRequestError(err)
+		}
+	} else {
+		jsonData, err = common.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("error marshalling astraflow asr request: %w", err)
+		}
 	}
 	c.Set(contextKeyASRResponseFormat, responseFormat)
 	c.Set(contextKeyASRLanguage, language)
 	c.Set(contextKeyASRWantWords, wantWords)
 	return bytes.NewReader(jsonData), nil
+}
+
+// buildASRRequestBody 把 payload 与 base64 流式编码的音频拼成 JSON：音频直接从
+// 文件流编码进目标缓冲，避免原文、base64 字符串与整份 JSON 同时驻留内存。
+func buildASRRequestBody(payload asrUpstreamRequest, file io.Reader, mimeType string, expectedSize int64) ([]byte, error) {
+	baseJSON, err := common.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("error marshalling astraflow asr request: %w", err)
+	}
+	var buf bytes.Buffer
+	if expectedSize > 0 && expectedSize <= dto.MaxAudioTranscriptionFileBytes {
+		buf.Grow(base64.StdEncoding.EncodedLen(int(expectedSize)) + len(baseJSON) + 64)
+	}
+	buf.WriteString(`{"audio_data":"data:`)
+	buf.WriteString(mimeType)
+	buf.WriteString(`;base64,`)
+	encoder := base64.NewEncoder(base64.StdEncoding, &buf)
+	written, copyErr := io.Copy(encoder, file)
+	closeErr := encoder.Close()
+	if copyErr != nil {
+		return nil, fmt.Errorf("failed to read audio file: %w", copyErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("failed to encode audio file: %w", closeErr)
+	}
+	if written == 0 {
+		return nil, errors.New("audio file is empty")
+	}
+	if written > dto.MaxAudioTranscriptionFileBytes {
+		return nil, fmt.Errorf("audio file exceeds %d MB limit", dto.MaxAudioTranscriptionFileBytes>>20)
+	}
+	buf.WriteByte('"')
+	if len(baseJSON) > 2 {
+		buf.WriteByte(',')
+		buf.Write(baseJSON[1:])
+	} else {
+		buf.WriteByte('}')
+	}
+	return buf.Bytes(), nil
 }
 
 func asrBadRequestError(err error) error {

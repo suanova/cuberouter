@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -181,6 +182,12 @@ func getImageToken(c *gin.Context, fileMeta *types.FileMeta, model string, strea
 }
 
 func EstimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo) (int, error) {
+	// 转写/翻译的时长估算同时承担预扣与防漏计费闸门：即使 CountToken 关闭，
+	// 也不能跳过估算把不可计费的音频发往上游。
+	if info != nil &&
+		(info.RelayMode == constant2.RelayModeAudioTranscription || info.RelayMode == constant2.RelayModeAudioTranslation) {
+		return CountRequestToken(c, meta, info)
+	}
 	// 是否统计token
 	if !constant.CountToken {
 		return 0, nil
@@ -220,7 +227,9 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		defer multiForm.RemoveAll()
 		fileHeaders := multiForm.File["file"]
 		if len(fileHeaders) == 0 {
-			return 0, nil
+			// multipart 只支持 file 上传；带 url/audio_data 字段的 multipart
+			// 请求也无法本地估时长，直接拒绝，避免零估算请求打上游。
+			return 0, transcriptionEstimateError()
 		}
 		// 适配器只使用第一个 file 分片，估算同样只按第一个文件计，避免额外
 		// file 分片把预扣估算放大甚至提前触发余额不足。
@@ -229,8 +238,8 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		if err != nil {
 			return 0, fmt.Errorf("error opening audio file: %v", err)
 		}
-		// get ext and io.seeker；解析器按小写后缀分派，.WAV 也要能识别
-		ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
+		// 解析器按小写后缀分派；.wave 归一成 .wav，无后缀时用 Content-Type 兜底。
+		ext := audioDurationExtension(fileHeader.Filename, fileHeader.Header.Get("Content-Type"))
 		duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
 		_ = file.Close()
 		if err != nil {
@@ -353,6 +362,36 @@ func transcriptionEstimateError() error {
 		types.ErrorCodeInvalidRequest,
 		http.StatusBadRequest,
 	)
+}
+
+// audioDurationExtension 把上传文件归一成 common.GetAudioDuration 认识的扩展名：
+// 后缀大小写不敏感、.wave 归一成 .wav，无可用后缀时用分片的 Content-Type 兜底。
+func audioDurationExtension(filename, contentType string) string {
+	ext := strings.ToLower(filepath.Ext(filename))
+	if ext == ".wave" {
+		return ".wav"
+	}
+	switch ext {
+	case ".wav", ".mp3", ".ogg", ".oga", ".opus", ".aac", ".flac", ".m4a", ".mp4", ".aiff", ".aif", ".aifc", ".webm":
+		return ext
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mediaType = contentType
+	}
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return ".wav"
+	case "audio/mpeg", "audio/mp3":
+		return ".mp3"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/opus":
+		return ".opus"
+	case "audio/aac":
+		return ".aac"
+	}
+	return ext
 }
 
 // maxTranscriptionDurationSeconds 是本地解析出的可信音频时长上限：远高于

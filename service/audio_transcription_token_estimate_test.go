@@ -24,13 +24,16 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -67,8 +70,9 @@ func testTranscriptionWAVWithRate(seconds, sampleRate int) []byte {
 }
 
 type testAudioFile struct {
-	filename string
-	data     []byte
+	filename    string
+	contentType string
+	data        []byte
 }
 
 func newTranscriptionMultipartContext(t *testing.T, filename string, data []byte) *gin.Context {
@@ -82,10 +86,35 @@ func newTranscriptionMultipartContextFiles(t *testing.T, files ...testAudioFile)
 	writer := multipart.NewWriter(&body)
 	require.NoError(t, writer.WriteField("model", "qwen-audio-3.1-asr-flash"))
 	for _, file := range files {
-		part, err := writer.CreateFormFile("file", file.filename)
+		var part io.Writer
+		var err error
+		if file.contentType == "" {
+			part, err = writer.CreateFormFile("file", file.filename)
+		} else {
+			header := make(textproto.MIMEHeader)
+			header.Set("Content-Disposition", `form-data; name="file"; filename="`+file.filename+`"`)
+			header.Set("Content-Type", file.contentType)
+			part, err = writer.CreatePart(header)
+		}
 		require.NoError(t, err)
 		_, err = part.Write(file.data)
 		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewReader(body.Bytes()))
+	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	return c
+}
+
+func newTranscriptionMultipartFieldsContext(t *testing.T, fields map[string]string) *gin.Context {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for key, value := range fields {
+		require.NoError(t, writer.WriteField(key, value))
 	}
 	require.NoError(t, writer.Close())
 
@@ -133,6 +162,42 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 				return newTranscriptionMultipartContext(t, "sample.WAV", testTranscriptionWAV(3))
 			},
 			want: 50,
+		},
+		{
+			name: "multipart wave alias is accepted",
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartContext(t, "sample.wave", testTranscriptionWAV(3))
+			},
+			want: 50,
+		},
+		{
+			name: "multipart extensionless file uses content-type",
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartContextFiles(t, testAudioFile{
+					filename: "audio", contentType: "audio/wav", data: testTranscriptionWAV(3),
+				})
+			},
+			want: 50,
+		},
+		{
+			name: "multipart without file is rejected",
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartFieldsContext(t, map[string]string{
+					"model": "qwen-audio-3.1-asr-flash",
+				})
+			},
+			wantErr: true,
+		},
+		{
+			name: "multipart url without file is rejected",
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartFieldsContext(t, map[string]string{
+					"model":    "qwen-audio-3.1-asr-flash",
+					"url":      "https://example.com/a.mp3",
+					"metadata": `{"format":"mp3"}`,
+				})
+			},
+			wantErr: true,
 		},
 		{
 			name: "multipart estimates only the first file",
@@ -225,4 +290,31 @@ func TestEstimateTranscriptionTokensRejectsNonFinite(t *testing.T) {
 	tokens, ok := estimateTranscriptionTokens(7200)
 	require.True(t, ok)
 	assert.Equal(t, 120000, tokens)
+}
+
+// TestEstimateRequestTokenTranscriptionIgnoresCountTokenSwitch 锁定转写/翻译
+// 的时长估算不受 CountToken 开关关闭影响：仍会估算并在不可估算时拒绝，
+// 避免把无法计费的音频发往上游。
+func TestEstimateRequestTokenTranscriptionIgnoresCountTokenSwitch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prev := constant.CountToken
+	constant.CountToken = false
+	t.Cleanup(func() { constant.CountToken = prev })
+
+	info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioTranscription}
+	meta := &types.TokenCountMeta{}
+
+	validCtx := newTranscriptionMultipartContext(t, "sample.wav", testTranscriptionWAV(3))
+	tokens, err := EstimateRequestToken(validCtx, meta, info)
+	require.NoError(t, err)
+	assert.Equal(t, 50, tokens)
+
+	badCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	badCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions",
+		bytes.NewBufferString(`{"model":"qwen-audio-3.1-asr-flash","url":"https://example.com/a.mp3","metadata":{"format":"mp3"}}`))
+	badCtx.Request.Header.Set("Content-Type", "application/json")
+	t.Cleanup(func() { common.CleanupBodyStorage(badCtx) })
+	_, err = EstimateRequestToken(badCtx, meta, info)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "audio duration cannot be estimated")
 }
