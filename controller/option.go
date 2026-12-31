@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
@@ -108,7 +109,7 @@ func GetOptions(c *gin.Context) {
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == "theme.frontend" {
+		if k == "theme.frontend" || k == service.RateLimitOption {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -132,14 +133,25 @@ func GetOptions(c *gin.Context) {
 		}
 	}
 	common.OptionMapRWMutex.Unlock()
+	raw, err := service.RateLimitPolicyValue(c.Request.Context())
+	if err != nil {
+		// Keep unrelated settings accessible. An absent option would tell
+		// the editor to start from an empty policy and allow overwriting it.
+		common.SysError("cannot load model rate limit policy: " + err.Error())
+		raw = "null"
+	}
+	if raw != "" {
+		options = append(options, &model.Option{Key: service.RateLimitOption, Value: raw})
+	}
 	options = append(options, &model.Option{
 		Key:   "CompletionRatioMeta",
 		Value: buildCompletionRatioMetaValue(optionValues),
 	})
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    options,
+		"success":                          true,
+		"message":                          "",
+		"data":                             options,
+		"supports_model_rate_limit_policy": true,
 	})
 }
 
@@ -422,7 +434,11 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
+	if option.Key == service.RateLimitOption {
+		err = service.SaveRateLimitPolicy(c.Request.Context(), option.Value.(string))
+	} else {
+		err = model.UpdateOption(option.Key, option.Value.(string))
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

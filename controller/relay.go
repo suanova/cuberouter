@@ -92,6 +92,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
+		if !middleware.RequestLimits(c, c.GetString("original_model")).AdmitUncappedGeneration(c) {
+			return
+		}
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
@@ -101,8 +104,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		defer ws.Close()
 	}
 
+	rateLimitResponded := false
 	defer func() {
-		if newAPIError != nil {
+		if newAPIError != nil && !rateLimitResponded {
 			middleware.SetRequestErrorAttribution(c, attributionForRelayError(newAPIError))
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			// 流错误出口(returnOpenAIStreamError)已幂等补过 request id 时跳过,
@@ -143,6 +147,25 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
+	// Playground and its plugin rounds enter Relay without the API limiter.
+	// Each round has its own context. Bind the rule policy here without
+	// adding legacy group counters to session-authenticated routes.
+	if relayInfo.IsPlayground {
+		if !middleware.BindRatePolicy(c) {
+			return
+		}
+		defer middleware.CloseRateLease(c)
+	}
+	limits := middleware.RequestLimits(c, relayInfo.OriginModelName)
+	if err := limits.ApplyDefaultOutputLimit(c, request); err != nil {
+		newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		return
+	}
+	if err := limits.ValidateOutputChannel(c, request, common.GetContextKeyInt(c, constant.ContextKeyChannelType)); err != nil {
+		newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		return
+	}
+
 	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
 	needCountToken := constant.CountToken
 	// Avoid building huge CombineText (strings.Join) when token counting and sensitive check are both disabled.
@@ -169,6 +192,27 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	relayInfo.SetEstimatePromptTokens(tokens)
+
+	if relayFormat != types.RelayFormatOpenAIRealtime {
+		input, output := tokens, 0
+		if limits.NeedsTokens() {
+			countMeta := meta
+			if !needCountToken {
+				countMeta = request.GetTokenCountMeta()
+				input, err = service.CountRequestToken(c, countMeta, relayInfo)
+				if err != nil {
+					newAPIError = types.NewError(err, types.ErrorCodeCountTokenFailed)
+					return
+				}
+			}
+			if countMeta != nil {
+				output = countMeta.MaxTokens
+			}
+		}
+		if !limits.Admit(c, request, input, output) {
+			return
+		}
+	}
 
 	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 	if err != nil {
@@ -217,6 +261,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 
+	// Selection can reset the per-group retry index when switching groups.
+	attempted := false
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
@@ -243,6 +289,24 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
 
+		if lease := service.RateLease(c); lease != nil && attempted {
+			if err := limits.ValidateOutputChannel(c, request, channel.Type); err != nil {
+				newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+				return
+			}
+			deny, retryErr := lease.Retry(c.Request.Context())
+			if !middleware.RateLimitResult(c, deny, retryErr) {
+				rateLimitResponded = true
+				return
+			}
+		}
+		attempted = true
+		// Bedrock constructs its own HTTP request from the inbound context.
+		inbound := c.Request
+		traceSDK := channel.Type == constant.ChannelTypeAws && service.RateLease(c) != nil
+		if traceSDK {
+			c.Request = service.TraceRateLimitSend(c, inbound)
+		}
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -254,7 +318,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 
+		if traceSDK {
+			c.Request = inbound
+		}
 		if newAPIError == nil {
+			// Adaptors with a private transport may not expose write hooks.
+			service.MarkRateLimitSent(c)
 			relayInfo.LastError = nil
 			return
 		}
@@ -288,6 +357,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 // It deliberately skips upstream generation and billing; callers use this
 // endpoint to size prompts before creating a Message.
 func CountClaudeTokens(c *gin.Context) {
+	if !middleware.RequestLimits(c, c.GetString("original_model")).AdmitCountOnly(c) {
+		return
+	}
 	request, err := helper.GetAndValidateClaudeRequest(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -868,6 +940,12 @@ func RelayMidjourney(c *gin.Context) {
 	}
 
 	var mjErr *taskdto.MidjourneyResponse
+	if midjourneyUsageFailureMode(relayInfo.RelayMode) {
+		if !middleware.BindRatePolicy(c) || !middleware.RequestLimits(c, relayInfo.OriginModelName).AdmitUncappedGeneration(c) {
+			return
+		}
+		defer middleware.CloseRateLease(c)
+	}
 	switch relayInfo.RelayMode {
 	case relayconstant.RelayModeMidjourneyNotify:
 		mjErr = relay.RelayMidjourneyNotify(c)
@@ -952,6 +1030,17 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 }
 
 func RelayTaskFetch(c *gin.Context) {
+	// A lookup may poll a provider, but it never starts another generation.
+	if !middleware.BindRatePolicy(c) {
+		return
+	}
+	// Keep user-only admission ahead of database access. With model RPM
+	// rules, reserve all matching scopes together after the ownership check.
+	needsModel := middleware.TaskFetchNeedsModel(c)
+	if !needsModel && !middleware.RequestLimits(c, "").AdmitCountOnly(c) {
+		return
+	}
+	defer middleware.CloseRateLease(c)
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, &taskdto.TaskError{
@@ -961,7 +1050,19 @@ func RelayTaskFetch(c *gin.Context) {
 		})
 		return
 	}
-	if taskErr := relay.RelayTaskFetch(c, relayInfo.RelayMode); taskErr != nil {
+	task, taskErr := relay.LoadTaskForFetch(c, relayInfo.RelayMode)
+	if taskErr != nil {
+		respondTaskError(c, taskErr)
+		return
+	}
+	if needsModel {
+		name := task.Properties.OriginModelName
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, name)
+		if !middleware.RequestLimits(c, name).AdmitCountOnly(c) {
+			return
+		}
+	}
+	if taskErr := relay.RelayTaskFetch(c, task); taskErr != nil {
 		respondTaskError(c, taskErr)
 	}
 }
@@ -995,6 +1096,10 @@ func RelayTask(c *gin.Context) {
 		return
 	}
 
+	if !middleware.BindRatePolicy(c) || !middleware.RequestLimits(c, relayInfo.OriginModelName).AdmitUncappedGeneration(c) {
+		return
+	}
+	defer middleware.CloseRateLease(c)
 	outcome, taskErr := executeTaskSubmission(c, relayInfo)
 	if taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)
@@ -1051,6 +1156,8 @@ func executeTaskSubmissionWith(
 		Retry:       common.GetPointer(0),
 	}
 
+	// Selection can reset the per-group retry index when switching groups.
+	attempted := false
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		stage = "select_channel"
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
@@ -1093,7 +1200,22 @@ func executeTaskSubmissionWith(
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		stage = "submit"
+		if lease := service.RateLease(c); lease != nil && attempted {
+			deny, retryErr := lease.Retry(c.Request.Context())
+			if retryErr != nil {
+				logger.LogWarn(c, "rate limit check failed: "+retryErr.Error())
+				return nil, service.TaskErrorWrapperLocal(errors.New("rate limit unavailable"), "rate_limit_check_failed", http.StatusServiceUnavailable)
+			}
+			if deny != nil {
+				message, _ := middleware.RecordLimitDenial(c, deny)
+				return nil, service.TaskErrorWrapperLocal(errors.New(message), "rate_limit_exceeded", http.StatusTooManyRequests)
+			}
+		}
+		attempted = true
 		result, taskErr = submit(c, relayInfo)
+		if taskErr == nil && result != nil {
+			service.MarkRateLimitSent(c)
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)

@@ -40,6 +40,18 @@ func getAwsErrorStatusCode(err error) int {
 	return http.StatusInternalServerError
 }
 
+// Only the relay retry loop can reserve another generation and check expiry.
+// Leave the SDK defaults intact on routes without a token limit.
+func bedrockRetryOptions(c *gin.Context) func(*bedrockruntime.Options) {
+	lease := service.RateLease(c)
+	return func(o *bedrockruntime.Options) {
+		if lease != nil && lease.HasTokenLimit() {
+			o.Retryer = aws.NopRetryer{}
+			o.RetryMaxAttempts = 1
+		}
+	}
+}
+
 func newAwsInvokeContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if common.RelayTimeout <= 0 {
 		return context.WithCancel(parent)
@@ -233,7 +245,7 @@ func awsHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (*types
 	defer cancel()
 
 	service.MarkUpstreamAttempted(c)
-	awsResp, err := a.AwsClient.InvokeModel(ctx, a.AwsReq.(*bedrockruntime.InvokeModelInput))
+	awsResp, err := a.AwsClient.InvokeModel(ctx, a.AwsReq.(*bedrockruntime.InvokeModelInput), bedrockRetryOptions(c))
 	if err != nil {
 		return newAwsInvokeError(requestContext, err, "InvokeModel"), nil
 	}
@@ -264,7 +276,7 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 	defer cancel()
 
 	service.MarkUpstreamAttempted(c)
-	awsResp, err := a.AwsClient.InvokeModelWithResponseStream(ctx, a.AwsReq.(*bedrockruntime.InvokeModelWithResponseStreamInput))
+	awsResp, err := a.AwsClient.InvokeModelWithResponseStream(ctx, a.AwsReq.(*bedrockruntime.InvokeModelWithResponseStreamInput), bedrockRetryOptions(c))
 	if err != nil {
 		return newAwsInvokeError(requestContext, err, "InvokeModelWithResponseStream"), nil
 	}
@@ -323,7 +335,7 @@ func handleNovaRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) 
 	defer cancel()
 
 	service.MarkUpstreamAttempted(c)
-	awsResp, err := a.AwsClient.InvokeModel(ctx, a.AwsReq.(*bedrockruntime.InvokeModelInput))
+	awsResp, err := a.AwsClient.InvokeModel(ctx, a.AwsReq.(*bedrockruntime.InvokeModelInput), bedrockRetryOptions(c))
 	if err != nil {
 		return newAwsInvokeError(requestContext, err, "InvokeModel"), nil
 	}

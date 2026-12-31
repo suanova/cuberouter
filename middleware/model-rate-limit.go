@@ -2,20 +2,31 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/common/limiter"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/pkg/ratelimit"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const (
@@ -180,10 +191,47 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 	}
 }
 
+// BindRatePolicy takes one snapshot, including an explicitly absent or
+// legacy policy. Native task routes can reach the controller without this
+// middleware, and should only opt into the new policy, not legacy groups.
+func BindRatePolicy(c *gin.Context) bool {
+	if _, bound := c.Get(policyContextKey); bound {
+		return true
+	}
+	policy, err := service.CurrentRateLimits(c.Request.Context())
+	if !RateLimitResult(c, nil, err) {
+		return false
+	}
+	c.Set(policyContextKey, policy)
+	return true
+}
+
+func TaskFetchNeedsModel(c *gin.Context) bool {
+	policy, _ := c.MustGet(policyContextKey).(*service.RateLimitPolicy)
+	return policy != nil && policy.HasModelRPM
+}
+
+func CloseRateLease(c *gin.Context) {
+	if lease := service.RateLease(c); lease != nil {
+		if err := lease.Close(); err != nil {
+			logger.LogWarn(c, "rate limit settlement failed: "+err.Error())
+		}
+	}
+}
+
 // ModelRequestRateLimit 模型请求限流中间件
 func ModelRequestRateLimit() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		// 在每个请求时检查是否启用限流
+		if !BindRatePolicy(c) {
+			return
+		}
+		policy, _ := c.MustGet(policyContextKey).(*service.RateLimitPolicy)
+		if policy != nil && policy.Rules != nil {
+			defer CloseRateLease(c)
+			c.Next()
+			return
+		}
+		// Legacy mode is mutually exclusive with the rule policy.
 		if !setting.ModelRequestRateLimitEnabled {
 			c.Next()
 			return
@@ -236,4 +284,376 @@ func rateLimitCapacity(count int, durationSeconds int64) int64 {
 		return math.MaxInt64
 	}
 	return c * durationSeconds
+}
+
+const policyContextKey = "relay.rate.policy"
+const unsupportedOutputLimit = "This request cannot enforce a TPM output limit. Use an endpoint that supports output limits."
+
+var localLimits = ratelimit.NewEngine(nil)
+
+// ModelLimits is bound after Distribute has resolved the public model and
+// before channel retries can remap it.
+type ModelLimits struct {
+	rules  []ratelimit.Rule
+	output int64
+}
+
+func RequestLimits(c *gin.Context, model string) ModelLimits {
+	v, _ := c.Get(policyContextKey)
+	policy, ok := v.(*service.RateLimitPolicy)
+	if !ok || policy == nil || policy.Rules == nil {
+		return ModelLimits{}
+	}
+	actor := common.GetContextKeyInt(c, constant.ContextKeyActorUserId)
+	if actor <= 0 {
+		actor = c.GetInt("id")
+	}
+	matches := policy.Rules.Match(actor, model)
+	limits := ModelLimits{rules: matches}
+	for _, rule := range matches {
+		if rule.Metric == ratelimit.Tokens {
+			limits.output = policy.OutputBudget
+			break
+		}
+	}
+	return limits
+}
+
+func (m ModelLimits) NeedsTokens() bool { return m.output > 0 }
+
+// ValidateOutputChannel runs after defaults are applied and again when a
+// retry changes adaptors. A zero is explicit and must not be silently
+// rewritten to a provider default that can exceed the reservation.
+func (m ModelLimits) ValidateOutputChannel(c *gin.Context, req dto.Request, channelType int) error {
+	if !m.NeedsTokens() {
+		return nil
+	}
+	var limit *uint
+	switch r := req.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
+			return nil
+		}
+		limit = r.MaxTokens
+		if r.MaxCompletionTokens != nil {
+			if limit != nil && *limit != *r.MaxCompletionTokens {
+				return errors.New("max_tokens and max_completion_tokens must match under a TPM output limit")
+			}
+			limit = r.MaxCompletionTokens
+		}
+	case *dto.OpenAIResponsesRequest:
+		limit = r.MaxOutputTokens
+	case *dto.ClaudeRequest:
+		limit = r.MaxTokens
+	case *dto.GeminiChatRequest:
+		limit = r.GenerationConfig.MaxOutputTokens
+	default:
+		return nil
+	}
+	// Some converters omit zero or use it to request their own default.
+	// Require a positive cap even if a retry changes the target protocol.
+	if limit == nil || *limit == 0 {
+		return errors.New(unsupportedOutputLimit)
+	}
+	switch channelType {
+	case constant.ChannelTypeAws:
+		// The public name can map to Nova after channel selection. Its
+		// converter reads only max_tokens and raw Chat bodies bypass it.
+		if chat, ok := req.(*dto.GeneralOpenAIRequest); ok {
+			settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+			if chat.MaxTokens == nil || settings.PassThroughBodyEnabled || model_setting.GetGlobalSettings().PassThroughRequestEnabled {
+				return errors.New("This AWS Chat route cannot enforce a TPM output limit. Use max_tokens with request conversion enabled.")
+			}
+		}
+	case constant.ChannelTypeCodex, constant.ChannelTypeCoze, constant.ChannelTypeDify,
+		constant.ChannelTypeTencent, constant.ChannelTypeZhipu:
+		// These generation adaptors remove or do not map the output cap.
+		return errors.New(unsupportedOutputLimit)
+	case constant.ChannelTypeBaidu:
+		if *limit < 2 { // The legacy Baidu converter rounds one up to two.
+			return errors.New(unsupportedOutputLimit)
+		}
+	}
+	return nil
+}
+
+// Requests without a per-generation cap must not start billable work
+// against a token reservation that the protocol cannot enforce.
+func (m ModelLimits) AdmitUncappedGeneration(c *gin.Context) bool {
+	if m.NeedsTokens() {
+		abortWithOpenAiMessage(c, http.StatusBadRequest, unsupportedOutputLimit)
+		return false
+	}
+	return m.Admit(c, nil, 0, 0)
+}
+
+// A retry can forward the original JSON even when the first channel converts it.
+// Go matches fields case-insensitively and accepts duplicates. Providers may
+// read a different value, so reject ambiguous cap and multiplicity fields.
+func validateGenerationFields(obj gjson.Result, fields ...string) error {
+	seen := make(map[string]bool)
+	var err error
+	obj.ForEach(func(key, _ gjson.Result) bool {
+		name := key.String()
+		for _, field := range fields {
+			if !strings.EqualFold(name, field) {
+				continue
+			}
+			if name != field || seen[field] {
+				err = fmt.Errorf("ambiguous %s field under TPM output limit", field)
+				return false
+			}
+			seen[field] = true
+			break
+		}
+		return true
+	})
+	return err
+}
+
+// ApplyDefaultOutputLimit keeps the validated DTO and replayable request in
+// sync before token counting. Retries can switch between conversion and raw
+// forwarding, so both must use the same per-candidate limit.
+func (m ModelLimits) ApplyDefaultOutputLimit(c *gin.Context, req dto.Request) error {
+	if !m.NeedsTokens() {
+		return nil
+	}
+	var field **uint
+	var fields []string
+	var path string
+	limit := m.output
+	switch r := req.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
+			return nil
+		}
+		fields = []string{"max_tokens", "max_completion_tokens", "n", "prompt", "best_of"}
+		field, path = &r.MaxTokens, "max_tokens"
+		if dto.IsOpenAIReasoningOModel(r.Model) || dto.IsOpenAIGPT5Model(r.Model) {
+			field, path = &r.MaxCompletionTokens, "max_completion_tokens"
+		}
+	case *dto.OpenAIResponsesRequest:
+		fields = []string{"max_output_tokens"}
+		field, path = &r.MaxOutputTokens, "max_output_tokens"
+	case *dto.ClaudeRequest:
+		fields = []string{"max_tokens", "max_tokens_to_sample"}
+		if r.MaxTokens == nil && r.MaxTokensToSample != nil {
+			// Otherwise the Messages adaptor inserts its own model default.
+			limit = int64(*r.MaxTokensToSample)
+		}
+		field, path = &r.MaxTokens, "max_tokens"
+	case *dto.GeminiChatRequest:
+		if len(r.Requests) != 0 {
+			// The token estimator only understands top-level Contents.
+			return fmt.Errorf("Gemini batch generation is unsupported under a token limit")
+		}
+		fields = []string{"generationConfig"}
+		field, path = &r.GenerationConfig.MaxOutputTokens, "generationConfig.maxOutputTokens"
+	case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest, *dto.AlphaSearchRequest:
+		return nil
+	default:
+		return errors.New(unsupportedOutputLimit)
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return err
+	}
+	raw, err := storage.Bytes()
+	if err != nil {
+		return err
+	}
+	root := gjson.ParseBytes(raw)
+	if err := validateGenerationFields(root, fields...); err != nil {
+		return err
+	}
+	switch r := req.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeCompletions {
+			// best_of is only present on the raw wire, not in the converted DTO.
+			if value := root.Get("best_of"); value.Exists() && value.Type != gjson.Null {
+				best, err := strconv.Atoi(value.Raw)
+				if err != nil || best < 1 {
+					return errors.New("invalid best_of under TPM output limit")
+				}
+				c.Set("relay.rate.best_of", best)
+			}
+		}
+		if r.MaxTokens != nil || r.MaxCompletionTokens != nil {
+			return nil
+		}
+	case *dto.GeminiChatRequest:
+		if err := validateGenerationFields(root.Get("generationConfig"), "maxOutputTokens", "candidateCount"); err != nil {
+			return err
+		}
+	}
+	if *field != nil {
+		return nil
+	}
+	patched, err := sjson.SetBytes(raw, path, limit)
+	if err != nil {
+		return err
+	}
+	replacement, err := common.CreateBodyStorage(patched)
+	if err != nil {
+		return err
+	}
+	*field = common.GetPointer(uint(limit))
+	_ = storage.Close()
+	c.Set(common.KeyBodyStorage, replacement)
+	c.Set(common.KeyRequestBody, nil)
+	c.Request.Body = io.NopCloser(replacement)
+	c.Request.ContentLength = int64(len(patched))
+	return nil
+}
+
+// AdmitCountOnly checks request limits without reserving tokens for a
+// local utility call that will never run inference.
+func (m ModelLimits) AdmitCountOnly(c *gin.Context) bool {
+	var limits ModelLimits
+	for _, rule := range m.rules {
+		if rule.Metric == ratelimit.Requests {
+			limits.rules = append(limits.rules, rule)
+		}
+	}
+	return limits.Admit(c, nil, 0, 0)
+}
+
+func (m ModelLimits) Admit(c *gin.Context, req dto.Request, input, output int) bool {
+	if len(m.rules) == 0 {
+		return true
+	}
+	var tokens int64
+	if m.NeedsTokens() {
+		candidates, prompts := 1, 1
+		switch r := req.(type) {
+		case *dto.GeneralOpenAIRequest:
+			if r.N != nil {
+				candidates = *r.N
+			}
+			if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeCompletions {
+				if candidates > 0 {
+					candidates = max(candidates, c.GetInt("relay.rate.best_of"))
+				}
+				// A flat array of token IDs represents a single prompt.
+				if list, ok := r.Prompt.([]any); ok && len(list) > 0 {
+					switch list[0].(type) {
+					case string, []any:
+						prompts = len(list)
+					}
+				}
+			}
+		case *dto.GeminiChatRequest:
+			if r.GenerationConfig.CandidateCount != nil {
+				candidates = *r.GenerationConfig.CandidateCount
+			}
+		case *dto.ClaudeRequest:
+			if r.MaxTokensToSample != nil && *r.MaxTokensToSample > uint(output) {
+				output = int(*r.MaxTokensToSample)
+			}
+		}
+		budget := int64(output)
+		if output == 0 {
+			budget = m.output
+		}
+		switch r := req.(type) {
+		case *dto.GeneralOpenAIRequest:
+			if relayconstant.Path2RelayMode(c.Request.URL.Path) == relayconstant.RelayModeModerations {
+				budget = 0
+				// ParseInput already counted plain strings. Include structured
+				// moderation text in TPM without changing billing or the payload.
+				parts, _ := r.Input.([]any)
+				var texts []string
+				for _, part := range parts {
+					item, _ := part.(map[string]any)
+					if text, ok := item["text"].(string); ok {
+						texts = append(texts, text)
+					}
+				}
+				if len(texts) > 0 {
+					input += service.CountTextToken(strings.Join(texts, "\n"), common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+				}
+			}
+		case *dto.EmbeddingRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.RerankRequest, *dto.AlphaSearchRequest:
+			budget = 0
+		}
+		if input < 0 || int64(input) > ratelimit.MaxCount || budget < 0 || candidates < 1 ||
+			budget > (ratelimit.MaxCount-int64(input))/int64(candidates)/int64(prompts) {
+			abortRuleRequest(c, http.StatusBadRequest, "invalid token reservation", nil)
+			return false
+		}
+		tokens = int64(input) + budget*int64(candidates)*int64(prompts)
+	}
+	engine := localLimits
+	if common.RedisEnabled {
+		if common.RDB == nil {
+			return RateLimitResult(c, nil, fmt.Errorf("rate limit Redis client unavailable"))
+		}
+		engine = ratelimit.NewEngine(common.RDB)
+	}
+	lease, deny, err := engine.Reserve(c.Request.Context(), m.rules, tokens)
+	if !RateLimitResult(c, deny, err) {
+		return false
+	}
+	c.Set(service.RateLeaseKey, lease)
+	return true
+}
+
+// A policy lookup may fail before the relay has a parsed request or a
+// RelayInfo. The route already identifies both Messages endpoints.
+func abortRuleRequest(c *gin.Context, status int, message string, details []string) {
+	switch c.Request.URL.Path {
+	case "/v1/messages", "/v1/messages/count_tokens":
+		kind := "api_error"
+		switch status {
+		case http.StatusTooManyRequests:
+			kind = "rate_limit_error"
+		case http.StatusBadRequest:
+			kind = "invalid_request_error"
+		}
+		c.AbortWithStatusJSON(status, gin.H{"type": "error", "error": gin.H{"type": kind, "message": message}})
+	default:
+		if status == http.StatusTooManyRequests {
+			c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": message, "limits": details}})
+			return
+		}
+		abortWithOpenAiMessage(c, status, message)
+	}
+}
+
+func RateLimitResult(c *gin.Context, deny *ratelimit.Denial, err error) bool {
+	if err != nil {
+		logger.LogWarn(c, "rate limit check failed: "+err.Error())
+		abortRuleRequest(c, http.StatusServiceUnavailable, "rate_limit_check_failed", nil)
+		return false
+	}
+	if deny == nil {
+		return true
+	}
+	message, details := RecordLimitDenial(c, deny)
+	abortRuleRequest(c, http.StatusTooManyRequests, message, details)
+	return false
+}
+
+// RecordLimitDenial leaves the response body to the protocol presenter.
+func RecordLimitDenial(c *gin.Context, deny *ratelimit.Denial) (string, []string) {
+	details := make([]string, 0, len(deny.Rules))
+	for _, r := range deny.Rules {
+		scope := "user"
+		if r.Subject.ID == 0 {
+			scope = "model"
+		} else if r.Resource.ID != "" {
+			scope = "user_model"
+		}
+		metric := "RPM"
+		if r.Metric == ratelimit.Tokens {
+			metric = "TPM"
+		}
+		details = append(details, fmt.Sprintf("%s/%s #%d", scope, metric, r.ID))
+	}
+	message := "Rate limit exceeded: " + strings.Join(details, ", ")
+	perfmetrics.RecordRateLimitReject()
+	SetRequestErrorCode(c, "rate_limit_exceeded")
+	logger.LogWarn(c, fmt.Sprintf("%s actor=%d model=%q retry_after=%d", message, common.GetContextKeyInt(c, constant.ContextKeyActorUserId), c.GetString("original_model"), deny.RetryAfter))
+	c.Header("Retry-After", strconv.FormatInt(deny.RetryAfter, 10))
+	return message, details
 }

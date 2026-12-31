@@ -206,7 +206,7 @@ func xunfeiMakeRequest(c *gin.Context, textRequest dto.GeneralOpenAIRequest, dom
 		HandshakeTimeout: 5 * time.Second,
 	}
 	service.MarkUpstreamAttempted(c)
-	conn, resp, err := d.Dial(authUrl, nil)
+	conn, resp, err := service.DialRateLimitedWebsocket(c, &d, authUrl, nil)
 	if err != nil || resp.StatusCode != 101 {
 		return nil, nil, err
 	}

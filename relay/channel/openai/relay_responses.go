@@ -138,6 +138,13 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	})
 
+	// The tail fills missing counts locally for billing. Such estimates can
+	// increase TPM usage but cannot release a reservation, even on normal EOF.
+	if (usage.CompletionTokens == 0 && responseTextBuilder.Len() > 0) ||
+		(usage.PromptTokens == 0 && usage.CompletionTokens != 0) {
+		c.Set("relay.rate.estimated", true)
+	}
+
 	// 流式扫描异常（空闲超时 / 扫描器错误 / 客户端断开 / panic / ping 失败）：
 	// 上游通常已开工并按上游口径计费，按已掌握用量部分结算（宁多收不漏收）后返回错误。
 	if st := info.StreamStatus; st != nil && !st.IsNormalEnd() {

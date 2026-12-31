@@ -475,17 +475,36 @@ func noteTaskQuotaClamp(info *relaycommon.RelayInfo, clamp *common.QuotaClamp) {
 	}
 }
 
-var fetchRespBuilders = map[int]func(c *gin.Context) (respBody []byte, taskResp *dto.TaskError){
-	relayconstant.RelayModeVideoFetchByID: videoFetchByIDRespBodyBuilder,
+// LoadTaskForFetch resolves both public and upstream IDs within the caller's
+// account. Admission and the response must refer to the same task.
+func LoadTaskForFetch(c *gin.Context, relayMode int) (*model.Task, *dto.TaskError) {
+	if relayMode != relayconstant.RelayModeVideoFetchByID {
+		return nil, service.TaskErrorWrapperLocal(errors.New("invalid_relay_mode"), "invalid_relay_mode", http.StatusBadRequest)
+	}
+	taskId := c.Param("task_id")
+	if taskId == "" {
+		taskId = c.GetString("task_id")
+	}
+	originTask, exist, err := model.GetByTaskId(service.AsyncTaskScopeFromContext(c), taskId)
+	if err != nil {
+		return nil, service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
+	}
+	if !exist {
+		// 调用方可能只持有上游返回的 task ID，回退按
+		// upstream_task_id 匹配经网关提交的任务。
+		originTask, exist, err = model.GetByUpstreamTaskId(service.AsyncTaskScopeFromContext(c), taskId)
+		if err != nil {
+			return nil, service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
+		}
+	}
+	if !exist {
+		return nil, service.TaskErrorWrapperLocal(errors.New("task_not_exist"), "task_not_exist", http.StatusBadRequest)
+	}
+	return originTask, nil
 }
 
-func RelayTaskFetch(c *gin.Context, relayMode int) (taskResp *dto.TaskError) {
-	respBuilder, ok := fetchRespBuilders[relayMode]
-	if !ok {
-		taskResp = service.TaskErrorWrapperLocal(errors.New("invalid_relay_mode"), "invalid_relay_mode", http.StatusBadRequest)
-	}
-
-	respBody, taskErr := respBuilder(c)
+func RelayTaskFetch(c *gin.Context, originTask *model.Task) (taskResp *dto.TaskError) {
+	respBody, taskErr := videoFetchByIDRespBodyBuilder(c, originTask)
 	if taskErr != nil {
 		return taskErr
 	}
@@ -502,29 +521,8 @@ func RelayTaskFetch(c *gin.Context, relayMode int) (taskResp *dto.TaskError) {
 	return
 }
 
-func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *dto.TaskError) {
-	taskId := c.Param("task_id")
-	if taskId == "" {
-		taskId = c.GetString("task_id")
-	}
-	originTask, exist, err := model.GetByTaskId(service.AsyncTaskScopeFromContext(c), taskId)
-	if err != nil {
-		taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
-		return
-	}
-	if !exist {
-		// 调用方可能只持有上游返回的 task ID，回退按
-		// upstream_task_id 匹配经网关提交的任务。
-		originTask, exist, err = model.GetByUpstreamTaskId(service.AsyncTaskScopeFromContext(c), taskId)
-		if err != nil {
-			taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
-			return
-		}
-	}
-	if !exist {
-		taskResp = service.TaskErrorWrapperLocal(errors.New("task_not_exist"), "task_not_exist", http.StatusBadRequest)
-		return
-	}
+func videoFetchByIDRespBodyBuilder(c *gin.Context, originTask *model.Task) (respBody []byte, taskResp *dto.TaskError) {
+	var err error
 
 	// Ark 风格视频查询端点（/v1/videos/generations/tasks/{task_id}）仅对
 	// doubao/astraflow 渠道创建的任务开放，其余渠道的任务在此拒绝。
@@ -540,7 +538,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	isOpenAIVideoAPI := strings.HasPrefix(c.Request.RequestURI, "/v1/videos/")
 
 	// Gemini/Vertex 支持实时查询：用户 fetch 时直接从上游拉取最新状态
-	if realtimeResp := tryRealtimeFetch(originTask, isOpenAIVideoAPI); len(realtimeResp) > 0 {
+	if realtimeResp := tryRealtimeFetch(c, originTask, isOpenAIVideoAPI); len(realtimeResp) > 0 {
 		respBody = realtimeResp
 		return
 	}
@@ -594,7 +592,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 // tryRealtimeFetch 尝试从上游实时拉取 Gemini/Vertex 任务状态。
 // 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
 // 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
-func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
+func tryRealtimeFetch(c *gin.Context, task *model.Task, isOpenAIVideoAPI bool) []byte {
 	channelModel, err := model.GetChannelById(task.ChannelId, true)
 	if err != nil {
 		return nil
@@ -613,7 +611,17 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		return nil
 	}
 
-	resp, err := adaptor.FetchTask(baseURL, channelModel.Key, task, proxy)
+	var resp *http.Response
+	if live, ok := adaptor.(interface {
+		FetchTaskForRequest(*gin.Context, string, string, *model.Task, string) (*http.Response, error)
+	}); ok {
+		resp, err = live.FetchTaskForRequest(c, baseURL, channelModel.Key, task, proxy)
+	} else {
+		resp, err = adaptor.FetchTask(baseURL, channelModel.Key, task, proxy)
+		if resp != nil {
+			service.MarkRateLimitSent(c)
+		}
+	}
 	if err != nil || resp == nil {
 		return nil
 	}
