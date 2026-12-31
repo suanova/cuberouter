@@ -464,6 +464,24 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 	return "openai"
 }
 
+func PostImageConsumeQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
+	if usage == nil {
+		usage = &dto.Usage{}
+	}
+	// Keep the legacy placeholder for per-image pricing and personal
+	// billing. A metered organization image must use real counts only:
+	// a missing prompt cannot turn into one extra billable token.
+	if !info.OrganizationSyncAttempt || (info.PriceData.UsePrice && info.TieredBillingSnapshot == nil) {
+		if usage.TotalTokens == 0 {
+			usage.TotalTokens = 1
+		}
+		if usage.PromptTokens == 0 {
+			usage.PromptTokens = 1
+		}
+	}
+	PostTextConsumeQuota(ctx, info, usage, extraContent)
+}
+
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
 	reported, inspected := relayUsageEvidence(ctx, relayInfo, usage)

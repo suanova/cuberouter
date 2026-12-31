@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -103,6 +104,48 @@ func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
 			if tc.expected == nil {
 				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
 				assert.Zero(t, session.RefundedQuota)
+				assert.Zero(t, latestConsumeLog(t).Quota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+				assert.Equal(t, *tc.expected, session.SettledQuota)
+			}
+		})
+	}
+}
+
+func TestOrganizationRelayImageUsageEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mode          int
+		body          string
+		fixed, tiered bool
+		expected      *int
+	}{
+		{"generation missing usage", relayconstant.RelayModeImagesGenerations, `{"data":[{}]}`, false, false, nil},
+		{"edit missing usage", relayconstant.RelayModeImagesEdits, `{"data":[{}]}`, false, true, nil},
+		{"per image", relayconstant.RelayModeImagesGenerations, `{"data":[{}]}`, true, false, common.GetPointer(5)},
+		{"one reported token", relayconstant.RelayModeImagesGenerations, `{"data":[{}],"usage":{"prompt_tokens":1,"total_tokens":1}}`, false, false, common.GetPointer(1)},
+		{"output only", relayconstant.RelayModeImagesEdits, `{"data":[{}],"usage":{"output_tokens":3,"total_tokens":3}}`, false, false, common.GetPointer(3)},
+		{"reported tiered", relayconstant.RelayModeImagesEdits, `{"data":[{}],"usage":{"input_tokens":2,"output_tokens":3}}`, false, true, common.GetPointer(8)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, resp, info := newOrganizationRelayUsageTest(t, tc.body, false)
+			info.RelayMode = tc.mode
+			info.PriceData.UsePrice, info.PriceData.ModelPrice = tc.fixed, 5/common.QuotaPerUnit
+			if tc.tiered {
+				const expr = "p + c * 2"
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+					BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), QuotaPerUnit: 1_000_000, GroupRatio: 1,
+				}
+			}
+			usage, apiErr := OpenaiImageHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			service.PostImageConsumeQuota(c, info, usage, nil)
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.expected, session.SyncActualQuota)
+			if tc.expected == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
 				assert.Zero(t, latestConsumeLog(t).Quota)
 			} else {
 				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
