@@ -658,7 +658,7 @@ func TestPrepareMidjourneyTaskBillingKeepsUnbilledMarkerClear(t *testing.T) {
 	assert.Zero(t, task.BillingChannelId)
 }
 
-func TestSettleMidjourneyTaskBillingRequiresPersistedTask(t *testing.T) {
+func TestMidjourneyInsertFailureDoesNotCharge(t *testing.T) {
 	truncate(t)
 
 	const userID, tokenID, channelID = 49, 49, 49
@@ -681,9 +681,12 @@ func TestSettleMidjourneyTaskBillingRequiresPersistedTask(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, prepared)
 
-	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
+	require.NoError(t, model.DB.Exec("CREATE TRIGGER reject_mj BEFORE INSERT ON midjourneys BEGIN SELECT RAISE(ABORT, 'reject insert'); END;").Error)
+	t.Cleanup(func() { model.DB.Exec("DROP TRIGGER IF EXISTS reject_mj") })
+	billed, billingErr, insertErr := InsertMidjourneyTask(relayInfo, task, prepared)
 
-	require.Error(t, err)
+	require.Error(t, insertErr)
+	require.NoError(t, billingErr)
 	assert.False(t, billed)
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
@@ -724,9 +727,9 @@ func TestMidjourneyRefundRestoresEveryAccountingElementOnBillingChannel(t *testi
 	assert.Equal(t, chargedQuota, task.Quota)
 	assert.Zero(t, task.TokenId)
 	assert.Equal(t, billingChannelID, task.BillingChannelId)
-	require.NoError(t, task.Insert())
 
-	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
+	billed, err, insertErr := InsertMidjourneyTask(relayInfo, task, prepared)
+	require.NoError(t, insertErr)
 	require.NoError(t, err)
 	require.True(t, billed)
 	assert.Equal(t, initialUserQuota-chargedQuota, getUserQuota(t, userID))
@@ -735,8 +738,6 @@ func TestMidjourneyRefundRestoresEveryAccountingElementOnBillingChannel(t *testi
 	assert.Equal(t, chargedQuota, persisted.Quota)
 	assert.Equal(t, tokenID, persisted.TokenId)
 	assert.Equal(t, billingChannelID, persisted.BillingChannelId)
-
-	seedChargedAccounting(t, userID, billingChannelID, tokenID, chargedQuota, 1)
 
 	assert.True(t, RefundMidjourneyQuota(ctx, task, "构图失败"))
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
@@ -763,7 +764,7 @@ func TestMidjourneyRefundRestoresEveryAccountingElementOnBillingChannel(t *testi
 	assert.Equal(t, int64(1), countLogs(t))
 }
 
-func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
+func TestInsertMidjourneyTaskFundingFailureClearsMarkers(t *testing.T) {
 	truncate(t)
 
 	const userID, tokenID, channelID = 52, 52, 52
@@ -785,7 +786,6 @@ func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
 	prepared, err := PrepareMidjourneyTaskBilling(relayInfo, task, chargedQuota, true)
 	require.NoError(t, err)
 	require.True(t, prepared)
-	require.NoError(t, task.Insert())
 
 	require.NoError(t, model.DB.Exec(`
 		CREATE TRIGGER fail_midjourney_user_update
@@ -799,7 +799,8 @@ func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
 		model.DB.Exec("DROP TRIGGER IF EXISTS fail_midjourney_user_update")
 	})
 
-	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
+	billed, err, insertErr := InsertMidjourneyTask(relayInfo, task, prepared)
+	require.NoError(t, insertErr)
 
 	require.Error(t, err)
 	assert.False(t, billed)
@@ -816,7 +817,7 @@ func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
 	assert.Zero(t, countLogs(t))
 }
 
-func TestSettleMidjourneyTaskBillingTokenFailureKeepsFundingRefundable(t *testing.T) {
+func TestInsertMidjourneyTaskTokenFailureKeepsFundingRefundable(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
 
@@ -836,10 +837,11 @@ func TestSettleMidjourneyTaskBillingTokenFailureKeepsFundingRefundable(t *testin
 		},
 	}
 	task := &model.Midjourney{UserId: userID, MjId: "mj-token-failure", ChannelId: channelID}
+	model.ApplyMidjourneyBillingScope(task, relayInfo)
+	require.Equal(t, tokenID, task.TokenId)
 	prepared, err := PrepareMidjourneyTaskBilling(relayInfo, task, chargedQuota, true)
 	require.NoError(t, err)
 	require.True(t, prepared)
-	require.NoError(t, task.Insert())
 
 	require.NoError(t, model.DB.Exec(`
 		CREATE TRIGGER fail_midjourney_token_update
@@ -853,7 +855,8 @@ func TestSettleMidjourneyTaskBillingTokenFailureKeepsFundingRefundable(t *testin
 		model.DB.Exec("DROP TRIGGER IF EXISTS fail_midjourney_token_update")
 	})
 
-	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
+	billed, err, insertErr := InsertMidjourneyTask(relayInfo, task, prepared)
+	require.NoError(t, insertErr)
 
 	require.Error(t, err)
 	require.True(t, billed)
@@ -865,8 +868,7 @@ func TestSettleMidjourneyTaskBillingTokenFailureKeepsFundingRefundable(t *testin
 	assert.Zero(t, persisted.TokenId)
 	assert.Equal(t, channelID, persisted.BillingChannelId)
 
-	seedChargedAccounting(t, userID, channelID, 0, chargedQuota, 1)
-	assert.True(t, RefundMidjourneyQuota(ctx, task, "token settlement failed"))
+	assert.True(t, RefundMidjourneyQuota(ctx, &persisted, "token settlement failed"))
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
 	usedQuota, requestCount := getUserUsageAccounting(t, userID)

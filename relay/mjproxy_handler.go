@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -269,6 +270,13 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			Description: "quota_not_enough",
 		}
 	}
+	if common.RedisEnabled && !preConsumedOrganization && priceData.Quota > 0 {
+		info.TaskRetries = relaycommon.ReserveTaskRetries(relaycommon.MidjourneyRetrySlots)
+		if info.TaskRetries == nil {
+			return &dto.MidjourneyResponse{Code: 4, Description: "task_billing_busy"}
+		}
+		defer info.TaskRetries.Release()
+	}
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	baseURL := c.GetString("base_url")
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
@@ -300,8 +308,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		ChannelId:     c.GetInt("channel_id"),
 		DiscountRatio: model.NormalizeDiscountRatio(priceData.GroupRatioInfo.UserModelDiscount),
 	}
-	// 作用域必须在 PrepareMidjourneyTaskBilling 之前写入：Prepare 会按是否真正
-	// 扣到令牌额度来决定 task.TokenId 的存废，覆盖顺序反了会把组织令牌记成 0。
+	// 先写作用域，再由计费流程按实际扣款结果保存可退款的令牌。
 	model.ApplyMidjourneyBillingScope(midjourneyTask, info)
 	billingPrepared, billingErr := service.PrepareMidjourneyTaskBilling(
 		info,
@@ -312,15 +319,18 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	if billingErr != nil {
 		common.SysLog("error consuming Midjourney quota: " + billingErr.Error())
 	}
-	err = midjourneyTask.Insert()
+	billingApplied, billingErr, err := service.InsertMidjourneyTask(info, midjourneyTask, billingPrepared)
 	if err != nil {
+		if errors.Is(err, service.ErrTaskBillingReconciliation) {
+			common.SysError(err.Error())
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_billing_reconciliation_required")
+		}
 		if preConsumedOrganization && info.Billing != nil {
 			info.Billing.Refund(c)
 		}
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
 	}
 	common.SetContextKey(c, constant.ContextKeyMidjourneyTaskPersisted, true)
-	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(info, midjourneyTask, billingPrepared)
 	if billingErr != nil {
 		common.SysLog("error settling Midjourney quota: " + billingErr.Error())
 	}
@@ -344,11 +354,6 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			Other:       other,
 			UsageSource: model.LogUsageSourceMJ,
 		}))
-		// 组织计费的用量记在组织账本上，个人看板保持零增长。
-		if !service.IsOrganizationBilling(info) {
-			model.UpdateUserUsedQuotaAndRequestCount(info.UserId, midjourneyTask.Quota)
-		}
-		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 	}
 	c.Writer.WriteHeader(mjResp.StatusCode)
 	respBody, err := json.Marshal(midjResponse)
@@ -616,6 +621,13 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
+	if common.RedisEnabled && consumeQuota && !preConsumedOrganization && priceData.Quota > 0 {
+		relayInfo.TaskRetries = relaycommon.ReserveTaskRetries(relaycommon.MidjourneyRetrySlots)
+		if relayInfo.TaskRetries == nil {
+			return &dto.MidjourneyResponse{Code: 4, Description: "task_billing_busy"}
+		}
+		defer relayInfo.TaskRetries.Release()
+	}
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
 		if preConsumedOrganization && relayInfo.Billing != nil {
@@ -706,8 +718,12 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	if billingErr != nil {
 		common.SysLog("error consuming Midjourney quota: " + billingErr.Error())
 	}
-	err = midjourneyTask.Insert()
+	billingApplied, billingErr, err := service.InsertMidjourneyTask(relayInfo, midjourneyTask, billingPrepared)
 	if err != nil {
+		if errors.Is(err, service.ErrTaskBillingReconciliation) {
+			common.SysError(err.Error())
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "task_billing_reconciliation_required")
+		}
 		if preConsumedOrganization && relayInfo.Billing != nil {
 			relayInfo.Billing.Refund(c)
 		}
@@ -717,7 +733,6 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 	common.SetContextKey(c, constant.ContextKeyMidjourneyTaskPersisted, true)
-	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(relayInfo, midjourneyTask, billingPrepared)
 	if billingErr != nil {
 		common.SysLog("error settling Midjourney quota: " + billingErr.Error())
 	}
@@ -741,11 +756,6 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			Other:       other,
 			UsageSource: model.LogUsageSourceMJ,
 		}))
-		// 组织计费的用量记在组织账本上，个人看板保持零增长。
-		if !service.IsOrganizationBilling(relayInfo) {
-			model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, midjourneyTask.Quota)
-		}
-		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
 	}
 
 	if midjResponse.Code == 22 { //22-排队中，说明任务已存在

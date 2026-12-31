@@ -1,11 +1,16 @@
 package model
 
 import (
+	"context"
 	"math"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	redisserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -258,4 +263,294 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	cached, err = cacheGetTokenByKey(token.Key)
 	require.NoError(t, err)
 	assert.Equal(t, 100, cached.RemainQuota)
+}
+
+func TestAsyncChargeCachePublicationAfterHydrationExternalDatabases(t *testing.T) {
+	runQuotaExternalDatabases(t, runQuotaCachePublicationAfterHydration)
+}
+
+func TestAsyncChargeCachePublicationAfterHydration(t *testing.T) {
+	runQuotaCachePublicationAfterHydration(t)
+}
+
+func runQuotaCachePublicationAfterHydration(t *testing.T) {
+	t.Helper()
+	t.Run("missing-reservation-row", func(t *testing.T) {
+		resetBatchUpdateTestState(t)
+		server := useUserCacheMiniRedis(t)
+		user := createReserveTestUser(t, 10)
+		token := createReserveTestToken(t, 12)
+		require.NoError(t, populateUserCache(user))
+		_, err := cacheInitToken(token)
+		require.NoError(t, err)
+		require.NoError(t, DB.Unscoped().Delete(&token).Error)
+		require.NoError(t, DB.Unscoped().Delete(&user).Error)
+		ok, err := ReserveUserQuota(user.Id, 6, true, nil)
+		assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+		assert.False(t, ok)
+		ok, err = ReserveTokenQuota(token.Id, token.Key, 7, false, true, nil)
+		assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+		assert.False(t, ok)
+		assert.Equal(t, "10", server.HGet(getUserCacheKey(user.Id), "Quota"))
+		assert.Equal(t, "12", server.HGet(getTokenCacheKey(token.Key), "RemainQuota"))
+		assert.Equal(t, "0", server.HGet(getTokenCacheKey(token.Key), "UsedQuota"))
+		server.Del(getUserCacheKey(user.Id))
+		server.Del(getTokenCacheKey(token.Key))
+		ok, err = ReserveUserQuota(user.Id, 6, true, nil)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		ok, err = ReserveTokenQuota(token.Id, token.Key, 7, false, true, nil)
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+	t.Run("reserve-refill", runImmediateReserveCacheRefill)
+	t.Run("commit-wait", func(t *testing.T) {
+		server := useUserCacheMiniRedis(t)
+		user := createReserveTestUser(t, 150)
+		token := createReserveTestToken(t, 150)
+		t.Cleanup(func() {
+			assert.NoError(t, DB.Unscoped().Delete(&token).Error)
+			assert.NoError(t, DB.Unscoped().Delete(&user).Error)
+		})
+		require.NoError(t, populateUserCache(user))
+		_, err := cacheInitToken(token)
+		require.NoError(t, err)
+		require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+			if err := UpdateUserQuotaForSettlementTx(tx, user.Id, -100); err != nil {
+				return err
+			}
+			if err := ApplyTokenQuotaDeltaTx(tx, token.Id, -100); err != nil {
+				return err
+			}
+			// Advance both clocks deterministically while the real transaction
+			// is still uncommitted. A concurrent reader holds the old snapshot.
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				_, err := TrackUserQuotaCache(ctx, user.Id)
+				require.NoError(t, err)
+				_, err = TrackTokenQuotaCache(ctx, token.Id, token.Key)
+				require.NoError(t, err)
+				server.Del(getUserCacheKey(user.Id))
+				server.Del(getTokenCacheKey(token.Key))
+				for range 3 {
+					server.FastForward(4 * time.Second)
+					<-time.After(4 * time.Second)
+					synctest.Wait()
+				}
+				require.NoError(t, populateUserCache(user))
+				_, err = cacheInitToken(token)
+				require.NoError(t, err)
+				assert.False(t, server.Exists(getUserCacheKey(user.Id)))
+				assert.False(t, server.Exists(getTokenCacheKey(token.Key)))
+			})
+			return nil
+		}))
+		server.FastForward((tokenCacheFenceSeconds + 1) * time.Second)
+		u, err := GetUserCache(user.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 50, u.Quota)
+		tok, err := GetTokenByKey(token.Key, false)
+		require.NoError(t, err)
+		assert.Equal(t, 50, tok.RemainQuota)
+		assert.Equal(t, 100, tok.UsedQuota)
+	})
+	for _, scenario := range []string{"hot", "rehydrate", "track-error", "publish-error", "replacement-publish-error"} {
+		t.Run(scenario, func(t *testing.T) {
+			resetBatchUpdateTestState(t)
+			server := useUserCacheMiniRedis(t)
+			user := createReserveTestUser(t, 150)
+			token := createReserveTestToken(t, 150)
+			t.Cleanup(func() {
+				assert.NoError(t, DB.Unscoped().Delete(&token).Error)
+				assert.NoError(t, DB.Unscoped().Delete(&user).Error)
+			})
+			require.NoError(t, populateUserCache(user))
+			_, err := GetTokenByKey(token.Key, true)
+			require.NoError(t, err)
+
+			if scenario == "publish-error" {
+				common.BatchUpdateEnabled = true
+				reserved, err := TryReserveUserQuota(user.Id, 30)
+				require.NoError(t, err)
+				require.True(t, reserved)
+				reserved, err = TryReserveTokenQuota(token.Id, token.Key, 30, false)
+				require.NoError(t, err)
+				require.True(t, reserved)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var walletChange, tokenChange QuotaCacheChange
+			txErr := DB.Transaction(func(tx *gorm.DB) error {
+				if err := UpdateUserQuotaForSettlementTx(tx, user.Id, -100); err != nil {
+					return err
+				}
+				if err := ApplyTokenQuotaDeltaTx(tx, token.Id, -100); err != nil {
+					return err
+				}
+				if scenario == "track-error" {
+					server.SetError("ERR tracking unavailable")
+					defer server.SetError("")
+				}
+				walletChange, err = TrackUserQuotaCache(ctx, user.Id)
+				if err != nil {
+					return err
+				}
+				tokenChange, err = TrackTokenQuotaCache(ctx, token.Id, token.Key)
+				return err
+			})
+			if scenario == "track-error" {
+				require.Error(t, txErr)
+				assert.Equal(t, 150, getUserQuotaFromDB(t, user.Id))
+				assert.Equal(t, 150, getTokenFromDB(t, token.Id).RemainQuota)
+				cachedUser, err := cacheGetUserBase(user.Id)
+				require.NoError(t, err)
+				assert.Equal(t, 150, cachedUser.Quota)
+				cachedToken, err := cacheGetTokenByKey(token.Key)
+				require.NoError(t, err)
+				assert.Equal(t, 150, cachedToken.RemainQuota)
+				assert.Zero(t, cachedToken.UsedQuota)
+				return
+			}
+			require.NoError(t, txErr)
+			// Even after renewal stops, a delayed publication must skip a
+			// replacement hash populated from an already committed balance.
+			cancel()
+			if scenario == "rehydrate" || scenario == "replacement-publish-error" {
+				server.Del(getUserCacheKey(user.Id))
+				server.Del(getTokenCacheKey(token.Key))
+				require.NoError(t, populateUserCache(user))
+				_, err = cacheInitToken(token)
+				require.NoError(t, err)
+				assert.False(t, server.Exists(getUserCacheKey(user.Id)))
+				assert.False(t, server.Exists(getTokenCacheKey(token.Key)))
+				// Delayed publication after the fill fence has expired.
+				server.FastForward(time.Duration(tokenCacheFenceSeconds+1) * time.Second)
+				_, err = GetUserCache(user.Id)
+				require.NoError(t, err)
+				_, err = GetTokenByKey(token.Key, true)
+				require.NoError(t, err)
+			}
+			var heldDuringRetry atomic.Bool
+			if scenario == "publish-error" || scenario == "replacement-publish-error" {
+				// Reject the first four publications per key. Only the
+				// original live hash needs the delta after Redis recovers.
+				var walletFailures, tokenFailures atomic.Int32
+				server.Server().SetPreHook(func(peer *redisserver.Peer, cmd string, args ...string) bool {
+					if cmd != "EVAL" || len(args) < 3 {
+						return false
+					}
+					if (args[2] == getUserCacheKey(user.Id) && walletFailures.Add(1) <= 4) ||
+						(args[2] == getTokenCacheKey(token.Key) && tokenFailures.Add(1) <= 4) {
+						if args[2] == getUserCacheKey(user.Id) && walletFailures.Load() == 2 {
+							spare := relaycommon.ReserveTaskRetries(1)
+							heldDuringRetry.Store(spare == nil)
+							spare.Release()
+						}
+						peer.WriteError("ERR cache temporarily unavailable")
+						return true
+					}
+					return false
+				})
+			}
+			walletSlot := relaycommon.ReserveTaskRetries(1)
+			tokenSlot := relaycommon.ReserveTaskRetries(1)
+			require.NotNil(t, walletSlot)
+			require.NotNil(t, tokenSlot)
+			defer walletSlot.Release()
+			defer tokenSlot.Release()
+			rest := relaycommon.ReserveTaskRetries(relaycommon.TaskRetryCapacity - 2)
+			require.NotNil(t, rest)
+			defer rest.Release()
+			walletChange.Apply(-100, walletSlot)
+			tokenChange.Apply(-100, tokenSlot)
+			walletSlot.Release()
+			tokenSlot.Release()
+			WaitForQuotaCacheWorkers()
+			if scenario == "publish-error" || scenario == "replacement-publish-error" {
+				assert.True(t, heldDuringRetry.Load(), "in-flight retries must retain capacity")
+			}
+			replayWallet := relaycommon.ReserveTaskRetries(1)
+			require.NotNil(t, replayWallet)
+			defer replayWallet.Release()
+			replayToken := relaycommon.ReserveTaskRetries(1)
+			require.NotNil(t, replayToken, "completed publications must return both slots")
+			defer replayToken.Release()
+			server.Server().SetPreHook(nil)
+			remaining := 50
+			if scenario == "publish-error" {
+				// Replay after an unacknowledged successful publication. The
+				// original batch reservation is still present only in Redis.
+				walletChange.Apply(-100, replayWallet)
+				tokenChange.Apply(-100, replayToken)
+				assert.Equal(t, 50, getUserQuotaFromDB(t, user.Id))
+				assert.Equal(t, 50, getTokenFromDB(t, token.Id).RemainQuota)
+				reserved, err := TryReserveUserQuota(user.Id, 21)
+				require.NoError(t, err)
+				assert.False(t, reserved)
+				reserved, err = TryReserveTokenQuota(token.Id, token.Key, 21, false)
+				require.NoError(t, err)
+				assert.False(t, reserved)
+				remaining = 20
+			}
+			cachedUser, err := cacheGetUserBase(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, remaining, cachedUser.Quota)
+			cachedToken, err := cacheGetTokenByKey(token.Key)
+			require.NoError(t, err)
+			assert.Equal(t, remaining, cachedToken.RemainQuota)
+			assert.Equal(t, 150-remaining, cachedToken.UsedQuota)
+		})
+	}
+}
+
+func runImmediateReserveCacheRefill(t *testing.T) {
+	t.Helper()
+	resetBatchUpdateTestState(t)
+	server := useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = true
+	user := createReserveTestUser(t, 1000)
+	token := createReserveTestToken(t, 600)
+	require.NoError(t, populateUserCache(user))
+	_, err := cacheInitToken(token)
+	require.NoError(t, err)
+	name := "test:refill-during-reservation"
+	// A reader obtained the old snapshot just before the request.
+	// Evict the charged hash and try to refill it while SQL is pending.
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+		switch tx.Statement.Table {
+		case "users":
+			server.Del(getUserCacheKey(user.Id))
+			if err := populateUserCache(user); err != nil {
+				tx.AddError(err)
+			}
+		case "tokens":
+			server.Del(getTokenCacheKey(token.Key))
+			if _, err := cacheInitToken(token); err != nil {
+				tx.AddError(err)
+			}
+		}
+	}))
+	t.Cleanup(func() {
+		WaitForQuotaCacheWorkers()
+		assert.NoError(t, DB.Callback().Update().Remove(name))
+		assert.NoError(t, DB.Unscoped().Delete(&token).Error)
+		assert.NoError(t, DB.Unscoped().Delete(&user).Error)
+	})
+	ok, err := ReserveUserQuota(user.Id, 100, true, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = ReserveTokenQuota(token.Id, token.Key, 100, false, true, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	WaitForQuotaCacheWorkers()
+	cachedUser, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	cachedToken, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 900, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 500, getTokenFromDB(t, token.Id).RemainQuota)
+	assert.Equal(t, 900, cachedUser.Quota)
+	assert.Equal(t, 500, cachedToken.RemainQuota)
+	assert.Equal(t, 100, cachedToken.UsedQuota)
 }

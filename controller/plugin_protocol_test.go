@@ -161,6 +161,8 @@ func TestServeTaskPluginProtocolDisconnectBeforeDurableBarrierPersistsAndSettles
 		}};
 	`)
 	c, recorder := newPluginProtocolTestContext(true, true)
+	// Use the account seeded by setupTaskSubmissionDatabase.
+	common.SetContextKey(c, constant.ContextKeyUserId, 1)
 	requestContext, cancel := context.WithCancel(c.Request.Context())
 	c.Request = c.Request.WithContext(requestContext)
 	billing := &taskSubmissionTestBilling{events: &events}
@@ -219,6 +221,11 @@ func TestServeTaskPluginProtocolDisconnectBeforeDurableBarrierPersistsAndSettles
 	var persisted model.Task
 	require.NoError(t, database.Where("task_id = ?", "task_disconnect_persisted").First(&persisted).Error)
 	assert.Equal(t, model.TaskStatus(model.TaskStatusNotStart), persisted.Status)
+	assert.Equal(t, 1, persisted.UserId)
+	var user model.User
+	require.NoError(t, database.First(&user, persisted.UserId).Error)
+	assert.Equal(t, 7, user.UsedQuota)
+	assert.Equal(t, 1, user.RequestCount)
 	assert.Equal(t, 7, persisted.Quota)
 	assert.Equal(t, "upstream_disconnect_persisted", persisted.PrivateData.UpstreamTaskID)
 	assert.Empty(t, recorder.Header().Get("Content-Type"))

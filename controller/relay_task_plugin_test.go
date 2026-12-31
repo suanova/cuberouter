@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,7 @@ import (
 type taskSubmissionTestBilling struct {
 	events    *[]string
 	settleErr error
+	refundErr error
 	onSettle  func()
 	refunds   int
 }
@@ -42,9 +44,10 @@ func (b *taskSubmissionTestBilling) Settle(int) error {
 	return b.settleErr
 }
 
-func (b *taskSubmissionTestBilling) Refund(*gin.Context) {
+func (b *taskSubmissionTestBilling) Refund(*gin.Context) error {
 	*b.events = append(*b.events, "refund")
 	b.refunds++
+	return b.refundErr
 }
 
 func (b *taskSubmissionTestBilling) NeedsRefund() bool        { return b.refunds == 0 }
@@ -127,6 +130,107 @@ func TestPresentTaskSubmissionUsesHostOpenAIVideoCreateReceipt(t *testing.T) {
 	assert.NotContains(t, recorder.Body.String(), "task_id")
 }
 
+type taskInsertAckPool struct {
+	*sql.DB
+}
+
+func (p taskInsertAckPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &taskInsertAckTx{tx}, nil
+}
+
+type taskInsertAckTx struct{ *sql.Tx }
+
+func (tx taskInsertAckTx) Commit() error {
+	if err := tx.Tx.Commit(); err != nil {
+		return err
+	}
+	return errors.New("lost task insert acknowledgement")
+}
+
+func TestExecuteTaskSubmissionInsertCommitBoundary(t *testing.T) {
+	for _, scenario := range []string{"lost-ack", "cancel-before-commit"} {
+		t.Run(scenario, func(t *testing.T) {
+			var events []string
+			db := setupTaskSubmissionDatabase(t, true, &events)
+			billing := &taskSubmissionTestBilling{events: &events}
+			c := taskSubmissionTestContext()
+			if scenario == "lost-ack" {
+				pool, err := db.DB()
+				require.NoError(t, err)
+				model.DB = db.Session(&gorm.Session{Context: context.Background()})
+				model.DB.Statement.ConnPool = &taskInsertAckPool{pool}
+			} else {
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				defer cancel()
+				c.Request = c.Request.WithContext(ctx)
+				require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:cancel-channel", func(tx *gorm.DB) {
+					if tx.Statement.Table == "channels" {
+						cancel()
+					}
+				}))
+			}
+			outcome, taskErr := executeTaskSubmissionWith(c, taskSubmissionRelayInfo(billing), func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: constant.TaskPlatform("plugin"), Quota: 100}, nil
+			})
+			require.Nil(t, outcome)
+			require.NotNil(t, taskErr)
+			var count int64
+			require.NoError(t, db.Model(&model.Task{}).Where("task_id = ? AND quota = ?", "task_public", 100).Count(&count).Error)
+			if scenario == "lost-ack" {
+				assert.Equal(t, "task_billing_reconciliation_required", taskErr.Code)
+				assert.Equal(t, int64(1), count)
+				assert.Zero(t, billing.refunds)
+			} else {
+				assert.Zero(t, count)
+				assert.Equal(t, 1, billing.refunds)
+			}
+		})
+	}
+}
+
+func TestExecuteTaskSubmissionRefundsPrincipalOnLostTopUpReply(t *testing.T) {
+	db := setupRelayUsageFailureTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id: 1, Username: "topup-user", AffCode: "topup", Quota: 1000, Status: common.UserStatusEnabled,
+	}).Error)
+	token := model.Token{UserId: 1, Key: "topup-token", RemainQuota: 600, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	info := taskSubmissionRelayInfo(nil)
+	info.ForcePreConsume = true
+	info.TokenId, info.TokenKey = token.Id, token.Key
+	info.UserSetting.BillingPreference = "wallet_only"
+	c := taskSubmissionTestContext()
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(ctx *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		require.Nil(t, service.PreConsumeBilling(ctx, 80, info))
+		// Lose the replies for the wallet top-up and both principal
+		// credits. None of those committed writes may be replayed.
+		model.DB = db.Session(&gorm.Session{Context: context.Background()})
+		model.DB.Statement.ConnPool = &taskInsertAckPool{pool}
+		return &relay.TaskSubmitResult{UpstreamTaskID: "accepted", Quota: 100}, nil
+	})
+	require.Nil(t, outcome)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, http.StatusInternalServerError, taskErr.StatusCode)
+	assert.Equal(t, "task_billing_reconciliation_required", taskErr.Code)
+	assert.ErrorIs(t, info.Billing.Refund(c), service.ErrTaskBillingReconciliation)
+	service.WaitForBackgroundWork()
+	var count int64
+	require.NoError(t, db.Model(&model.Task{}).Count(&count).Error)
+	assert.Zero(t, count)
+	var user model.User
+	require.NoError(t, db.First(&user, 1).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 980, user.Quota)
+	assert.Equal(t, 600, token.RemainQuota)
+	assert.Zero(t, token.UsedQuota)
+}
+
 func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, false, &events)
@@ -173,6 +277,52 @@ func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *t
 	require.NoError(t, database.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
 	assert.Equal(t, int64(1), count)
 	assert.False(t, c.Writer.Written())
+}
+
+func TestExecuteTaskSubmissionReportsUnconfirmedCredit(t *testing.T) {
+	for _, stage := range []string{"precharge", "refund", "settle"} {
+		t.Run(stage, func(t *testing.T) {
+			var events []string
+			db := setupTaskSubmissionDatabase(t, stage != "refund", &events)
+			billing := &taskSubmissionTestBilling{events: &events}
+			info := taskSubmissionRelayInfo(billing)
+			internal := errors.Join(service.ErrTaskBillingReconciliation, errors.New("private DB failure"))
+			switch stage {
+			case "precharge":
+				info.Billing = nil
+			case "refund":
+				billing.refundErr = internal
+			case "settle":
+				billing.settleErr = internal
+			}
+			c := taskSubmissionTestContext()
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				events = append(events, "submit")
+				if stage == "precharge" {
+					return nil, service.TaskErrorWrapper(internal, "update_data_error", http.StatusInternalServerError)
+				}
+				return &relay.TaskSubmitResult{UpstreamTaskID: "private", Platform: constant.TaskPlatform("plugin")}, nil
+			})
+			assert.Nil(t, outcome)
+			require.NotNil(t, taskErr)
+			assert.Equal(t, http.StatusInternalServerError, taskErr.StatusCode)
+			assert.Equal(t, "task_billing_reconciliation_required", taskErr.Code)
+			assert.True(t, taskErr.LocalError)
+			assert.NotContains(t, taskErr.Message, "private")
+			assert.False(t, c.Writer.Written())
+			switch stage {
+			case "precharge":
+				assert.Equal(t, []string{"submit"}, events)
+			case "refund":
+				assert.Equal(t, []string{"submit", "reserve", "insert", "refund"}, events)
+			case "settle":
+				assert.Equal(t, []string{"submit", "reserve", "insert", "settle"}, events)
+				var count int64
+				require.NoError(t, db.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
+				assert.EqualValues(t, 1, count)
+			}
+		})
+	}
 }
 
 func TestExecuteTaskSubmissionPersistsPinnedPluginProvenance(t *testing.T) {
@@ -501,6 +651,14 @@ func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *
 	previousDB := model.DB
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}))
+	require.NoError(t, database.Create(&model.User{
+		Id: 1, Username: "task-user", Password: "password", AffCode: "aff-task",
+		Quota: 1_000_000, Status: common.UserStatusEnabled, Group: "default",
+	}).Error)
+	require.NoError(t, database.Create(&model.Channel{
+		Id: 1, Name: "plugin", Key: "sk-test", Status: common.ChannelStatusEnabled, Group: "default",
+	}).Error)
 	require.NoError(t, database.Callback().Create().Before("gorm:create").Register("test:task-submit-order", func(*gorm.DB) {
 		*events = append(*events, "insert")
 	}))

@@ -529,11 +529,13 @@ func attributionForMidjourneyError(mjErr *taskdto.MidjourneyResponse) errattribu
 		}
 	}
 	switch mjErr.Description {
+	case "task_billing_busy":
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: code}
 	case "quota_not_enough":
 		return errattribution.Attribution{Source: errattribution.SourceClient, Category: "quota", Code: code}
 	case "get_channel_info_failed", "该任务所属渠道已被禁用":
 		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "channel", Code: code}
-	case "insert_midjourney_task_failed", "update_midjourney_task_failed",
+	case "insert_midjourney_task_failed", "update_midjourney_task_failed", "task_billing_reconciliation_required",
 		"copy_response_body_failed", "close_response_body_failed",
 		"marshal_request_body_failed", "create_request_failed", "model_price_error":
 		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: code}
@@ -570,9 +572,9 @@ func midjourneyErrorCode(description string) string {
 // strings into Description, which must not become metric keys.
 func isKnownMidjourneyErrorDescription(description string) bool {
 	switch description {
-	case "quota_not_enough",
+	case "quota_not_enough", "task_billing_busy",
 		"get_channel_info_failed", "该任务所属渠道已被禁用",
-		"insert_midjourney_task_failed", "update_midjourney_task_failed",
+		"insert_midjourney_task_failed", "update_midjourney_task_failed", "task_billing_reconciliation_required",
 		"copy_response_body_failed", "close_response_body_failed",
 		"close_request_body_failed", "marshal_request_body_failed",
 		"create_request_failed", "model_price_error",
@@ -594,6 +596,9 @@ func isKnownMidjourneyErrorDescription(description string) bool {
 func taskErrorAttribution(taskErr *taskdto.TaskError) errattribution.Attribution {
 	if taskErr == nil {
 		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "internal", Code: "task_error"}
+	}
+	if taskErr.LocalError && taskErr.Code == "task_billing_busy" {
+		return errattribution.Attribution{Source: errattribution.SourceGateway, Category: "overload", Code: taskErr.Code}
 	}
 	cause := ""
 	if taskErr.Error != nil {
@@ -885,6 +890,12 @@ func RelayMidjourney(c *gin.Context) {
 	if mjErr != nil {
 		recordMidjourneyUsageFailure(c, relayInfo, mjErr)
 		statusCode := http.StatusBadRequest
+		if !mjErr.FromUpstream && mjErr.Description == "task_billing_reconciliation_required" {
+			statusCode = http.StatusInternalServerError
+		}
+		if !mjErr.FromUpstream && mjErr.Description == "task_billing_busy" {
+			statusCode = http.StatusServiceUnavailable
+		}
 		if mjErr.Code == 30 {
 			mjErr.Result = "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
 			statusCode = http.StatusTooManyRequests
@@ -1014,11 +1025,23 @@ func executeTaskSubmission(c *gin.Context, relayInfo *relaycommon.RelayInfo) (*t
 
 type taskSubmitAttempt func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError)
 
+func taskBillingReconciliationError() *taskdto.TaskError {
+	return service.TaskErrorWrapperLocal(service.ErrTaskBillingReconciliation, "task_billing_reconciliation_required", http.StatusInternalServerError)
+}
+
 func executeTaskSubmissionWith(
 	c *gin.Context,
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
 ) (outcome *taskSubmissionOutcome, taskErr *taskdto.TaskError) {
+	// Keep the session's reservation through the deferred refund below.
+	personal := !service.IsOrganizationBilling(relayInfo)
+	if personal {
+		defer func() {
+			relayInfo.TaskRetries.Release()
+			relayInfo.TaskRetries = nil
+		}()
+	}
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
 	var result *relay.TaskSubmitResult
@@ -1031,7 +1054,10 @@ func executeTaskSubmissionWith(
 		}
 		if !durable && relayInfo.Billing != nil {
 			diagnostics.refund(stage)
-			relayInfo.Billing.Refund(c)
+			if err := relayInfo.Billing.Refund(c); err != nil {
+				common.SysError("refund task billing error: " + err.Error())
+				taskErr = taskBillingReconciliationError()
+			}
 		}
 		if taskErr != nil {
 			recordTaskSubmissionUsageFailure(c, relayInfo, taskErr)
@@ -1057,6 +1083,15 @@ func executeTaskSubmissionWith(
 			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 			break
+		}
+		// A failed precharge may have queued rollback work without
+		// creating a session. A new attempt needs its own full budget.
+		if personal && (relayInfo.TaskRetries == nil || relayInfo.Billing == nil) {
+			relayInfo.TaskRetries.Release()
+			relayInfo.TaskRetries = relaycommon.ReserveTaskRetries(relaycommon.TaskRetrySlots)
+			if relayInfo.TaskRetries == nil {
+				return nil, service.TaskErrorWrapperLocal(relaycommon.ErrTaskBillingBusy, "task_billing_busy", http.StatusServiceUnavailable)
+			}
 		}
 		var channel *model.Channel
 
@@ -1094,6 +1129,12 @@ func executeTaskSubmissionWith(
 
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
+		if taskErr != nil && errors.Is(taskErr.Error, service.ErrTaskBillingReconciliation) {
+			// A precharge rollback failed. Retrying on another channel could
+			// debit the same token again, even if the caller disconnected.
+			taskErr = taskBillingReconciliationError()
+			break
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -1148,6 +1189,11 @@ func executeTaskSubmissionWith(
 		diagnostics.reserve("reserve_start", result.Quota)
 		if reserveErr := relayInfo.Billing.Reserve(result.Quota); reserveErr != nil {
 			common.SysError("reserve adjusted task billing error: " + reserveErr.Error())
+			if errors.Is(reserveErr, service.ErrTaskBillingReconciliation) {
+				taskErr = taskBillingReconciliationError()
+				diagnostics.failed("reserve", "billing_error", taskErr, false)
+				return nil, taskErr
+			}
 			taskErr = service.TaskErrorWrapperLocal(errors.New("insufficient quota for adjusted task cost"), string(types.ErrorCodeInsufficientUserQuota), http.StatusForbidden)
 			diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
 			return nil, taskErr
@@ -1218,9 +1264,16 @@ func executeTaskSubmissionWith(
 	}
 	diagnostics.insertStart(task)
 	if insertErr := service.InsertSubmittedTask(c.Request.Context(), task); insertErr != nil {
-		// A replay cannot refund the original task's precharge.
-		durable = errors.Is(insertErr, service.ErrTaskSessionInUse)
 		common.SysError("insert task error: " + insertErr.Error())
+		// A replay or an unacknowledged COMMIT may already have a
+		// refundable task. Do not also refund from this request.
+		if errors.Is(insertErr, service.ErrTaskBillingReconciliation) {
+			durable = true
+			taskErr = taskBillingReconciliationError()
+			diagnostics.failed("insert", "billing_error", taskErr, false)
+			return nil, taskErr
+		}
+		durable = errors.Is(insertErr, service.ErrTaskSessionInUse)
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
 		diagnostics.failed("insert", "database_error", taskErr, false)
 		return nil, taskErr
@@ -1233,7 +1286,11 @@ func executeTaskSubmissionWith(
 
 	if settleErr := service.SettleSubmittedTask(c, relayInfo, task); settleErr != nil {
 		common.SysError("settle task billing error: " + settleErr.Error())
-		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+		if errors.Is(settleErr, service.ErrTaskBillingReconciliation) {
+			taskErr = taskBillingReconciliationError()
+		} else {
+			taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+		}
 		diagnostics.failed("settle", "billing_error", taskErr, true)
 		return nil, taskErr
 	}

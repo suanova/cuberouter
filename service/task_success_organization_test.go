@@ -98,7 +98,9 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 			})
 			require.NoError(t, err)
 			channel := model.Channel{Name: name, Key: "sk-test", Status: common.ChannelStatusEnabled}
-			if tc.alreadySettled || !tc.session {
+			// Only the historical row bypasses InsertSubmittedTask. New rows
+			// publish channel usage at insert even without a billing session.
+			if tc.alreadySettled {
 				channel.UsedQuota = 100
 			}
 			if tc.refunded {
@@ -262,6 +264,9 @@ func runSuccessfulTaskOrganizationSettlement(t *testing.T) {
 				require.NoError(t, InsertSubmittedTask(ctx, task))
 			}
 
+			if !tc.session {
+				require.EqualValues(t, 100, getChannelUsedQuota(t, channel.Id))
+			}
 			if tc.immediate != "" {
 				require.True(t, reloadTask(t, task.ID).SettlementPending)
 				require.ErrorIs(t, InsertSubmittedTask(ctx, task), ErrTaskSessionInUse)

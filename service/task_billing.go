@@ -42,10 +42,41 @@ var ErrTaskSessionInUse = errors.New("organization billing session already used"
 // holding the same session lock as expiry repair. The channel baseline must
 // be durable before a poller can apply a difference to it.
 func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
-	if task.OrganizationBillingSessionId == 0 {
-		return task.InsertWithContext(ctx)
-	}
 	model.NormalizeTaskBillingScope(task)
+	if task.OrganizationBillingSessionId == 0 {
+		// Personal precharges bypass the batch. Publish the matching usage
+		// in the same commit as the refundable task, even on another node.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Statements honor request cancellation up to the commit decision.
+		// After that point database/sql must not race COMMIT with an
+		// automatic rollback on disconnect.
+		committing := false
+		err := model.DB.WithContext(context.WithoutCancel(ctx)).Transaction(func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := tx.Create(task).Error; err != nil {
+				return err
+			}
+			if task.BillingAccountType != model.AccountContextTypeOrganization {
+				if err := recordSubmittedUserUsageTx(tx, task.UserId, task.Quota, false); err != nil {
+					return err
+				}
+			}
+			if err := recordSubmittedChannelUsageTx(tx, task.ChannelId, task.Quota); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			committing = true
+			return nil
+		})
+		if err != nil && committing && task.BillingAccountType != model.AccountContextTypeOrganization {
+			return fmt.Errorf("%w: insert task %s: %w", errTaskQuotaCommitUnknown, task.TaskID, err)
+		}
+		return err
+	}
 	var inserted model.Task
 	err := runOrganizationBillingTransaction(func(tx *gorm.DB) error {
 		var session model.OrganizationBillingSession
@@ -99,14 +130,7 @@ func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
 			return err
 		}
 		if postChannelQuota {
-			result := tx.Model(&model.Channel{}).Where("id = ?", inserted.ChannelId).
-				Update("used_quota", gorm.Expr("used_quota + ?", inserted.Quota))
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return errors.New("task billing channel not found")
-			}
+			return recordSubmittedChannelUsageTx(tx, inserted.ChannelId, inserted.Quota)
 		}
 		return nil
 	})
@@ -114,6 +138,43 @@ func InsertSubmittedTask(ctx context.Context, task *model.Task) error {
 		*task = inserted
 	}
 	return err
+}
+
+// recordSubmittedUserUsageTx posts the baseline that failure refunds reverse.
+// Only personal Midjourney charges the wallet at insertion time.
+func recordSubmittedUserUsageTx(tx *gorm.DB, userID, quota int, chargeWallet bool) error {
+	if quota < 0 {
+		return errors.New("negative submission quota")
+	}
+	updates := map[string]any{
+		"used_quota":    gorm.Expr("used_quota + ?", quota),
+		"request_count": gorm.Expr("request_count + 1"),
+	}
+	if chargeWallet {
+		updates["quota"] = gorm.Expr("quota - ?", quota)
+	}
+	result := tx.Model(&model.User{}).Where("id = ?", userID).Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+func recordSubmittedChannelUsageTx(tx *gorm.DB, channelID, quota int) error {
+	if channelID <= 0 || quota == 0 {
+		return nil
+	}
+	result := tx.Model(&model.Channel{}).Where("id = ?", channelID).Update("used_quota", gorm.Expr("used_quota + ?", quota))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // SettleSubmittedTask preserves the submit barrier. An immediate SUCCESS
@@ -134,7 +195,7 @@ func SettleSubmittedTask(c *gin.Context, info *relaycommon.RelayInfo, task *mode
 	return nil
 }
 
-// LogTaskConsumption 记录任务消费日志和统计信息（仅记录，不涉及实际扣费）。
+// LogTaskConsumption 记录任务消费日志（仅记录，不涉及实际扣费）。
 // 实际扣费已由 BillingSession（PreConsumeBilling + SettleBilling）完成。
 func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) {
 	if task.OrganizationBillingSessionId > 0 && task.Status == model.TaskStatusFailure {
@@ -206,13 +267,6 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		Other:       other,
 		UsageSource: model.LogUsageSourceTask,
 	}))
-	// 组织计费的用量在组织账本里结算，个人看板保持零增长。
-	if !IsOrganizationBilling(info) {
-		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
-	}
-	if task.OrganizationBillingSessionId == 0 {
-		model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
-	}
 }
 
 // ---------------------------------------------------------------------------

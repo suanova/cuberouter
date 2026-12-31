@@ -38,12 +38,13 @@ func (b *nativeRouteBilling) Settle(int) error {
 	return nil
 }
 
-func (b *nativeRouteBilling) Refund(*gin.Context) {
+func (b *nativeRouteBilling) Refund(*gin.Context) error {
 	b.events = append(b.events, "refund")
 	if !b.settled && b.preConsumed > 0 {
 		_ = model.IncreaseUserQuota(b.userID, b.preConsumed, true)
 		b.preConsumed = 0
 	}
+	return nil
 }
 
 func (b *nativeRouteBilling) NeedsRefund() bool {

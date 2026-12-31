@@ -48,6 +48,7 @@ func setupErrorLogScopeTestDB(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
 	sqlDB.SetMaxOpenConns(1)
 
 	oldDB, oldLogDB := model.DB, model.LOG_DB
