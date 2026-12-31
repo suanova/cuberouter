@@ -341,10 +341,11 @@ func prepaidTokenQuota(info *relaycommon.RelayInfo, prompt, output int) (float64
 	price := &info.PriceData
 	snap := info.TieredBillingSnapshot
 	if snap == nil {
-		// Price every token at the highest applicable component rate.
-		// Gemini audio input is quoted per million tokens independently
-		// of the model ratio. Audio output uses both audio multipliers.
-		inputRatio := max(1, price.CacheRatio, price.CacheCreationRatio, price.CacheCreation5mRatio, price.CacheCreation1hRatio, price.ImageRatio, price.AudioRatio)
+		// OpenAI can bill the same prefix as both a read and a write.
+		// Claude's split 5m/1h writes use separate input buckets.
+		cacheOverlap := max(0, price.CacheRatio) + max(0, price.CacheCreationRatio)
+		inputRatio := max(1, cacheOverlap, price.CacheCreation5mRatio, price.CacheCreation1hRatio, price.ImageRatio, price.AudioRatio)
+		// Gemini audio input is quoted independently of the model ratio.
 		audioRate := operation_setting.GetGeminiInputAudioPricePerMillionTokens(info.GetBillingModelName()) / 1_000_000 * common.QuotaPerUnit
 		inputRate := max(inputRatio*price.ModelRatio, audioRate)
 		outputRate := max(price.CompletionRatio, price.AudioRatio*price.AudioCompletionRatio) * price.ModelRatio

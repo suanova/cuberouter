@@ -480,6 +480,17 @@ func TestPrepaidInputOverridesFollowSelectedChannel(t *testing.T) {
 	}
 }
 
+func TestPrepaidOverlappingCacheCharges(t *testing.T) {
+	info := &relaycommon.RelayInfo{
+		RelayMode: relayconstant.RelayModeChatCompletions,
+		Request:   &dto.GeneralOpenAIRequest{MaxTokens: common.GetPointer(uint(1))},
+		PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 2, CacheRatio: 8, CacheCreationRatio: 5, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+	}
+	require.NoError(t, ApplyPrepaidBudget(info, 1200, &types.TokenCountMeta{}))
+	// A single prefix may be both read and written, leaving no uncached input.
+	assert.Equal(t, max(1200, common.PreConsumedQuota)*(8+5)+2, info.PriceData.QuotaToPreConsume)
+}
+
 func TestPrepaidComponentPriceCeiling(t *testing.T) {
 	for _, tc := range []struct {
 		name                                                     string
