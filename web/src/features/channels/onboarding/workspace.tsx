@@ -236,7 +236,8 @@ export function OnboardingWorkspace({
       if (!response.success) {
         throw new Error(response.message || t('Failed to update channel'))
       }
-      if (response.data) acceptChannel(response.data)
+      // The PUT may already reflect a concurrent model removal. Only the
+      // guarded reload below may replace the draft and unmount its editors.
     } else {
       setUncertain(true)
       const response = await createChannel(
@@ -293,7 +294,17 @@ export function OnboardingWorkspace({
             })
           )
         }
-        list.push({ label, preview, run: editor.save })
+        list.push({
+          label,
+          preview,
+          run: async () => {
+            // A different tab can rebase a draft or flag a conflict while
+            // the confirmation dialog is open. Use the current editor.
+            const current = handles.current.get(name)?.[key]
+            if (!current) throw new Error(t('Loading failed'))
+            await current.save()
+          },
+        })
       }
     }
     // Publish modifications to a live channel only after its global edits succeed.

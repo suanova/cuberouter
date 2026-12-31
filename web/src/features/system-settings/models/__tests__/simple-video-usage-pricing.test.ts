@@ -19,7 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { beforeEach, describe, expect, test } from 'vitest'
 
-import { tryParseTaskMatrixConfig } from '@/features/pricing/lib/task-expr'
+import {
+  evaluateTaskVisualConfig,
+  tryParseTaskMatrixConfig,
+  tryParseTaskVisualConfig,
+} from '@/features/pricing/lib/task-expr'
 import type { BillingUsageSchema } from '@/features/pricing/types'
 import {
   DEFAULT_CURRENCY_CONFIG,
@@ -78,7 +82,7 @@ describe('simple video usage pricing', () => {
       ).not.toBeNull()
     }
   )
-  test('parses nested video usage ternaries into full combination rows and rebuilds a flat expression', () => {
+  test('preserves nested fallbacks when an exact combination is repeatedly edited', () => {
     setDisplay('CNY', 7.3)
     const parsed = parseSimpleVideoUsagePricing(
       {
@@ -116,14 +120,63 @@ describe('simple video usage pricing', () => {
     ])
 
     if (!parsed) throw new Error('expected parsed pricing')
-    const expression = buildSimpleVideoUsageExpression(parsed, klingSchema)
-    expect(expression).toBe(
-      'u("mode") == "std" && u("sound") == "on" ? tier("std·on", u("seconds") * 0.05) : u("mode") == "std" && u("sound") == "off" ? tier("std·off", u("seconds") * 0.05) : u("mode") == "pro" && u("sound") == "on" ? tier("pro·on", u("seconds") * 0.2) : tier("pro·off", u("seconds") * 0.1)'
+    const original = buildSimpleVideoUsageExpression(parsed, klingSchema)
+    expect(original).toBe(
+      'u("mode") == "pro" ? (u("sound") == "on" ? tier("pro_on", u("seconds") * 0.2) : tier("pro_off", u("seconds") * 0.1)) : tier("std", u("seconds") * 0.05)'
     )
-    expect(expression).not.toContain('? (')
-    expect(
-      tryParseTaskMatrixConfig(expression, klingSchema)?.rows
-    ).toHaveLength(4)
+    let current = parsed
+    for (const display of ['2.19', '2.92']) {
+      const row = current.tiers.find((tier) => tier.id === 'pro·off')
+      if (!row) throw new Error('missing combination')
+      row.prices.seconds = display
+      const expr = buildSimpleVideoUsageExpression(current, klingSchema)
+      const config = tryParseTaskVisualConfig(expr, klingSchema)
+      if (!config) throw new Error('expected readable usage tiers')
+      expect(config.tiers).toHaveLength(4)
+      const total = (facts: Record<string, string>) =>
+        evaluateTaskVisualConfig(config, { seconds: 1, ...facts })?.total
+      expect(total({ mode: 'pro', sound: 'off' })).toBeCloseTo(
+        Number(display) / 7.3
+      )
+      expect(total({ mode: 'pro', sound: 'on' })).toBe(0.2)
+      expect(total({ mode: 'pro' })).toBe(0.1)
+      expect(total({ sound: 'off' })).toBe(0.05)
+      expect(total({})).toBe(0.05)
+      const reread = parseSimpleVideoUsagePricing(
+        { name: 'kling', billingMode: 'tiered_expr', billingExpr: expr },
+        klingSchema
+      )
+      if (!reread) throw new Error('expected readable pricing')
+      expect(buildSimpleVideoUsageExpression(reread, klingSchema)).toBe(expr)
+      current = reread
+    }
+  })
+
+  test('an explicit zero remains present while an omitted usage field stays absent', () => {
+    const schema = {
+      mode: { enum: ['std', 'pro'] },
+      seconds: { type: 'number', unit: 'second' },
+      input_images: { type: 'number', unit: 'count' },
+    } satisfies BillingUsageSchema
+    const billingExpr =
+      'u("mode") == "pro" ? tier("pro", u("seconds") * 0 + u("input_images") * 0.03) : tier("std", u("seconds") * 0)'
+    const pricing = parseSimpleVideoUsagePricing(
+      { name: 'video', billingMode: 'tiered_expr', billingExpr },
+      schema
+    )
+    if (!pricing) throw new Error('expected video pricing')
+    expect(pricing.tiers.map((tier) => tier.prices)).toEqual([
+      { seconds: '0', input_images: '' },
+      { seconds: '0', input_images: '0.03' },
+    ])
+    pricing.tiers[1].prices.input_images = '0.04'
+    expect(buildSimpleVideoUsageExpression(pricing, schema)).toBe(
+      billingExpr.replace('0.03', '0.04')
+    )
+    pricing.tiers[1].prices.input_images = '-1'
+    expect(buildSimpleVideoUsageExpression(pricing, schema)).toBe('')
+    pricing.tiers[1].prices.input_images = '.'
+    expect(buildSimpleVideoUsageExpression(pricing, schema)).toBe('')
   })
 
   test('round-trips a flat resolution task expression with seconds and image count prices', () => {
@@ -165,6 +218,27 @@ describe('simple video usage pricing', () => {
     expect(expression).toContain(
       'u("seconds") * 0.11 + u("input_images") * 0.03'
     )
+    const config = tryParseTaskVisualConfig(expression, schema)
+    if (!config) throw new Error('expected resolution pricing')
+    expect(
+      evaluateTaskVisualConfig(config, { seconds: 1, input_images: 0 })?.total
+    ).toBe(0.07)
+    parsed.tiers[1].prices.seconds = '0.12'
+    const edited = tryParseTaskVisualConfig(
+      buildSimpleVideoUsageExpression(parsed, schema),
+      schema
+    )
+    if (!edited) throw new Error('expected edited resolution pricing')
+    expect(
+      evaluateTaskVisualConfig(edited, { seconds: 1, input_images: 0 })?.total
+    ).toBe(0.07)
+    expect(
+      evaluateTaskVisualConfig(edited, {
+        resolution: '2K',
+        seconds: 1,
+        input_images: 0,
+      })?.total
+    ).toBe(0.12)
     expect(
       tryParseTaskMatrixConfig(expression, schema)?.rows.map(
         (row) => row.unitPrices
@@ -173,6 +247,24 @@ describe('simple video usage pricing', () => {
       { input_images: 0.03, seconds: 0.07 },
       { input_images: 0.03, seconds: 0.11 },
     ])
+  })
+
+  test('a new usage table requires a price in every row and keeps explicitly free rows', () => {
+    const schema: BillingUsageSchema = {
+      seconds: { type: 'number', unit: 'second' },
+      mode: { enum: ['std', 'pro'] },
+    }
+    const input = createDefaultSimpleVideoUsagePricing(schema)
+    if (!input) throw new Error('expected usage pricing')
+    input.tiers[0].prices.seconds = '0'
+    expect(buildSimpleVideoUsageExpression(input, schema)).toBe('')
+    input.tiers[1].prices.seconds = '0.02'
+    const billingExpr = buildSimpleVideoUsageExpression(input, schema)
+    const saved = parseSimpleVideoUsagePricing(
+      { name: 'new-video', billingMode: 'tiered_expr', billingExpr },
+      schema
+    )
+    expect(saved?.tiers).toEqual(input.tiers)
   })
 
   test('default happywan form prefers input/output seconds and omits total seconds', () => {
@@ -242,8 +334,14 @@ describe('simple video usage pricing', () => {
 
     if (!parsed) throw new Error('expected parsed pricing')
     const expression = buildSimpleVideoUsageExpression(parsed, schema)
-    expect(expression).not.toContain('? (')
-    expect(tryParseTaskMatrixConfig(expression, schema)?.rows).toHaveLength(18)
+    expect(expression).toContain(
+      'tier("mc_std", u("seconds") * 0.1232876712328767)'
+    )
+    const reopened = parseSimpleVideoUsagePricing(
+      { name: 'kling-v3', billingMode: 'tiered_expr', billingExpr: expression },
+      schema
+    )
+    expect(reopened?.tiers).toEqual(parsed.tiers)
   })
 
   test('rejects task token expressions that the simple video form cannot represent', () => {

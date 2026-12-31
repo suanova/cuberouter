@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -289,7 +290,7 @@ func TestChannelCompatibilityLookupFailures(t *testing.T) {
 	}
 }
 
-func TestChannelCompatibilityRejectsSyntheticDoneOnBrokenGeminiStream(t *testing.T) {
+func TestChannelCompatibilityConvertedChatStreams(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	oldPrice := ratio_setting.ModelPrice2JSONString()
 	oldLogging, oldTimeout, oldSelfUse := common.LogConsumeEnabled, constant.StreamingTimeout, operation_setting.SelfUseModeEnabled
@@ -298,57 +299,93 @@ func TestChannelCompatibilityRejectsSyntheticDoneOnBrokenGeminiStream(t *testing
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrice))
 	})
 	common.LogConsumeEnabled, constant.StreamingTimeout, operation_setting.SelfUseModeEnabled = false, 30, false
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gemini-sample":0.01}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gemini-sample":0.01,"claude-sample":0.01}`))
 	require.NoError(t, db.Create(&model.User{Id: 8137, Username: "stream-admin", Group: "default", Quota: 100000, Status: common.UserStatusEnabled}).Error)
 	const partial = "data: " + `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}` + "\n\n"
 	const finish = "data: " + `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":" done"}]},"finishReason":"STOP"}]}` + "\n\n"
+	const claudePartial = `data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","model":"claude-sample","content":[],"usage":{"input_tokens":2,"output_tokens":1}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+
+`
+	const claudeFinish = "data: " + `{"type":"message_stop"}` + "\n\n"
+	const claudeError = "data: " + `{"type":"error","error":{"type":"api_error","message":"upstream failure"}}` + "\n\n"
+	const claudeReply = `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sample","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}`
+	largeFinish := strings.Replace(finish, " done", strings.Repeat("p", 256<<10), 1)
+	split := strings.Index(largeFinish, "Reason")
 	for _, tc := range []struct {
-		name     string
-		truncate bool
-		finish   bool
-		padding  string
+		name        string
+		channelType int
+		chunks      []string
+		truncate    bool
+		nonStream   bool
+		wantReason  string
 	}{
-		{name: "broken transport", truncate: true},
-		{name: "EOF without finishReason"},
-		{name: "complete stream", finish: true},
-		{name: "terminal frame beyond the usage sample", finish: true, padding: ": " + strings.Repeat("p", 256<<10) + "\n\n"},
+		{name: "broken transport", channelType: constant.ChannelTypeGemini, chunks: []string{partial}, truncate: true, wantReason: "incomplete"},
+		{name: "Gemini EOF without finishReason", channelType: constant.ChannelTypeGemini, chunks: []string{partial}, wantReason: "incomplete"},
+		{name: "Gemini complete stream", channelType: constant.ChannelTypeGemini, chunks: []string{partial, finish}},
+		{name: "terminal frame beyond the usage sample", channelType: constant.ChannelTypeGemini, chunks: []string{partial, ": " + strings.Repeat("p", 256<<10) + "\n\n", finish}},
+		{name: "one large Gemini terminal event split inside finishReason", channelType: constant.ChannelTypeGemini, chunks: []string{partial, largeFinish[:split], largeFinish[split:]}},
+		{name: "transport error despite a terminal event", channelType: constant.ChannelTypeGemini, chunks: []string{partial, finish}, truncate: true, wantReason: "incomplete"},
+		{name: "Claude EOF after message_delta without message_stop", channelType: constant.ChannelTypeAnthropic, chunks: []string{claudePartial}, wantReason: "incomplete"},
+		{name: "Claude message_stop across reads", channelType: constant.ChannelTypeAnthropic, chunks: []string{claudePartial, claudeFinish[:20], claudeFinish[20:]}},
+		{name: "upstream error takes precedence over missing message_stop", channelType: constant.ChannelTypeAnthropic, chunks: []string{claudePartial, claudeError}, wantReason: "invalid_response"},
+		{name: "nonstreaming Claude needs no event", channelType: constant.ChannelTypeAnthropic, chunks: []string{claudeReply}, nonStream: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				calls.Add(1)
-				w.Header().Set("Content-Type", "text/event-stream")
+				if tc.nonStream {
+					w.Header().Set("Content-Type", "application/json")
+				} else {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
 				if tc.truncate {
 					w.Header().Set("Content-Length", "2048")
 				}
-				_, _ = io.WriteString(w, partial+tc.padding)
-				if tc.finish {
-					_, _ = io.WriteString(w, finish)
+				for _, chunk := range tc.chunks {
+					_, _ = io.WriteString(w, chunk)
+					w.(http.Flusher).Flush()
 				}
 			}))
 			defer upstream.Close()
+			modelName := "gemini-sample"
+			if tc.channelType == constant.ChannelTypeAnthropic {
+				modelName = "claude-sample"
+			}
 			channel := &model.Channel{
-				Name: "partial-stream", Type: constant.ChannelTypeGemini,
-				Key: "test", Models: "gemini-sample", BaseURL: &upstream.URL,
+				Name: "converted-chat", Type: tc.channelType,
+				Key: "test", Models: modelName, BaseURL: &upstream.URL,
 				Group: "default", Status: common.ChannelStatusEnabled,
 			}
 			require.NoError(t, db.Create(channel).Error)
 			id := strconv.Itoa(channel.Id)
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
-			c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/test/"+id, strings.NewReader(`{"model":"gemini-sample","endpoint_type":"openai","stream":true}`))
+			request, err := common.Marshal(gin.H{"model": modelName, "endpoint_type": "openai", "stream": !tc.nonStream})
+			require.NoError(t, err)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/test/"+id, bytes.NewReader(request))
 			c.Params = gin.Params{{Key: "id", Value: id}}
 			c.Set("id", 8137)
 			TestChannelCompatibility(c)
 			require.Equal(t, int32(1), calls.Load())
 			require.Equal(t, http.StatusOK, w.Code)
-			assert.Equal(t, tc.finish, gjson.GetBytes(w.Body.Bytes(), "success").Bool(), w.Body.String())
-			if tc.finish {
-				assert.Equal(t, "[DONE]", gjson.GetBytes(w.Body.Bytes(), "data.end_event").String())
+			res := gjson.ParseBytes(w.Body.Bytes())
+			assert.Equal(t, tc.wantReason == "", res.Get("success").Bool(), w.Body.String())
+			assert.Equal(t, tc.wantReason, res.Get("data.reason").String(), w.Body.String())
+			if tc.wantReason == "" && !tc.nonStream {
+				assert.Equal(t, "[DONE]", res.Get("data.end_event").String())
 			} else {
-				assert.Equal(t, "incomplete", gjson.GetBytes(w.Body.Bytes(), "data.reason").String(), w.Body.String())
-				assert.Empty(t, gjson.GetBytes(w.Body.Bytes(), "data.end_event").String())
+				assert.Empty(t, res.Get("data.end_event").String())
 			}
+			assert.NotContains(t, w.Body.String(), "upstream failure")
 		})
 	}
 }

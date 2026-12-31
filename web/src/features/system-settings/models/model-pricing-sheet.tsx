@@ -1165,6 +1165,13 @@ export const ModelPricingEditorPanel = forwardRef<
     return ''
   }, [pricingMode, simplePricingOnly, simpleVideoKind, t, videoPriceTable])
 
+  const videoUsageExpression = useMemo(
+    () =>
+      simpleVideoUsage
+        ? buildSimpleVideoUsageExpression(simpleVideoUsage, taskUsageSchema)
+        : '',
+    [simpleVideoUsage, taskUsageSchema]
+  )
   const simpleVideoUsageIssue = useMemo(() => {
     if (
       !simplePricingOnly ||
@@ -1180,22 +1187,9 @@ export const ModelPricingEditorPanel = forwardRef<
     ) {
       return t('Task usage pricing schema is unavailable.')
     }
-    for (const tier of simpleVideoUsage.tiers) {
-      let hasPositivePrice = false
-      for (const field of simpleVideoUsage.usageFields) {
-        const rawPrice = (tier.prices[field] ?? '').trim()
-        if (rawPrice === '') continue
-        const price = toNumberOrNull(rawPrice)
-        if (price === null || price < 0) {
-          return t('Enter a valid price for every combination.')
-        }
-        if (price > 0) hasPositivePrice = true
-      }
-      if (!hasPositivePrice) {
-        return t('Enter a positive price for every combination.')
-      }
-    }
-    return ''
+    return videoUsageExpression
+      ? ''
+      : t('Enter a valid price for every combination.')
   }, [
     pricingMode,
     simplePricingOnly,
@@ -1203,7 +1197,34 @@ export const ModelPricingEditorPanel = forwardRef<
     simpleVideoUsage,
     t,
     taskUsageSchema,
+    videoUsageExpression,
   ])
+
+  let tokenPriceIssue = ''
+  if (pricingMode === 'per-token') {
+    const missingInput = toNumberOrNull(promptPrice) === null
+    if (
+      missingInput &&
+      laneConfigs.some(
+        ({ key }) => laneEnabled[key] && hasValue(lanePrices[key])
+      )
+    ) {
+      tokenPriceIssue = t(
+        'Input price is required before saving dependent prices.'
+      )
+    } else if (
+      simplePricingKind === 'flat' &&
+      simpleTokenPricing &&
+      (missingInput ||
+        laneConfigs.some(
+          ({ key }) =>
+            laneEnabled[key] && toNumberOrNull(lanePrices[key]) === null
+        ))
+    ) {
+      // Never turn a cleared expression input into an explicit zero.
+      tokenPriceIssue = t('Invalid model pricing')
+    }
+  }
 
   const warnings = useMemo(() => {
     const nextWarnings: string[] = []
@@ -1227,17 +1248,7 @@ export const ModelPricingEditorPanel = forwardRef<
       )
     }
 
-    if (
-      pricingMode === 'per-token' &&
-      toNumberOrNull(promptPrice) === null &&
-      laneConfigs.some(
-        ({ key }) => laneEnabled[key] && hasValue(lanePrices[key])
-      )
-    ) {
-      nextWarnings.push(
-        t('Input price is required before saving dependent prices.')
-      )
-    }
+    if (tokenPriceIssue) nextWarnings.push(tokenPriceIssue)
 
     if (
       pricingMode === 'per-token' &&
@@ -1272,7 +1283,7 @@ export const ModelPricingEditorPanel = forwardRef<
     laneEnabled,
     lanePrices,
     pricingMode,
-    promptPrice,
+    tokenPriceIssue,
     simpleImagePixelIssue,
     simpleImageTokenIssue,
     simplePeakIssue,
@@ -1284,16 +1295,8 @@ export const ModelPricingEditorPanel = forwardRef<
   ])
 
   const validatePricingValues = useCallback(() => {
-    if (
-      pricingMode === 'per-token' &&
-      toNumberOrNull(promptPrice) === null &&
-      laneConfigs.some(
-        ({ key }) => laneEnabled[key] && hasValue(lanePrices[key])
-      )
-    ) {
-      form.setError('ratio', {
-        message: t('Input price is required before saving dependent prices.'),
-      })
+    if (tokenPriceIssue) {
+      form.setError('ratio', { message: tokenPriceIssue })
       return false
     }
 
@@ -1358,7 +1361,7 @@ export const ModelPricingEditorPanel = forwardRef<
     laneEnabled,
     lanePrices,
     pricingMode,
-    promptPrice,
+    tokenPriceIssue,
     simpleImagePixelIssue,
     simpleImageTokenIssue,
     simplePeakIssue,
@@ -1446,29 +1449,23 @@ export const ModelPricingEditorPanel = forwardRef<
       if (
         simplePricingOnly &&
         pricingMode === 'video-per-second' &&
-        simpleVideoKind === 'usage' &&
-        simpleVideoUsage &&
-        taskUsageSchema
+        simpleVideoKind === 'usage'
       ) {
-        const videoUsageExpression = buildSimpleVideoUsageExpression(
-          simpleVideoUsage,
-          taskUsageSchema
-        )
-        if (videoUsageExpression) {
-          return {
-            ...data,
-            billingMode: 'tiered_expr' as const,
-            billingExpr: videoUsageExpression,
-            requestRuleExpr: '',
-            videoPrices: undefined,
-          }
+        return {
+          ...data,
+          billingMode: 'tiered_expr' as const,
+          billingExpr: videoUsageExpression,
+          requestRuleExpr: '',
+          videoPrices: undefined,
         }
       }
       if (
         simplePricingOnly &&
         pricingMode === 'per-token' &&
         simplePricingKind === 'flat' &&
-        ((createCache1hEnabled && hasValue(createCache1hPrice)) ||
+        // With Claude usage, omitted cache rates have different semantics in ratio mode.
+        (simpleTokenPricing ||
+          (createCache1hEnabled && hasValue(createCache1hPrice)) ||
           // A positive dependent price cannot be recovered from a zero base ratio.
           laneConfigs.some(
             ({ key }) =>
@@ -1483,6 +1480,7 @@ export const ModelPricingEditorPanel = forwardRef<
           ...data,
           billingMode: 'tiered_expr' as const,
           billingExpr: buildSimpleTokenExpression({
+            original: simpleTokenPricing?.original,
             promptPrice,
             lanePrices,
             laneEnabled,
@@ -1510,9 +1508,9 @@ export const ModelPricingEditorPanel = forwardRef<
       simplePricingKind,
       simplePricingOnly,
       simpleTiers,
+      simpleTokenPricing,
       simpleVideoKind,
-      simpleVideoUsage,
-      taskUsageSchema,
+      videoUsageExpression,
       videoPriceTable,
       imagePriceTable,
     ]

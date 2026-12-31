@@ -29,7 +29,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const ChannelCompatibilityTestKey = "channel_compatibility_test"
+const (
+	ChannelCompatibilityTestKey      = "channel_compatibility_test"
+	ChannelCompatibilityStreamEndKey = "channel_compatibility_stream_end"
+)
 
 // SettleAbnormalStreamEnd 在流式异常结束（客户端断开 / 空闲超时 / 扫描器错误 /
 // 不完整流）时按现有口径做部分结算。usage 是调用方已掌握的最好证据：上游已给的

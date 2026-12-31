@@ -499,9 +499,6 @@ func runChannelTest(ctx context.Context, channel *model.Channel, testUserID int,
 	var sample compatibilitySample
 	if evidence != nil && httpResp != nil && httpResp.Body != nil {
 		sample.ReadCloser = httpResp.Body
-		if isStream && evidence.ConvertedTo == types.RelayFormatGemini {
-			sample.pendingGeminiLine = &bytes.Buffer{}
-		}
 		httpResp.Body = &sample
 	}
 	usageA, respErr := adaptor.DoResponse(c, httpResp, info)
@@ -513,8 +510,11 @@ func runChannelTest(ctx context.Context, channel *model.Channel, testUserID int,
 		}
 	}
 	if evidence != nil {
-		// Adaptors can synthesize [DONE] even when the upstream stream failed.
-		if isStream && (!info.StreamStatus.IsNormalEnd() || sample.missingGeminiFinish()) {
+		// These conversions can synthesize a client-side ending on plain EOF.
+		// Only accept the original protocol's terminal event from the decoder.
+		requireUpstreamEnd := evidence.ConvertedTo == types.RelayFormatGemini ||
+			(evidence.ConvertedTo == types.RelayFormatClaude && relayFormat == types.RelayFormatOpenAI)
+		if isStream && (!info.StreamStatus.IsNormalEnd() || (requireUpstreamEnd && !c.GetBool(service.ChannelCompatibilityStreamEndKey))) {
 			code := types.ErrorCodeStreamIncomplete
 			if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout {
 				code = types.ErrorCodeStreamIdleTimeout

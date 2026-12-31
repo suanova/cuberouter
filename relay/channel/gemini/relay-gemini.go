@@ -180,6 +180,13 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			return
 		}
 
+		if info.IsChannelTest && len(geminiResponse.Candidates) > 0 {
+			reason := geminiResponse.Candidates[0].FinishReason
+			if reason != nil && *reason != "" && c.GetBool(service.ChannelCompatibilityTestKey) {
+				c.Set(service.ChannelCompatibilityStreamEndKey, true)
+			}
+		}
+
 		if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
 		}

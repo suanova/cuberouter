@@ -6921,6 +6921,7 @@
     "Responses": "Responses",
     "Responses Compact": "Responses Compact",
     "Save connection changes before fetching models.": "Save connection changes before fetching models.",
-    "Video Generation": "Video Generation"
+    "Video Generation": "Video Generation",
+    "This inferred protocol has no saved path. Enter a path or remove it to continue.": "This inferred protocol has no saved path. Enter a path or remove it to continue."
   }
 }

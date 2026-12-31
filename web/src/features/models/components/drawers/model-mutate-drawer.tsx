@@ -149,11 +149,11 @@ export function ModelMutateDrawer({
   // Fetch model detail if editing
   const detail = useQuery({
     queryKey: modelsQueryKeys.detail(currentModelId || 0),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!currentModelId) {
         throw new Error('Model ID is required')
       }
-      const result = await getModel(currentModelId)
+      const result = await getModel(currentModelId, signal)
       if (!result.success || result.data?.id !== currentModelId) {
         throw new Error(result.message || t('Loading failed'))
       }
@@ -278,10 +278,18 @@ export function ModelMutateDrawer({
           )
         })
       )
+      form.reset(next, { keepDirtyValues: true })
+      // keepDirtyValues also keeps the old flags for fields that now agree.
+      // Allow subsequent remote updates to flow through for those fields.
+      for (const key of touched) {
+        if (JSON.stringify(draft[key]) === JSON.stringify(next[key])) {
+          form.resetField(key)
+        }
+      }
     } else {
       setConflictingFields([])
+      form.reset(next)
     }
-    form.reset(next, { keepDirtyValues: sameModel })
   })
 
   useEffect(() => {

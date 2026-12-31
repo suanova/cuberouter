@@ -131,20 +131,56 @@ describe('single-model pricing', () => {
     expect(ref.current?.preview()).toEqual([])
   })
 
-  test('displaying an expression with noncanonical whitespace never stages a price change', async () => {
-    loadModelPrice.mockResolvedValue(
-      snapshot({
-        'billing_setting.billing_expr': 'tier("base",p*3+c*12)',
-        'billing_setting.billing_mode': 'tiered_expr',
-      })
-    )
-    const { ref, onDirty } = openSection()
-    await screen.findByDisplayValue('public-name')
-    expect(screen.queryByRole('tab', { name: 'Expression' })).toBeNull()
-    expect(screen.queryByText(/tier\(/)).toBeNull()
+  test.each([
+    'tier("base",p*1+c*5)',
+    'tier("base", p * 1 + c * 5 + cr * 0.1 + cc * 1.25)',
+  ])(
+    'applying an unchanged token expression twice never stages ratio pricing: %s',
+    async (expression) => {
+      loadModelPrice.mockResolvedValue(
+        snapshot({
+          'billing_setting.billing_expr': expression,
+          'billing_setting.billing_mode': 'tiered_expr',
+        })
+      )
+      const { ref, onDirty } = openSection()
+      await screen.findByDisplayValue('public-name')
+      expect(screen.queryByRole('tab', { name: 'Expression' })).toBeNull()
+      expect(screen.queryByText(/tier\(/)).toBeNull()
+      await apply()
+      await apply()
+      expect(onDirty).toHaveBeenLastCalledWith(false)
+      expect(ref.current?.preview()).toEqual([])
+      await act(async () => ref.current?.save())
+      expect(api.put).not.toHaveBeenCalled()
+    }
+  )
+
+  test('changing the output price preserves token expression billing and omitted cache rates', async () => {
+    const values = {
+      'billing_setting.billing_mode': 'tiered_expr',
+      'billing_setting.billing_expr': 'tier("base", p * 1 + c * 5)',
+    }
+    loadModelPrice.mockResolvedValue(snapshot(values))
+    const updated = {
+      ...values,
+      'billing_setting.billing_expr': 'tier("base", p * 1 + c * 6)',
+    }
+    api.put.mockResolvedValue(snapshot(updated, 'saved'))
+    const { ref } = openSection()
+    fireEvent.change(await screen.findByDisplayValue('5'), {
+      target: { value: '6' },
+    })
+    await apply()
+    await apply()
     await act(async () => ref.current?.save())
-    expect(onDirty).not.toHaveBeenCalled()
-    expect(api.put).not.toHaveBeenCalled()
+    expect(api.put).toHaveBeenCalledWith(
+      '/api/option/model-pricing',
+      { name: 'public-name', version: 'original', values: updated },
+      expect.anything()
+    )
+    await apply()
+    expect(ref.current?.preview()).toEqual([])
   })
 
   test('structured cache price changes never expose the generated rule in review', async () => {

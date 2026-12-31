@@ -168,13 +168,39 @@ describe('Onboarding metadata', () => {
     )
   })
 
-  test('read-only users cannot reset unsupported endpoints', async () => {
+  test('read-only users can see inferred custom names but cannot modify them', async () => {
     read.mockResolvedValueOnce(response({ ...exact, endpoints: '["unknown"]' }))
+    renderSection(undefined, true)
+    const tags = await screen.findByRole('group', {
+      name: 'Endpoint Configuration',
+    })
+    expect(tags).toHaveTextContent('unknown')
+    expect(tags.querySelector('button')).toBeNull()
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  test('read-only users cannot reset a malformed endpoint list', async () => {
+    read.mockResolvedValueOnce(response({ ...exact, endpoints: '[null]' }))
     renderSection(undefined, true)
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Invalid endpoint configuration'
     )
     expect(screen.queryByRole('button', { name: 'Reset endpoints' })).toBeNull()
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  test('detection leaves an inferred custom protocol intact and asks for its missing path', async () => {
+    read.mockResolvedValueOnce(
+      response({ ...exact, endpoints: '["custom-name"]' })
+    )
+    const { ref } = renderSection(['gemini'])
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Enter a path or remove it/
+    )
+    expect(
+      screen.getByRole('button', { name: 'Edit custom-name' })
+    ).toBeEnabled()
+    expect(ref.current?.preview()).toEqual([])
     expect(write).not.toHaveBeenCalled()
   })
 
@@ -389,6 +415,38 @@ test('the 128-character metadata limit counts Unicode code points', async () => 
   expect(
     await screen.findByRole('textbox', { name: 'Description' })
   ).toBeEnabled()
+})
+
+test('a matching remote description becomes clean while an unrelated local edit survives subsequent updates', async () => {
+  const { client, ref, user } = renderSection()
+  const field = await screen.findByRole('textbox', { name: 'Description' })
+  const icon = screen.getByRole('textbox', { name: 'Icon' })
+  await user.clear(field)
+  await user.type(field, 'Shared')
+  await user.type(icon, 'OpenAI')
+  const queryKey = ['channel-model-metadata', 'chat-mini', 7]
+  for (const value of ['Shared', 'Newer']) {
+    read.mockResolvedValueOnce(
+      response({ ...exact, description: value }, value)
+    )
+    await act(async () => {
+      await client.invalidateQueries({ queryKey })
+    })
+    await waitFor(() => expect(field).toHaveValue(value))
+    expect(icon).toHaveValue('OpenAI')
+    expect(
+      screen.queryByRole('button', { name: 'Discard draft and reload' })
+    ).toBeNull()
+  }
+  write.mockResolvedValue(response({ ...exact, description: 'Newer' }, 'saved'))
+  await act(async () => {
+    await ref.current?.save()
+  })
+  expect(write).toHaveBeenCalledWith(
+    '/api/models/resolve',
+    expect.objectContaining({ version: 'Newer', changes: { icon: 'OpenAI' } }),
+    expect.anything()
+  )
 })
 
 test('a delayed write acknowledgement never restores the older snapshot after another tab saves', async () => {

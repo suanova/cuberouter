@@ -44,6 +44,7 @@ import {
 import { formatPricingNumber } from './pricing-format'
 
 export type SimpleTokenPricing = {
+  original?: { expression: string; body: string; label: string }
   promptPrice: string
   lanePrices: Record<LaneKey, string>
   laneEnabled: Record<LaneKey, boolean>
@@ -83,7 +84,7 @@ function displayPriceToUsdString(value: string | undefined, enabled: boolean) {
   return formatPricingNumber(displayPriceToUsd(number)) || '0'
 }
 
-export function buildSimpleTokenExpression(input: SimpleTokenPricing) {
+function simpleTokenBody(input: SimpleTokenPricing): string {
   const parts = [
     `p * ${displayPriceToUsdString(input.promptPrice, true)}`,
     `c * ${displayPriceToUsdString(
@@ -110,7 +111,15 @@ export function buildSimpleTokenExpression(input: SimpleTokenPricing) {
   pushLane('audioInput', 'ai')
   pushLane('audioOutput', 'ao')
 
-  return `tier("base", ${parts.join(' + ')})`
+  return parts.join(' + ')
+}
+
+export function buildSimpleTokenExpression(input: SimpleTokenPricing): string {
+  const body = simpleTokenBody(input)
+  if (input.original?.body === body) return input.original.expression
+  const version = input.original?.expression.trim().match(/^v\d+:/)?.[0] ?? ''
+  const label = input.original?.label ?? 'base'
+  return `${version}tier(${JSON.stringify(label)}, ${body})`
 }
 
 export function parseSimpleTokenPricing(
@@ -146,7 +155,7 @@ export function parseSimpleTokenPricing(
 
   const createCache1hEnabled = expressionUsesVar(expr, 'cc1h')
 
-  return {
+  const pricing = {
     promptPrice: usdPriceToDisplay(Number(tier.input_unit_cost) || 0),
     lanePrices,
     laneEnabled,
@@ -154,6 +163,14 @@ export function parseSimpleTokenPricing(
       ? usdPriceToDisplay(Number(tier.cache_create_1h_unit_cost) || 0)
       : '',
     createCache1hEnabled,
+  }
+  return {
+    ...pricing,
+    original: {
+      expression: expr,
+      body: simpleTokenBody(pricing),
+      label: tier.label ?? 'base',
+    },
   }
 }
 
@@ -684,6 +701,11 @@ export type SimpleVideoUsagePricing = {
   enumFields: string[]
   usageFields: string[]
   tiers: SimpleVideoUsageTier[]
+  original?: {
+    expression: string
+    branches: TaskExpressionBranch[]
+    tiers: ParsedTaskTier[]
+  }
 }
 
 function isSimpleVideoUsageField(
@@ -962,6 +984,17 @@ function buildFlatTaskExpression(
   return parts.join(' : ')
 }
 
+function matchingUsageTier(
+  tiers: ParsedTaskTier[],
+  combination: Record<string, string>
+): number {
+  return tiers.findIndex((tier) =>
+    tier.conditions.every(
+      (condition) => combination[condition.field] === condition.value
+    )
+  )
+}
+
 function simpleVideoUsageFromParsedTiers(
   tiers: ParsedTaskTier[],
   schema: BillingUsageSchema
@@ -985,19 +1018,15 @@ function simpleVideoUsageFromParsedTiers(
 
   const rows: SimpleVideoUsageTier[] = []
   for (const combination of combinations) {
-    const matched = tiers.find((tier) =>
-      tier.conditions.every(
-        (condition) => combination[condition.field] === condition.value
-      )
-    )
+    const matched = tiers[matchingUsageTier(tiers, combination)]
     if (!matched) return null
     rows.push({
       id: enumFields.length > 0 ? taskMatrixRowLabel(combination) : 'flat',
       conditions: combination,
       prices: Object.fromEntries(
         usageFields.map((field) => {
-          const price = matched.unitPrices[field] ?? 0
-          return [field, price > 0 ? usdPriceToDisplay(price) : '']
+          const price = matched.unitPrices[field]
+          return [field, price === undefined ? '' : usdPriceToDisplay(price)]
         })
       ),
     })
@@ -1029,8 +1058,13 @@ export function parseSimpleVideoUsagePricing(
   if (!flatExpression) return null
 
   const tiers = parseTaskTiersFromExpr(flatExpression, schema)
-  if (tiers.length === 0) return null
-  return simpleVideoUsageFromParsedTiers(tiers, schema)
+  if (tiers.length !== branches.length) return null
+  const pricing = simpleVideoUsageFromParsedTiers(tiers, schema)
+  if (!pricing) return null
+  return {
+    ...pricing,
+    original: { expression: editData.billingExpr ?? '', branches, tiers },
+  }
 }
 
 export function buildSimpleVideoUsageExpression(
@@ -1046,45 +1080,64 @@ export function buildSimpleVideoUsageExpression(
     return ''
   }
 
-  const calls: string[] = []
-  for (let index = 0; index < input.tiers.length; index += 1) {
-    const tier = input.tiers[index]
+  const original = input.original
+  const branches = original ? [...original.branches] : []
+  const overrides: TaskExpressionBranch[] = []
+  let changed = false
+  for (const tier of input.tiers) {
+    const index = original
+      ? matchingUsageTier(original.tiers, tier.conditions)
+      : -1
+    const previous = original?.tiers[index]
     const parts: string[] = []
+    let edited = false
     for (const field of input.usageFields) {
-      const rawPrice = tier.prices[field] ?? ''
-      if (rawPrice.trim() === '') continue
-      const priceNumber = toNumberOrNull(rawPrice)
-      if (priceNumber === null || priceNumber <= 0) continue
-      parts.push(
-        `u(${JSON.stringify(field)}) * ${formatPricingNumber(
-          displayPriceToUsd(priceNumber)
-        )}`
-      )
+      const raw = (tier.prices[field] ?? '').trim()
+      const value = toNumberOrNull(raw)
+      if (raw && (value === null || value < 0)) return ''
+      const old = previous?.unitPrices[field]
+      const same =
+        old === undefined
+          ? raw === ''
+          : value === Number(usdPriceToDisplay(old))
+      if (!same) edited = true
+      if (value === null) continue
+      const price =
+        same && old !== undefined
+          ? old
+          : formatPricingNumber(displayPriceToUsd(value))
+      parts.push(`u(${JSON.stringify(field)}) * ${price}`)
     }
     if (parts.length === 0) return ''
-
-    const label = taskMatrixRowLabel(tier.conditions).replaceAll('"', '')
-    const call = `tier(${JSON.stringify(label)}, ${parts.join(' + ')})`
-
-    if (input.enumFields.length === 0) {
-      if (input.tiers.length !== 1) return ''
-      calls.push(call)
+    if (!edited) continue
+    changed = true
+    // A partial match also covers missing usage facts. Keep it in place and
+    // override only the combination edited in the table.
+    const exact =
+      previous &&
+      input.enumFields.every((field) =>
+        previous.conditions.some((condition) => condition.field === field)
+      )
+    const label = exact ? previous.label : taskMatrixRowLabel(tier.conditions)
+    const tierCall = `tier(${JSON.stringify(label)}, ${parts.join(' + ')})`
+    if (exact) {
+      branches[index] = { ...branches[index], tierCall }
       continue
     }
-
-    if (index === input.tiers.length - 1) {
-      calls.push(call)
-      continue
-    }
-
     const conditions: string[] = []
-    for (const field of input.enumFields) {
-      const value = tier.conditions[field]
-      if (!value) return ''
-      conditions.push(`u(${JSON.stringify(field)}) == ${JSON.stringify(value)}`)
+    if (original || tier !== input.tiers.at(-1)) {
+      for (const field of input.enumFields) {
+        const value = tier.conditions[field]
+        if (!value) return ''
+        conditions.push(
+          `u(${JSON.stringify(field)}) == ${JSON.stringify(value)}`
+        )
+      }
     }
-    calls.push(`${conditions.join(' && ')} ? ${call}`)
+    overrides.push({ conditions, tierCall })
   }
-
-  return calls.join(' : ')
+  if (original && !changed) return original.expression
+  const version = original?.expression.trim().match(/^v\d+:/)?.[0] ?? ''
+  const expression = buildFlatTaskExpression([...overrides, ...branches])
+  return expression ? version + expression : ''
 }

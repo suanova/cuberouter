@@ -58,24 +58,40 @@ export type EndpointMap = Record<
   string | { path: string; method?: string }
 >
 
+// A rule can inherit custom protocol names from matching models without
+// their paths. Only the tag editor may hold unresolved names in a draft.
+export type EndpointSelection = Record<string, EndpointMap[string] | null>
+
+export function hasEndpointPaths(
+  entries: EndpointSelection
+): entries is EndpointMap {
+  return Object.values(entries).every((entry) => entry !== null)
+}
+
 export function isInferredEndpoints(raw: string) {
-  return raw.trimStart().startsWith('[') && parseEndpoints(raw) !== null
+  return raw.trimStart().startsWith('[') && parseEndpointSelection(raw) !== null
 }
 
 export function parseEndpoints(raw: string): EndpointMap | null {
+  const entries = parseEndpointSelection(raw)
+  return entries && hasEndpointPaths(entries) ? entries : null
+}
+
+export function parseEndpointSelection(raw: string): EndpointSelection | null {
   if (!raw.trim()) return {}
   try {
     const entries: unknown = JSON.parse(raw)
     // The model detail API fills empty configuration with inferred protocol names.
     if (Array.isArray(entries)) {
-      const inferred: EndpointMap = {}
-      for (const key of entries) {
-        if (typeof key !== 'string' || !Object.hasOwn(endpointOptions, key)) {
-          return null
-        }
-        inferred[key] = endpointOptions[key]
+      if (!entries.every((key) => typeof key === 'string' && key.trim())) {
+        return null
       }
-      return inferred
+      return Object.fromEntries(
+        entries.map((key: string) => [
+          key,
+          Object.hasOwn(endpointOptions, key) ? endpointOptions[key] : null,
+        ])
+      )
     }
     if (!entries || typeof entries !== 'object') {
       return null

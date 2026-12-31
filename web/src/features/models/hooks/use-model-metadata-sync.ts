@@ -42,13 +42,23 @@ export function useModelMetadataSync() {
     function handleSave(event: StorageEvent) {
       if (event.key !== metadataKey || event.newValue === null) return
       const name = event.newValue
-      void client.invalidateQueries({ queryKey: modelsQueryKeys.all })
       // Renames and matching rules can affect more than one public name.
-      void client.invalidateQueries({
-        queryKey: name
-          ? ['channel-model-metadata', name]
-          : ['channel-model-metadata'],
-      })
+      const metadataQueryKey = name
+        ? ['channel-model-metadata', name]
+        : ['channel-model-metadata']
+      // Invalidation reuses an in-flight initial read when no data exists
+      // yet. Cancel it first, even if the transport cannot abort the GET.
+      for (const queryKey of [
+        [...modelsQueryKeys.all, 'detail'],
+        metadataQueryKey,
+      ]) {
+        void client.cancelQueries({
+          queryKey,
+          predicate: (query) => query.state.data === undefined,
+        })
+      }
+      void client.invalidateQueries({ queryKey: modelsQueryKeys.all })
+      void client.invalidateQueries({ queryKey: metadataQueryKey })
     }
     window.addEventListener('storage', handleSave)
     return () => window.removeEventListener('storage', handleSave)

@@ -131,8 +131,10 @@ export const MetadataSection = forwardRef<
           ])
         : undefined,
     initialDataUpdatedAt: 0,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const { data } = await api.get<MetadataResponse>(endpoint, {
+        signal,
+        disableDuplicate: true,
         skipErrorHandler: true,
         params: { model_name: props.modelName, channel_id: props.channelId },
       })
@@ -256,12 +258,8 @@ function MetadataEditor(props: MetadataEditorProps) {
   const applyDetected = useEffectEvent((protocols: string[]) => {
     const entries = parseEndpoints(form.getValues('endpoints'))
     if (props.readOnly || base.name_in_use || conflict || !entries) {
+      // EndpointTags explains malformed and pathless entries without changing them.
       props.onDetectionHandled?.('blocked')
-      if (!entries) {
-        form.setError('endpoints', {
-          message: t('Invalid endpoint configuration'),
-        })
-      }
       return
     }
     let added = false
@@ -307,9 +305,11 @@ function MetadataEditor(props: MetadataEditorProps) {
     // Advance the version only when the local and remote edits do not overlap.
     const before = metadataValues(base.model)
     const next = metadataValues(snapshot.model)
-    const overlaps = (
-      Object.keys(dirtyFields) as (keyof MetadataValues)[]
-    ).some((key) => before[key] !== next[key])
+    const draft = form.getValues()
+    const touched = Object.keys(dirtyFields) as (keyof MetadataValues)[]
+    const overlaps = touched.some(
+      (key) => before[key] !== next[key] && draft[key] !== next[key]
+    )
     if (
       override ||
       overlaps ||
@@ -320,6 +320,9 @@ function MetadataEditor(props: MetadataEditorProps) {
       return
     }
     form.reset(next, { keepDirtyValues: true })
+    for (const key of touched) {
+      if (draft[key] === next[key]) form.resetField(key)
+    }
     setBase(snapshot)
   })
   useEffect(() => {
@@ -349,7 +352,11 @@ function MetadataEditor(props: MetadataEditorProps) {
       if (!data.success || !data.data) {
         throw new Error(data.message || t('Failed to save model metadata'))
       }
-      return data.data
+      return {
+        saved: data.data,
+        submittedVersion: base.version,
+        queryKey: props.queryKey,
+      }
     },
     onSuccess: () => {
       notifyModelMetadataSaved(props.modelName)
@@ -407,20 +414,22 @@ function MetadataEditor(props: MetadataEditorProps) {
         throw new Error(t('Invalid endpoint configuration'))
       }
       try {
-        const saved = await save.mutateAsync(form.getValues())
+        const { saved, submittedVersion, queryKey } = await save.mutateAsync(
+          form.getValues()
+        )
         // If another tab already observed a newer version, keep its cache
         // and stop the save plan before it publishes a channel.
-        const latest = client.getQueryData<MetadataSnapshot>(props.queryKey)
+        const latest = client.getQueryData<MetadataSnapshot>(queryKey)
         if (
           latest &&
-          latest.version !== base.version &&
+          latest.version !== submittedVersion &&
           latest.version !== saved.version
         ) {
           setConflict(true)
           throw new Error(t('Model metadata changed. Reload before saving.'))
         }
         reset(saved)
-        client.setQueryData(props.queryKey, saved)
+        client.setQueryData(queryKey, saved)
         props.onSaved()
       } catch (error) {
         if (isAxiosError(error) && error.response?.status === 409) {

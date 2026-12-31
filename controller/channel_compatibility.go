@@ -208,10 +208,6 @@ type compatibilitySample struct {
 	io.ReadCloser
 	mu   sync.Mutex
 	body bytes.Buffer
-
-	// Non-nil only while waiting for the upstream Gemini finishReason.
-	// The adaptor can synthesize [DONE] even on plain EOF.
-	pendingGeminiLine *bytes.Buffer
 }
 
 func (s *compatibilitySample) Read(p []byte) (int, error) {
@@ -222,33 +218,7 @@ func (s *compatibilitySample) Read(p []byte) (int, error) {
 	if remaining := maxBytes - s.body.Len(); remaining > 0 {
 		s.body.Write(p[:min(n, remaining)])
 	}
-	// A terminal event can arrive after the bounded usage sample. Keep at
-	// most one bounded SSE line across reads and stop once it is confirmed.
-	if pending := s.pendingGeminiLine; pending != nil {
-		for part := range bytes.Lines(p[:n]) {
-			pending.Write(part[:min(len(part), maxBytes-pending.Len())])
-			if part[len(part)-1] != '\n' {
-				break
-			}
-			if geminiFinishLine(pending.Bytes()) {
-				s.pendingGeminiLine = nil
-				break
-			}
-			pending.Reset()
-		}
-	}
 	return n, err
-}
-
-func geminiFinishLine(line []byte) bool {
-	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
-	return ok && gjson.ValidBytes(payload) && gjson.GetBytes(payload, "candidates.0.finishReason").Str != ""
-}
-
-func (s *compatibilitySample) missingGeminiFinish() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pendingGeminiLine != nil && !geminiFinishLine(s.pendingGeminiLine.Bytes())
 }
 
 // OpenAI's non-streaming handler fills in missing completion tokens locally

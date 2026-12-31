@@ -446,6 +446,63 @@ describe('simple pricing mode (admin metadata editor)', () => {
     })
   })
 
+  test('clearing a token expression cannot silently replace it with free pricing', async () => {
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+    const billingExpr = 'v1:tier("custom", p * 1 + c * 5)'
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{ name: 'claude', billingMode: 'tiered_expr', billingExpr }}
+      />
+    )
+    const prompt = screen.getByDisplayValue('1')
+    const completion = screen.getByDisplayValue('5')
+    fireEvent.change(completion, { target: { value: '' } })
+    expect(await act(async () => ref.current?.commitDraft())).toBeNull()
+    fireEvent.change(prompt, { target: { value: '' } })
+    expect(await act(async () => ref.current?.commitDraft())).toBeNull()
+    fireEvent.change(prompt, { target: { value: '0' } })
+    fireEvent.change(completion, { target: { value: '0' } })
+    const free = await act(async () => ref.current?.commitDraft())
+    expect(free?.billingExpr).toBe('v1:tier("custom", p * 0 + c * 0)')
+  })
+
+  test('a video usage combination may be explicitly free but cannot be empty', async () => {
+    pricingData.models = [
+      {
+        model_name: 'video',
+        billing_usage_schema: {
+          seconds: { type: 'number', unit: 'second' },
+          mode: { enum: ['std', 'pro'] },
+        },
+      },
+    ]
+    const ref = createRef<ModelPricingEditorPanelHandle>()
+    const billingExpr =
+      'u("mode") == "pro" ? tier("pro", u("seconds") * 0.2) : tier("std", u("seconds") * 0)'
+    render(
+      <ModelPricingEditorPanel
+        ref={ref}
+        simplePricingOnly
+        editData={{ name: 'video', billingMode: 'tiered_expr', billingExpr }}
+      />
+    )
+    const free = screen.getByRole('textbox', { name: 'Video seconds: std' })
+    expect(free).toHaveValue('0')
+    const original = await act(async () => ref.current?.commitDraft())
+    expect(original?.billingExpr).toBe(billingExpr)
+    fireEvent.change(free, { target: { value: '' } })
+    expect(await act(async () => ref.current?.commitDraft())).toBeNull()
+    fireEvent.change(free, { target: { value: '0' } })
+    fireEvent.change(screen.getByDisplayValue('0.2'), {
+      target: { value: '0' },
+    })
+    const edited = await act(async () => ref.current?.commitDraft())
+    expect(edited?.billingMode).toBe('tiered_expr')
+    expect(edited?.billingExpr).toBe(billingExpr.replace('0.2', '0'))
+  })
+
   test('loads a task-usage video expression into the readable usage table and saves it as a flat expression', async () => {
     pricingData.models = [
       {
@@ -493,9 +550,11 @@ describe('simple pricing mode (admin metadata editor)', () => {
     expect(data?.billingMode).toBe('tiered_expr')
     expect(data?.billingExpr).toContain('u("seconds") * 0.3')
     expect(data?.billingExpr).toContain(
-      'u("mode") == "std" && u("sound") == "on" ? tier("std·on", u("seconds") * 0.05)'
+      'u("mode") == "pro" && u("sound") == "on" ? tier("pro_on", u("seconds") * 0.3)'
     )
-    expect(data?.billingExpr).toContain(': tier("pro·off", u("seconds") * 0.1)')
+    expect(data?.billingExpr).toContain(
+      'u("mode") == "pro" ? tier("pro_off", u("seconds") * 0.1) : tier("std", u("seconds") * 0.05)'
+    )
     expect(data?.billingExpr).not.toContain('? (')
   })
 

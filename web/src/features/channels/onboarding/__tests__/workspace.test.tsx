@@ -187,7 +187,7 @@ function workspace(
           data: {
             success: true,
             data: {
-              version: 'updated',
+              version: 'committed',
               shared_count: 2,
               model: {
                 id: 1,
@@ -196,8 +196,9 @@ function workspace(
                 status: 1,
                 sync_official: 1,
                 description: 'Revised',
-                endpoints: (payload.changes as { endpoints?: string })
-                  .endpoints,
+                endpoints:
+                  (payload.changes as { endpoints?: string }).endpoints ??
+                  endpoints,
               },
             },
           },
@@ -237,6 +238,7 @@ function workspace(
         models: 'chat-two',
         model_mapping: '{"chat-two":"vendor-two"}',
       }
+      return live
     },
     disableChannelElsewhere() {
       live = { ...live, status: 2 }
@@ -387,6 +389,31 @@ describe('Model onboarding workspace', () => {
     })
   })
 
+  test('a channel PUT response missing a model cannot discard pending edits before the guarded reload', async () => {
+    const { removeFirstModelElsewhere } = workspace('root', '', { status: 2 })
+    await stagePrice()
+    await editMappingAndDescription()
+    api.put.mockImplementationOnce(async () => {
+      const removed = removeFirstModelElsewhere()
+      api.get.mockRejectedValueOnce(new Error('read failed'))
+      return { data: { success: true, data: removed } }
+    })
+    await confirmChanges()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Channel saved.')
+    expect(screen.getByRole('textbox', { name: 'Description' })).toHaveValue(
+      'Revised'
+    )
+    expect(
+      screen.getByRole('button', { name: /^Model pricing/ })
+    ).toHaveTextContent('Unsaved changes')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText(/Channel changed elsewhere/)).toBeVisible()
+    expect(screen.getByRole('textbox', { name: 'Description' })).toHaveValue(
+      'Revised'
+    )
+    expect(api.put.mock.calls.map(([path]) => path)).toEqual([channelPath])
+  })
+
   test('a retry cannot evict a local draft if the model was removed elsewhere', async () => {
     const { failChannelReadAfterWrite, removeFirstModelElsewhere } = workspace(
       'root',
@@ -484,6 +511,55 @@ describe('Model onboarding workspace', () => {
         expect.anything()
       )
     )
+  })
+
+  test('a separate endpoint change during review rebases the description and allows channel publication', async () => {
+    const { saveEndpointsElsewhere } = workspace()
+    await editMappingAndDescription()
+    fireEvent.click(screen.getByRole('button', { name: 'Review changes' }))
+    const dialog = await screen.findByRole('alertdialog')
+    saveEndpointsElsewhere('{"anthropic":"/messages"}')
+    await screen.findByText('Anthropic Messages')
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Save changes' })
+    )
+    await screen.findByText(/Channel · Saved/)
+    expect(api.put.mock.calls.map(([path]) => path)).toEqual([
+      metadataPath,
+      channelPath,
+    ])
+    expect(api.put.mock.calls[0][1]).toMatchObject({
+      version: 'updated',
+      changes: { description: 'Revised' },
+    })
+    expect(
+      screen.getByRole('button', { name: 'Remove Anthropic Messages' })
+    ).toBeVisible()
+    expect(screen.queryByText(/Model metadata changed/)).toBeNull()
+  })
+
+  test('overlapping protocol updates during review block the stale plan before any write', async () => {
+    const { saveEndpointsElsewhere } = workspace(
+      'write',
+      '{"gemini":"/gemini"}'
+    )
+    fireEvent.click(screen.getByRole('button', { name: /^Model metadata/ }))
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Remove Gemini' })
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Review changes' }))
+    const dialog = await screen.findByRole('alertdialog')
+    saveEndpointsElsewhere('{"anthropic":"/messages"}')
+    await screen.findByText('Discard draft and reload')
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Save changes' })
+    )
+    expect(
+      await screen.findByText(
+        /chat-one · Model metadata · Model metadata changed/
+      )
+    ).toBeVisible()
+    expect(api.put).not.toHaveBeenCalled()
   })
 
   test('a competing endpoint draft requires review before it can be replaced', async () => {

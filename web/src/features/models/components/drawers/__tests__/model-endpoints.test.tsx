@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import { beforeEach, expect, test, vi } from 'vitest'
@@ -36,18 +36,26 @@ vi.mock('@/features/system-settings/models/model-pricing-sheet', () => ({
   ModelPricingSheet: () => null,
 }))
 
-function renderDrawer(endpoints?: string) {
+function renderDrawer(
+  endpoints?: string,
+  detail?: (allowFresh: boolean) => Promise<unknown>,
+  nameRule = 0
+) {
   const model = {
     id: 42,
     model_name: 'chat-mini',
-    name_rule: 0,
+    name_rule: nameRule,
     status: 1,
     sync_official: 1,
     created_time: 0,
     updated_time: 0,
     endpoints,
   }
-  vi.mocked(api.get).mockImplementation(async (url: string) => {
+  vi.mocked(api.get).mockImplementation(async (url: string, config) => {
+    if (detail && url === '/api/models/42') {
+      const data = await detail(Boolean(config?.disableDuplicate))
+      return { data: { success: true, data } }
+    }
     const results: Record<string, unknown> = {
       '/api/models/42': model,
       '/api/vendors/': { items: [] },
@@ -379,4 +387,154 @@ test('only built-in protocol labels use translations', async () => {
   })
   expect(protocolLabel('image-generation', i18n.t)).toBe('图片')
   expect(protocolLabel('custom', i18n.t)).toBe('custom')
+})
+
+function announceMetadataSave() {
+  window.dispatchEvent(
+    new StorageEvent('storage', {
+      key: 'cuberouter:model-metadata-saved',
+      newValue: 'chat-mini',
+    })
+  )
+}
+
+test('a remote update matching the draft clears its dirty flag before a later change', async () => {
+  const remote = {
+    id: 42,
+    model_name: 'chat-mini',
+    description: 'original',
+    status: 1,
+    sync_official: 1,
+    endpoints: '{}',
+  }
+  renderDrawer('{}', async () => ({ ...remote }))
+  const description = await screen.findByDisplayValue('original')
+  const icon = screen.getByRole('textbox', { name: 'Icon' })
+  fireEvent.change(description, { target: { value: 'shared' } })
+  fireEvent.change(icon, { target: { value: 'local-icon' } })
+  remote.description = 'shared'
+  remote.endpoints = '{"gemini":"/gemini"}'
+  announceMetadataSave()
+  await screen.findByRole('button', { name: 'Remove Gemini' })
+  remote.description = 'newer'
+  remote.endpoints = '{"openai":"/chat"}'
+  announceMetadataSave()
+  await screen.findByRole('button', { name: 'Remove Chat Completions' })
+  expect(description).toHaveValue('newer')
+  expect(icon).toHaveValue('local-icon')
+  expect(screen.getByRole('button', { name: 'Update Model' })).toBeEnabled()
+})
+
+test('an initial detail read cannot replace tags saved by another tab while loading', async () => {
+  const remote = {
+    id: 42,
+    model_name: 'chat-mini',
+    status: 1,
+    sync_official: 1,
+    endpoints: '{"openai":"/chat"}',
+  }
+  let release!: () => void
+  const stale = new Promise<void>((resolve) => {
+    release = resolve
+  }).then(() => ({ ...remote, endpoints: '{"gemini":"/old"}' }))
+  let started = false
+  const user = renderDrawer('{}', async (allowFresh) => {
+    // Model a delayed first response, including the HTTP client's URL deduplication.
+    if (started && allowFresh) return remote
+    started = true
+    return stale
+  })
+  await waitFor(() => expect(started).toBe(true))
+  announceMetadataSave()
+  await act(async () => {
+    release()
+    await stale
+  })
+  await screen.findByRole('button', { name: 'Remove Chat Completions' })
+  expect(screen.queryByRole('button', { name: 'Remove Gemini' })).toBeNull()
+  const description = screen.getByRole('textbox', { name: 'Description' })
+  fireEvent.change(description, { target: { value: 'local note' } })
+  await user.click(screen.getByRole('button', { name: 'Update Model' }))
+  await waitFor(() =>
+    expect(api.put).toHaveBeenCalledWith(
+      '/api/models/',
+      expect.objectContaining({
+        endpoints: remote.endpoints,
+        description: 'local note',
+      })
+    )
+  )
+})
+
+test('editing a prefix rule description preserves custom endpoint inference', async () => {
+  const user = renderDrawer('["openai","custom-x"]', undefined, 1)
+  await screen.findByDisplayValue('chat-mini')
+  const description = screen.getByRole('textbox', { name: 'Description' })
+  fireEvent.change(description, { target: { value: 'note' } })
+  await user.click(screen.getByRole('button', { name: 'Update Model' }))
+  await waitFor(() =>
+    expect(api.put).toHaveBeenCalledWith(
+      '/api/models/',
+      expect.objectContaining({
+        name_rule: 1,
+        endpoints: '',
+        description: 'note',
+      })
+    )
+  )
+})
+
+test('editing inferred custom tags requires a path or explicit removal for each unknown protocol', async () => {
+  const user = renderDrawer('["openai","custom-x","custom-y"]', undefined, 1)
+  await screen.findByRole('button', { name: 'Remove custom-x' })
+  expect(screen.getByText('Inferred')).toBeVisible()
+  expect(screen.getByText('custom-x')).toBeVisible()
+  expect(screen.getByText('custom-y')).toBeVisible()
+  await user.click(
+    screen.getByRole('button', { name: 'Remove Chat Completions' })
+  )
+  await user.click(await screen.findByRole('button', { name: 'Cancel' }))
+  expect(screen.getByText('custom-x')).toBeVisible()
+  await user.click(
+    screen.getByRole('button', { name: 'Remove Chat Completions' })
+  )
+  const path = await screen.findByRole('textbox', { name: 'Path' })
+  expect(path).toHaveValue('')
+  await user.type(path, '/real-x')
+  await user.click(screen.getByRole('button', { name: 'Add' }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Remove custom-y' })
+  )
+  expect(await screen.findByTitle('POST /real-x')).toHaveTextContent('custom-x')
+  expect(api.put).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Update Model' }))
+  await waitFor(() => expect(api.put).toHaveBeenCalledOnce())
+  expect(
+    JSON.parse(
+      (vi.mocked(api.put).mock.calls[0][1] as { endpoints: string }).endpoints
+    )
+  ).toEqual({
+    'custom-x': { path: '/real-x', method: 'POST' },
+  })
+})
+
+test('clicking a custom inferred tag opens the selected path without replacing its name', async () => {
+  const user = renderDrawer('["openai","my-path"]', undefined, 3)
+  await user.click(await screen.findByRole('button', { name: 'Edit my-path' }))
+  const name = screen.getByRole('textbox', { name: 'Protocol name' })
+  expect(name).toHaveValue('my-path')
+  expect(name).toHaveAttribute('readonly')
+  expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+  await user.type(screen.getByRole('textbox', { name: 'Path' }), '/specific')
+  await user.click(screen.getByRole('button', { name: 'Add' }))
+  await user.click(screen.getByRole('button', { name: 'Update Model' }))
+  await waitFor(() => expect(api.put).toHaveBeenCalledOnce())
+  expect(
+    JSON.parse(
+      (vi.mocked(api.put).mock.calls[0][1] as { endpoints: string }).endpoints
+    )
+  ).toEqual({
+    openai: { path: '/v1/chat/completions', method: 'POST' },
+    'my-path': { path: '/specific', method: 'POST' },
+  })
 })

@@ -44,10 +44,13 @@ import { Label } from '@/components/ui/label'
 
 import {
   endpointOptions,
+  hasEndpointPaths,
+  parseEndpointSelection,
   parseEndpoints,
   protocolLabel,
   serializeEndpoints,
   type EndpointMap,
+  type EndpointSelection,
 } from '../lib/endpoints'
 
 type Props = {
@@ -87,8 +90,12 @@ function ResetEndpoints({ onReset }: { onReset: () => void }) {
 export function EndpointTags({ value, original, disabled, onChange }: Props) {
   const { t } = useTranslation()
   const labelId = useId()
-  const [custom, setCustom] = useState(false)
-  const entries = parseEndpoints(value)
+  const [pending, setPending] = useState<{
+    source: string
+    entries: EndpointSelection
+    inferredName?: string
+  } | null>(null)
+  const entries = parseEndpointSelection(value)
   if (!entries) {
     return (
       <div className='space-y-1 sm:col-span-2'>
@@ -113,8 +120,20 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
     (key) => !Object.hasOwn(entries, key)
   )
   const selected = Object.keys(entries)
-  function change(next: EndpointMap) {
-    if (!disabled) onChange(serializeEndpoints(next, original))
+  function change(next: EndpointSelection) {
+    if (disabled) return
+    // Do not update the form until every retained protocol has a path.
+    // Cancelling the dialog leaves the original inferred selection intact.
+    if (!hasEndpointPaths(next)) {
+      setPending({
+        source: value,
+        entries: next,
+        inferredName: Object.keys(next).find((key) => next[key] === null),
+      })
+      return
+    }
+    setPending(null)
+    onChange(serializeEndpoints(next, original))
   }
   return (
     <div className='min-w-0 space-y-2 sm:col-span-2'>
@@ -132,10 +151,9 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
         {selected.map((key) => {
           const label = protocolLabel(key, t)
           const entry = entries[key]
-          const detail =
-            typeof entry === 'string'
-              ? `POST ${entry}`
-              : `${entry.method || 'POST'} ${entry.path}`
+          let detail = t('Inferred')
+          if (typeof entry === 'string') detail = `POST ${entry}`
+          else if (entry) detail = `${entry.method || 'POST'} ${entry.path}`
           return (
             <Badge
               key={key}
@@ -143,7 +161,20 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
               variant='secondary'
               className='h-auto min-h-7 max-w-full gap-1 px-2.5 py-0.5'
             >
-              <span className='truncate'>{label}</span>
+              {entry === null && !disabled ? (
+                <button
+                  type='button'
+                  aria-label={`${t('Edit')} ${label}`}
+                  className='focus-visible:ring-ring truncate rounded-sm underline decoration-dotted underline-offset-2 focus-visible:ring-2'
+                  onClick={() =>
+                    setPending({ source: value, entries, inferredName: key })
+                  }
+                >
+                  {label}
+                </button>
+              ) : (
+                <span className='truncate'>{label}</span>
+              )}
               {!disabled && (
                 <button
                   type='button'
@@ -186,7 +217,9 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
                 </DropdownMenuItem>
               ))}
               {available.length > 0 && <DropdownMenuSeparator />}
-              <DropdownMenuItem onClick={() => setCustom(true)}>
+              <DropdownMenuItem
+                onClick={() => setPending({ source: value, entries })}
+              >
                 <Plus aria-hidden />
                 {t('Custom protocol')}
               </DropdownMenuItem>
@@ -197,6 +230,13 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
           <span className='text-muted-foreground text-xs'>{t('Inferred')}</span>
         )}
       </div>
+      {!disabled && !hasEndpointPaths(entries) && pending?.source !== value && (
+        <p role='alert' className='text-muted-foreground text-xs'>
+          {t(
+            'This inferred protocol has no saved path. Enter a path or remove it to continue.'
+          )}
+        </p>
+      )}
       <p className='text-muted-foreground text-xs'>
         {selected.length
           ? t('Adding a protocol does not verify compatibility.')
@@ -204,10 +244,12 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
               'With no protocols selected, endpoints are inferred from channels.'
             )}
       </p>
-      {custom && !disabled && (
+      {pending?.source === value && !disabled && (
         <CustomEndpoint
-          entries={entries}
-          onClose={() => setCustom(false)}
+          key={pending.inferredName}
+          inferredName={pending.inferredName}
+          entries={pending.entries}
+          onClose={() => setPending(null)}
           onAdd={change}
         />
       )}
@@ -217,19 +259,21 @@ export function EndpointTags({ value, original, disabled, onChange }: Props) {
 
 function CustomEndpoint({
   entries,
+  inferredName,
   onClose,
   onAdd,
 }: {
-  entries: EndpointMap
+  entries: EndpointSelection
+  inferredName?: string
   onClose: () => void
-  onAdd: (value: EndpointMap) => void
+  onAdd: (value: EndpointSelection) => void
 }) {
   const { t } = useTranslation()
-  const [name, setName] = useState('')
+  const [name, setName] = useState(inferredName ?? '')
   const [path, setPath] = useState('')
   const [method, setMethod] = useState('POST')
-  const key = name.trim()
-  const duplicate = Object.hasOwn(entries, key)
+  const key = inferredName ?? name.trim()
+  const duplicate = !inferredName && Object.hasOwn(entries, key)
   const duplicateId = useId()
   const valid = key && !duplicate && /^\/(?!\/)[^\s]*$/.test(path.trim())
   return (
@@ -242,6 +286,13 @@ function CustomEndpoint({
       <DialogContent className='sm:max-w-sm' aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>{t('Custom protocol')}</DialogTitle>
+          {inferredName && (
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'This inferred protocol has no saved path. Enter a path or remove it to continue.'
+              )}
+            </p>
+          )}
         </DialogHeader>
         <form
           className='space-y-4'
@@ -250,13 +301,13 @@ function CustomEndpoint({
             event.stopPropagation()
             if (!valid) return
             onAdd({ ...entries, [key]: { path: path.trim(), method } })
-            onClose()
           }}
         >
           <Label className='grid gap-2'>
             {t('Protocol name')}
             <Input
               value={name}
+              readOnly={Boolean(inferredName)}
               aria-invalid={duplicate}
               aria-describedby={duplicate ? duplicateId : undefined}
               onChange={(event) => setName(event.target.value)}
@@ -295,6 +346,22 @@ function CustomEndpoint({
             />
           </Label>
           <DialogFooter>
+            {inferredName && (
+              <Button
+                type='button'
+                variant='ghost'
+                className='min-w-0'
+                onClick={() => {
+                  const next = { ...entries }
+                  delete next[key]
+                  onAdd(next)
+                }}
+              >
+                <span className='truncate'>
+                  {t('Remove {{value}}', { value: key })}
+                </span>
+              </Button>
+            )}
             <Button type='button' variant='outline' onClick={onClose}>
               {t('Cancel')}
             </Button>
