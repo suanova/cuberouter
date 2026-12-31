@@ -87,7 +87,7 @@ func newTranscriptionMultipartContext(t *testing.T, filename string, data []byte
 // TestCountRequestTokenAudioTranscription 锁定转写请求的预扣估算：multipart
 // 上传与 JSON audio_data 都按音频时长（1000 token/分钟）折算，后缀大小写不
 // 敏感；本地解析不了的格式（amr/pcm 等）与 url 来源只在有响应文本兜底的渠道
-// 退回 0，依赖时长估算结算的渠道保持报错；异常超长时长钳到 24 小时。
+// 退回 0，依赖时长估算结算的渠道保持报错；异常超长时长按不可估算处理。
 func TestCountRequestTokenAudioTranscription(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	newJSONContext := func(t *testing.T, body string) *gin.Context {
@@ -160,13 +160,29 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 			want: 120000,
 		},
 		{
-			name:        "json implausibly long duration is capped at 24h",
+			name:        "json implausibly long duration is not estimated",
 			channelType: constant.ChannelTypeAstraFlow,
 			ctx: func(t *testing.T) *gin.Context {
 				return newJSONContext(t, fmt.Sprintf(
 					`{"model":"qwen-audio-3.1-asr-flash","audio_data":%q,"metadata":{"format":"wav"}}`, wavDataURI(100000, 8)))
 			},
-			want: 24 * 60 * 1000,
+			want: 0,
+		},
+		{
+			name:        "multipart forged duration falls back to zero for fallback channel",
+			channelType: constant.ChannelTypeAstraFlow,
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartContext(t, "forged.wav", testTranscriptionWAVWithRate(100000, 8))
+			},
+			want: 0,
+		},
+		{
+			name:        "multipart forged duration preserves error for estimate-dependent channel",
+			channelType: constant.ChannelTypeOpenAI,
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartContext(t, "forged.wav", testTranscriptionWAVWithRate(100000, 8))
+			},
+			wantErr: true,
 		},
 		{
 			name:        "json unsupported format falls back to zero",

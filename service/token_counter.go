@@ -244,9 +244,17 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 				logger.LogWarn(c, fmt.Sprintf("failed to estimate audio duration for transcription: %v", err))
 				continue
 			}
-			// duration 来自用户上传文件的元数据，可被伪造成天文数字或负数；
-			// estimateTranscriptionTokens 负责钳制范围后折算。
-			totalAudioToken += estimateTranscriptionTokens(duration)
+			// duration 来自用户上传文件的元数据，可被伪造成负数或天文数字；
+			// estimateTranscriptionTokens 把不可信时长判为不可估算。
+			tokens, ok := estimateTranscriptionTokens(duration)
+			if !ok {
+				if !allowBestEffort {
+					return 0, fmt.Errorf("error getting audio duration: duration %.0fs out of range", duration)
+				}
+				logger.LogWarn(c, fmt.Sprintf("audio duration out of range for transcription estimate: %.0fs", duration))
+				continue
+			}
+			totalAudioToken += tokens
 		}
 		return totalAudioToken, nil
 	}
@@ -366,23 +374,21 @@ var transcriptionFallbackChannels = map[int]bool{
 	constant.ChannelCloudflare:    true,
 }
 
-// maxTranscriptionDurationSeconds 是本地解析出的音频时长上限：远高于 25MB
-// 上传在常见编码下可达的时长（最低码率 AMR 约 11.7 小时），用于拦截伪造
-// 音频头/异常值把预扣估算放大成天文数字；不沿用任务视频的 1 小时上限，避免
-// 合法的长音频（如 2 小时会议录音）在缺失 usage 时被少算。
+// maxTranscriptionDurationSeconds 是本地解析出的可信音频时长上限：远高于
+// 25MB 上传在常见编码下可达的时长（最低码率 AMR 约 11.7 小时），超过即视为
+// 伪造音频头/异常元数据。不沿用任务视频的 1 小时上限，避免合法的长音频
+// （如 2 小时会议录音）被少算。
 const maxTranscriptionDurationSeconds = 24 * 60 * 60
 
 // estimateTranscriptionTokens 把本地解析出的音频时长折算成 whisper-1 口径的
 // token（1000 token/分钟，与 $price / minute 对齐）。时长来自文件头等可控
-// 元数据：负值钳到 0，异常超长值钳到 maxTranscriptionDurationSeconds。
-func estimateTranscriptionTokens(duration float64) int {
-	if duration < 0 {
-		duration = 0
+// 元数据：负值或超过上限的异常值返回 ok=false，由调用方按解析失败处理
+// （不做估算，而不是把已接受的时长替换成上限值）。
+func estimateTranscriptionTokens(duration float64) (int, bool) {
+	if duration < 0 || duration > maxTranscriptionDurationSeconds {
+		return 0, false
 	}
-	if duration > maxTranscriptionDurationSeconds {
-		duration = maxTranscriptionDurationSeconds
-	}
-	return common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
+	return common.QuotaRound(math.Ceil(duration) / 60.0 * 1000), true
 }
 
 // estimateDataURIJSONAudioTokens 对 JSON 直传的转写请求尽力按音频时长估算
@@ -426,7 +432,11 @@ func estimateDataURIJSONAudioTokens(c *gin.Context) int {
 	if err != nil || duration <= 0 {
 		return 0
 	}
-	return estimateTranscriptionTokens(duration)
+	tokens, ok := estimateTranscriptionTokens(duration)
+	if !ok {
+		return 0
+	}
+	return tokens
 }
 
 func CountTokenRealtime(info *relaycommon.RelayInfo, request dto.RealtimeEvent, model string) (int, int, error) {
