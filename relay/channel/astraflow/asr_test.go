@@ -22,6 +22,7 @@ package astraflow
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"io"
 	"math"
 	"mime/multipart"
@@ -234,6 +235,89 @@ func TestConvertAudioRequestTranscriptionKeepsQwenMetadata(t *testing.T) {
 		assert.Equal(t, "mp3", metadata["format"])
 		assert.Equal(t, true, metadata["keep_dialect"])
 	})
+
+	t.Run("uppercase metadata format is normalized", func(t *testing.T) {
+		c := newASRJSONContext(t, `{"model":"qwen-audio-3.1-asr-flash","audio_url":"https://example.com/a.mp3","metadata":{"format":"MP3"}}`)
+		reader, err := (&Adaptor{}).ConvertAudioRequest(c, newASRInfo(), dto.AudioRequest{
+			Model:    "qwen-audio-3.1-asr-flash",
+			AudioURL: "https://example.com/a.mp3",
+			Metadata: []byte(`{"format":"MP3"}`),
+		})
+		require.NoError(t, err)
+		payload := decodeASRRequest(t, reader)
+		metadata := payload["metadata"].(map[string]any)
+		assert.Equal(t, "mp3", metadata["format"])
+	})
+}
+
+// asrTestWAV 生成指定秒数的 16kHz 单声道 16bit PCM WAV，用于估算与转换联动测试。
+func asrTestWAV(seconds int) []byte {
+	dataSize := 16000 * seconds * 2
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataSize))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16000))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16000*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataSize))
+	buf.Write(make([]byte, dataSize))
+	return buf.Bytes()
+}
+
+// TestAudioTranscriptionEstimationAndConversionSourceContracts 锁定预估与转换
+// 的联动边界：metadata.format 覆盖对两条路径一致（audio.bin + metadata.format
+// 可通过预扣估算并转换）；file 与 url 同时出现时在转发上游前拒绝。
+func TestAudioTranscriptionEstimationAndConversionSourceContracts(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Run("metadata format override passes estimate and conversion", func(t *testing.T) {
+		c := newASRMultipartContext(t, map[string][]string{
+			"model":    {"qwen-audio-3.1-asr-flash"},
+			"metadata": {`{"format":"WAV"}`},
+		}, &asrMultipartFile{filename: "audio.bin", contentType: "application/octet-stream", data: asrTestWAV(3)})
+
+		estimateInfo := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioTranscription}
+		tokens, err := service.CountRequestToken(c, &types.TokenCountMeta{}, estimateInfo)
+		require.NoError(t, err)
+		assert.Equal(t, 50, tokens)
+
+		reader, err := (&Adaptor{}).ConvertAudioRequest(c, newASRInfo(), dto.AudioRequest{
+			Model:    "qwen-audio-3.1-asr-flash",
+			Metadata: []byte(`"{\"format\":\"WAV\"}"`),
+		})
+		require.NoError(t, err)
+		payload := decodeASRRequest(t, reader)
+		metadata := payload["metadata"].(map[string]any)
+		assert.Equal(t, "wav", metadata["format"])
+		audioData, ok := payload["audio_data"].(string)
+		require.True(t, ok)
+		assert.True(t, strings.HasPrefix(audioData, "data:audio/wav;base64,"))
+	})
+
+	t.Run("multipart file with url is rejected before forwarding", func(t *testing.T) {
+		c := newASRMultipartContext(t, map[string][]string{
+			"model": {"qwen-audio-3.1-asr-flash"},
+			"url":   {"https://example.com/other.mp3"},
+		}, &asrMultipartFile{filename: "a.wav", contentType: "audio/wav", data: asrTestWAV(3)})
+
+		estimateInfo := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioTranscription}
+		tokens, err := service.CountRequestToken(c, &types.TokenCountMeta{}, estimateInfo)
+		require.NoError(t, err)
+		assert.Equal(t, 50, tokens)
+
+		_, err = (&Adaptor{}).ConvertAudioRequest(c, newASRInfo(), dto.AudioRequest{
+			Model: "qwen-audio-3.1-asr-flash",
+			URL:   "https://example.com/other.mp3",
+		})
+		requireASRBadRequest(t, err)
+		assert.Contains(t, err.Error(), "only one audio source is supported")
+	})
 }
 
 func TestConvertAudioRequestTranscriptionRejectsInvalidRequests(t *testing.T) {
@@ -288,6 +372,25 @@ func TestConvertAudioRequestTranscriptionRejectsInvalidRequests(t *testing.T) {
 			jsonBody:    `{"model":"qwen-audio-3.1-asr-flash"}`,
 			request:     dto.AudioRequest{Model: "qwen-audio-3.1-asr-flash"},
 			errContains: "audio source is required",
+		},
+		{
+			name:        "url and audio_data sources conflict",
+			jsonBody:    `{"model":"qwen-audio-3.1-asr-flash","url":"https://example.com/a.mp3","audio_data":"data:audio/wav;base64,AAAA","metadata":{"format":"wav"}}`,
+			request:     dto.AudioRequest{Model: "qwen-audio-3.1-asr-flash", URL: "https://example.com/a.mp3", AudioData: "data:audio/wav;base64,AAAA", Metadata: []byte(`{"format":"wav"}`)},
+			errContains: "only one audio source is supported",
+		},
+		{
+			name:        "url and audio_url sources conflict",
+			jsonBody:    `{"model":"qwen-audio-3.1-asr-flash","url":"https://example.com/a.mp3","audio_url":"https://example.com/b.mp3","metadata":{"format":"mp3"}}`,
+			request:     dto.AudioRequest{Model: "qwen-audio-3.1-asr-flash", URL: "https://example.com/a.mp3", AudioURL: "https://example.com/b.mp3", Metadata: []byte(`{"format":"mp3"}`)},
+			errContains: "only one audio source is supported",
+		},
+		{
+			name:        "multipart file and url sources conflict",
+			fields:      map[string][]string{"model": {"qwen-audio-3.1-asr-flash"}, "url": {"https://example.com/a.mp3"}},
+			file:        &asrMultipartFile{filename: "a.wav", contentType: "audio/wav", data: []byte("riff")},
+			request:     dto.AudioRequest{Model: "qwen-audio-3.1-asr-flash", URL: "https://example.com/a.mp3"},
+			errContains: "only one audio source is supported",
 		},
 		{
 			name:        "multipart without file",
@@ -646,6 +749,20 @@ func TestAudioTranscriptionResponseUsageFallbackAndBounds(t *testing.T) {
 			body:               `{"text":"你好","usage":{"input_tokens":10,"output_tokens":0,"total_tokens":15}}`,
 			estimatePrompt:     67,
 			wantPromptTokens:   10,
+			wantCompleteTokens: 5,
+		},
+		{
+			name:               "output-only usage derives missing input from total",
+			body:               `{"text":"你好","usage":{"output_tokens":5,"total_tokens":27}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   22,
+			wantCompleteTokens: 5,
+		},
+		{
+			name:               "output-only usage without total fills input from request estimate",
+			body:               `{"text":"你好","usage":{"output_tokens":5}}`,
+			estimatePrompt:     67,
+			wantPromptTokens:   67,
 			wantCompleteTokens: 5,
 		},
 		{

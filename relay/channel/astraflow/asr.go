@@ -160,6 +160,21 @@ func buildASRRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.Au
 		payload.Prompt = request.Instructions
 	}
 
+	// 单来源契约：url / audio_url / audio_data / 上传文件只能出现一个，
+	// 否则预扣估算的音频与实际转发给上游的来源可能不一致，上游也会收到歧义报文。
+	sourceCount := 0
+	for _, source := range []string{payload.URL, payload.AudioURL, payload.AudioData} {
+		if source != "" {
+			sourceCount++
+		}
+	}
+	if form != nil && len(form.File["file"]) > 0 {
+		sourceCount++
+	}
+	if sourceCount > 1 {
+		return nil, asrBadRequestError(errors.New("only one audio source is supported"))
+	}
+
 	var uploadHeader *multipart.FileHeader
 	inferredFormat := ""
 	if payload.URL == "" && payload.AudioURL == "" && payload.AudioData == "" {
@@ -387,7 +402,7 @@ func asrMetadataFormat(metadata map[string]json.RawMessage) (string, error) {
 	if err := common.Unmarshal(trimmed, &format); err != nil {
 		return "", errors.New("metadata.format must be a string")
 	}
-	return strings.TrimSpace(format), nil
+	return strings.ToLower(strings.TrimSpace(format)), nil
 }
 
 func parseASRStringField(raw json.RawMessage, field string) (string, error) {
@@ -669,6 +684,8 @@ func writeASRJSON(c *gin.Context, payload any) *types.NewAPIError {
 // asrQuotaUsage 把上游 usage 映射成计费 usage。上游 token 数来自响应：
 //   - 采信 input_tokens / output_tokens（负数钳 0、超大值饱和 int32）；
 //   - 只给了 total_tokens 时按响应文本估算输出占比（不超过 total），其余记输入；
+//   - 只给了 output_tokens 时保留该输出，缺的输入优先从 total 差额补，没有
+//     total 时用请求音频时长估算（音频输入必然存在）；
 //   - 分量之和小于 total 时差额补记 output，不让估算把总量撑大；
 //   - 完全没有可用用量：按请求时长估算 prompt + 响应文本估算 completion；
 //     请求也无法估算时保持零用量，由调用方按坏响应拒绝，避免只收文本 token
@@ -676,8 +693,10 @@ func writeASRJSON(c *gin.Context, payload any) *types.NewAPIError {
 func asrQuotaUsage(c *gin.Context, raw *asrUsagePayload, text string, info *relaycommon.RelayInfo) *dto.Usage {
 	usage := &dto.Usage{}
 	modelName := ""
+	estimatePrompt := 0
 	if info != nil {
 		modelName = info.UpstreamModelName
+		estimatePrompt = clampASRTokenCount(info.GetEstimatePromptTokens())
 	}
 	total := 0
 	if raw != nil {
@@ -685,7 +704,9 @@ func asrQuotaUsage(c *gin.Context, raw *asrUsagePayload, text string, info *rela
 		usage.PromptTokens = clampASRTokenCount(raw.InputTokens)
 		usage.CompletionTokens = clampASRTokenCount(raw.OutputTokens)
 	}
-	reportedTokens := usage.PromptTokens + usage.CompletionTokens
+	inputTokens := usage.PromptTokens
+	outputTokens := usage.CompletionTokens
+	reportedTokens := inputTokens + outputTokens
 	switch {
 	case reportedTokens == 0 && total > 0:
 		// 只报了 total：按响应文本估算输出占比，估算不超过 total。
@@ -698,20 +719,24 @@ func asrQuotaUsage(c *gin.Context, raw *asrUsagePayload, text string, info *rela
 		}
 		usage.CompletionTokens = estimated
 		usage.PromptTokens = total - estimated
+	case inputTokens == 0 && outputTokens > 0:
+		// 只报了 output：保留已报输出，缺的输入从 total 差额补；没有 total 时
+		// 按请求音频时长估算输入，避免漏收音频输入或把输入按输出价计费。
+		if total > outputTokens {
+			usage.PromptTokens = total - outputTokens
+		} else if total == 0 {
+			usage.PromptTokens = estimatePrompt
+		}
 	case total > reportedTokens:
 		// 分量之和小于 total：差额视为缺失的 output，不额外叠加文本估算。
 		usage.CompletionTokens += total - reportedTokens
 	case reportedTokens == 0:
 		// 上游没有可用用量：按请求估算 prompt + 响应文本估算 completion。
 		// 请求也无法估算时保持零用量，由调用方按坏响应拒绝。
-		promptTokens := 0
-		if info != nil {
-			promptTokens = clampASRTokenCount(info.GetEstimatePromptTokens())
+		if estimatePrompt > 0 {
+			usage = service.ResponseText2Usage(c, text, modelName, estimatePrompt)
 		}
-		if promptTokens > 0 {
-			usage = service.ResponseText2Usage(c, text, modelName, promptTokens)
-		}
-	case total == 0 && usage.CompletionTokens == 0 && text != "" && usage.PromptTokens > 0:
+	case total == 0 && outputTokens == 0 && text != "" && inputTokens > 0:
 		// 无 total 聚合、只报了 input：按响应文本补估 completion。
 		usage.CompletionTokens = service.EstimateTokenByModel(modelName, text)
 	}

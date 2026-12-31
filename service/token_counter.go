@@ -238,8 +238,12 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		if err != nil {
 			return 0, fmt.Errorf("error opening audio file: %v", err)
 		}
-		// 解析器按小写后缀分派；.wave 归一成 .wav，无后缀时用 Content-Type 兜底。
-		ext := audioDurationExtension(fileHeader.Filename, fileHeader.Header.Get("Content-Type"))
+		// 解析器按小写后缀分派；与适配器一致，metadata.format 优先于文件名
+		// 后缀与 Content-Type；.wave 归一成 .wav 由 audioDurationExtension 处理。
+		ext := audioMetadataFormatExtension(multiForm.Value["metadata"])
+		if ext == "" {
+			ext = audioDurationExtension(fileHeader.Filename, fileHeader.Header.Get("Content-Type"))
+		}
 		duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
 		_ = file.Close()
 		if err != nil {
@@ -394,6 +398,36 @@ func audioDurationExtension(filename, contentType string) string {
 	return ext
 }
 
+// audioFormatExtension 把 metadata.format 归一成 common.GetAudioDuration 认识
+// 的后缀（大小写不敏感，与适配器一致）。
+func audioFormatExtension(format string) string {
+	format = strings.ToLower(strings.TrimSpace(format))
+	if format == "" {
+		return ""
+	}
+	return "." + format
+}
+
+// audioMetadataFormatExtension 从 multipart 的 metadata 字段读取 format：适配器
+// 允许 metadata.format 覆盖文件名/Content-Type 推断，预扣估算必须按同一有效
+// 格式解析时长，否则合法上传（如 audio.bin + metadata.format=wav）会被误拒。
+func audioMetadataFormatExtension(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	raw := strings.TrimSpace(values[0])
+	if raw == "" {
+		return ""
+	}
+	var metadata struct {
+		Format string `json:"format"`
+	}
+	if err := common.UnmarshalJsonStr(raw, &metadata); err != nil {
+		return ""
+	}
+	return audioFormatExtension(metadata.Format)
+}
+
 // maxTranscriptionDurationSeconds 是本地解析出的可信音频时长上限：远高于
 // 25MB 上传在常见编码下可达的时长（最低码率 AMR 约 11.7 小时），超过即视为
 // 伪造音频头/异常元数据。不沿用任务视频的 1 小时上限，避免合法的长音频
@@ -445,11 +479,11 @@ func estimateDataURIJSONAudioTokens(c *gin.Context) int {
 	if err != nil || len(audioBytes) == 0 {
 		return 0
 	}
-	format := strings.ToLower(strings.TrimSpace(payload.Metadata.Format))
-	if format == "" {
+	ext := audioFormatExtension(payload.Metadata.Format)
+	if ext == "" {
 		return 0
 	}
-	duration, err := common.GetAudioDuration(c.Request.Context(), bytes.NewReader(audioBytes), "."+format)
+	duration, err := common.GetAudioDuration(c.Request.Context(), bytes.NewReader(audioBytes), ext)
 	if err != nil || duration <= 0 {
 		return 0
 	}

@@ -82,9 +82,17 @@ func newTranscriptionMultipartContext(t *testing.T, filename string, data []byte
 
 func newTranscriptionMultipartContextFiles(t *testing.T, files ...testAudioFile) *gin.Context {
 	t.Helper()
+	return newTranscriptionMultipartFieldsFilesContext(t, nil, files...)
+}
+
+func newTranscriptionMultipartFieldsFilesContext(t *testing.T, fields map[string]string, files ...testAudioFile) *gin.Context {
+	t.Helper()
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	require.NoError(t, writer.WriteField("model", "qwen-audio-3.1-asr-flash"))
+	for key, value := range fields {
+		require.NoError(t, writer.WriteField(key, value))
+	}
 	for _, file := range files {
 		var part io.Writer
 		var err error
@@ -176,6 +184,36 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 				return newTranscriptionMultipartContextFiles(t, testAudioFile{
 					filename: "audio", contentType: "audio/wav", data: testTranscriptionWAV(3),
 				})
+			},
+			want: 50,
+		},
+		{
+			name: "multipart metadata format overrides unknown filename",
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartFieldsFilesContext(t,
+					map[string]string{"metadata": `{"format":"wav"}`},
+					testAudioFile{filename: "audio.bin", contentType: "application/octet-stream", data: testTranscriptionWAV(3)},
+				)
+			},
+			want: 50,
+		},
+		{
+			name: "multipart metadata format is case-insensitive",
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartFieldsFilesContext(t,
+					map[string]string{"metadata": `{"format":"WAV"}`},
+					testAudioFile{filename: "audio.bin", contentType: "application/octet-stream", data: testTranscriptionWAV(3)},
+				)
+			},
+			want: 50,
+		},
+		{
+			name: "multipart metadata format overrides mismatched extension",
+			ctx: func(t *testing.T) *gin.Context {
+				return newTranscriptionMultipartFieldsFilesContext(t,
+					map[string]string{"metadata": `{"format":"wav"}`},
+					testAudioFile{filename: "sample.mp3", contentType: "audio/mpeg", data: testTranscriptionWAV(3)},
+				)
 			},
 			want: 50,
 		},
