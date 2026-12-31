@@ -28,9 +28,7 @@ func newSubscriptionOverdrawTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-// 超额结算应允许透支：补扣使 used 超过 total 时不报错，额度记为负余额（remain = total - used < 0），
-// 由预扣校验（remain < amount）自然拦截后续请求。
-func TestPostConsumeUserSubscriptionDeltaAllowsOverdraw(t *testing.T) {
+func TestPostConsumeUserSubscriptionDeltaRejectsOverdraw(t *testing.T) {
 	prev := DB
 	defer func() { DB = prev }()
 	DB = newSubscriptionOverdrawTestDB(t)
@@ -44,11 +42,11 @@ func TestPostConsumeUserSubscriptionDeltaAllowsOverdraw(t *testing.T) {
 	}
 	require.NoError(t, DB.Create(sub).Error, "create subscription")
 
-	require.NoError(t, PostConsumeUserSubscriptionDelta(sub.Id, 500), "expect overdraw settle to succeed")
+	require.ErrorIs(t, PostConsumeUserSubscriptionDelta(sub.Id, 500), ErrInsufficientSubscriptionQuota)
 
 	var got UserSubscription
 	require.NoError(t, DB.First(&got, sub.Id).Error, "reload subscription")
-	assert.EqualValues(t, 1400, got.AmountUsed, "want amount_used=1400 (total 1000)")
+	assert.EqualValues(t, 900, got.AmountUsed)
 }
 
 // 退款（负 delta）仍不允许把 used 打到 0 以下 —— 下界 clamp 保持不变。

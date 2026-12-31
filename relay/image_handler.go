@@ -45,6 +45,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	adaptor.Init(info)
 
 	var requestBody io.Reader
+	contentType := "application/json"
 
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
 		storage, err := common.GetBodyStorage(c)
@@ -52,6 +53,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
 		requestBody = common.NewReplayableBodyReader(storage)
+		contentType = c.Request.Header.Get("Content-Type")
 	} else {
 		convertedRequest, err := adaptor.ConvertImageRequest(c, info, *request)
 		if err != nil {
@@ -62,6 +64,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		switch convertedRequest.(type) {
 		case *bytes.Buffer:
 			requestBody = convertedRequest.(io.Reader)
+			contentType = c.Request.Header.Get("Content-Type")
 		default:
 			jsonData, err := common.Marshal(convertedRequest)
 			if err != nil {
@@ -95,6 +98,18 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
 
+	// Some image adaptors (Yike) encode the final count in the URL
+	// and intentionally submit an empty POST body.
+	var imageURL string
+	if body, ok := requestBody.(*bytes.Buffer); ok && body.Len() == 0 && info.Prepaid != nil {
+		imageURL, err = adaptor.GetRequestURL(info)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+	}
+	if apiErr := helper.ValidatePrepaidImageBody(info, requestBody, contentType, imageURL); apiErr != nil {
+		return apiErr
+	}
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
@@ -129,7 +144,9 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	}
 
 	imageN := uint(1)
-	if request.N != nil {
+	if info.Prepaid != nil && info.Prepaid.ImageCount > 0 {
+		imageN = uint(info.Prepaid.ImageCount)
+	} else if request.N != nil {
 		imageN = *request.N
 	}
 

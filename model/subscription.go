@@ -1295,6 +1295,12 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 
 // PreConsumeUserSubscription pre-consumes from any active subscription total quota.
 func PreConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64) (*SubscriptionPreConsumeResult, error) {
+	return PreConsumeSubscriptionWithToken(requestId, userId, amount, nil)
+}
+
+// PreConsumeSubscriptionWithToken reserves the key only on the first successful
+// claim. A replay must not authorize a second upstream request.
+func PreConsumeSubscriptionWithToken(requestId string, userId int, amount int64, reserveToken func(*gorm.DB) error) (*SubscriptionPreConsumeResult, error) {
 	if userId <= 0 {
 		return nil, errors.New("invalid userId")
 	}
@@ -1315,6 +1321,9 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			return query.Error
 		}
 		if query.RowsAffected > 0 {
+			if reserveToken != nil {
+				return errors.New("subscription request already reserved")
+			}
 			if existing.Status == "refunded" {
 				return errors.New("subscription pre-consume already refunded")
 			}
@@ -1364,6 +1373,9 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 				Status:             "consumed",
 			}
 			if err := tx.Create(record).Error; err != nil {
+				if reserveToken != nil {
+					return err
+				}
 				var dup SubscriptionPreConsumeRecord
 				if err2 := tx.Where("request_id = ?", requestId).First(&dup).Error; err2 == nil {
 					if dup.Status == "refunded" {
@@ -1377,6 +1389,11 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 					return nil
 				}
 				return err
+			}
+			if reserveToken != nil {
+				if err := reserveToken(tx); err != nil {
+					return err
+				}
 			}
 			sub.AmountUsed += amount
 			if err := tx.Save(&sub).Error; err != nil {
@@ -1399,6 +1416,12 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.
 func RefundSubscriptionPreConsume(requestId string) error {
+	return RefundSubscriptionWithToken(requestId, 0, nil)
+}
+
+// RefundSubscriptionWithToken returns the initial hold, any top-ups and
+// the key together, only on the first transition to refunded.
+func RefundSubscriptionWithToken(requestId string, extra int64, refundToken func(*gorm.DB) error) error {
 	if strings.TrimSpace(requestId) == "" {
 		return errors.New("requestId is empty")
 	}
@@ -1415,8 +1438,16 @@ func RefundSubscriptionPreConsume(requestId string) error {
 			record.Status = "refunded"
 			return tx.Save(&record).Error
 		}
-		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
+		if extra < 0 || record.PreConsumed > common.MaxQuota-extra {
+			return errors.New("invalid subscription refund")
+		}
+		if err := PostConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed-extra); err != nil {
 			return err
+		}
+		if refundToken != nil {
+			if err := refundToken(tx); err != nil {
+				return err
+			}
 		}
 		record.Status = "refunded"
 		return tx.Save(&record).Error
@@ -1507,26 +1538,28 @@ func GetSubscriptionPlanInfoByUserSubscriptionId(userSubscriptionId int) (*Subsc
 
 // Update subscription used amount by delta (positive consume more, negative refund).
 func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error {
+	return DB.Transaction(func(tx *gorm.DB) error { return PostConsumeUserSubscriptionDeltaTx(tx, userSubscriptionId, delta) })
+}
+
+var ErrInsufficientSubscriptionQuota = errors.New("subscription quota insufficient")
+
+func PostConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, delta int64) error {
 	if userSubscriptionId <= 0 {
 		return errors.New("invalid userSubscriptionId")
 	}
 	if delta == 0 {
 		return nil
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).
-			First(&sub).Error; err != nil {
-			return err
-		}
-		newUsed := sub.AmountUsed + delta
-		if newUsed < 0 {
-			newUsed = 0
-		}
-		// 允许透支：超额补扣记为负余额（remain = total - used < 0），
-		// 预扣校验（remain < amount）会自然拦截该订阅的后续请求。
-		sub.AmountUsed = newUsed
-		return tx.Save(&sub).Error
-	})
+
+	var sub UserSubscription
+	if err := lockForUpdate(tx).
+		Where("id = ?", userSubscriptionId).
+		First(&sub).Error; err != nil {
+		return err
+	}
+	if delta > 0 && ((sub.AmountTotal > 0 && sub.AmountUsed > sub.AmountTotal-delta) || sub.AmountUsed > (1<<63-1)-delta) {
+		return ErrInsufficientSubscriptionQuota
+	}
+	sub.AmountUsed = max(0, sub.AmountUsed+delta)
+	return tx.Save(&sub).Error
 }

@@ -218,7 +218,10 @@ func calculateTextToolCallSurcharge(ctx *gin.Context, relayInfo *relaycommon.Rel
 	}
 	if relayInfo.RelayMode != relayconstant.RelayModeResponses &&
 		strings.HasSuffix(summary.ModelName, "search-preview") {
-		items = collectToolSurchargeItem(items, dto.BuildInToolWebSearchPreview, 1, summary.ModelName)
+		// AlphaSearchHelper records the actual call in BuiltInTools above.
+		if relayInfo.RelayMode != relayconstant.RelayModeAlphaSearch {
+			items = collectToolSurchargeItem(items, dto.BuildInToolWebSearchPreview, 1, summary.ModelName)
+		}
 	}
 
 	items = collectToolSurchargeItem(

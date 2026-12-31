@@ -47,6 +47,30 @@ func IsMidjourneyFailureStatus(status string) bool {
 	}
 }
 
+// PreConsumeMidjourneyBilling keeps legacy personal tasks wallet-only.
+// Their durable refund marker has no subscription identifier. Organization
+// requests continue to use their existing ledger and session heartbeat.
+func PreConsumeMidjourneyBilling(c *gin.Context, quota int, info *relaycommon.RelayInfo) error {
+	if IsOrganizationBilling(info) {
+		if err := PreConsumeBilling(c, quota, info); err != nil {
+			return err
+		}
+		return nil
+	}
+	if quota == 0 {
+		return nil
+	}
+	if info.BillingSource == BillingSourceSubscription || info.UserSetting.BillingPreference == "subscription_only" {
+		return errors.New("legacy Midjourney billing does not support subscriptions")
+	}
+	session := &BillingSession{relayInfo: info, funding: &WalletFunding{userId: info.UserId, token: personalTokenForBilling(info)}}
+	if err := session.preConsume(quota); err != nil {
+		return err
+	}
+	info.Billing = session
+	return nil
+}
+
 // PrepareMidjourneyTaskBilling sets the durable refund marker before the task is inserted.
 func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.Midjourney, quota int, shouldBill bool) (bool, error) {
 	if task == nil {
@@ -68,12 +92,94 @@ func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.
 		return false, errors.New("legacy Midjourney billing does not support subscriptions")
 	}
 
+	if relayInfo.Billing != nil && !IsOrganizationBilling(relayInfo) && !relayInfo.IsPlayground {
+		// A failure notification can arrive as soon as the insert commits.
+		// Persist the charged key together with the wallet marker.
+		task.TokenId = relayInfo.TokenId
+	}
 	task.Quota = quota
 	task.BillingChannelId = task.ChannelId
 	if relayInfo.ChannelMeta != nil && relayInfo.ChannelId > 0 {
 		task.BillingChannelId = relayInfo.ChannelId
 	}
 	return true, nil
+}
+
+// InsertMidjourneyTask makes a personal precharge refundable only when the
+// task and both usage counters are durable. The session lock also fences a
+// concurrent error refund. On rollback the original hold remains refundable.
+func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) error {
+	if !prepared || IsOrganizationBilling(info) || info.Billing == nil {
+		return task.Insert()
+	}
+	session, ok := info.Billing.(*BillingSession)
+	if !ok {
+		return errors.New("invalid Midjourney billing session")
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.settled || session.refunded || session.settlementStarted || session.preConsumedQuota != task.Quota || task.UserId != info.UserId || session.funding.Source() != BillingSourceWallet {
+		return errors.New("Midjourney task does not match its wallet reservation")
+	}
+	model.NormalizeMidjourneyBillingScope(task)
+	readyToCommit := false
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(task).Error; err != nil {
+			return err
+		}
+		user := tx.Model(&model.User{}).Where("id = ?", task.UserId).Updates(map[string]any{
+			"used_quota":    gorm.Expr("used_quota + ?", task.Quota),
+			"request_count": gorm.Expr("request_count + ?", 1),
+		})
+		if user.Error != nil {
+			return user.Error
+		}
+		if user.RowsAffected != 1 {
+			return errors.New("Midjourney billing user not found")
+		}
+		if channelID := task.GetBillingChannelId(); channelID > 0 {
+			result := tx.Model(&model.Channel{}).Where("id = ?", channelID).Update("used_quota", gorm.Expr("used_quota + ?", task.Quota))
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return errors.New("Midjourney billing channel not found")
+			}
+		}
+		readyToCommit = true
+		return nil
+	})
+	if err != nil {
+		if !readyToCommit {
+			return err
+		}
+		// COMMIT may have succeeded despite a lost reply. Only a confirmed
+		// rollback leaves the reservation available to the relay's refund.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var stored model.Midjourney
+		lookupErr := model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// The original transaction updated this user. Wait for it to
+			// finish before treating an absent task as a rollback.
+			var owner model.User
+			if err := model.LockForUpdate(tx).Select("id").First(&owner, task.UserId).Error; err != nil {
+				return err
+			}
+			return model.LockForUpdate(tx).Select("id", "user_id", "mj_id", "request_id", "token_id").Where("id = ?", task.Id).Limit(1).Find(&stored).Error
+		})
+		if lookupErr == nil && task.Id > 0 && stored.Id == 0 {
+			return err
+		}
+		// The refund worker may already have cleared the quota. Match only
+		// immutable identifiers, never the mutable refund marker.
+		if lookupErr != nil || task.Id <= 0 || stored.UserId != task.UserId || stored.MjId != task.MjId || stored.RequestId != task.RequestId || stored.TokenId != task.TokenId {
+			session.settlementStarted = true
+			common.SysError(fmt.Sprintf("Midjourney commit requires reconciliation request=%s user=%d task=%d reserved=%d", info.RequestId, task.UserId, task.Id, task.Quota))
+			return fmt.Errorf("Midjourney commit outcome unknown: %w", err)
+		}
+	}
+	session.settled = true
+	return nil
 }
 
 // SettleMidjourneyTaskBilling charges a persisted legacy task and records the applied stages.
@@ -97,6 +203,21 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 		task.TokenId = relayInfo.TokenId
 		if updateErr := task.UpdateBillingState(); updateErr != nil {
 			return true, fmt.Errorf("update Midjourney billing state: %w", updateErr)
+		}
+		return true, nil
+	}
+
+	if !IsOrganizationBilling(relayInfo) && relayInfo.Billing != nil {
+		// The insert committed the exact hold. Only the durable task's
+		// refund worker may change the charge from this point on.
+		session, ok := relayInfo.Billing.(*BillingSession)
+		if !ok {
+			return false, errors.New("invalid Midjourney billing session")
+		}
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if !session.settled || session.preConsumedQuota != task.Quota {
+			return false, errors.New("Midjourney task was not committed with its reservation")
 		}
 		return true, nil
 	}

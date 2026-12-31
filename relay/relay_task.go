@@ -375,7 +375,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		noteTaskQuotaClamp(info, clamp)
 	}
 
-	// 7. 预扣费（仅首次 — 重试时 info.Billing 已存在，跳过）
+	// 7. Every attempt needs a funded quote, including a more expensive retry.
 	if info.Billing == nil && !info.PriceData.FreeModel {
 		info.ForcePreConsume = true
 		if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
@@ -383,6 +383,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		}
 	}
 
+	if info.Billing != nil && info.PriceData.Quota > info.Billing.GetPreConsumedQuota() {
+		if err := info.Billing.Reserve(info.PriceData.Quota); err != nil {
+			return nil, service.TaskErrorWrapperLocal(err, "task_reserve_failed", http.StatusForbidden)
+		}
+	}
 	// Precharge precedes the upstream call, potentially across slow retries.
 	// Only pass the immutable session identity to the heartbeat goroutine.
 	if info.OrganizationBillingSessionId > 0 && info.StopBillingHeartbeat == nil {
