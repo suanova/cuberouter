@@ -103,10 +103,31 @@ func (s *BillingSession) Settle(actualQuota int) error {
 
 // Refund 退还所有预扣费，幂等安全，异步执行。
 func (s *BillingSession) Refund(c *gin.Context) {
+	s.refund(c, false)
+}
+
+// RefundAndChargeViolationFee releases this request's hold before attempting
+// a conditional fee debit. Ordinary errors still refund in the background.
+func RefundAndChargeViolationFee(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
+	if session, ok := info.Billing.(*BillingSession); ok && shouldChargeViolationFee(apiErr) {
+		if !session.refund(c, true) {
+			common.SysError(fmt.Sprintf("violation fee pending refund reconciliation request=%s user=%d", info.RequestId, info.UserId))
+			return
+		}
+	} else if info.Billing != nil {
+		info.Billing.Refund(c)
+	}
+	ChargeViolationFeeIfNeeded(c, info, apiErr)
+}
+
+// A synchronous caller may debit only after a successful refund or if the
+// request had no hold. Never retry a prior, possibly in-flight refund.
+func (s *BillingSession) refund(c *gin.Context, synchronous bool) bool {
 	s.mu.Lock()
-	if s.settled || s.refunded || !s.needsRefundLocked() {
+	if !s.needsRefundLocked() {
+		available := !s.refunded && !s.settlementStarted
 		s.mu.Unlock()
-		return
+		return available
 	}
 	s.refunded = true
 	s.mu.Unlock()
@@ -118,11 +139,19 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	))
 
 	funding := s.funding
-	goBackgroundWork(func() {
+	// Funding uses the database directly, independent of client cancellation.
+	refund := func() bool {
 		if err := funding.Refund(); err != nil {
 			common.SysError("error refunding billing source: " + err.Error())
+			return false
 		}
-	})
+		return true
+	}
+	if synchronous {
+		return refund()
+	}
+	goBackgroundWork(func() { refund() })
+	return false
 }
 
 // NeedsRefund 返回是否存在需要退还的预扣状态。

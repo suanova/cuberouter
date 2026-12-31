@@ -23,6 +23,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -506,6 +507,73 @@ func TestPrepaidMidjourneyCommit(t *testing.T) {
 					assert.Equal(t, 100-charge, key.RemainQuota)
 					assert.Equal(t, charge, key.UsedQuota)
 				})
+			}
+		})
+	}
+}
+
+func TestPrepaidViolationFee(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		setupServiceTestDB(t)
+		runPrepaidViolationFee(t)
+	})
+	t.Run("external", func(t *testing.T) {
+		db, _ := setupOrganizationExternalConcurrencyDB(t)
+		require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.UserSubscription{}))
+		runPrepaidViolationFee(t)
+	})
+}
+
+func runPrepaidViolationFee(t *testing.T) {
+	t.Helper()
+	configureViolationFeeQuota(t, 10)
+	for _, pref := range []string{"wallet_only", "subscription_only"} {
+		t.Run(pref, func(t *testing.T) {
+			user := createServiceTestUser(t, common.GetUUID()[:8], common.RoleCommonUser)
+			t.Cleanup(func() {
+				WaitForBackgroundWork()
+				require.NoError(t, model.DB.Unscoped().Where("user_id = ?", user.Id).Delete(&model.Token{}).Error)
+				require.NoError(t, model.DB.Unscoped().Delete(&user).Error)
+			})
+			require.NoError(t, model.DB.Model(&user).Update("quota", 100).Error)
+			key := model.Token{UserId: user.Id, Key: common.GetUUID(), RemainQuota: 100}
+			require.NoError(t, model.DB.Create(&key).Error)
+			var sub model.UserSubscription
+			if pref == "subscription_only" {
+				require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
+				plan := model.SubscriptionPlan{Title: "fee"}
+				require.NoError(t, model.DB.Create(&plan).Error)
+				t.Cleanup(func() {
+					model.InvalidateSubscriptionPlanCache(plan.Id)
+					require.NoError(t, model.DB.Where("user_id = ?", user.Id).Delete(&model.SubscriptionPreConsumeRecord{}).Error)
+					require.NoError(t, model.DB.Unscoped().Where("user_id = ?", user.Id).Delete(&model.UserSubscription{}).Error)
+					require.NoError(t, model.DB.Unscoped().Delete(&plan).Error)
+				})
+				sub = model.UserSubscription{UserId: user.Id, PlanId: plan.Id, Status: "active", EndTime: common.GetTimestamp() + 3600, AmountTotal: 100}
+				require.NoError(t, model.DB.Create(&sub).Error)
+			}
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{RequestId: common.GetUUID(), UserId: user.Id, TokenId: key.Id, TokenKey: key.Key}
+			info.UserSetting.BillingPreference = pref
+			info.PriceData.GroupRatioInfo.GroupRatio = 1
+			require.Nil(t, PreConsumeBilling(ctx, 100, info))
+			info.UserQuota = common.QuotaRemindThreshold + 100
+			cancelled, cancel := context.WithCancel(ctx.Request.Context())
+			cancel()
+			ctx.Request = ctx.Request.WithContext(cancelled)
+			RefundAndChargeViolationFee(ctx, info, organizationViolationFeeAPIError())
+			WaitForBackgroundWork()
+			require.NoError(t, model.DB.First(&key, key.Id).Error)
+			assert.Equal(t, 90, key.RemainQuota)
+			assert.Equal(t, 10, key.UsedQuota)
+			require.NoError(t, model.DB.First(&user, user.Id).Error)
+			if pref == "subscription_only" {
+				require.NoError(t, model.DB.First(&sub, sub.Id).Error)
+				assert.EqualValues(t, 10, sub.AmountUsed)
+				assert.Equal(t, 100, user.Quota)
+			} else {
+				assert.Equal(t, 90, user.Quota)
 			}
 		})
 	}
