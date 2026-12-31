@@ -31,6 +31,57 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestModelPricingEffectiveCompletionRatio(t *testing.T) {
+	// PUT builds its response before publishing options to the live relay.
+	previous := ratio_setting.CompletionRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(previous)) })
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"custom":7,"gpt-4o":6,"vendor/claude-3-test":4}`))
+
+	for _, tc := range []struct {
+		name, entry, raw string
+		want             float64
+	}{
+		{"custom", "", "", 1},
+		{"gpt-4o", "", "", 4},
+		{"gemini-2.5-pro", "", "", 8},
+		{"free", "free", "0", 0},
+		{"gpt-5", "gpt-5", "3", 8},
+		{"vendor/claude-3-test", "", "", 5},
+		{"vendor/claude-3-test", "vendor/claude-3-test", "2.5", 2.5},
+		{"gemini-2.5-flash-thinking-4096", "gemini-2.5-flash-thinking-*", "5", 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ratios := make(map[string]json.RawMessage)
+			if tc.entry != "" {
+				ratios[tc.entry] = json.RawMessage(tc.raw)
+			}
+			snapshot, err := pricingMaps{"CompletionRatio": ratios}.snapshot(tc.name)
+			require.NoError(t, err)
+			data, err := common.Marshal(snapshot)
+			require.NoError(t, err)
+			var response struct {
+				Effective *float64           `json:"effectiveCompletionRatio"`
+				Values    map[string]float64 `json:"values"`
+			}
+			require.NoError(t, common.Unmarshal(data, &response))
+			require.NotNil(t, response.Effective)
+			assert.Equal(t, tc.want, *response.Effective)
+			if tc.entry == "" {
+				assert.NotContains(t, response.Values, "CompletionRatio")
+			}
+		})
+	}
+}
+
+func TestModelPricingInvalidCompletionRatioIsNotFree(t *testing.T) {
+	for _, raw := range []string{"null", "-1", `"invalid"`} {
+		tables := pricingMaps{"CompletionRatio": {"custom": json.RawMessage(raw)}}
+		snapshot, err := tables.snapshot("custom")
+		require.NoError(t, err)
+		assert.Nil(t, snapshot.EffectiveCompletionRatio, raw)
+	}
+}
+
 func TestModelPricingTransaction(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {

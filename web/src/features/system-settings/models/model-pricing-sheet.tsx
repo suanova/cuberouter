@@ -148,6 +148,8 @@ type ModelPricingSheetProps = {
   /** Hide raw expression editing and auto-generate expressions for 1h cache write. */
   simplePricingOnly?: boolean
   lockedCompletionRatio?: number
+  /** Read-only relay rate used when converting ratio prices to an expression. */
+  effectiveCompletionRatio?: number
   saveLabel?: string
   notice?: React.ReactNode
 }
@@ -194,6 +196,7 @@ export const ModelPricingSheet = forwardRef<
     isSaving,
     simplePricingOnly,
     lockedCompletionRatio,
+    effectiveCompletionRatio,
     saveLabel,
     notice,
   },
@@ -221,6 +224,7 @@ export const ModelPricingSheet = forwardRef<
           isSaving={isSaving}
           simplePricingOnly={simplePricingOnly}
           lockedCompletionRatio={lockedCompletionRatio}
+          effectiveCompletionRatio={effectiveCompletionRatio}
           saveLabel={saveLabel}
           className='h-full rounded-none border-0'
         />
@@ -240,6 +244,7 @@ export const ModelPricingEditorPanel = forwardRef<
     isSaving,
     simplePricingOnly = false,
     lockedCompletionRatio,
+    effectiveCompletionRatio,
     saveLabel,
   },
   ref
@@ -864,10 +869,51 @@ export const ModelPricingEditorPanel = forwardRef<
     }
   }
 
+  const convertingRatio =
+    simplePricingOnly &&
+    pricingMode === 'per-token' &&
+    editData?.billingMode !== 'tiered_expr'
+  const useFlatExpression =
+    simplePricingOnly &&
+    pricingMode === 'per-token' &&
+    simplePricingKind === 'flat' &&
+    (simpleTokenPricing != null ||
+      createCache1hEnabled ||
+      // A positive dependent price cannot be recovered from a zero base ratio.
+      laneConfigs.some(
+        ({ key }) =>
+          laneEnabled[key] &&
+          Number(lanePrices[key]) > 0 &&
+          toNumberOrNull(
+            key === 'audioOutput' ? lanePrices.audioInput : promptPrice
+          ) === 0
+      ))
+
+  // An omitted completion ratio inherits a model-specific rate. An omitted
+  // expression term is free. Never persist the inferred rate in ratio mode.
+  let completionPrice = laneEnabled.completion ? lanePrices.completion : ''
+  if (
+    convertingRatio &&
+    !laneEnabled.completion &&
+    effectiveCompletionRatio != null &&
+    Number.isFinite(effectiveCompletionRatio) &&
+    effectiveCompletionRatio >= 0
+  ) {
+    const input = toNumberOrNull(promptPrice)
+    if (input != null) {
+      completionPrice = formatPricingNumber(input * effectiveCompletionRatio)
+    }
+  }
+  const inheritCompletion =
+    convertingRatio && useFlatExpression && !laneEnabled.completion
+
   const handleLaneToggle = (lane: LaneKey, checked: boolean) => {
     const nextEnabled = { ...laneEnabled, [lane]: checked }
     let nextPrices = lanePrices
 
+    if (checked && lane === 'completion' && inheritCompletion) {
+      nextPrices = { ...nextPrices, completion: completionPrice }
+    }
     if (!checked) {
       nextPrices = { ...nextPrices, [lane]: '' }
       setFormValue(ratioFieldByLane[lane], '')
@@ -903,7 +949,7 @@ export const ModelPricingEditorPanel = forwardRef<
   const handleSimplePricingKindChange = (value: string) => {
     const flatPrices: SimpleTokenPrices = {
       inputPrice: promptPrice,
-      outputPrice: laneEnabled.completion ? lanePrices.completion : '',
+      outputPrice: completionPrice,
       cacheReadPrice: laneEnabled.cache ? lanePrices.cache : '',
       cacheWritePrice: laneEnabled.createCache ? lanePrices.createCache : '',
       cacheWrite1hPrice: createCache1hEnabled ? createCache1hPrice : '',
@@ -1242,8 +1288,18 @@ export const ModelPricingEditorPanel = forwardRef<
         'Input price is required before saving dependent prices.'
       )
     } else if (
-      simplePricingKind === 'flat' &&
-      simpleTokenPricing &&
+      convertingRatio &&
+      ((useFlatExpression && toNumberOrNull(completionPrice) === null) ||
+        (simplePricingKind === 'tiered' &&
+          simpleTiers.some((tier) => !hasValue(tier.outputPrice))) ||
+        (simplePricingKind === 'peak' &&
+          simplePeak &&
+          (!hasValue(simplePeak.peakPrices.outputPrice) ||
+            !hasValue(simplePeak.offPeakPrices.outputPrice))))
+    ) {
+      tokenPriceIssue = t('Enter a completion price. Use 0 for free output.')
+    } else if (
+      useFlatExpression &&
       (missingInput ||
         laneConfigs.some(
           ({ key }) =>
@@ -1497,31 +1553,19 @@ export const ModelPricingEditorPanel = forwardRef<
           videoPrices: undefined,
         }
       }
-      if (
-        simplePricingOnly &&
-        pricingMode === 'per-token' &&
-        simplePricingKind === 'flat' &&
-        // With Claude usage, omitted cache rates have different semantics in ratio mode.
-        (simpleTokenPricing ||
-          (createCache1hEnabled && hasValue(createCache1hPrice)) ||
-          // A positive dependent price cannot be recovered from a zero base ratio.
-          laneConfigs.some(
-            ({ key }) =>
-              laneEnabled[key] &&
-              Number(lanePrices[key]) > 0 &&
-              toNumberOrNull(
-                key === 'audioOutput' ? lanePrices.audioInput : promptPrice
-              ) === 0
-          ))
-      ) {
+      if (useFlatExpression) {
         return {
           ...data,
           billingMode: 'tiered_expr' as const,
           billingExpr: buildSimpleTokenExpression({
             original: simpleTokenPricing?.original,
             promptPrice,
-            lanePrices,
-            laneEnabled,
+            lanePrices: inheritCompletion
+              ? { ...lanePrices, completion: completionPrice }
+              : lanePrices,
+            laneEnabled: inheritCompletion
+              ? { ...laneEnabled, completion: true }
+              : laneEnabled,
             createCache1hPrice,
             createCache1hEnabled,
           }),
@@ -1531,6 +1575,9 @@ export const ModelPricingEditorPanel = forwardRef<
       return data
     },
     [
+      completionPrice,
+      inheritCompletion,
+      useFlatExpression,
       createCache1hEnabled,
       createCache1hPrice,
       laneEnabled,
@@ -1810,7 +1857,21 @@ export const ModelPricingEditorPanel = forwardRef<
                                     placeholder={usdPriceToDisplay(
                                       Number(lane.placeholder)
                                     )}
-                                    value={lanePrices[lane.key]}
+                                    value={
+                                      lane.key === 'completion' &&
+                                      inheritCompletion
+                                        ? completionPrice
+                                        : lanePrices[lane.key]
+                                    }
+                                    hint={
+                                      lane.key === 'completion' &&
+                                      inheritCompletion &&
+                                      completionPrice
+                                        ? t(
+                                            'Using the current completion ratio. Turn on to override.'
+                                          )
+                                        : undefined
+                                    }
                                     enabled={laneEnabled[lane.key]}
                                     disabled={
                                       lane.key === 'completion' &&

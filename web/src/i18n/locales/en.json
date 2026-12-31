@@ -6923,6 +6923,8 @@
     "Save connection changes before fetching models.": "Save connection changes before fetching models.",
     "Video Generation": "Video Generation",
     "This inferred protocol has no saved path. Enter a path or remove it to continue.": "This inferred protocol has no saved path. Enter a path or remove it to continue.",
-    "Saving will remove {{prices}} for {{model}}.": "Saving will remove {{prices}} for {{model}}."
+    "Saving will remove {{prices}} for {{model}}.": "Saving will remove {{prices}} for {{model}}.",
+    "Enter a completion price. Use 0 for free output.": "Enter a completion price. Use 0 for free output.",
+    "Using the current completion ratio. Turn on to override.": "Using the current completion ratio. Turn on to override."
   }
 }

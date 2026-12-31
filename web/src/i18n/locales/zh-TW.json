@@ -6923,6 +6923,8 @@
     "Save connection changes before fetching models.": "請先儲存連線設定，再取得模型清單。",
     "Video Generation": "影片生成",
     "This inferred protocol has no saved path. Enter a path or remove it to continue.": "此協定由系統推斷，尚未儲存路徑。請填寫路徑或移除此協定後繼續。",
-    "Saving will remove {{prices}} for {{model}}.": "儲存後將移除模型 {{model}} 的價格（{{prices}}）。"
+    "Saving will remove {{prices}} for {{model}}.": "儲存後將移除模型 {{model}} 的價格（{{prices}}）。",
+    "Enter a completion price. Use 0 for free output.": "請填寫補全價格。輸出免費請填 0。",
+    "Using the current completion ratio. Turn on to override.": "已按目前的補全倍率計算。如需自訂，請開啟開關。"
   }
 }

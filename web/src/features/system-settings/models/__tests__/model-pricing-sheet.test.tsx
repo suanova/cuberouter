@@ -37,6 +37,7 @@ import {
 import {
   ModelPricingEditorPanel,
   type ModelPricingEditorPanelHandle,
+  type ModelRatioData,
 } from '../model-pricing-sheet'
 import { parseSimplePeakPricing } from '../model-pricing-simple'
 
@@ -195,6 +196,154 @@ describe('model pricing sheet image tab', () => {
     expect(data?.imagePrices).toEqual({
       rows: [{ tier: 'fast', price: 0.0625 }],
     })
+  })
+})
+
+function renderSimplePricing(
+  effectiveCompletionRatio?: number,
+  model: Omit<ModelRatioData, 'name'> = { ratio: '1' }
+) {
+  const ref = createRef<ModelPricingEditorPanelHandle>()
+  render(
+    <ModelPricingEditorPanel
+      ref={ref}
+      simplePricingOnly
+      effectiveCompletionRatio={effectiveCompletionRatio}
+      editData={{ name: 'custom', ...model }}
+    />
+  )
+  return ref
+}
+
+function enableHourlyCachePricing(): void {
+  const name = '1h cache write price'
+  fireEvent.click(screen.getByRole('switch', { name }))
+  fireEvent.change(screen.getByRole('textbox', { name }), {
+    target: { value: '3' },
+  })
+}
+
+describe('converting simple ratio pricing', () => {
+  test('an unchanged model keeps its implicit completion ratio unset', async () => {
+    const ref = renderSimplePricing(1)
+
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingMode).toBe('per-token')
+    expect(data?.ratio).toBe('1')
+    expect(data?.completionRatio).toBeFalsy()
+  })
+
+  test.each([
+    ['Tiered by input length', 1, '2'],
+    ['Peak / off-peak', 4, '8'],
+  ] as const)(
+    '%s carries the effective completion price into both branches',
+    async (name, ratio, price) => {
+      const ref = renderSimplePricing(ratio)
+
+      fireEvent.click(screen.getByRole('radio', { name }))
+      const outputs = screen.getAllByRole('textbox', {
+        name: 'Completion price',
+      })
+      expect(outputs).toHaveLength(2)
+      for (const output of outputs) expect(output).toHaveValue(price)
+
+      const data = await act(async () => ref.current?.commitDraft())
+      expect(data?.billingMode).toBe('tiered_expr')
+      expect(data?.billingExpr?.match(/\bc \* [\d.]+/g)).toEqual([
+        `c * ${price}`,
+        `c * ${price}`,
+      ])
+    }
+  )
+
+  test.each([
+    {
+      description: 'implicit output pricing',
+      model: { ratio: '1' },
+      expected: 'tier("base", p * 2 + c * 8 + cc1h * 3)',
+    },
+    {
+      description: 'a draft with explicitly free output',
+      model: { ratio: '1', completionRatio: '0' },
+      expected: 'tier("base", p * 2 + c * 0 + cc1h * 3)',
+    },
+    {
+      description: 'a token expression with deliberately omitted output',
+      model: {
+        billingMode: 'tiered_expr' as const,
+        billingExpr: 'v1:tier("custom", p * 2)',
+      },
+      expected: 'v1:tier("custom", p * 2 + cc1h * 3)',
+    },
+  ])(
+    'adding 1h cache pricing preserves $description',
+    async ({ model, expected }) => {
+      const ref = renderSimplePricing(4, model)
+
+      enableHourlyCachePricing()
+      const data = await act(async () => ref.current?.commitDraft())
+      expect(data?.billingMode).toBe('tiered_expr')
+      expect(data?.billingExpr).toBe(expected)
+    }
+  )
+
+  test('1h pricing previews the inherited price and allows an explicit zero override', async () => {
+    const ref = renderSimplePricing(4)
+    enableHourlyCachePricing()
+
+    const name = 'Completion price'
+    const output = screen.getByRole('textbox', { name })
+    expect(output).toBeDisabled()
+    expect(output).toHaveValue('8')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Input price' }), {
+      target: { value: '3' },
+    })
+    expect(output).toHaveValue('12')
+    fireEvent.click(screen.getByRole('switch', { name }))
+    expect(output).toBeEnabled()
+    expect(output).toHaveValue('12')
+    fireEvent.change(output, { target: { value: '0' } })
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingExpr).toBe('tier("base", p * 3 + c * 0 + cc1h * 3)')
+  })
+
+  test.each(['Tiered by input length', 'Peak / off-peak'])(
+    '%s requires prices for both branches if the completion ratio is unknown',
+    async (name) => {
+      const ref = renderSimplePricing()
+      fireEvent.click(screen.getByRole('radio', { name }))
+      const [first, second] = screen.getAllByRole('textbox', {
+        name: 'Completion price',
+      })
+      fireEvent.change(first, { target: { value: '0' } })
+      expect(await act(async () => ref.current?.commitDraft())).toBeNull()
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Enter a completion price. Use 0 for free output.'
+      )
+
+      fireEvent.change(second, { target: { value: '5' } })
+      const data = await act(async () => ref.current?.commitDraft())
+      expect(data?.billingExpr?.match(/\bc \* [\d.]+/g)).toEqual([
+        'c * 0',
+        'c * 5',
+      ])
+    }
+  )
+
+  test('an unknown completion ratio blocks 1h conversion until a price is entered', async () => {
+    const ref = renderSimplePricing()
+    enableHourlyCachePricing()
+    expect(await act(async () => ref.current?.commitDraft())).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Enter a completion price. Use 0 for free output.'
+    )
+    const name = 'Completion price'
+    const output = screen.getByRole('textbox', { name })
+    fireEvent.click(screen.getByRole('switch', { name }))
+    fireEvent.change(output, { target: { value: '0' } })
+    const data = await act(async () => ref.current?.commitDraft())
+    expect(data?.billingExpr).toBe('tier("base", p * 2 + c * 0 + cc1h * 3)')
   })
 })
 

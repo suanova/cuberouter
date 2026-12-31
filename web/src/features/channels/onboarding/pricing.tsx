@@ -222,6 +222,7 @@ export const PricingSection = forwardRef<
           editData={draft ?? saved}
           simplePricingOnly
           lockedCompletionRatio={query.data.lockedCompletionRatio}
+          effectiveCompletionRatio={query.data.effectiveCompletionRatio}
           onSave={applyPrice}
           saveLabel={t('Apply to draft')}
         />

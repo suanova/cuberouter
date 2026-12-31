@@ -61,6 +61,7 @@ type PricingSnapshot = {
   version: string
   billingKey: string
   lockedCompletionRatio?: number
+  effectiveCompletionRatio?: number
   values: PricingValues
 }
 

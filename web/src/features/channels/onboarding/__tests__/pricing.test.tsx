@@ -340,6 +340,43 @@ describe('single-model pricing', () => {
     )
   })
 
+  test('a pending input edit reuses the server rate only when converted', async () => {
+    const initial = snapshot({ ModelRatio: 1 })
+    loadModelPrice.mockResolvedValue({
+      data: {
+        success: true,
+        data: { ...initial.data.data, effectiveCompletionRatio: 4 },
+      },
+    })
+    const values = {
+      'billing_setting.billing_mode': 'tiered_expr',
+      'billing_setting.billing_expr': 'tier("base", p * 3 + c * 12 + cc1h * 5)',
+    }
+    api.put.mockResolvedValue(snapshot(values, 'saved'))
+    const { ref } = openSection()
+    fireEvent.change(await screen.findByDisplayValue('2'), {
+      target: { value: '3' },
+    })
+    await apply()
+    expect(api.put).not.toHaveBeenCalled()
+    fireEvent.click(
+      screen.getByRole('switch', { name: '1h cache write price' })
+    )
+    fireEvent.change(
+      screen.getByRole('textbox', { name: '1h cache write price' }),
+      {
+        target: { value: '5' },
+      }
+    )
+    await apply()
+    await act(async () => ref.current?.save())
+    expect(api.put).toHaveBeenCalledWith(
+      '/api/option/model-pricing',
+      { name: 'public-name', version: 'original', values },
+      expect.anything()
+    )
+  })
+
   test('a fixed completion multiplier stays locked and follows the edited input price', async () => {
     const current = snapshot({ ModelRatio: 1, CompletionRatio: 2 })
     loadModelPrice.mockResolvedValue({

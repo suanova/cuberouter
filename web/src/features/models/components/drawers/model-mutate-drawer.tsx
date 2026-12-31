@@ -887,6 +887,7 @@ export function ModelMutateDrawer({
           }}
           editData={saved}
           lockedCompletionRatio={pricing.data?.lockedCompletionRatio}
+          effectiveCompletionRatio={pricing.data?.effectiveCompletionRatio}
           onSave={priceConflict ? undefined : handlePricingSave}
           isSaving={update.isPending}
           notice={

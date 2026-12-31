@@ -39,11 +39,12 @@ import (
 // ModelPricing contains only this model's entries. Its version must not change
 // when another operator prices a different model in the same option maps.
 type ModelPricing struct {
-	Name                  string                     `json:"name"`
-	BillingKey            string                     `json:"billingKey"`
-	Version               string                     `json:"version"`
-	Values                map[string]json.RawMessage `json:"values"`
-	LockedCompletionRatio *float64                   `json:"lockedCompletionRatio,omitempty"`
+	Name                     string                     `json:"name"`
+	BillingKey               string                     `json:"billingKey"`
+	Version                  string                     `json:"version"`
+	Values                   map[string]json.RawMessage `json:"values"`
+	LockedCompletionRatio    *float64                   `json:"lockedCompletionRatio,omitempty"`
+	EffectiveCompletionRatio *float64                   `json:"effectiveCompletionRatio,omitempty"`
 }
 
 var ErrPricingConflict = errors.New("model pricing changed")
@@ -132,6 +133,21 @@ func (tables pricingMaps) snapshot(name string) (ModelPricing, error) {
 		return ModelPricing{}, err
 	}
 	p.Version = fmt.Sprintf("%x", sha256.Sum256(data))
+
+	// Derive this read-only field after hashing so existing versions stay valid.
+	// A PUT snapshot can be newer than the published relay settings.
+	if p.LockedCompletionRatio != nil {
+		p.EffectiveCompletionRatio = p.LockedCompletionRatio
+	} else if raw, ok := p.Values["CompletionRatio"]; ok {
+		var configured *float64
+		if common.Unmarshal(raw, &configured) == nil && configured != nil && *configured >= 0 {
+			p.EffectiveCompletionRatio = configured
+		}
+	} else {
+		ratio := ratio_setting.GetFallbackCompletionRatio(name)
+		p.EffectiveCompletionRatio = &ratio
+	}
+
 	// Explicit ordinary pricing affects alias inheritance and therefore the
 	// version. Keep the API payload resubmittable without a second mode field.
 	if string(p.Values["billing_setting.billing_mode"]) == explicitRatioModeJSON {
