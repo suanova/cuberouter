@@ -166,6 +166,10 @@ func responsesStreamTailUsage(info *relaycommon.RelayInfo, usage *dto.Usage, res
 	if usage == nil {
 		usage = &dto.Usage{}
 	}
+	if info.OrganizationSyncAttempt {
+		// Keep missing or partial usage distinct from local estimates.
+		return usage
+	}
 	if usage.CompletionTokens == 0 && responseText != "" {
 		usage.CompletionTokens = service.CountTextToken(responseText, info.UpstreamModelName)
 	}

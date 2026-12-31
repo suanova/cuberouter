@@ -52,7 +52,7 @@ func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {
 		{"responses zero", `{"id":"resp_2","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, common.GetPointer(0)},
 		{"compact", `{"id":"resp_3","output":[],"usage":null}`, nil},
 		{"chat stream empty", "", nil},
-		{"chat stream text", abnormalSettleContentChunk, common.GetPointer(100 + service.EstimateTokenByModel("gpt-4o", "hello world"))},
+		{"chat stream text", abnormalSettleContentChunk, nil},
 		{"chat stream prompt", "data: " + `{"id":"abc","choices":[],"usage":{"prompt_tokens":5,"total_tokens":5}}` + "\n\n", common.GetPointer(5)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,6 +87,76 @@ func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {
 				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
 				assert.Equal(t, *tc.expected, session.SettledQuota)
 			}
+		})
+	}
+}
+
+func TestOrganizationRelayReportedTextUsage(t *testing.T) {
+	const text = "data: " + `{"type":"response.output_text.delta","delta":"delivered"}` + "\n\n"
+	const done = "\n\ndata: [DONE]\n\n"
+	for _, tc := range []struct {
+		name     string
+		body     string
+		stream   bool
+		handler  func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		expected *int
+	}{
+		{"responses via chat missing", `{"choices":[{"message":{"role":"assistant","content":"delivered"}}]}`, false, OaiChatToResponsesHandler, nil},
+		{"responses via chat zero", `{"choices":[{"message":{"role":"assistant","content":"delivered"}}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`, false, OaiChatToResponsesHandler, common.GetPointer(0)},
+		{"responses via chat stream zero", abnormalSettleContentChunk + "data: " + `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}` + done, true, OaiChatToResponsesStreamHandler, common.GetPointer(0)},
+		{"chat via responses zero", `{"status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, false, OaiResponsesToChatHandler, common.GetPointer(0)},
+		{"chat via responses stream zero", text + "data: " + `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}` + done, true, OaiResponsesToChatStreamHandler, common.GetPointer(0)},
+		{"chat missing", `{"choices":[{"message":{"content":"delivered"}}]}`, false, OpenaiHandler, nil},
+		{"chat explicit zero", `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`, false, OpenaiHandler, common.GetPointer(0)},
+		{"chat output only", `{"choices":[{"message":{"content":"hello"}}],"usage":{"completion_tokens":7,"total_tokens":7}}`, false, OpenaiHandler, common.GetPointer(7)},
+		{"chat stream missing", abnormalSettleContentChunk + "data: [DONE]\n\n", true, OaiStreamHandler, nil},
+		{"chat stream zero", "data: " + `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}` + done, true, OaiStreamHandler, common.GetPointer(0)},
+		{"responses stream missing", text + "data: " + `{"type":"response.completed","response":{}}` + done, true, OaiResponsesStreamHandler, nil},
+		{"responses stream input only", text + "data: " + `{"type":"response.completed","response":{"usage":{"input_tokens":4,"total_tokens":4}}}` + done, true, OaiResponsesStreamHandler, common.GetPointer(4)},
+		{"responses stream explicit zero", text + "data: " + `{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}` + done, true, OaiResponsesStreamHandler, common.GetPointer(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, resp, info := newOrganizationRelayUsageTest(t, tc.body, tc.stream)
+			usage, apiErr := tc.handler(c, info, resp)
+			require.Nil(t, apiErr)
+			service.PostTextConsumeQuota(c, info, usage, nil)
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.expected, session.SyncActualQuota)
+			if tc.expected == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Zero(t, session.RefundedQuota)
+				assert.Zero(t, latestConsumeLog(t).Quota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+				assert.Equal(t, *tc.expected, session.SettledQuota)
+			}
+		})
+	}
+}
+
+func TestOrganizationRelayToolOnlyUsage(t *testing.T) {
+	operation_setting.SetToolPriceForTest("verified_tool", 1)
+	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("verified_tool") })
+	for _, tc := range []struct {
+		name  string
+		fixed bool
+	}{{"by token", false}, {"fixed price", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, info := newOrganizationRelayUsageTest(t, "", false)
+			info.PriceData.UsePrice = tc.fixed
+			info.PriceData.ModelPrice = 1
+			info.CountBillableToolCall(dto.BuildInCallFunctionCall, "verified_tool")
+			usage := service.ResponseText2Usage(c, "delivered", "gpt-4o", 100)
+			require.Positive(t, usage.CompletionTokens)
+			service.PostTextConsumeQuota(c, info, usage, nil)
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+			assert.Equal(t, common.QuotaRound(common.QuotaPerUnit/1000), session.SettledQuota)
+			entry := latestConsumeLog(t)
+			assert.Zero(t, entry.PromptTokens)
+			assert.Zero(t, entry.CompletionTokens)
 		})
 	}
 }

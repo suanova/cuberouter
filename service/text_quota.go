@@ -216,7 +216,7 @@ func calculateTextToolCallSurcharge(ctx *gin.Context, relayInfo *relaycommon.Rel
 			items = collectToolSurchargeItem(items, name, tool.CallCount, summary.ModelName)
 		}
 	}
-	if relayInfo.RelayMode != relayconstant.RelayModeResponses &&
+	if relayInfo.RelayMode != relayconstant.RelayModeResponses && (!relayInfo.OrganizationSyncAttempt || summary.TotalTokens > 0) &&
 		strings.HasSuffix(summary.ModelName, "search-preview") {
 		items = collectToolSurchargeItem(items, dto.BuildInToolWebSearchPreview, 1, summary.ModelName)
 	}
@@ -363,7 +363,8 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 	summary.ToolCallSurchargeQuota = calculateTextToolCallSurcharge(ctx, relayInfo, &summary)
 
 	var audioInputQuota decimal.Decimal
-	if !relayInfo.PriceData.UsePrice {
+	// A verified tool call alone does not prove the model's fixed price is due.
+	if !relayInfo.PriceData.UsePrice || (relayInfo.OrganizationSyncAttempt && summary.TotalTokens == 0) {
 		baseTokens := dPromptTokens
 
 		var cachedTokensWithRatio decimal.Decimal
@@ -464,11 +465,19 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
+	localCount := common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens)
+	reported := originUsage != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyUpstreamUsageMissing) && !localCount
+	unverified := relayInfo.OrganizationSyncAttempt && !reported
 	billingUsage := effectiveBillingUsage(usage)
+	if unverified {
+		// Discard estimates before pricing. A separately observed tool call
+		// proves its own surcharge, never the estimated tokens or a tiered fee.
+		billingUsage = &dto.Usage{}
+	}
 	if usage == nil {
 		extraContent = append(extraContent, "上游无计费信息")
 	}
-	if originUsage != nil {
+	if originUsage != nil && !unverified {
 		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, billingUsage, relayInfo.GetFinalRequestRelayFormat())
 	}
 
@@ -477,7 +486,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	var tieredResult *billingexpr.TieredResult
 	tieredBillingApplied := false
-	if originUsage != nil {
+	if originUsage != nil && !unverified {
 		var tieredUsedVars map[string]bool
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 			tieredUsedVars = billingexpr.UsedVars(snap.ExprString)
@@ -512,11 +521,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, fmt.Sprintf("Audio Input 花费 %s", logger.LogQuota(common.QuotaFromDecimal(q))))
 	}
 
-	// An adapter may normalize absent usage to zero or fill in a local
-	// prompt estimate. Neither proves usage without output or a billed tool.
-	localCount := common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens)
-	reported := originUsage != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyUpstreamUsageMissing) && !localCount
-	evidence := summary.CompletionTokens > 0 || !summary.ToolCallSurchargeQuota.IsZero() ||
+	evidence := !summary.ToolCallSurchargeQuota.IsZero() ||
 		(reported && (!relayInfo.AbnormalStreamSettled || summary.TotalTokens > 0))
 	if relayInfo.OrganizationSyncAttempt && !evidence {
 		// Do not include the estimate in channel spend or the consume log.

@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
@@ -233,8 +234,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 		err := common.Unmarshal([]byte(secondLastStreamData), &streamResp)
 		if err == nil && streamResp.Usage != nil &&
-			streamResp.Usage.PromptTokens > 0 &&
-			(streamResp.Usage.CompletionTokens > 0 || streamResp.Usage.TotalTokens > 0) {
+			((info.OrganizationSyncAttempt && service.ValidUsage(streamResp.Usage)) ||
+				(streamResp.Usage.PromptTokens > 0 && (streamResp.Usage.CompletionTokens > 0 || streamResp.Usage.TotalTokens > 0))) {
 			usage = dto.MergeUsageNonZero(usage, streamResp.Usage)
 			containStreamUsage = true
 			usageFrame = secondLastStreamData
@@ -247,6 +248,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
+	if info.OrganizationSyncAttempt && !containStreamUsage && (hasChatTokenCounts(lastStreamData) || hasChatTokenCounts(secondLastStreamData)) {
+		// An explicit zero is different from a missing usage frame.
+		containStreamUsage = true
+	}
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
@@ -329,6 +334,13 @@ func collectStreamFunctionCallNames(data string, seen map[string]struct{}, names
 	}
 }
 
+// Chat DTOs store usage by value. Check the wire data when zero counts
+// could mean either missing usage or an explicit report of zero tokens.
+func hasChatTokenCounts(data string) bool {
+	usage := gjson.Get(data, "usage")
+	return usage.Get("prompt_tokens").Type == gjson.Number || usage.Get("completion_tokens").Type == gjson.Number
+}
+
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
@@ -382,16 +394,18 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	usageModified := false
-	if simpleResponse.Usage.PromptTokens == 0 {
+	if info.OrganizationSyncAttempt {
+		// Never fill a missing prompt with an estimate alongside real output.
+		if simpleResponse.Usage.PromptTokens == 0 && simpleResponse.Usage.CompletionTokens == 0 {
+			common.SetContextKey(c, constant.ContextKeyUpstreamUsageMissing, !hasChatTokenCounts(string(responseBody)))
+		}
+	} else if simpleResponse.Usage.PromptTokens == 0 {
 		completionTokens := simpleResponse.Usage.CompletionTokens
 		if completionTokens == 0 {
 			for _, choice := range simpleResponse.Choices {
 				ctkm := service.CountTextToken(choice.Message.StringContent()+choice.Message.GetReasoningContent(), info.UpstreamModelName)
 				completionTokens += ctkm
 			}
-		}
-		if info.OrganizationSyncAttempt && completionTokens == 0 {
-			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 		}
 		fallbackUsage := &dto.Usage{
 			PromptTokens:     info.GetEstimatePromptTokens(),

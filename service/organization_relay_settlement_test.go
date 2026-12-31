@@ -175,6 +175,11 @@ func TestOrganizationRelayReviewExpiry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, n)
 	require.Error(t, SettleBilling(&gin.Context{}, info, 15))
+	var released model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&released, session.Id).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusRefunded, released.Status)
+	assert.Nil(t, released.SyncActualQuota, "releasing an expired hold cannot establish zero upstream usage")
+	assert.Equal(t, errOrganizationUsageUnknown.Error(), released.ErrorMessage)
 	var org model.Organization
 	require.NoError(t, model.DB.First(&org, info.OrganizationId).Error)
 	assert.Zero(t, org.UsedQuota)
@@ -325,7 +330,12 @@ func TestOrganizationRelayFailureEvidence(t *testing.T) {
 		unknown bool
 	}{
 		{"before send", types.NewError(errors.New("conversion"), types.ErrorCodeConvertRequestFailed), false},
-		{"upstream refused", types.NewError(errors.New("rejected"), types.ErrorCodeBadResponseStatusCode, types.ErrOptionWithUpstreamStatus(403)), false},
+		{"bare forbidden", types.NewError(errors.New("rejected"), types.ErrorCodeBadResponseStatusCode, types.ErrOptionWithUpstreamStatus(403)), true},
+		{"ambiguous 4xx", types.WithOpenAIError(types.OpenAIError{Type: "upstream_error", Message: "rate_limit_error"}, 429), true},
+		{"ambiguous 200", types.WithOpenAIError(types.OpenAIError{Type: "server_error", Message: "unknown"}, 200), true},
+		{"upstream refused", types.WithOpenAIError(types.OpenAIError{Type: "permission_error", Message: "rejected"}, 403), false},
+		{"rate limited", types.WithOpenAIError(types.OpenAIError{Code: "rate_limit_exceeded", Message: "rejected"}, 429), false},
+		{"provider authentication", types.WithClaudeError(types.ClaudeError{Type: "authentication_error", Message: "invalid key"}, 401), false},
 		{"uncommitted Studio output", types.NewError(errors.New("not committed"), "studio_result_not_committed"), false},
 		{"embedded refusal", types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Message: "rejected", Code: types.ErrorCodeInvalidRequest}, 200), false},
 		{"server failure", types.NewError(errors.New("unknown"), types.ErrorCodeBadResponseStatusCode, types.ErrOptionWithUpstreamStatus(500)), true},

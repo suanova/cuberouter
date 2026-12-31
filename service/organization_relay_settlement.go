@@ -67,6 +67,32 @@ func BeginOrganizationRelay(info *relaycommon.RelayInfo) *types.NewAPIError {
 	return nil
 }
 
+// A bare HTTP status (even 4xx) does not prove refusal before execution.
+// Match structured provider errors, never messages or mapped client statuses.
+func knownOrganizationRelayRefusal(failure *types.NewAPIError, status int, stream bool) bool {
+	if status != failure.GetUpstreamStatus() {
+		return false
+	}
+	if status == 200 {
+		if stream {
+			return false
+		}
+	} else if status < 400 || status >= 500 || status == 408 || status == 409 || status == 499 {
+		return false
+	}
+	if failure.GetErrorType() != types.ErrorTypeOpenAIError && failure.GetErrorType() != types.ErrorTypeClaudeError {
+		return false
+	}
+	for _, reason := range []string{string(failure.GetErrorCode()), failure.ToOpenAIError().Type} {
+		switch reason {
+		case "invalid_request", "invalid_request_error", "authentication_error", "invalid_api_key", "permission_error",
+			"permission_denied", "model_not_found", "context_length_exceeded", "rate_limit_error", "rate_limit_exceeded", "insufficient_quota":
+			return true
+		}
+	}
+	return false
+}
+
 // FinishOrganizationRelayFailure returns true when neither retry nor an
 // automatic refund is safe. Never infer delivery from a mapped HTTP status.
 func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo, failure *types.NewAPIError) bool {
@@ -80,20 +106,8 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 	if failure.Diagnostics != nil && failure.Diagnostics.StatusCode > 0 {
 		status = failure.Diagnostics.StatusCode
 	}
-	// Server failures and unreadable responses can follow billable execution.
-	// Only a clear refusal or independent evidence of non-delivery permits retry.
-	rejected := status >= 400 && status < 500 && status != 408 && status != 409 && status != 499
-	// Some providers return a structured refusal in a successful HTTP response.
-	if status == 200 && failure.GetUpstreamStatus() == 200 && !info.IsStream &&
-		(failure.GetErrorType() == types.ErrorTypeOpenAIError || failure.GetErrorType() == types.ErrorTypeClaudeError) {
-		rejected = true
-	}
+	rejected := knownOrganizationRelayRefusal(failure, status, info.IsStream)
 	switch failure.GetErrorCode() {
-	case types.ErrorCodeBadResponseBody, types.ErrorCodeEmptyResponse, types.ErrorCodeBadResponse, types.ErrorCodeReadResponseBodyFailed:
-		// OpenAI-shaped local parser errors do not prove that the provider refused.
-		if status == 200 {
-			rejected = false
-		}
 	case types.ErrorCodeViolationFeeGrokCSAM, types.ErrorCodePromptBlocked, "studio_output_review", "studio_result_not_committed":
 		rejected = true
 	case types.ErrorCodeInvalidRequest, types.ErrorCodeReadRequestBodyFailed, types.ErrorCodeBadRequestBody,

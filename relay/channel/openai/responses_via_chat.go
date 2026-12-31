@@ -47,7 +47,9 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(fmt.Errorf("expected OpenAI responses response, got %T", convertResult.Value), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 	usage := convertResult.Usage
-	if usage == nil || usage.TotalTokens == 0 {
+	if info.OrganizationSyncAttempt && hasChatTokenCounts(string(body)) {
+		usage = relayconvert.UsageFromChatUsage(&chatResp.Usage)
+	} else if usage == nil || usage.TotalTokens == 0 {
 		text := service.ExtractOutputTextFromResponses(responsesResp)
 		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
 		responsesResp.Usage = relayconvert.UsageFromChatUsage(usage)
@@ -118,6 +120,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 
+	var reported *dto.Usage
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			sr.Stop(streamErr)
@@ -149,6 +152,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		if chunk.Usage != nil && info.OrganizationSyncAttempt && hasChatTokenCounts(data) {
+			reported = chunk.Usage
+		}
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &chunk)
 		if err != nil {
 			if failResponsesStream(err) {
@@ -173,22 +179,22 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	})
 
-	if streamErr != nil {
-		if streamErr.GetErrorCode() == types.ErrorCodeStreamClientClosed {
-			usage := state.Usage()
-			if usage == nil || usage.TotalTokens == 0 {
-				usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-				state.SetUsage(usage)
-			}
-			settleClientWriteFailure(usage)
-		}
+	if streamErr != nil && streamErr.GetErrorCode() != types.ErrorCodeStreamClientClosed {
 		return nil, streamErr
 	}
 
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
-		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		if reported != nil {
+			usage = relayconvert.UsageFromChatUsage(reported)
+		} else {
+			usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		}
 		state.SetUsage(usage)
+	}
+	if streamErr != nil {
+		settleClientWriteFailure(usage)
+		return nil, streamErr
 	}
 
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)

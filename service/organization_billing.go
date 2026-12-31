@@ -1077,7 +1077,8 @@ func ClaimExpiredOrganizationBillingSessions(limit int, now int64) ([]model.Orga
 			continue
 		}
 		if candidate.Status == model.OrganizationBillingSessionStatusReview {
-			common.SysError(fmt.Sprintf("organization review expired without evidence, releasing hold: session=%d", session.Id))
+			common.SysError(fmt.Sprintf("organization review expired without evidence, releasing hold: session=%d organization=%d held_quota=%d deadline=%d provider_usage=unknown",
+				session.Id, session.OrganizationId, session.PreConsumedQuota, candidate.ExpiresAt))
 		}
 		claimed = append(claimed, *session)
 	}
