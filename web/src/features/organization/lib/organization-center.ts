@@ -228,6 +228,13 @@ export function getOrganizationTabs(
       limitedView: false,
     },
     {
+      key: 'asset-libraries',
+      // Reads reuse the wide-data grant: only the caller who may read the
+      // roster sees which asset libraries the organization configured.
+      visible: capabilities.can_view_organization_wide_data,
+      limitedView: false,
+    },
+    {
       key: 'settings',
       visible:
         !readOnly &&

@@ -485,6 +485,49 @@ export interface OrganizationTokenBatchCreateResult {
 }
 
 // ============================================================================
+// Organization Asset Libraries
+// ============================================================================
+
+/**
+ * One Volcengine Ark asset library an organization configured for its
+ * members' video generation.
+ *
+ * Only masked credentials ever come back from the API — the full keys are
+ * write-only — so the table can show that a credential is set without
+ * revealing it.
+ */
+export interface OrganizationAssetLibrary {
+  id: number
+  library_id: string
+  provider: string
+  access_key_masked: string
+  secret_key_masked: string
+  project_name: string
+  endpoint: string
+  region: string
+  qps: number
+  created_at: number
+  updated_at: number
+}
+
+/**
+ * The writable fields of an asset library.
+ *
+ * `library_id` is only meaningful on create; update addresses the library by
+ * path and ignores it. On update, omitting both credentials keeps the stored
+ * pair, while supplying both replaces it — supplying exactly one is invalid.
+ */
+export interface OrganizationAssetLibraryInput {
+  library_id?: string
+  access_key?: string
+  secret_key?: string
+  project_name?: string
+  endpoint?: string
+  region?: string
+  qps?: number
+}
+
+// ============================================================================
 // Logs
 // ============================================================================
 

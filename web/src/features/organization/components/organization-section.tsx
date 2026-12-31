@@ -20,6 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   BarChart3,
   LayoutDashboard,
+  LibraryBig,
   ListChecks,
   KeyRound,
   MailPlus,
@@ -59,6 +60,7 @@ const ORGANIZATION_SECTION_ICONS: Record<
   usage: BarChart3,
   tasks: ListChecks,
   'audit-logs': ShieldCheck,
+  'asset-libraries': LibraryBig,
   settings: Settings2,
 }
 

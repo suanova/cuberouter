@@ -19,9 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
-import type { OrganizationCapabilities } from '@/lib/account-context'
-
 import type { OrganizationMemberRow } from '@/features/organization/types'
+import type { OrganizationCapabilities } from '@/lib/account-context'
 
 /** Where one organization's platform page lives. Spelled out rather than
  * derived, because the router needs the literal for its own route types. */
@@ -49,6 +48,7 @@ export const PLATFORM_ORGANIZATION_TAB_KEYS = [
   'tasks',
   'usage',
   'audit-logs',
+  'asset-libraries',
   'join-rules',
   'owner-repair',
 ] as const
@@ -80,6 +80,7 @@ export const PLATFORM_ORGANIZATION_TAB_LABEL_KEYS: Record<
   tasks: 'Tasks',
   usage: 'Usage',
   'audit-logs': 'Audit Logs',
+  'asset-libraries': 'Asset Libraries',
   'join-rules': 'Join Rules',
   'owner-repair': 'Transfer Ownership',
 }
@@ -95,7 +96,9 @@ export function normalizePlatformOrganizationTabKey(
   // resolves to the tab it names.
   const segment = segments.at(-1) ?? ''
   const canonical = PLATFORM_ORGANIZATION_LEGACY_TAB_ALIASES[segment] ?? segment
-  return (PLATFORM_ORGANIZATION_TAB_KEYS as readonly string[]).includes(canonical)
+  return (PLATFORM_ORGANIZATION_TAB_KEYS as readonly string[]).includes(
+    canonical
+  )
     ? (canonical as PlatformOrganizationTabKey)
     : PLATFORM_ORGANIZATION_DEFAULT_TAB
 }
@@ -153,9 +156,13 @@ export function getPlatformOrganizationDetailActions(input: {
   return {
     readOnly,
     canEdit: writesAllowed && capabilities.can_update_organization,
-    canDisable: writesAllowed && status === 'active' &&
+    canDisable:
+      writesAllowed &&
+      status === 'active' &&
       capabilities.can_disable_organization,
-    canEnable: writesAllowed && status === 'disabled' &&
+    canEnable:
+      writesAllowed &&
+      status === 'disabled' &&
       capabilities.can_enable_organization,
     // Adjusting the quota is the second half of an edit the administrator
     // already has: the drawer sends it only when the remaining quota moved.
@@ -200,6 +207,10 @@ export function getPlatformOrganizationTabs(input: {
     { key: 'tasks', visible: capabilities.can_view_organization_logs },
     { key: 'usage', visible: capabilities.can_view_organization_usage },
     { key: 'audit-logs', visible: capabilities.can_view_audit },
+    {
+      key: 'asset-libraries',
+      visible: capabilities.can_view_organization_wide_data,
+    },
     // The join rules decide who becomes a member, so unlike every other section
     // here they are not read from the capability set — the backend answers every
     // platform administrator with the same one, root or not.

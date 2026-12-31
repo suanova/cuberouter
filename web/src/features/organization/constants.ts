@@ -151,6 +151,7 @@ export const ORGANIZATION_DETAIL_TAB_KEYS = [
   'usage',
   'tasks',
   'audit-logs',
+  'asset-libraries',
   'settings',
 ] as const
 
@@ -181,6 +182,7 @@ export const ORGANIZATION_TAB_LABEL_KEYS: Record<
   usage: 'Usage',
   tasks: 'Task Logs',
   'audit-logs': 'Audit Logs',
+  'asset-libraries': 'Asset Libraries',
   settings: 'Settings',
 }
 

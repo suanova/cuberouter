@@ -139,6 +139,8 @@ describe('organizationCapabilitiesSchema', () => {
       can_manage_member_discounts: false,
       can_manage_member_models: false,
       can_manage_member_quotas: false,
+      can_manage_organization_asset_libraries: false,
+      can_manage_member_asset_libraries: false,
       can_manage_organization_exchange_rate: false,
       can_transfer_owner: false,
       can_add_members_directly: false,
@@ -163,6 +165,18 @@ describe('organizationCapabilitiesSchema', () => {
     )
 
     expect(parsed.can_manage_member_quotas).toBe(true)
+  })
+
+  test('parses the asset library management grants', () => {
+    const parsed = organizationCapabilitiesSchema.parse(
+      capabilities({
+        can_manage_organization_asset_libraries: true,
+        can_manage_member_asset_libraries: true,
+      })
+    )
+
+    expect(parsed.can_manage_organization_asset_libraries).toBe(true)
+    expect(parsed.can_manage_member_asset_libraries).toBe(true)
   })
 })
 

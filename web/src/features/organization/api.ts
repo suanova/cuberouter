@@ -36,6 +36,8 @@ import type {
   MemberQuota,
   MemberRestrictionOptions,
   OrganizationApiResponse,
+  OrganizationAssetLibrary,
+  OrganizationAssetLibraryInput,
   OrganizationAuditLogRow,
   OrganizationBillingMonthlySummaryResponse,
   OrganizationBillingRecord,
@@ -335,6 +337,82 @@ export async function updateOrganizationExchangeRate(
   const res = await api.put(
     `${organizationResourceBase(surface, organizationId)}/exchange-rate`,
     data
+  )
+  return res.data
+}
+
+// ============================================================================
+// Organization Asset Libraries
+// ============================================================================
+
+/**
+ * The organization's asset libraries. The view carries masked credentials
+ * only; the full keys are write-only.
+ */
+export async function listOrganizationAssetLibraries(
+  surface: OrganizationSurface,
+  organizationId: number
+): Promise<OrganizationApiResponse<{ items: OrganizationAssetLibrary[] }>> {
+  const res = await api.get(
+    `${organizationResourceBase(surface, organizationId)}/asset-libraries`
+  )
+  return res.data
+}
+
+/**
+ * Creates an asset library. The dialog renders the refusal next to the fields,
+ * so the request skips the interceptor's toast and lets the caller show it in
+ * place.
+ */
+export async function createOrganizationAssetLibrary(
+  surface: OrganizationSurface,
+  organizationId: number,
+  data: OrganizationAssetLibraryInput
+): Promise<OrganizationApiResponse<OrganizationAssetLibrary>> {
+  const res = await api.post(
+    `${organizationResourceBase(surface, organizationId)}/asset-libraries`,
+    data,
+    { skipErrorHandler: true, skipBusinessError: true }
+  )
+  return res.data
+}
+
+/**
+ * Updates an asset library by its immutable id. Omitting both credentials
+ * keeps the stored pair; supplying both replaces it.
+ */
+export async function updateOrganizationAssetLibrary(
+  surface: OrganizationSurface,
+  organizationId: number,
+  libraryId: string,
+  data: OrganizationAssetLibraryInput
+): Promise<OrganizationApiResponse<OrganizationAssetLibrary>> {
+  const res = await api.put(
+    `${organizationResourceBase(surface, organizationId)}/asset-libraries/${encodeURIComponent(libraryId)}`,
+    data,
+    { skipErrorHandler: true, skipBusinessError: true }
+  )
+  return res.data
+}
+
+/**
+ * Deletes an asset library. A library that still has assets is answered 409
+ * unless `force` is set; the caller resolves that refusal with a second
+ * confirmation before retrying.
+ */
+export async function deleteOrganizationAssetLibrary(
+  surface: OrganizationSurface,
+  organizationId: number,
+  libraryId: string,
+  force = false
+): Promise<ApiEnvelope> {
+  const res = await api.delete(
+    `${organizationResourceBase(surface, organizationId)}/asset-libraries/${encodeURIComponent(libraryId)}`,
+    {
+      params: force ? { force: 'true' } : undefined,
+      skipErrorHandler: true,
+      skipBusinessError: true,
+    }
   )
   return res.data
 }

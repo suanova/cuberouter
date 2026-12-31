@@ -253,7 +253,7 @@ function LibraryRow(props: LibraryRowProps) {
                 />
               </FormControl>
               <FormDescription>
-                {t('Must match the Ark project of the inference keys.')}
+                {t('Must match the Ark project of the upstream API keys.')}
               </FormDescription>
               <FormMessage />
             </FormItem>

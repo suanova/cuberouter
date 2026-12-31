@@ -52,6 +52,8 @@ function capabilities(
     can_manage_member_discounts: false,
     can_manage_member_models: false,
     can_manage_member_quotas: false,
+    can_manage_organization_asset_libraries: false,
+    can_manage_member_asset_libraries: false,
     can_manage_organization_exchange_rate: false,
     can_transfer_owner: false,
     can_add_members_directly: false,
@@ -84,6 +86,8 @@ function ownerCapabilities(
     can_disable_organization: true,
     can_enable_organization: true,
     can_manage_members: true,
+    can_manage_organization_asset_libraries: true,
+    can_manage_member_asset_libraries: true,
     can_transfer_owner: true,
     can_add_members_directly: true,
     can_exit_organization: true,
@@ -136,6 +140,9 @@ describe('normalizeOrganizationTabKey', () => {
     expect(normalizeOrganizationTabKey('organizations/12/audit')).toBe(
       'audit-logs'
     )
+    expect(
+      normalizeOrganizationTabKey('/organizations/12/asset-libraries')
+    ).toBe('asset-libraries')
   })
 
   test('falls back to the overview for anything unrecognized', () => {
@@ -221,6 +228,7 @@ describe('getOrganizationTabs', () => {
       'logs',
       'tasks',
       'audit-logs',
+      'asset-libraries',
       'settings',
     ])
   })
@@ -248,6 +256,29 @@ describe('getOrganizationTabs', () => {
 
     expect(keys).toContain('overview')
     expect(keys).toContain('members')
+  })
+
+  test('shows the asset libraries tab only with the wide-data grant', () => {
+    const withWideData = getOrganizationTabs({
+      capabilities: capabilities({
+        can_view_organization: true,
+        can_view_organization_wide_data: true,
+      }),
+      status: 'active',
+    })
+    const tab = withWideData.find((item) => item.key === 'asset-libraries')
+    expect(tab).toMatchObject({
+      labelKey: 'Asset Libraries',
+      limitedView: false,
+    })
+
+    const withoutWideData = getOrganizationTabs({
+      capabilities: memberCapabilities(),
+      status: 'active',
+    })
+    expect(withoutWideData.some((item) => item.key === 'asset-libraries')).toBe(
+      false
+    )
   })
 
   test('wide-data access removes the narrowed flag from the log sections', () => {
@@ -312,6 +343,7 @@ describe('getOrganizationTabs', () => {
       'logs',
       'tasks',
       'audit-logs',
+      'asset-libraries',
       'settings',
     ])
   })
