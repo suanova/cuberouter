@@ -129,7 +129,7 @@ export async function getChannelOps(): Promise<ChannelOpsResponse> {
  */
 export async function createChannel(
   data: AddChannelRequest
-): Promise<{ success: boolean; message?: string }> {
+): Promise<{ success: boolean; message?: string; data?: { ids: number[] } }> {
   const res = await api.post('/api/channel', data, channelActionConfig())
   return res.data
 }

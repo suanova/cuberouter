@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import {
   Plus,
   MoreHorizontal,
@@ -106,7 +107,7 @@ export function ChannelsPrimaryButtons() {
 
   return (
     <>
-      <div className='flex items-center gap-2'>
+      <div className='flex flex-wrap items-center gap-2'>
         {/* Desktop: Toggle switches visible */}
         <div className='hidden items-center gap-2 rounded-md border px-3 py-1.5 sm:flex'>
           <ListChecks className='text-muted-foreground h-4 w-4' />
@@ -146,6 +147,21 @@ export function ChannelsPrimaryButtons() {
             onCheckedChange={handleIdSortToggle}
           />
         </div>
+
+        {hasPermission(
+          currentUser,
+          ADMIN_PERMISSION_RESOURCES.CHANNEL,
+          ADMIN_PERMISSION_ACTIONS.READ
+        ) && (
+          <Button
+            size='sm'
+            variant='outline'
+            render={<Link to='/channels/onboarding' />}
+          >
+            <ArrowUpFromLine />
+            {t('Model onboarding')}
+          </Button>
+        )}
 
         {/* Create Channel */}
         <Tooltip>

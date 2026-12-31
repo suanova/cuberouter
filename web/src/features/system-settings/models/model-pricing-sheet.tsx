@@ -142,6 +142,8 @@ type ModelPricingSheetProps = {
   isSaving?: boolean
   /** Hide raw expression editing and auto-generate expressions for 1h cache write. */
   simplePricingOnly?: boolean
+  lockedCompletionRatio?: number
+  saveLabel?: string
 }
 
 type ModelPricingEditorPanelProps = Omit<
@@ -161,7 +163,16 @@ export const ModelPricingSheet = forwardRef<
   ModelPricingEditorPanelHandle,
   ModelPricingSheetProps
 >(function ModelPricingSheet(
-  { open, onOpenChange, editData, onSave, isSaving, simplePricingOnly },
+  {
+    open,
+    onOpenChange,
+    editData,
+    onSave,
+    isSaving,
+    simplePricingOnly,
+    lockedCompletionRatio,
+    saveLabel,
+  },
   ref
 ) {
   const { t } = useTranslation()
@@ -184,6 +195,8 @@ export const ModelPricingSheet = forwardRef<
           onSave={onSave}
           isSaving={isSaving}
           simplePricingOnly={simplePricingOnly}
+          lockedCompletionRatio={lockedCompletionRatio}
+          saveLabel={saveLabel}
           className='h-full rounded-none border-0'
         />
       </SheetContent>
@@ -195,7 +208,15 @@ export const ModelPricingEditorPanel = forwardRef<
   ModelPricingEditorPanelHandle,
   ModelPricingEditorPanelProps
 >(function ModelPricingEditorPanel(
-  { editData, className, onSave, isSaving, simplePricingOnly = false },
+  {
+    editData,
+    className,
+    onSave,
+    isSaving,
+    simplePricingOnly = false,
+    lockedCompletionRatio,
+    saveLabel,
+  },
   ref
 ) {
   const { t } = useTranslation()
@@ -722,6 +743,10 @@ export const ModelPricingEditorPanel = forwardRef<
 
     laneConfigs.forEach(({ key }) => {
       const ratioField = ratioFieldByLane[key]
+      if (key === 'completion' && lockedCompletionRatio != null) {
+        setFormValue('completionRatio', lockedCompletionRatio.toString())
+        return
+      }
       if (!nextLaneEnabled[key]) {
         setFormValue(ratioField, '')
         return
@@ -741,6 +766,12 @@ export const ModelPricingEditorPanel = forwardRef<
   const handlePromptPriceChange = (value: string) => {
     if (!numericDraftRegex.test(value)) return
     setPromptPrice(value)
+    if (lockedCompletionRatio != null) {
+      const input = toNumberOrNull(value)
+      const completion =
+        input == null ? '' : formatPricingNumber(input * lockedCompletionRatio)
+      setLanePrices((previous) => ({ ...previous, completion }))
+    }
     syncLaneRatios(value, lanePrices, laneEnabled)
   }
 
@@ -1134,7 +1165,7 @@ export const ModelPricingEditorPanel = forwardRef<
       !!editData?.price &&
       [
         editData.ratio,
-        editData.completionRatio,
+        lockedCompletionRatio == null ? editData.completionRatio : undefined,
         editData.cacheRatio,
         editData.createCacheRatio,
         editData.imageRatio,
@@ -1191,6 +1222,7 @@ export const ModelPricingEditorPanel = forwardRef<
     createCache1hEnabled,
     createCache1hPrice,
     editData,
+    lockedCompletionRatio,
     laneEnabled,
     lanePrices,
     pricingMode,
@@ -1686,6 +1718,10 @@ export const ModelPricingEditorPanel = forwardRef<
                                     )}
                                     value={lanePrices[lane.key]}
                                     enabled={laneEnabled[lane.key]}
+                                    disabled={
+                                      lane.key === 'completion' &&
+                                      lockedCompletionRatio != null
+                                    }
                                     onEnabledChange={(checked) =>
                                       handleLaneToggle(lane.key, checked)
                                     }
@@ -1700,9 +1736,6 @@ export const ModelPricingEditorPanel = forwardRef<
                                   placeholder={usdPriceToDisplay(6)}
                                   value={createCache1hPrice}
                                   enabled={createCache1hEnabled}
-                                  hint={t(
-                                    'Saved as an expression automatically when enabled.'
-                                  )}
                                   onEnabledChange={(checked) => {
                                     setCreateCache1hEnabled(checked)
                                     if (!checked) setCreateCache1hPrice('')
@@ -2030,7 +2063,9 @@ export const ModelPricingEditorPanel = forwardRef<
                     className='w-full sm:w-auto'
                   >
                     <Save data-icon='inline-start' />
-                    {isSaving ? t('Saving...') : t('Save model prices')}
+                    {isSaving
+                      ? t('Saving...')
+                      : (saveLabel ?? t('Save model prices'))}
                   </Button>
                 )}
               </div>

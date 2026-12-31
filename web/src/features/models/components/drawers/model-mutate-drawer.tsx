@@ -19,7 +19,14 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
+import {
+  useEffect,
+  useEffectEvent,
+  useState,
+  useCallback,
+  useMemo,
+  useRef,
+} from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -33,7 +40,6 @@ import {
   sideDrawerHeaderClassName,
   sideDrawerSwitchItemClassName,
 } from '@/components/drawer-layout'
-import { JsonEditor } from '@/components/json-editor'
 import { TagInput } from '@/components/tag-input'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -94,9 +100,15 @@ import {
 import type { ModelSettings } from '@/features/system-settings/types'
 
 import { createModel, updateModel, getModel, getVendors } from '../../api'
-import { getNameRuleOptions, ENDPOINT_TEMPLATES } from '../../constants'
+import { getNameRuleOptions } from '../../constants'
+import {
+  notifyModelMetadataSaved,
+  useModelMetadataSync,
+} from '../../hooks/use-model-metadata-sync'
 import { modelsQueryKeys, vendorsQueryKeys, parseModelTags } from '../../lib'
+import { isInferredEndpoints } from '../../lib/endpoints'
 import type { Model } from '../../types'
+import { EndpointTags } from '../endpoint-tags'
 
 const extendedModelFormSchema = z.object({
   id: z.number().optional(),
@@ -128,6 +140,8 @@ export function ModelMutateDrawer({
 }: ModelMutateDrawerProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  useModelMetadataSync()
+  const [endpointConflict, setEndpointConflict] = useState(false)
   const currentModelId = currentRow?.id
   const isEditing = Boolean(currentModelId)
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -228,7 +242,9 @@ export function ModelMutateDrawer({
     return getOptionValue(systemOptionsData.data, defaultModelSettings)
   }, [systemOptionsData])
 
+  const waitingForModel = isEditing && !modelData?.data
   const form = useForm<ExtendedModelFormValues>({
+    disabled: waitingForModel,
     resolver: zodResolver(extendedModelFormSchema),
     defaultValues: {
       model_name: '',
@@ -253,11 +269,18 @@ export function ModelMutateDrawer({
     [modelSettings, watchedModelName]
   )
   const pricingSummary = pricingSnapshot
-    ? getPriceSummary(pricingSnapshot, t)
+    ? getPriceSummary(pricingSnapshot, t, true)
     : t('Not configured')
-  const pricingDetail = pricingSnapshot
-    ? getPriceDetail(pricingSnapshot, t)
-    : ''
+  const isUsageVideo = isTaskUsageVideoExpression(pricingSnapshot?.billingExpr)
+  const priceMode =
+    pricingSnapshot?.billingMode === 'tiered_expr'
+      ? t('Custom pricing')
+      : t(getModeLabel(pricingSnapshot?.billingMode))
+  const pricingDetail =
+    pricingSnapshot &&
+    (pricingSnapshot.billingMode !== 'tiered_expr' || isUsageVideo)
+      ? getPriceDetail(pricingSnapshot, t)
+      : ''
   const pricingEditData = useMemo<ModelRatioData | null>(() => {
     const name = watchedModelName.trim()
     if (!modelSettings || !name) return null
@@ -299,12 +322,19 @@ export function ModelMutateDrawer({
     }
   }, [modelSettings, queryClient, t])
 
-  // Load model data for editing
-  useEffect(() => {
-    if (open && isEditing && modelData?.data) {
-      const model = modelData.data
-      setOldModelName(model.model_name)
-      form.reset({
+  const { dirtyFields, defaultValues } = form.formState
+  const loadModel = useEffectEvent((model: Model) => {
+    const sameModel = defaultValues?.id === model.id
+    if (
+      sameModel &&
+      dirtyFields.endpoints &&
+      (model.endpoints ?? '') !== defaultValues?.endpoints
+    ) {
+      setEndpointConflict(true)
+    }
+    setOldModelName(model.model_name)
+    form.reset(
+      {
         id: model.id,
         model_name: model.model_name,
         description: model.description || '',
@@ -315,8 +345,18 @@ export function ModelMutateDrawer({
         name_rule: model.name_rule || 0,
         status: model.status === 1,
         sync_official: model.sync_official === 1,
-      })
-    } else if (open && !isEditing) {
+      },
+      { keepDirtyValues: sameModel }
+    )
+  })
+
+  useEffect(() => {
+    if (!open) {
+      form.reset()
+      setEndpointConflict(false)
+    } else if (isEditing && modelData?.data) {
+      loadModel(modelData.data)
+    } else if (!isEditing) {
       // Pre-fill model name if passed from missing models.
       const modelName = currentRow?.model_name || ''
       setOldModelName('')
@@ -336,10 +376,15 @@ export function ModelMutateDrawer({
 
   const onSubmit = useCallback(
     async (values: ExtendedModelFormValues): Promise<void> => {
+      if (endpointConflict) return
       setIsSubmitting(true)
       try {
         const submitData = {
           ...values,
+          // Keep automatic inference when only other model fields changed.
+          endpoints: isInferredEndpoints(values.endpoints)
+            ? ''
+            : values.endpoints,
           id: isEditing ? currentModelId : undefined,
           tags: Array.isArray(values.tags) ? values.tags.join(',') : '',
           status: values.status ? 1 : 0,
@@ -353,6 +398,13 @@ export function ModelMutateDrawer({
 
         if (response.success) {
           const finalModelName = values.model_name
+          const affectsRules =
+            values.name_rule !== 0 || Boolean(currentRow?.name_rule)
+          notifyModelMetadataSaved(
+            affectsRules || (isEditing && oldModelName !== finalModelName)
+              ? ''
+              : finalModelName
+          )
           if (
             isEditing &&
             oldModelName &&
@@ -388,7 +440,11 @@ export function ModelMutateDrawer({
               ? 'Model updated successfully'
               : 'Model created successfully'
           )
-          queryClient.invalidateQueries({ queryKey: modelsQueryKeys.lists() })
+          queryClient.invalidateQueries({ queryKey: modelsQueryKeys.all })
+          queryClient.invalidateQueries({
+            queryKey: ['channel-model-metadata'],
+          })
+          queryClient.invalidateQueries({ queryKey: ['pricing'] })
           queryClient.invalidateQueries({ queryKey: ['system-options'] })
           onOpenChange(false)
         } else {
@@ -402,6 +458,8 @@ export function ModelMutateDrawer({
     },
     [
       isEditing,
+      endpointConflict,
+      currentRow?.name_rule,
       currentModelId,
       queryClient,
       onOpenChange,
@@ -410,14 +468,6 @@ export function ModelMutateDrawer({
       t,
     ]
   )
-
-  const handleFillEndpointTemplate = (templateKey: string) => {
-    const template = ENDPOINT_TEMPLATES[templateKey]
-    if (template) {
-      const templateJson = JSON.stringify({ [templateKey]: template }, null, 2)
-      form.setValue('endpoints', templateJson)
-    }
-  }
 
   return (
     <>
@@ -621,57 +671,16 @@ export function ModelMutateDrawer({
 
               {/* Endpoints Configuration */}
               <SideDrawerSection>
-                <div className='flex items-center justify-between'>
-                  <h3 className='text-sm font-semibold'>{t('Endpoints')}</h3>
-                  <Select<string>
-                    items={Object.keys(ENDPOINT_TEMPLATES).map((key) => ({
-                      value: key,
-                      label: key,
-                    }))}
-                    onValueChange={(v) =>
-                      v !== null && handleFillEndpointTemplate(v)
-                    }
-                  >
-                    <SelectTrigger size='sm' className='w-[200px]'>
-                      <SelectValue placeholder={t('Load template...')} />
-                    </SelectTrigger>
-                    <SelectContent alignItemWithTrigger={false}>
-                      <SelectGroup>
-                        {Object.keys(ENDPOINT_TEMPLATES).map((key) => (
-                          <SelectItem key={key} value={key}>
-                            {key}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </div>
-
                 <FormField
                   control={form.control}
                   name='endpoints'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('Endpoint Configuration')}</FormLabel>
-                      <FormControl>
-                        <JsonEditor
-                          value={field.value || ''}
-                          onChange={field.onChange}
-                          keyPlaceholder='endpoint_type'
-                          valuePlaceholder='{"path": "/v1/...", "method": "POST"}'
-                          keyLabel='Endpoint Type'
-                          valueLabel='Configuration'
-                          valueType='any'
-                          emptyMessage={t(
-                            'No endpoints configured. Switch to JSON mode or add rows to define endpoints.'
-                          )}
-                        />
-                      </FormControl>
-                      <FormDescription>
-                        {t('Define API endpoints for this model (JSON format)')}
-                      </FormDescription>
-                      <FormMessage />
-                    </FormItem>
+                  render={({ field, formState }) => (
+                    <EndpointTags
+                      value={field.value}
+                      original={formState.defaultValues?.endpoints ?? ''}
+                      disabled={isSubmitting || waitingForModel}
+                      onChange={field.onChange}
+                    />
                   )}
                 />
               </SideDrawerSection>
@@ -685,7 +694,7 @@ export function ModelMutateDrawer({
                     </h3>
                     <p className='text-muted-foreground text-xs leading-5'>
                       {t(
-                        'Uses the same pricing editor as Model Pricing, with templates, expression mode and per-second / per-image tables.'
+                        'Global pricing applies to all channels using this model.'
                       )}
                     </p>
                   </div>
@@ -704,11 +713,7 @@ export function ModelMutateDrawer({
                     <div className='space-y-1.5'>
                       <div className='flex flex-wrap items-center gap-2'>
                         <Badge variant='outline'>
-                          {isTaskUsageVideoExpression(
-                            pricingSnapshot.billingExpr
-                          )
-                            ? t('Video pricing')
-                            : t(getModeLabel(pricingSnapshot.billingMode))}
+                          {isUsageVideo ? t('Video pricing') : priceMode}
                         </Badge>
                         <span className='text-sm font-medium'>
                           {pricingSummary}
@@ -790,7 +795,30 @@ export function ModelMutateDrawer({
             >
               {t('Cancel')}
             </SheetClose>
-            <Button form='model-form' type='submit' disabled={isSubmitting}>
+            {endpointConflict && (
+              <div role='alert' className='text-destructive text-sm'>
+                {t('Model metadata changed. Reload before saving.')}
+                <Button
+                  type='button'
+                  variant='link'
+                  size='sm'
+                  onClick={() => {
+                    if (!modelData?.data) return
+                    form.resetField('endpoints', {
+                      defaultValue: modelData.data.endpoints ?? '',
+                    })
+                    setEndpointConflict(false)
+                  }}
+                >
+                  {t('Discard draft and reload')}
+                </Button>
+              </div>
+            )}
+            <Button
+              form='model-form'
+              type='submit'
+              disabled={waitingForModel || isSubmitting || endpointConflict}
+            >
               {isSubmitting && (
                 <Loader2 className='mr-2 h-4 w-4 animate-spin' />
               )}
