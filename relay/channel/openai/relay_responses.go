@@ -89,15 +89,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 		sendResponsesStreamData(c, streamResponse, data)
+		// Capture partial consumption independently of completion and image delivery.
+		completed := streamResponse.Type == "response.completed" || streamResponse.Type == "response.done"
+		if (completed || (info.OrganizationSyncAttempt && streamResponse.Type == "response.incomplete")) &&
+			streamResponse.Response != nil && streamResponse.Response.Usage != nil {
+			sawUsage = sawUsage || hasReportedTokenCounts(data, "response.usage", "input_tokens", "output_tokens")
+			incomingUsage := relayconvert.NormalizeResponsesUsage(streamResponse.Response.Usage)
+			usage = dto.MergeUsageNonZero(usage, incomingUsage)
+		}
 		switch streamResponse.Type {
 		case "response.completed", "response.done":
 			sawCompleted = true
 			if streamResponse.Response != nil {
-				if streamResponse.Response.Usage != nil {
-					sawUsage = sawUsage || hasReportedTokenCounts(data, "response.usage", "input_tokens", "output_tokens")
-					incomingUsage := relayconvert.NormalizeResponsesUsage(streamResponse.Response.Usage)
-					usage = dto.MergeUsageNonZero(usage, incomingUsage)
-				}
 				if !imageCommitted {
 					if relaycommon.IsNonBillableResponsesStatus(streamResponse.Response.Status) {
 						imageCounter.Reset()

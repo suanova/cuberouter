@@ -120,6 +120,12 @@ func TestOrganizationRelayReportedTextUsage(t *testing.T) {
 		{"chat via responses stream zero", text + "data: " + `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}` + done, true, OaiResponsesToChatStreamHandler, common.GetPointer(0)},
 		{"chat missing", `{"choices":[{"message":{"content":"delivered"}}]}`, false, OpenaiHandler, nil},
 		{"chat contradictory total", `{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":0}}`, false, OpenaiHandler, nil},
+		{"chat contradictory cache", `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":4}}}`, false, OpenaiHandler, nil},
+		{"chat contradictory image", `{"choices":[],"usage":{"total_tokens":0,"prompt_tokens_details":{"image_tokens":4}}}`, false, OpenaiHandler, nil},
+		{"chat contradictory reasoning", `{"choices":[],"usage":{"total_tokens":0,"completion_tokens_details":{"reasoning_tokens":4}}}`, false, OpenaiHandler, nil},
+		{"chat contradictory nested billing", `{"choices":[],"usage":{"total_tokens":0,"billing_usage":{"openai_usage":{"prompt_tokens_details":{"cache_write_tokens":4}}}}}`, false, OpenaiHandler, nil},
+		{"chat nested native output", `{"choices":[],"usage":{"total_tokens":0,"billing_usage":{"openai_usage":{"output_tokens_details":{"reasoning_tokens":1}}}}}`, false, OpenaiHandler, nil},
+		{"responses contradictory output", `{"status":"completed","usage":{"total_tokens":0,"output_tokens_details":{"image_tokens":4}}}`, false, OaiResponsesHandler, nil},
 		{"chat explicit zero", `{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`, false, OpenaiHandler, common.GetPointer(0)},
 		{"chat output only", `{"choices":[{"message":{"content":"hello"}}],"usage":{"completion_tokens":7,"total_tokens":7}}`, false, OpenaiHandler, common.GetPointer(7)},
 		{"chat stream missing", abnormalSettleContentChunk + "data: [DONE]\n\n", true, OaiStreamHandler, nil},
@@ -147,6 +153,47 @@ func TestOrganizationRelayReportedTextUsage(t *testing.T) {
 				assert.Equal(t, *tc.expected, session.SettledQuota)
 			}
 		})
+	}
+}
+
+func TestOrganizationRelayIncompleteResponsesEvidence(t *testing.T) {
+	for _, route := range []struct {
+		name    string
+		handler func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+	}{
+		{"native", OaiResponsesStreamHandler},
+		{"converted", OaiResponsesToChatStreamHandler},
+	} {
+		for _, tc := range []struct {
+			name     string
+			usage    string
+			expected *int
+		}{
+			{"reported", `{"input_tokens":4,"output_tokens":2,"total_tokens":6}`, common.GetPointer(6)},
+			{"zero", `{"input_tokens":0,"output_tokens":0,"total_tokens":0}`, common.GetPointer(0)},
+			{"missing", `null`, nil},
+			{"conflicting", `{"total_tokens":0,"input_tokens_details":{"cached_creation_tokens":3}}`, nil},
+		} {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				body := `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n" +
+					`data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":` + tc.usage + `}}` + "\n\n"
+				c, resp, info := newOrganizationRelayUsageTest(t, body, true)
+				_, apiErr := route.handler(c, info, resp)
+				require.NotNil(t, apiErr)
+				assert.Equal(t, types.ErrorCodeStreamIncomplete, apiErr.GetErrorCode())
+				assert.True(t, types.IsSkipRetryError(apiErr))
+				var session model.OrganizationBillingSession
+				require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+				assert.Equal(t, tc.expected, session.SyncActualQuota)
+				if tc.expected == nil {
+					assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+					assert.Zero(t, session.RefundedQuota)
+				} else {
+					assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+					assert.Equal(t, *tc.expected, session.SettledQuota)
+				}
+			})
+		}
 	}
 }
 

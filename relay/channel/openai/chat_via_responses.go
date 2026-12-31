@@ -265,11 +265,13 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
-		if streamResp.Type == "response.completed" || streamResp.Type == "response.done" {
-			sawCompleted = true
-			if streamResp.Response != nil && streamResp.Response.Usage != nil && hasReportedTokenCounts(data, "response.usage", "input_tokens", "output_tokens") {
-				reported = streamResp.Response.Usage
-			}
+		completed := streamResp.Type == "response.completed" || streamResp.Type == "response.done"
+		sawCompleted = sawCompleted || completed
+		// A truncated response may report billable usage without proving completion.
+		if (completed || (info.OrganizationSyncAttempt && streamResp.Type == "response.incomplete")) &&
+			streamResp.Response != nil && streamResp.Response.Usage != nil &&
+			hasReportedTokenCounts(data, "response.usage", "input_tokens", "output_tokens") {
+			reported = streamResp.Response.Usage
 		}
 
 		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {

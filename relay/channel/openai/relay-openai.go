@@ -367,15 +367,25 @@ func hasReportedTokenCounts(data, path string, fields ...string) bool {
 	if !zero || total.Int() != 0 {
 		return false
 	}
-	// An explicit zero cannot override a positive detail or alternate counter.
-	for _, name := range []string{"prompt_tokens", "completion_tokens", "input_tokens", "output_tokens"} {
-		if usage.Get(name).Int() != 0 {
+	// Reuse the accounting DTO's checks for cache writes, image, reasoning,
+	// and other counters. OutputTokensDetails is a separate native alias.
+	var counts dto.Usage
+	if common.UnmarshalJsonStr(usage.Raw, &counts) != nil {
+		return false
+	}
+	for current := &counts; current != nil; {
+		if dto.HasOpenAIUsageTokens(current) ||
+			(current.OutputTokensDetails != nil && *current.OutputTokensDetails != (dto.OutputTokenDetails{})) {
 			return false
 		}
-		details := usage.Get(name + "_details")
-		if details.Get("audio_tokens").Int() != 0 || details.Get("text_tokens").Int() != 0 {
+		billing := current.BillingUsage
+		if billing == nil {
+			break
+		}
+		if dto.HasClaudeUsageTokens(billing.ClaudeUsage) || dto.HasGeminiUsageMetadataTokens(billing.GeminiUsageMetadata) {
 			return false
 		}
+		current = billing.OpenAIUsage
 	}
 	return true
 }
