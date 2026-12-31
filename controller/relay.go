@@ -171,9 +171,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	relayInfo.SetEstimatePromptTokens(tokens)
 
-	if err = helper.PrepareImagePricing(c, relayInfo, meta); err == nil {
-		_, err = helper.ModelPriceHelper(c, relayInfo, tokens, meta)
-	}
+	err = helper.PreparePrepaidPrice(c, relayInfo, tokens, meta)
 	// Paid token pricing always needs a prompt estimate, even if the
 	// optional analytics counter is disabled. Keep the free/fixed fast path.
 	if err == nil && !needCountToken && !relayInfo.PriceData.UsePrice && (relayInfo.PriceData.ModelRatio > 0 || relayInfo.TieredBillingSnapshot != nil) {
@@ -370,6 +368,8 @@ func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
 		meta.MaxTokens = int(lo.FromPtrOr(r.MaxOutputTokens, uint(0)))
 	case *dto.ClaudeRequest:
 		meta.MaxTokens = int(lo.FromPtr(r.MaxTokens))
+	case *dto.GeminiChatRequest:
+		meta.MaxTokens = int(lo.FromPtr(r.GenerationConfig.MaxOutputTokens))
 	case *dto.ImageRequest:
 		// Pricing for image requests depends on ImagePriceRatio; safe to compute even when CountToken is disabled.
 		return r.GetTokenCountMeta()

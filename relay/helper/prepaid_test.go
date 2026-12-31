@@ -39,11 +39,36 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPrepaidDefaultBeforeStrictPricing(t *testing.T) {
+	t.Setenv("PREPAID_DEFAULT_MAX_OUTPUT_TOKENS", "128")
+	saved := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(saved)) })
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"prepaid-expensive":300000}`))
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	request := &dto.GeneralOpenAIRequest{}
+	info := &relaycommon.RelayInfo{OriginModelName: "prepaid-expensive", UsingGroup: "default", Request: request, RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI}
+	meta := request.GetTokenCountMeta()
+	require.NoError(t, PreparePrepaidPrice(c, info, 500, meta))
+	require.NotNil(t, info.PriceData.PreConsumeDetail)
+	assert.Zero(t, info.PriceData.PreConsumeDetail.RequestMaxTokens)
+	assert.Zero(t, meta.MaxTokens)
+	assert.Nil(t, request.MaxTokens)
+	require.NoError(t, ApplyPrepaidBudget(info, 500, meta))
+	require.NotNil(t, request.MaxTokens)
+	assert.Equal(t, uint(128), *request.MaxTokens)
+	assert.GreaterOrEqual(t, info.PriceData.QuotaToPreConsume, (500+128)*300000)
+
+	// An explicit limit still takes precedence and must fail if too expensive.
+	request.MaxTokens = common.GetPointer(uint(8192))
+	require.Error(t, PreparePrepaidPrice(c, info, 500, request.GetTokenCountMeta()))
+}
 
 func TestPrepaidOutboundLimits(t *testing.T) {
 	t.Setenv("PREPAID_DEFAULT_MAX_OUTPUT_TOKENS", "128")

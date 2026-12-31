@@ -48,6 +48,45 @@ import (
 
 var errUnboundedCustomTool = errors.New("priced custom tools have no enforceable call limit")
 
+func prepaidDefaultOutput() (int, error) {
+	raw, ok := os.LookupEnv("PREPAID_DEFAULT_MAX_OUTPUT_TOKENS")
+	if !ok {
+		return defaultPreConsumeMaxTokens, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 || n > maxTokensLimit {
+		return 0, errors.New("invalid PREPAID_DEFAULT_MAX_OUTPUT_TOKENS")
+	}
+	return n, nil
+}
+
+// PreparePrepaidPrice gives strict preliminary pricing the same default as
+// admission, without adding a limit to free or fixed-price requests.
+func PreparePrepaidPrice(c *gin.Context, info *relaycommon.RelayInfo, prompt int, meta *types.TokenCountMeta) error {
+	if err := PrepareImagePricing(c, info, meta); err != nil {
+		return err
+	}
+	originalLimit := meta.MaxTokens
+	if originalLimit == 0 {
+		switch info.Request.(type) {
+		case *dto.GeneralOpenAIRequest, *dto.OpenAIResponsesRequest, *dto.ClaudeRequest, *dto.GeminiChatRequest:
+			// An invalid default is an error only when ApplyPrepaidBudget
+			// actually needs to set the output cap.
+			if n, err := prepaidDefaultOutput(); err == nil && n != defaultPreConsumeMaxTokens {
+				estimate := *meta
+				estimate.MaxTokens = n
+				meta = &estimate
+			}
+		}
+	}
+	_, err := ModelPriceHelper(c, info, prompt, meta)
+	if err == nil && info.PriceData.PreConsumeDetail != nil {
+		// The audit log distinguishes omitted limits from explicit ones.
+		info.PriceData.PreConsumeDetail.RequestMaxTokens = originalLimit
+	}
+	return err
+}
+
 // PrepareImagePricing selects the count before both the initial price calculation
 // and each retry. Keep the original DTO intact for retries on other channels.
 func PrepareImagePricing(c *gin.Context, info *relaycommon.RelayInfo, meta *types.TokenCountMeta) error {
@@ -288,13 +327,9 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 			return errors.New("invalid candidate count")
 		}
 		if *output == nil {
-			limit := defaultPreConsumeMaxTokens
-			if raw, ok := os.LookupEnv("PREPAID_DEFAULT_MAX_OUTPUT_TOKENS"); ok {
-				parsed, err := strconv.Atoi(raw)
-				if err != nil || parsed <= 0 || parsed > maxTokensLimit {
-					return errors.New("invalid PREPAID_DEFAULT_MAX_OUTPUT_TOKENS")
-				}
-				limit = parsed
+			limit, err := prepaidDefaultOutput()
+			if err != nil {
+				return err
 			}
 			*output = common.GetPointer(uint(limit))
 		}
