@@ -183,10 +183,36 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 	if metered && (info.RelayMode == relayconstant.RelayModeAudioTranscription || info.RelayMode == relayconstant.RelayModeAudioTranslation || info.RelayMode == relayconstant.RelayModeAudioSpeech || info.RelayFormat == types.RelayFormatOpenAIRealtime || info.RelayFormat == types.RelayFormatOpenAIImage) {
 		return errors.New("this metered media request has no enforceable prepaid output limit")
 	}
+	input := len(meta.CombineText)
+	imageTokens := 0
 	if metered && len(meta.Files) > 0 {
-		return errors.New("metered media inputs require a bounded price")
+		bound := lowDetailImageTokens(info.GetBillingModelName())
+		if bound == 0 || len(meta.Files) > (common.MaxQuota-input)/bound {
+			return errors.New("metered media inputs require a bounded price")
+		}
+		switch req := info.Request.(type) {
+		case *dto.GeneralOpenAIRequest:
+			if info.RelayMode != relayconstant.RelayModeChatCompletions {
+				return errors.New("unsupported prepaid image input")
+			}
+			for _, file := range meta.Files {
+				if file == nil || file.FileType != types.FileTypeImage || file.Detail != "low" {
+					return errors.New("metered media inputs require a low-detail image")
+				}
+			}
+		case *dto.OpenAIResponsesRequest:
+			// ParseInput drops detail, so use the original content parts.
+			n, ok := prepaidImageParts(gjson.ParseBytes(req.Input), types.RelayFormatOpenAIResponses, 0)
+			if !ok || n != len(meta.Files) {
+				return errors.New("unsupported prepaid Responses media")
+			}
+		default:
+			return errors.New("unsupported prepaid media format")
+		}
+		imageTokens = len(meta.Files) * bound
+		input += imageTokens
 	}
-	budget := &relaycommon.PrepaidBudget{Candidates: 1, PromptTokens: max(promptTokens, common.PreConsumedQuota, len(meta.CombineText))}
+	budget := &relaycommon.PrepaidBudget{Candidates: 1, PromptTokens: max(promptTokens, common.PreConsumedQuota, input)}
 	var output **uint
 	var candidates *int
 	var toolPrice float64
@@ -345,7 +371,7 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 		if total == 0 {
 			total = meta.MaxTokens
 		}
-		base, err := prepaidTokenQuota(info, budget.PromptTokens, total)
+		base, err := prepaidTokenQuota(info, budget.PromptTokens, total, imageTokens)
 		if err != nil {
 			return err
 		}
@@ -372,7 +398,7 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 
 // prepaidTokenQuota shares one pre-group calculation between admission and
 // final serialized-body checks. Settlement still evaluates actual usage.
-func prepaidTokenQuota(info *relaycommon.RelayInfo, prompt, output int) (float64, error) {
+func prepaidTokenQuota(info *relaycommon.RelayInfo, prompt, output, imageTokens int) (float64, error) {
 	price := &info.PriceData
 	snap := info.TieredBillingSnapshot
 	if snap == nil {
@@ -384,7 +410,10 @@ func prepaidTokenQuota(info *relaycommon.RelayInfo, prompt, output int) (float64
 		audioRate := operation_setting.GetGeminiInputAudioPricePerMillionTokens(info.GetBillingModelName()) / 1_000_000 * common.QuotaPerUnit
 		inputRate := max(inputRatio*price.ModelRatio, audioRate)
 		outputRate := max(price.CompletionRatio, price.AudioRatio*price.AudioCompletionRatio) * price.ModelRatio
-		return float64(prompt)*inputRate + float64(output)*outputRate, nil
+		// The same image tokens can also be included in cache counters.
+		// Only the bounded image portion needs the combined rate.
+		imageRate := max(inputRate, (cacheOverlap+price.ImageRatio)*price.ModelRatio)
+		return float64(prompt-imageTokens)*inputRate + float64(imageTokens)*imageRate + float64(output)*outputRate, nil
 	}
 	raw, err := billingexpr.PrepaidUpperBound(snap.ExprString, prompt, output)
 	if err != nil {
@@ -475,6 +504,106 @@ func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bo
 		return valid
 	})
 	return valid
+}
+
+// PrepaidTokenCountMeta preserves a verified low detail setting before both
+// counting paths. Responses' generic input parser drops the image detail.
+func PrepaidTokenCountMeta(request dto.Request) *types.TokenCountMeta {
+	meta := request.GetTokenCountMeta()
+	req, ok := request.(*dto.OpenAIResponsesRequest)
+	if !ok || meta == nil || len(meta.Files) == 0 || lowDetailImageTokens(req.Model) == 0 {
+		return meta
+	}
+	n, valid := prepaidImageParts(gjson.ParseBytes(req.Input), types.RelayFormatOpenAIResponses, 0)
+	if valid && n == len(meta.Files) {
+		for _, file := range meta.Files {
+			if file != nil && file.FileType == types.FileTypeImage {
+				file.Detail = "low"
+			}
+		}
+	}
+	return meta
+}
+
+// These explicit low-detail tile prices mirror service.getImageToken.
+// Unknown models and patch-based models cannot use a fallback estimate.
+func lowDetailImageTokens(model string) int {
+	switch strings.ToLower(model) {
+	case "gpt-4o", "gpt-4o-2024-05-13", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20":
+		return 85
+	case "gpt-4o-mini", "gpt-4o-mini-2024-07-18":
+		return 2833
+	}
+	return 0
+}
+
+// Inspect only input containers, never tool schemas or arbitrary metadata.
+// Preserve duplicate keys so a second detail or source cannot mask a charge.
+func prepaidImageParts(part gjson.Result, format types.RelayFormat, depth int) (int, bool) {
+	if depth > 24 {
+		return 0, false
+	}
+	object := part.IsObject()
+	if !object && !part.IsArray() {
+		return 0, true
+	}
+	seen := map[string]bool{}
+	var image, detail, kind gjson.Result
+	count, ok := 0, true
+	part.ForEach(func(key, value gjson.Result) bool {
+		if object {
+			name := strings.ToLower(strings.ReplaceAll(key.String(), "_", ""))
+			if seen[name] {
+				ok = false
+				return false
+			}
+			seen[name] = true
+			switch name {
+			case "messages", "contents", "input", "content", "parts", "system", "systeminstruction", "instructions", "output", "toolresult", "functionresponse", "requests":
+			case "type":
+				kind = value
+				return true
+			case "imageurl":
+				image = value
+				ok = key.String() == "image_url"
+				return ok
+			case "detail":
+				detail = value
+				ok = key.String() == "detail"
+				return ok
+			case "inputaudio", "audio", "audiourl", "inputvideo", "video", "videourl", "image", "images", "file", "files", "fileid", "fileurl", "filedata", "inlinedata", "document", "attachments":
+				ok = false
+				return false
+			default:
+				return true
+			}
+		}
+		var n int
+		n, ok = prepaidImageParts(value, format, depth+1)
+		count += n
+		return ok
+	})
+	if !ok {
+		return 0, false
+	}
+	switch kind.String() {
+	case "image_url":
+		if format != types.RelayFormatOpenAI || !image.IsObject() || detail.Exists() {
+			return 0, false
+		}
+		fields := 0
+		image.ForEach(func(k, v gjson.Result) bool {
+			fields++
+			ok = v.Type == gjson.String && (k.String() == "url" && v.String() != "" || k.String() == "detail" && v.String() == "low")
+			return ok
+		})
+		return count + 1, ok && fields == 2 && image.Get("url").Exists() && image.Get("detail").Exists()
+	case "input_image":
+		return count + 1, format == types.RelayFormatOpenAIResponses && image.Type == gjson.String && image.String() != "" && detail.String() == "low"
+	case "image", "input_audio", "audio", "input_video", "video", "video_url", "file", "input_file", "document":
+		return 0, false
+	}
+	return count, !image.Exists()
 }
 
 // ValidatePrepaidBody inspects a second reader after conversion and channel
@@ -615,20 +744,45 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 	// A selected channel can inject a system prompt or convert the request
 	// to another protocol. Use the final text JSON byte count as a conservative
 	// allowance for local input, including wrappers and tool descriptions.
-	if budget.MaxTokens > 0 && replay.Size() > int64(budget.PromptTokens) && info.PriceData.GroupRatioInfo.GroupRatio > 0 {
-		if replay.Size() > common.MaxQuota || info.Billing == nil {
+	if budget.MaxTokens > 0 && info.PriceData.GroupRatioInfo.GroupRatio > 0 {
+		images, ok := prepaidImageParts(gjson.ParseBytes(payload), format, 0)
+		if !ok || len(payload) > common.MaxQuota {
 			return invalid
 		}
-		prompt := int(replay.Size())
+		prompt := len(payload)
+		imageTokens := 0
+		if images > 0 {
+			bound := lowDetailImageTokens(model)
+			// A mapped model or final override must also have a known price.
+			if info.ChannelMeta != nil && info.UpstreamModelName != "" && lowDetailImageTokens(info.UpstreamModelName) != bound {
+				return invalid
+			}
+			if bound == 0 || lowDetailImageTokens(gjson.GetBytes(payload, "model").String()) != bound || images > (common.MaxQuota-prompt)/bound {
+				return invalid
+			}
+			imageTokens = images * bound
+			prompt += imageTokens
+		}
+		if prompt <= budget.PromptTokens && imageTokens == 0 {
+			return nil
+		}
+		// A newly added image can increase cost even below the text floor.
+		prompt = max(prompt, budget.PromptTokens)
 		output := budget.MaxTokens * budget.Candidates
 		price := &info.PriceData
-		base, err := prepaidTokenQuota(info, prompt, output)
+		base, err := prepaidTokenQuota(info, prompt, output, imageTokens)
 		if err != nil {
 			return invalid
 		}
 		base += budget.ToolPrice / 1000 * common.QuotaPerUnit
 		required, err := common.QuotaFromFloatStrict(math.Ceil(base * price.GroupRatioInfo.GroupRatio))
 		if err != nil {
+			return invalid
+		}
+		if base <= budget.QuotaBeforeGroup && prompt == budget.PromptTokens {
+			return nil
+		}
+		if info.Billing == nil {
 			return invalid
 		}
 		if required > info.Billing.GetPreConsumedQuota() {

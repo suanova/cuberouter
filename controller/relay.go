@@ -149,7 +149,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// Avoid building huge CombineText (strings.Join) when token counting and sensitive check are both disabled.
 	var meta *types.TokenCountMeta
 	if needSensitiveCheck || needCountToken {
-		meta = request.GetTokenCountMeta()
+		meta = helper.PrepaidTokenCountMeta(request)
 	} else {
 		meta = fastTokenCountMetaForPricing(request)
 	}
@@ -176,7 +176,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// optional analytics counter is disabled. Keep the free/fixed fast path.
 	if err == nil && !needCountToken && !relayInfo.PriceData.UsePrice && (relayInfo.PriceData.ModelRatio > 0 || relayInfo.TieredBillingSnapshot != nil) {
 		if !needSensitiveCheck {
-			meta = request.GetTokenCountMeta()
+			meta = helper.PrepaidTokenCountMeta(request)
 		}
 		tokens, err = service.CountRequestToken(c, meta, relayInfo)
 		if err != nil {

@@ -38,6 +38,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
@@ -68,6 +69,157 @@ func TestPrepaidDefaultBeforeStrictPricing(t *testing.T) {
 	// An explicit limit still takes precedence and must fail if too expensive.
 	request.MaxTokens = common.GetPointer(uint(8192))
 	require.Error(t, PreparePrepaidPrice(c, info, 500, request.GetTokenCountMeta()))
+}
+
+func TestPrepaidBoundedVisionInput(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, detail string
+		bound               int
+	}{
+		{"low", "gpt-4o", "low", 85},
+		{"mini", "gpt-4o-mini", "low", 2833},
+		{"automatic", "gpt-4o", "auto", 0},
+		{"high", "gpt-4o", "high", 0},
+		{"unknown", "unpriced-vision", "low", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req dto.GeneralOpenAIRequest
+			raw := `{"model":"` + tc.model + `","max_tokens":40,"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"https://example.org/img.png","detail":"` + tc.detail + `"}}]}]}`
+			require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+			meta := req.GetTokenCountMeta()
+			require.Len(t, meta.Files, 1)
+			info := &relaycommon.RelayInfo{OriginModelName: tc.model, RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI, Request: &req, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+			err := ApplyPrepaidBudget(info, 0, meta)
+			if tc.bound == 0 {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, max(common.PreConsumedQuota, len(meta.CombineText)+tc.bound)+40, info.PriceData.QuotaToPreConsume)
+			hold := &prepaidWireHold{reserved: info.PriceData.QuotaToPreConsume, available: common.MaxQuota}
+			info.Billing = hold
+			body, closer, err := relaycommon.NewOutboundJSONBody([]byte(raw))
+			require.NoError(t, err)
+			defer closer.Close()
+			require.Nil(t, ValidatePrepaidBody(info, body))
+			assert.Equal(t, max(common.PreConsumedQuota, len(raw)+tc.bound)+40, hold.reserved)
+		})
+	}
+}
+
+func TestPrepaidImageCacheOverlap(t *testing.T) {
+	const raw = `{"model":"gpt-4o","max_tokens":1,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/image","detail":"low"}}]}]}`
+	var req dto.GeneralOpenAIRequest
+	require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+	info := &relaycommon.RelayInfo{OriginModelName: req.Model, RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI, Request: &req,
+		PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, ImageRatio: 4, CacheRatio: 1, CacheCreationRatio: 2, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	require.NoError(t, ApplyPrepaidBudget(info, 1200, req.GetTokenCountMeta()))
+	// All 85 image tokens may also be read from and written to cache.
+	want := 1200*4 + 85*(1+2) + 1
+	assert.Equal(t, want, info.PriceData.QuotaToPreConsume)
+	// An override can inject the same image into a text-only request
+	// without increasing the estimated prompt size.
+	info.Prepaid = nil
+	info.Request = &dto.GeneralOpenAIRequest{MaxTokens: common.GetPointer(uint(1))}
+	require.NoError(t, ApplyPrepaidBudget(info, 1200, &types.TokenCountMeta{}))
+	hold := &prepaidWireHold{reserved: info.PriceData.QuotaToPreConsume, available: want - 1}
+	info.Billing = hold
+	body, closer, err := relaycommon.NewOutboundJSONBody([]byte(raw))
+	require.NoError(t, err)
+	defer closer.Close()
+	require.NotNil(t, ValidatePrepaidBody(info, body))
+	assert.Equal(t, 1200*4+1, hold.reserved)
+	hold.available = want
+	require.Nil(t, ValidatePrepaidBody(info, body))
+	assert.Equal(t, want, hold.reserved)
+}
+
+func TestPrepaidWireMediaOverrides(t *testing.T) {
+	req := &dto.GeneralOpenAIRequest{MaxTokens: common.GetPointer(uint(10))}
+	info := &relaycommon.RelayInfo{OriginModelName: "gpt-4o-mini", RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: types.RelayFormatOpenAI, Request: req, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	require.NoError(t, ApplyPrepaidBudget(info, 0, req.GetTokenCountMeta()))
+	initial := info.PriceData.QuotaToPreConsume
+	hold := &prepaidWireHold{reserved: initial, available: initial}
+	info.Billing = hold
+	const image = `{"type":"image_url","image_url":{"url":"https://example.org/img.png","detail":"low"}}`
+	for _, part := range []string{
+		`{"type":"image_url","image_url":{"url":"x","detail":"high"}}`,
+		`{"type":"image_url","image_url":{"url":"x","detail":"low","detail":"high"}}`,
+		`{"type":"input_audio","input_audio":{"data":"x"}}`,
+		`{"type":"video_url","video_url":{"url":"x"}}`,
+		`{"type":"input_file","file_id":"x"}`,
+		`{"type":"image","source":{"type":"url","url":"x"}}`,
+		`{"inlineData":{"data":"x"}}`, `{"file_data":{"file_uri":"x"}}`,
+	} {
+		body, closer, err := relaycommon.NewOutboundJSONBody([]byte(`{"model":"gpt-4o-mini","max_tokens":10,"messages":[{"role":"user","content":[` + part + `]}]}`))
+		require.NoError(t, err)
+		assert.NotNil(t, ValidatePrepaidBody(info, body), part)
+		require.NoError(t, closer.Close())
+	}
+	raw := `{"model":"gpt-4o-mini","max_tokens":10,"messages":[{"role":"user","content":[` + image + "," + image + `]}]}`
+	body, closer, err := relaycommon.NewOutboundJSONBody([]byte(raw))
+	require.NoError(t, err)
+	defer closer.Close()
+	require.NotNil(t, ValidatePrepaidBody(info, body))
+	assert.Equal(t, initial, hold.reserved)
+	hold.available = len(raw) + 2*2833 + 10
+	require.Nil(t, ValidatePrepaidBody(info, body))
+	assert.Equal(t, hold.available, hold.reserved)
+}
+
+func TestPrepaidResponsesMiniImageCount(t *testing.T) {
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.UnmarshalJsonStr(`{"model":"gpt-4o-mini","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.org/image","detail":"low"}]}]}`, &req))
+	meta := PrepaidTokenCountMeta(&req)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
+	previous := constant.GetMediaToken
+	constant.GetMediaToken = false
+	t.Cleanup(func() { constant.GetMediaToken = previous })
+	info := &relaycommon.RelayInfo{Request: &req, OriginModelName: req.Model, RelayFormat: types.RelayFormatOpenAIResponses}
+	count, err := service.CountRequestToken(c, meta, info)
+	require.NoError(t, err)
+	assert.Equal(t, 2833, count)
+}
+
+func TestPrepaidResponsesLowDetailImage(t *testing.T) {
+	raw := `{"model":"gpt-4o","max_output_tokens":10,"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.org/image","detail":"low"}]}]}`
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+	meta := req.GetTokenCountMeta()
+	require.Len(t, meta.Files, 1)
+	info := &relaycommon.RelayInfo{OriginModelName: req.Model, RelayFormat: types.RelayFormatOpenAIResponses, Request: &req, PriceData: hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	require.NoError(t, ApplyPrepaidBudget(info, 0, meta))
+	for _, tc := range []struct {
+		body    string
+		allowed bool
+	}{
+		{raw, true},
+		{strings.Replace(raw, `"low"`, `"high"`, 1), false},
+		{strings.Replace(raw, "gpt-4o", "gpt-4o-mini", 1), false},
+		{strings.Replace(raw, `"detail":"low"`, `"detail":"low","file_id":"file"`, 1), false},
+	} {
+		body, closer, err := relaycommon.NewOutboundJSONBody([]byte(tc.body))
+		require.NoError(t, err)
+		assert.Equal(t, tc.allowed, ValidatePrepaidBody(info, body) == nil, tc.body)
+		require.NoError(t, closer.Close())
+	}
+}
+
+func TestPrepaidNativeMediaInjection(t *testing.T) {
+	for _, tc := range []struct {
+		format  types.RelayFormat
+		payload string
+	}{
+		{types.RelayFormatGemini, `{"generationConfig":{"maxOutputTokens":10},"contents":[{"parts":[{"fileData":{"fileUri":"gs://test/image"}}]}]}`},
+		{types.RelayFormatClaude, `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"tool_result","content":[{"type":"image","source":{"type":"url","url":"x"}}]}]}]}`},
+	} {
+		body, closer, err := relaycommon.NewOutboundJSONBody([]byte(tc.payload))
+		require.NoError(t, err)
+		info := &relaycommon.RelayInfo{RelayFormat: tc.format, Prepaid: &relaycommon.PrepaidBudget{MaxTokens: 10, Candidates: 1, PromptTokens: 1000}, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+		assert.NotNil(t, ValidatePrepaidBody(info, body), tc.payload)
+		require.NoError(t, closer.Close())
+	}
 }
 
 func TestPrepaidOutboundLimits(t *testing.T) {
