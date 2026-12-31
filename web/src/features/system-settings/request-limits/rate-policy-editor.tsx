@@ -148,13 +148,11 @@ export function RatePolicyEditor(props: Props) {
   const matches = rules.filter((r) => {
     if (!r.enabled) return false
     const name = r.model?.trim()
-    if (complete) {
-      return (
-        (!r.user_id || r.user_id === Number(user)) &&
-        (!name || name === model.trim())
-      )
-    }
-    return user ? r.user_id === Number(user) : name === model.trim()
+    if (!r.user_id && !name) return false
+    return (
+      (!user || !r.user_id || r.user_id === Number(user)) &&
+      (!model.trim() || !name || name === model.trim())
+    )
   })
   return (
     <SettingsSection title={t('Rate Limiting')}>
@@ -326,8 +324,14 @@ export function RatePolicyEditor(props: Props) {
                   ) : (
                     <ul>
                       {matches.map((r) => (
-                        <li key={r.id}>
+                        <li key={r.id} className='break-words'>
                           #{r.id} ·{' '}
+                          {!complete &&
+                            !!r.user_id &&
+                            `${t('User ID')} ${r.user_id} · `}
+                          {!complete &&
+                            r.model?.trim() &&
+                            `${t('Public model name')} ${r.model.trim()} · `}
                           {r.metric === 'tokens' ? t('Tokens') : t('Requests')}{' '}
                           · {r.limit} / {r.window_seconds} {t('seconds')}
                         </li>
