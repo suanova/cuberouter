@@ -530,6 +530,14 @@ describe('RatePolicyEditor', () => {
     await user.click(limit)
     expect(limit).toHaveFocus()
     expect(limit).toBeVisible()
+    const windowInput = screen.getByLabelText('Window (seconds)')
+    await user.pointer({
+      target: screen.getByText('Window (seconds)'),
+      keys: '[MouseLeft>]',
+    })
+    expect(windowInput).toBeVisible()
+    await user.pointer('[/MouseLeft]')
+    expect(windowInput).toHaveFocus()
     await user.click(document.body)
     expect(input).not.toBeVisible()
   })

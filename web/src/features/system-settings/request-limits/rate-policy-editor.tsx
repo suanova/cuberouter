@@ -382,6 +382,7 @@ export function RatePolicyEditor(props: Props) {
                   <fieldset
                     key={row.rowKey}
                     hidden={!visible && !error && activeRow !== row.rowKey}
+                    tabIndex={-1}
                     className='rounded-md border p-3'
                     onFocus={() => setActiveRow(row.rowKey)}
                     onBlur={({ currentTarget, relatedTarget }) => {
