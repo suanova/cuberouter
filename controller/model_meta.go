@@ -2,6 +2,8 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,8 +84,25 @@ func GetModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	var nameLocked bool
+	if m.NameRule == model.NameRuleExact {
+		nameLocked, err = model.ModelNamesInUse(model.DB, m.ModelName)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	version, err := model.ModelMetaVersion(m.ModelName, m)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	enrichModels([]*model.Model{&m})
-	common.ApiSuccess(c, &m)
+	common.ApiSuccess(c, struct {
+		model.Model
+		NameLocked bool   `json:"name_locked,omitempty"`
+		Version    string `json:"version"`
+	}{m, nameLocked, version})
 }
 
 // CreateModelMeta 新建模型
@@ -97,15 +116,6 @@ func CreateModelMeta(c *gin.Context) {
 		common.ApiErrorMsg(c, "模型名称不能为空")
 		return
 	}
-	// 名称冲突检查
-	if dup, err := model.IsModelNameDuplicated(0, m.ModelName); err != nil {
-		common.ApiError(c, err)
-		return
-	} else if dup {
-		common.ApiErrorMsg(c, "模型名称已存在")
-		return
-	}
-
 	if err := m.Insert(); err != nil {
 		common.ApiError(c, err)
 		return
@@ -118,11 +128,15 @@ func CreateModelMeta(c *gin.Context) {
 func UpdateModelMeta(c *gin.Context) {
 	statusOnly := c.Query("status_only") == "true"
 
-	var m model.Model
-	if err := c.ShouldBindJSON(&m); err != nil {
+	var request struct {
+		model.Model
+		Version string `json:"version"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	m := request.Model
 	if m.Id == 0 {
 		common.ApiErrorMsg(c, "缺少模型 ID")
 		return
@@ -135,16 +149,13 @@ func UpdateModelMeta(c *gin.Context) {
 			return
 		}
 	} else {
-		// 名称冲突检查
-		if dup, err := model.IsModelNameDuplicated(m.Id, m.ModelName); err != nil {
-			common.ApiError(c, err)
+		if err := m.Update(request.Version); errors.Is(err, model.ErrModelMetaConflict) {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "reason": "model_metadata_conflict", "message": err.Error()})
 			return
-		} else if dup {
-			common.ApiErrorMsg(c, "模型名称已存在")
+		} else if errors.Is(err, model.ErrModelNameInUse) {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "reason": "model_name_in_use", "message": err.Error()})
 			return
-		}
-
-		if err := m.Update(); err != nil {
+		} else if err != nil {
 			common.ApiError(c, err)
 			return
 		}

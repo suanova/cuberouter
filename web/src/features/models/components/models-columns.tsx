@@ -40,6 +40,7 @@ import {
   getQuotaTypeConfig,
 } from '../constants'
 import { parseModelTags, formatEndpointsDisplay } from '../lib'
+import { protocolLabel } from '../lib/endpoints'
 import type { Model, Vendor } from '../types'
 import { DataTableRowActions } from './data-table-row-actions'
 import { DescriptionCell } from './description-cell'
@@ -310,7 +311,12 @@ export function useModelsColumns(vendors: Vendor[] = []): ColumnDef<Model>[] {
           <BadgeListCell
             max={3}
             items={endpointArray.map((ep) => (
-              <StatusBadge key={ep} label={ep} autoColor={ep} size='sm' />
+              <StatusBadge
+                key={ep}
+                label={protocolLabel(ep, t)}
+                autoColor={ep}
+                size='sm'
+              />
             ))}
           />
         )

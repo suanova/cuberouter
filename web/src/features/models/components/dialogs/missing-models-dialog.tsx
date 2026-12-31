@@ -50,7 +50,7 @@ export function MissingModelsDialog({
   onOpenChange,
 }: MissingModelsDialogProps) {
   const { t } = useTranslation()
-  const { setOpen, setCurrentRow } = useModels()
+  const { canWriteMetadata, setOpen, setCurrentRow } = useModels()
   const isMobile = useIsMobile()
   const [searchTerm, setSearchTerm] = useState('')
   const [currentPage, setCurrentPage] = useState(1)
@@ -124,18 +124,20 @@ export function MissingModelsDialog({
       bodyClassName='space-y-4'
       initialFocus={!isMobile}
     >
-      {isLoading ? (
+      {isLoading && (
         <div className='flex items-center justify-center py-12'>
           <Loader2 className='h-8 w-8 animate-spin' />
         </div>
-      ) : missingModels.length === 0 ? (
+      )}
+      {!isLoading && missingModels.length === 0 && (
         <div className='text-muted-foreground py-12 text-center'>
           <p>{t('No missing models found.')}</p>
           <p className='text-sm'>
             {t('All models in use are properly configured.')}
           </p>
         </div>
-      ) : (
+      )}
+      {!isLoading && missingModels.length > 0 && (
         <div className='flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto'>
           <div className='flex flex-shrink-0 items-center justify-between gap-3'>
             <div className='text-muted-foreground text-sm whitespace-nowrap'>
@@ -186,10 +188,11 @@ export function MissingModelsDialog({
                     <Button
                       size='sm'
                       className='flex-shrink-0 gap-1'
+                      disabled={!canWriteMetadata}
                       onClick={() => handleConfigureModel(modelName)}
                     >
                       <Plus className='h-4 w-4' />
-                      Configure
+                      {t('Configure')}
                     </Button>
                   </div>
                 ))}

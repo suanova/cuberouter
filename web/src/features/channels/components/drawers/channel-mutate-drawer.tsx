@@ -205,6 +205,8 @@ type ChannelMutateDrawerProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   currentRow?: Channel | null
+  draft?: ChannelFormValues
+  onApplyDraft?: (values: ChannelFormValues) => void
 }
 
 type ModelMappingGuardrail = {
@@ -625,6 +627,8 @@ export function ChannelMutateDrawer({
   open,
   onOpenChange,
   currentRow,
+  draft,
+  onApplyDraft,
 }: ChannelMutateDrawerProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -684,7 +688,9 @@ export function ChannelMutateDrawer({
   const { data: channelData, isLoading: isChannelLoading } = useQuery({
     queryKey: channelsQueryKeys.detail(channelId || 0),
     queryFn: () => getChannel(channelId || 0),
-    enabled: isEditing && Boolean(channelId),
+    enabled: isEditing && Boolean(channelId) && !draft,
+    initialData:
+      draft && currentRow ? { success: true, data: currentRow } : undefined,
   })
 
   // Fetch available groups
@@ -880,10 +886,11 @@ export function ChannelMutateDrawer({
     currentType !== 57 && !(currentType === 41 && vertexKeyType === 'api_key')
   const addModeOptions = useMemo(
     () =>
-      supportsMultiKeyAddMode
-        ? ADD_MODE_OPTIONS
-        : ADD_MODE_OPTIONS.filter((option) => option.value === 'single'),
-    [supportsMultiKeyAddMode]
+      ADD_MODE_OPTIONS.filter((option) => {
+        if (onApplyDraft && option.value === 'batch') return false
+        return supportsMultiKeyAddMode || option.value === 'single'
+      }),
+    [supportsMultiKeyAddMode, onApplyDraft]
   )
 
   const advancedCustomStats = useMemo(
@@ -1278,7 +1285,7 @@ export function ChannelMutateDrawer({
   // Load channel data into form when editing
   useEffect(() => {
     if (isEditing && channelData?.data) {
-      const defaults = transformChannelToFormDefaults(channelData.data)
+      const defaults = draft ?? transformChannelToFormDefaults(channelData.data)
       form.reset(defaults)
       setAdvancedSettingsOpen(
         readAdvancedSettingsPreference() || hasAdvancedSettingsValues(defaults)
@@ -1291,13 +1298,13 @@ export function ChannelMutateDrawer({
       initialStatusCodeMappingRef.current =
         channelData.data.status_code_mapping || ''
     } else if (!isEditing) {
-      form.reset(CHANNEL_FORM_DEFAULT_VALUES)
+      form.reset(draft ?? CHANNEL_FORM_DEFAULT_VALUES)
       setAdvancedSettingsOpen(false)
       initialModelsRef.current = []
       initialModelMappingRef.current = ''
       initialStatusCodeMappingRef.current = ''
     }
-  }, [isEditing, channelData, form])
+  }, [isEditing, channelData, form, draft])
 
   // Handle type change - set default values for specific types
   useEffect(() => {
@@ -1742,6 +1749,10 @@ export function ChannelMutateDrawer({
         }
       }
 
+      if (onApplyDraft) {
+        onApplyDraft(data)
+        return
+      }
       await channelMutation.mutateAsync(data)
     },
     [
@@ -1751,6 +1762,7 @@ export function ChannelMutateDrawer({
       confirmMissingModelMappings,
       confirmStatusCodeRisk,
       channelMutation,
+      onApplyDraft,
       t,
     ]
   )
@@ -2139,7 +2151,7 @@ export function ChannelMutateDrawer({
                           />
                         </div>
 
-                        {!isEditing && (
+                        {!isEditing && !onApplyDraft && (
                           <FormField
                             control={form.control}
                             name='status'
@@ -3125,7 +3137,7 @@ export function ChannelMutateDrawer({
                                         />
                                       </FormControl>
                                       <FormDescription>
-                                        <div className='flex flex-col gap-2'>
+                                        <span className='flex flex-col gap-2'>
                                           <span>{keyDescription}</span>
                                           {isBatchMode && (
                                             <Button
@@ -3139,7 +3151,7 @@ export function ChannelMutateDrawer({
                                               {t('Remove Duplicates')}
                                             </Button>
                                           )}
-                                        </div>
+                                        </span>
                                       </FormDescription>
                                       {isEditing && canRevealChannelKey && (
                                         <div className='border-border/60 mt-4 flex flex-col gap-3 border-y border-dashed py-4'>
@@ -4909,7 +4921,9 @@ export function ChannelMutateDrawer({
               {isSubmitting && (
                 <Loader2 className='mr-2 h-4 w-4 animate-spin' />
               )}
-              {isEditing ? t('Update Channel') : t('Save changes')}
+              {onApplyDraft && t('Apply to draft')}
+              {!onApplyDraft &&
+                (isEditing ? t('Update Channel') : t('Save changes'))}
             </Button>
           </SheetFooter>
         </SheetContent>

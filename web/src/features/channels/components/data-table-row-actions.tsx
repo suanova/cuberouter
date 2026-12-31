@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
 import {
   MoreHorizontal,
@@ -80,6 +81,7 @@ interface DataTableRowActionsProps {
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const layout = useContext(ChannelRowActionsLayoutContext)
+  const navigate = useNavigate()
   const channel = row.original
   const { setOpen, setCurrentRow, upstream } = useChannels()
   const queryClient = useQueryClient()
@@ -269,6 +271,26 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               {t('Edit')}
               <DropdownMenuShortcut>
                 <Pencil size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+          )}
+
+          {hasPermission(
+            currentUser,
+            ADMIN_PERMISSION_RESOURCES.CHANNEL,
+            ADMIN_PERMISSION_ACTIONS.READ
+          ) && (
+            <DropdownMenuItem
+              onClick={() =>
+                void navigate({
+                  to: '/channels/onboarding',
+                  search: { channelId: channel.id },
+                })
+              }
+            >
+              {t('Model onboarding')}
+              <DropdownMenuShortcut>
+                <Boxes size={16} />
               </DropdownMenuShortcut>
             </DropdownMenuItem>
           )}

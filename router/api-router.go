@@ -254,6 +254,8 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 		optionRoute.Use(middleware.RootAuth())
 		{
 			optionRoute.GET("/", controller.GetOptions)
+			optionRoute.GET("/model-pricing", controller.GetModelPricing)
+			optionRoute.PUT("/model-pricing", controller.UpdateModelPricing)
 			optionRoute.PUT("/", controller.UpdateOption)
 			optionRoute.GET("/channel_affinity_cache", controller.GetChannelAffinityCacheStats)
 			optionRoute.DELETE("/channel_affinity_cache", controller.ClearChannelAffinityCache)
@@ -467,9 +469,9 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 		prefillGroupRoute.Use(middleware.AdminAuth())
 		{
 			prefillGroupRoute.GET("/", controller.GetPrefillGroups)
-			prefillGroupRoute.POST("/", controller.CreatePrefillGroup)
-			prefillGroupRoute.PUT("/", controller.UpdatePrefillGroup)
-			prefillGroupRoute.DELETE("/:id", controller.DeletePrefillGroup)
+			prefillGroupRoute.POST("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.CreatePrefillGroup)
+			prefillGroupRoute.PUT("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.UpdatePrefillGroup)
+			prefillGroupRoute.DELETE("/:id", middleware.RequirePermission(authz.ModelMetadataWrite), controller.DeletePrefillGroup)
 		}
 
 		pluginRoute := apiRouter.Group("/plugin")
@@ -505,23 +507,25 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 			vendorRoute.GET("/", controller.GetAllVendors)
 			vendorRoute.GET("/search", controller.SearchVendors)
 			vendorRoute.GET("/:id", controller.GetVendorMeta)
-			vendorRoute.POST("/", controller.CreateVendorMeta)
-			vendorRoute.PUT("/", controller.UpdateVendorMeta)
-			vendorRoute.DELETE("/:id", controller.DeleteVendorMeta)
+			vendorRoute.POST("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.CreateVendorMeta)
+			vendorRoute.PUT("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.UpdateVendorMeta)
+			vendorRoute.DELETE("/:id", middleware.RequirePermission(authz.ModelMetadataWrite), controller.DeleteVendorMeta)
 		}
 
 		modelsRoute := apiRouter.Group("/models")
 		modelsRoute.Use(middleware.AdminAuth())
 		{
 			modelsRoute.GET("/sync_upstream/preview", controller.SyncUpstreamPreview)
-			modelsRoute.POST("/sync_upstream", controller.SyncUpstreamModels)
+			modelsRoute.POST("/sync_upstream", middleware.RequirePermission(authz.ModelMetadataWrite), controller.SyncUpstreamModels)
 			modelsRoute.GET("/missing", controller.GetMissingModels)
+			modelsRoute.GET("/resolve", controller.ResolveModelMeta)
+			modelsRoute.PUT("/resolve", middleware.RequirePermission(authz.ModelMetadataWrite), controller.SaveResolvedModelMeta)
 			modelsRoute.GET("/", controller.GetAllModelsMeta)
 			modelsRoute.GET("/search", controller.SearchModelsMeta)
 			modelsRoute.GET("/:id", controller.GetModelMeta)
-			modelsRoute.POST("/", controller.CreateModelMeta)
-			modelsRoute.PUT("/", controller.UpdateModelMeta)
-			modelsRoute.DELETE("/:id", controller.DeleteModelMeta)
+			modelsRoute.POST("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.CreateModelMeta)
+			modelsRoute.PUT("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.UpdateModelMeta)
+			modelsRoute.DELETE("/:id", middleware.RequirePermission(authz.ModelMetadataWrite), controller.DeleteModelMeta)
 		}
 
 		// Price sheet (purchase-source vs local price quotes)

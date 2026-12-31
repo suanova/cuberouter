@@ -42,8 +42,15 @@ func init() {
 // Read accessors (hot path, must be fast)
 // ---------------------------------------------------------------------------
 
+// LookupBillingMode distinguishes an explicit ratio price from a missing
+// mode. Only an unconfigured task alias can inherit the upstream expression.
+func LookupBillingMode(model string) (string, bool) {
+	mode, ok := billingSetting.BillingMode[model]
+	return mode, ok
+}
+
 func GetBillingMode(model string) string {
-	if mode, ok := billingSetting.BillingMode[model]; ok {
+	if mode, ok := LookupBillingMode(model); ok {
 		return mode
 	}
 	return BillingModeRatio

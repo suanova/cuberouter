@@ -47,6 +47,7 @@ export interface Model {
   updated_time: number
   name_rule: number
   // Runtime fields
+  name_locked?: boolean
   bound_channels?: BoundChannel[]
   enable_groups?: string[]
   quota_types?: number[]
@@ -127,7 +128,7 @@ export interface GetModelsResponse {
 export interface GetModelResponse {
   success: boolean
   message?: string
-  data?: Model
+  data?: Model & { version: string }
 }
 
 /**

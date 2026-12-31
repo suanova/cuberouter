@@ -39,6 +39,7 @@ import { Route as AuthenticatedAdminImageOutputAuditRouteImport } from './routes
 import { Route as AuthenticatedAdminOrganizationAuditLogsRouteImport } from './routes/_authenticated/admin/organization-audit-logs'
 import { Route as AuthenticatedCampaignsIndexRouteImport } from './routes/_authenticated/campaigns/index'
 import { Route as AuthenticatedChannelsIndexRouteImport } from './routes/_authenticated/channels/index'
+import { Route as AuthenticatedChannelsOnboardingRouteImport } from './routes/_authenticated/channels/onboarding'
 import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authenticated/chat/$chatId'
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
@@ -238,6 +239,12 @@ const AuthenticatedChannelsIndexRoute =
   AuthenticatedChannelsIndexRouteImport.update({
     id: '/channels/',
     path: '/channels/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedChannelsOnboardingRoute =
+  AuthenticatedChannelsOnboardingRouteImport.update({
+    id: '/channels/onboarding',
+    path: '/channels/onboarding',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedChatChatIdRoute = AuthenticatedChatChatIdRouteImport.update({
@@ -539,6 +546,7 @@ export interface FileRoutesByFullPath {
   '/admin/asset-library': typeof AuthenticatedAdminAssetLibraryRoute
   '/admin/image-output-audit': typeof AuthenticatedAdminImageOutputAuditRoute
   '/admin/organization-audit-logs': typeof AuthenticatedAdminOrganizationAuditLogsRoute
+  '/channels/onboarding': typeof AuthenticatedChannelsOnboardingRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
@@ -614,6 +622,7 @@ export interface FileRoutesByTo {
   '/admin/asset-library': typeof AuthenticatedAdminAssetLibraryRoute
   '/admin/image-output-audit': typeof AuthenticatedAdminImageOutputAuditRoute
   '/admin/organization-audit-logs': typeof AuthenticatedAdminOrganizationAuditLogsRoute
+  '/channels/onboarding': typeof AuthenticatedChannelsOnboardingRoute
   '/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
@@ -693,6 +702,7 @@ export interface FileRoutesById {
   '/_authenticated/admin/asset-library': typeof AuthenticatedAdminAssetLibraryRoute
   '/_authenticated/admin/image-output-audit': typeof AuthenticatedAdminImageOutputAuditRoute
   '/_authenticated/admin/organization-audit-logs': typeof AuthenticatedAdminOrganizationAuditLogsRoute
+  '/_authenticated/channels/onboarding': typeof AuthenticatedChannelsOnboardingRoute
   '/_authenticated/chat/$chatId': typeof AuthenticatedChatChatIdRoute
   '/_authenticated/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
@@ -771,6 +781,7 @@ export interface FileRouteTypes {
     | '/admin/asset-library'
     | '/admin/image-output-audit'
     | '/admin/organization-audit-logs'
+    | '/channels/onboarding'
     | '/chat/$chatId'
     | '/dashboard/$section'
     | '/errors/$error'
@@ -846,6 +857,7 @@ export interface FileRouteTypes {
     | '/admin/asset-library'
     | '/admin/image-output-audit'
     | '/admin/organization-audit-logs'
+    | '/channels/onboarding'
     | '/chat/$chatId'
     | '/dashboard/$section'
     | '/errors/$error'
@@ -924,6 +936,7 @@ export interface FileRouteTypes {
     | '/_authenticated/admin/asset-library'
     | '/_authenticated/admin/image-output-audit'
     | '/_authenticated/admin/organization-audit-logs'
+    | '/_authenticated/channels/onboarding'
     | '/_authenticated/chat/$chatId'
     | '/_authenticated/dashboard/$section'
     | '/_authenticated/errors/$error'
@@ -1203,6 +1216,13 @@ declare module '@tanstack/react-router' {
       path: '/channels'
       fullPath: '/channels/'
       preLoaderRoute: typeof AuthenticatedChannelsIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/channels/onboarding': {
+      id: '/_authenticated/channels/onboarding'
+      path: '/channels/onboarding'
+      fullPath: '/channels/onboarding'
+      preLoaderRoute: typeof AuthenticatedChannelsOnboardingRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/chat/$chatId': {
@@ -1625,6 +1645,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedAdminAssetLibraryRoute: typeof AuthenticatedAdminAssetLibraryRoute
   AuthenticatedAdminImageOutputAuditRoute: typeof AuthenticatedAdminImageOutputAuditRoute
   AuthenticatedAdminOrganizationAuditLogsRoute: typeof AuthenticatedAdminOrganizationAuditLogsRoute
+  AuthenticatedChannelsOnboardingRoute: typeof AuthenticatedChannelsOnboardingRoute
   AuthenticatedChatChatIdRoute: typeof AuthenticatedChatChatIdRoute
   AuthenticatedDashboardSectionRoute: typeof AuthenticatedDashboardSectionRoute
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
@@ -1666,6 +1687,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
     AuthenticatedAdminImageOutputAuditRoute,
   AuthenticatedAdminOrganizationAuditLogsRoute:
     AuthenticatedAdminOrganizationAuditLogsRoute,
+  AuthenticatedChannelsOnboardingRoute: AuthenticatedChannelsOnboardingRoute,
   AuthenticatedChatChatIdRoute: AuthenticatedChatChatIdRoute,
   AuthenticatedDashboardSectionRoute: AuthenticatedDashboardSectionRoute,
   AuthenticatedErrorsErrorRoute: AuthenticatedErrorsErrorRoute,

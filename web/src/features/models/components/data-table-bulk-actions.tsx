@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
-import { type Table } from '@tanstack/react-table'
+import type { Table } from '@tanstack/react-table'
 import { Power, PowerOff, Trash2, Copy } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -39,6 +39,7 @@ import {
   handleBatchDeleteModels,
 } from '../lib'
 import type { Model } from '../types'
+import { useModels } from './models-provider'
 
 interface DataTableBulkActionsProps<TData> {
   table: Table<TData>
@@ -49,6 +50,7 @@ export function DataTableBulkActions<TData>({
 }: DataTableBulkActionsProps<TData>) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const { canWriteMetadata } = useModels()
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
 
   const selectedRows = table.getFilteredSelectedRowModel().rows
@@ -102,6 +104,7 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='outline'
                 size='icon'
+                disabled={!canWriteMetadata}
                 onClick={handleEnableAll}
                 className='size-8'
                 aria-label={t('Enable selected models')}
@@ -123,6 +126,7 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='outline'
                 size='icon'
+                disabled={!canWriteMetadata}
                 onClick={handleDisableAll}
                 className='size-8'
                 aria-label={t('Disable selected models')}
@@ -165,6 +169,7 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='destructive'
                 size='icon'
+                disabled={!canWriteMetadata}
                 onClick={() => setShowDeleteConfirm(true)}
                 className='size-8'
                 aria-label={t('Delete selected models')}
@@ -183,7 +188,7 @@ export function DataTableBulkActions<TData>({
 
       {/* Delete Confirmation Dialog */}
       <Dialog
-        open={showDeleteConfirm}
+        open={canWriteMetadata && showDeleteConfirm}
         onOpenChange={setShowDeleteConfirm}
         title={t('Delete Models?')}
         description={t(

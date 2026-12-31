@@ -65,8 +65,17 @@ export async function searchModels(
 /**
  * Get single model by ID
  */
-export async function getModel(id: number): Promise<GetModelResponse> {
-  const res = await api.get(`/api/models/${id}`)
+export async function getModel(
+  id: number,
+  signal?: AbortSignal
+): Promise<GetModelResponse> {
+  // React Query owns cancellation. Never reuse a previous HTTP request
+  // when a cross-tab save asks for a fresh snapshot of the whole model.
+  const res = await api.get(`/api/models/${id}`, {
+    signal,
+    disableDuplicate: true,
+    skipErrorHandler: true,
+  })
   return res.data
 }
 
@@ -84,9 +93,9 @@ export async function createModel(
  * Update existing model
  */
 export async function updateModel(
-  data: Partial<Model> & { id: number }
+  data: Partial<Model> & { id: number; version: string }
 ): Promise<{ success: boolean; message?: string; data?: Model }> {
-  const res = await api.put('/api/models/', data)
+  const res = await api.put('/api/models/', data, { skipErrorHandler: true })
   return res.data
 }
 

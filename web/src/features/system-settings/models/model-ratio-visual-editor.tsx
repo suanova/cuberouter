@@ -617,7 +617,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         if (Number.isFinite(parsed)) target[name] = parsed
       }
 
-      targetNames.forEach((name) => {
+      for (const name of targetNames) {
         delete priceMap[name]
         delete ratioMap[name]
         delete cacheMap[name]
@@ -674,7 +674,34 @@ const ModelRatioVisualEditorComponent = forwardRef<
           setIfPresent(audioMap, name, data.audioRatio)
           setIfPresent(audioCompletionMap, name, data.audioCompletionRatio)
         }
-      })
+        // Match the single-model API. Explicit prices, including zero,
+        // override a mapped task's expression. Empty tables restore inheritance.
+        if (data.billingMode === 'tiered_expr') continue
+        if (
+          Object.hasOwn(priceMap, name) ||
+          Object.hasOwn(ratioMap, name) ||
+          Object.hasOwn(videoPriceMap, name) ||
+          Object.hasOwn(imagePriceMap, name)
+        ) {
+          billingModeMap[name] = 'ratio'
+        } else if (
+          [
+            completionMap,
+            cacheMap,
+            createCacheMap,
+            imageMap,
+            audioMap,
+            audioCompletionMap,
+          ].some((map) => Object.hasOwn(map, name))
+        ) {
+          // Legacy ratios can survive in the form even when their price inputs
+          // are blank. Reject the whole copy before publishing any option map.
+          toast.error(
+            t('Input price is required before saving dependent prices.')
+          )
+          return false
+        }
+      }
 
       onChange('ModelPrice', JSON.stringify(priceMap, null, 2))
       onChange('ModelRatio', JSON.stringify(ratioMap, null, 2))
@@ -697,6 +724,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       )
       onChange('VideoPrice', JSON.stringify(videoPriceMap, null, 2))
       onChange('ImagePrice', JSON.stringify(imagePriceMap, null, 2))
+      return true
     },
     [
       modelPrice,
@@ -712,6 +740,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       videoPrice,
       imagePrice,
       onChange,
+      t,
     ]
   )
 
@@ -726,7 +755,6 @@ const ModelRatioVisualEditorComponent = forwardRef<
       const committed = await editorPanelRef.current.commitDraft()
       if (!committed) return
       sourceData = committed
-      setEditData(committed)
     }
 
     const targetNames = table
@@ -740,9 +768,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
 
     // Persist to the source model too, so targets never carry pricing the
     // source itself would lose if the editor draft were abandoned.
-    persistPricingData(sourceData, [
-      ...new Set([sourceData.name, ...targetNames]),
-    ])
+    const names = [...new Set([sourceData.name, ...targetNames])]
+    if (!persistPricingData(sourceData, names)) return
+    setEditData(sourceData)
     table.resetRowSelection()
     toast.success(
       t('Applied {{name}} pricing to {{count}} models', {
@@ -758,8 +786,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       commitOpenEditor: async () => {
         if (!editorOpen || !editorPanelRef.current) return true
         const data = await editorPanelRef.current.commitDraft()
-        if (!data) return false
-        persistPricingData(data)
+        if (!data || !persistPricingData(data)) return false
         setEditData(data)
         return true
       },

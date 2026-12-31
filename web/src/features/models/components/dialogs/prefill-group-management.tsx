@@ -20,6 +20,7 @@ import { useEffect, useState } from 'react'
 
 import type { PrefillGroup } from '../../types'
 import { PrefillGroupFormDrawer } from '../drawers/prefill-group-form-drawer'
+import { useModels } from '../models-provider'
 import { PrefillGroupManagementDialog } from './prefill-group-management-dialog'
 
 type PrefillGroupManagementProps = {
@@ -33,17 +34,18 @@ export function PrefillGroupManagement({
   open,
   onOpenChange,
 }: PrefillGroupManagementProps) {
+  const { canWriteMetadata } = useModels()
   const [view, setView] = useState<PrefillView>('dialog')
   const [currentGroup, setCurrentGroup] = useState<PrefillGroup | null>(null)
 
   useEffect(() => {
-    if (!open) {
+    if (!open || !canWriteMetadata) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setView('dialog')
 
       setCurrentGroup(null)
     }
-  }, [open])
+  }, [open, canWriteMetadata])
 
   const handleDialogOpenChange = (nextOpen: boolean) => {
     if (!nextOpen) {
@@ -66,16 +68,19 @@ export function PrefillGroupManagement({
   return (
     <>
       <PrefillGroupManagementDialog
-        open={open && view === 'dialog'}
+        open={open && (!canWriteMetadata || view === 'dialog')}
+        canWriteMetadata={canWriteMetadata}
         onOpenChange={handleDialogOpenChange}
         onCreateGroup={() => handleShowDrawer(null)}
         onEditGroup={(group) => handleShowDrawer(group)}
       />
-      <PrefillGroupFormDrawer
-        open={open && view === 'drawer'}
-        onClose={handleDrawerClose}
-        currentGroup={currentGroup}
-      />
+      {canWriteMetadata && (
+        <PrefillGroupFormDrawer
+          open={open && view === 'drawer'}
+          onClose={handleDrawerClose}
+          currentGroup={currentGroup}
+        />
+      )}
     </>
   )
 }

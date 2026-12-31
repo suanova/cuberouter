@@ -25,6 +25,7 @@ export type AdminCapabilities = AdminPermissionMatrix
 
 export const ADMIN_PERMISSION_RESOURCES = {
   CHANNEL: 'channel',
+  MODEL_METADATA: 'model_metadata',
   TASK_PLUGIN: 'task_plugin',
 } as const
 
@@ -92,6 +93,30 @@ export function roleGrants(
   return catalog.roles.find((role) => role.key === roleKey)?.grants ?? {}
 }
 
+// Removing routing rights also clears the default global write grant.
+// A root user can then deliberately grant metadata editing on its own.
+export function updateAdminPermission(
+  selected: AdminPermissionMatrix,
+  resource: string,
+  action: string,
+  enabled: boolean
+): AdminPermissionMatrix {
+  const next = {
+    ...selected,
+    [resource]: { ...selected[resource], [action]: enabled },
+  }
+  const { CHANNEL, MODEL_METADATA } = ADMIN_PERMISSION_RESOURCES
+  if (
+    resource === CHANNEL &&
+    action === ADMIN_PERMISSION_ACTIONS.WRITE &&
+    !enabled &&
+    next[MODEL_METADATA]
+  ) {
+    next[MODEL_METADATA] = { ...next[MODEL_METADATA], write: false }
+  }
+  return next
+}
+
 // normalizeAdminPermissions produces a full matrix for the catalog, filling any
 // value missing from `value` with the admin role's baseline grant.
 export function normalizeAdminPermissions(
@@ -109,6 +134,16 @@ export function normalizeAdminPermissions(
         false
     }
     normalized[resource.resource] = actions
+  }
+  // Older payloads may only contain an explicit channel write denial.
+  // Never turn that into a global metadata grant when saving unrelated fields.
+  const metadata = ADMIN_PERMISSION_RESOURCES.MODEL_METADATA
+  if (
+    normalized[metadata] &&
+    value?.[metadata]?.write === undefined &&
+    value?.[ADMIN_PERMISSION_RESOURCES.CHANNEL]?.write === false
+  ) {
+    normalized[metadata].write = false
   }
   return normalized
 }

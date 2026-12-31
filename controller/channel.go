@@ -770,9 +770,14 @@ func AddChannel(c *gin.Context) {
 		"type":  addChannelRequest.Channel.Type,
 		"count": len(channels),
 	})
+	ids := make([]int, len(channels))
+	for i := range channels {
+		ids[i] = channels[i].Id
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
+		"data":    gin.H{"ids": ids},
 	})
 	return
 }
@@ -1112,7 +1117,16 @@ func UpdateChannel(c *gin.Context) {
 				}
 
 				// 处理 Vertex AI 的特殊情况
-				if channel.Type == constant.ChannelTypeVertexAi && channel.GetOtherSettings().VertexKeyType != dto.VertexKeyTypeAPIKey {
+				// Sparse updates omit unchanged provider fields. Use the effective
+				// settings for parsing only, keeping the database patch sparse.
+				credentials := channel.Channel
+				if credentials.Type == 0 {
+					credentials.Type = originChannel.Type
+				}
+				if credentials.OtherSettings == "" {
+					credentials.OtherSettings = originChannel.OtherSettings
+				}
+				if credentials.Type == constant.ChannelTypeVertexAi && credentials.GetOtherSettings().VertexKeyType != dto.VertexKeyTypeAPIKey {
 					// 尝试解析新密钥为JSON数组
 					if strings.HasPrefix(strings.TrimSpace(channel.Key), "[") {
 						array, err := getVertexArrayKeys(channel.Key)

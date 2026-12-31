@@ -119,6 +119,9 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		data = normalizeToolUseIDsPayload(data, &claudeResponse, claudeInfo.ToolUseToken())
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
+		if info.IsChannelTest && claudeResponse.Type == "message_stop" && c.GetBool(service.ChannelCompatibilityTestKey) {
+			c.Set(service.ChannelCompatibilityStreamEndKey, true)
+		}
 		state, err := claudeToChatStreamState(info)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeBadResponseBody)

@@ -483,6 +483,13 @@ func GetCompletionRatioInfo(name string) CompletionRatioInfo {
 	}
 }
 
+// GetFallbackCompletionRatio returns the relay rate when no override applies,
+// independent of the currently published option map.
+func GetFallbackCompletionRatio(name string) float64 {
+	ratio, _ := getHardcodedCompletionModelRatio(FormatMatchingModelName(name))
+	return ratio
+}
+
 func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 
 	isReservedModel := strings.HasSuffix(name, "-all") || strings.HasSuffix(name, "-gizmo-*")

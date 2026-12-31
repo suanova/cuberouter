@@ -1,10 +1,13 @@
 package model
 
 import (
+	"database/sql"
+	"errors"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"gorm.io/gorm"
 )
@@ -44,7 +47,20 @@ type Model struct {
 	MatchedCount  int      `json:"matched_count,omitempty" gorm:"-"`
 }
 
+var ErrModelNameExists = errors.New("模型名称已存在")
+
 func (mi *Model) Insert() error {
+	// Both creation paths must check the name inside serializable transactions.
+	// The nullable soft-delete column allows multiple active rows in a unique index.
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := checkModelNameAvailable(tx, 0, mi.ModelName); err != nil {
+			return err
+		}
+		return mi.insert(tx)
+	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
+}
+
+func (mi *Model) insert(tx *gorm.DB) error {
 	now := common.GetTimestamp()
 	mi.CreatedTime = now
 	mi.UpdatedTime = now
@@ -54,30 +70,113 @@ func (mi *Model) Insert() error {
 	originalSyncOfficial := mi.SyncOfficial
 
 	// 先创建记录（GORM 会对零值字段应用默认值）
-	if err := DB.Create(mi).Error; err != nil {
+	if err := tx.Create(mi).Error; err != nil {
 		return err
 	}
 
 	// 使用保存的原始值进行更新，确保零值能正确保存
-	return DB.Model(&Model{}).Where("id = ?", mi.Id).Updates(map[string]interface{}{
+	return tx.Model(&Model{}).Where("id = ?", mi.Id).Updates(map[string]interface{}{
 		"status":        originalStatus,
 		"sync_official": originalSyncOfficial,
 	}).Error
 }
 
-func IsModelNameDuplicated(id int, name string) (bool, error) {
-	if name == "" {
-		return false, nil
+func checkModelNameAvailable(tx *gorm.DB, id int, name string) error {
+	var count int64
+	if err := tx.Model(&Model{}).Where("model_name = ? AND id <> ?", name, id).Count(&count).Error; err != nil {
+		return err
 	}
-	var cnt int64
-	err := DB.Model(&Model{}).Where("model_name = ? AND id <> ?", name, id).Count(&cnt).Error
-	return cnt > 0, err
+	if count > 0 {
+		return ErrModelNameExists
+	}
+	return nil
 }
 
-func (mi *Model) Update() error {
+var ErrModelNameInUse = errors.New("An exact model with a channel or pricing cannot be renamed or reassigned.")
+
+// ModelNamesInUse checks exact model names, including disabled channel bindings
+// and zero prices. Pattern names are metadata rules, not billing keys.
+func ModelNamesInUse(db *gorm.DB, names ...string) (bool, error) {
+	if len(names) == 0 {
+		return false, nil
+	}
+	var bindings []Ability
+	// Keep the ability query separate from the pricing query even when db
+	// already carries a row-lock clause.
+	if err := db.Session(&gorm.Session{}).Select("model").Where("model IN ?", names).Limit(1).Find(&bindings).Error; err != nil {
+		return false, err
+	}
+	if len(bindings) > 0 {
+		return true, nil
+	}
+	tables, err := loadPricingMaps(db)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		price := ModelPricing{Name: name, BillingKey: ratio_setting.FormatMatchingModelName(name)}
+		for key, entries := range tables {
+			// Protect both the effective price and any legacy literal entry.
+			if entries[price.entryName(key)] != nil || entries[name] != nil {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (mi *Model) Update(version string) error {
+	if version == "" {
+		return ErrModelMetaConflict
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var current Model
+		if err := lockForUpdate(tx).First(&current, mi.Id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrModelMetaConflict
+			}
+			return err
+		}
+		// Compare the full row under the same lock as the write. A status
+		// toggle or a same-second edit need not change updated_time.
+		latest, err := ModelMetaVersion(current.ModelName, current)
+		if err != nil {
+			return err
+		}
+		if version != latest {
+			return ErrModelMetaConflict
+		}
+		if err := checkModelNameAvailable(tx, mi.Id, mi.ModelName); err != nil {
+			return err
+		}
+		if current.ModelName == mi.ModelName && current.NameRule == mi.NameRule {
+			return mi.update(tx)
+		}
+
+		// Validate both sides against persisted state. Changing the match rule
+		// must not silently detach an exact record or claim a priced name.
+		var names []string
+		if current.NameRule == NameRuleExact {
+			names = append(names, current.ModelName)
+		}
+		if mi.NameRule == NameRuleExact {
+			names = append(names, mi.ModelName)
+		}
+		inUse, err := ModelNamesInUse(lockForUpdate(tx), names...)
+		if err != nil {
+			return err
+		}
+		if inUse {
+			return ErrModelNameInUse
+		}
+		return mi.update(tx)
+	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
+}
+
+func (mi *Model) update(tx *gorm.DB) error {
 	mi.UpdatedTime = common.GetTimestamp()
 	// 使用 Select 强制更新所有字段，包括零值
-	return DB.Model(&Model{}).Where("id = ?", mi.Id).
+	return tx.Model(&Model{}).Where("id = ?", mi.Id).
 		Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time").
 		Updates(mi).Error
 }

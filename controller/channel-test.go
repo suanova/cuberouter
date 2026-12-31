@@ -70,6 +70,10 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 }
 
 func testChannel(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool) testResult {
+	return runChannelTest(ctx, channel, testUserID, testModel, endpointType, isStream, nil)
+}
+
+func runChannelTest(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool, evidence *compatibilityEvidence) testResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -91,6 +95,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		constant.ChannelTypeTaskPlugin,
 	}
 	if lo.Contains(unsupportedTestChannelTypes, channel.Type) {
+		if evidence != nil {
+			evidence.Reason = "unsupported"
+		}
 		channelTypeName := constant.GetChannelTypeName(channel.Type)
 		return testResult{
 			localErr: fmt.Errorf("%s channel test is not supported", channelTypeName),
@@ -246,6 +253,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 
 	info.IsChannelTest = true
+	if evidence != nil {
+		c.Set(service.ChannelCompatibilityTestKey, true)
+	}
 	info.InitChannelMeta(c)
 
 	err = attachTestBillingRequestInput(info, request)
@@ -274,6 +284,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 
 	testModel = info.UpstreamModelName
+	// A public alias can map to a video task on a mixed text/video channel.
+	if evidence != nil && common.IsOpenAIVideoModel(testModel) {
+		evidence.Reason = "video_model"
+		return testResult{context: c, localErr: fmt.Errorf("video models require a task-specific test")}
+	}
 	// 更新请求中的模型名称
 	request.SetModelName(testModel)
 
@@ -298,7 +313,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	//// 创建一个用于日志的 info 副本，移除 ApiKey
 	//logInfo := info
 	//logInfo.ApiKey = ""
-	common.SysLog(fmt.Sprintf("testing channel %d with model %s , info %+v ", channel.Id, testModel, info.ToString()))
+	if evidence == nil {
+		common.SysLog(fmt.Sprintf("testing channel %d with model %s , info %+v ", channel.Id, testModel, info.ToString()))
+	}
 
 	priceData, err := helper.ModelPriceHelper(c, info, 0, request.GetTokenCountMeta())
 	if err != nil {
@@ -401,6 +418,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			newAPIError: types.NewError(err, types.ErrorCodeConvertRequestFailed),
 		}
 	}
+	if evidence != nil {
+		if format, ok := relaycommon.GuessRelayFormatFromRequest(convertedRequest); ok && format != relayFormat && relayFormat != types.RelayFormatOpenAIResponsesCompaction {
+			evidence.ConvertedTo = format
+		}
+	}
 	jsonData, err := common.Marshal(convertedRequest)
 	if err != nil {
 		return testResult{
@@ -450,24 +472,34 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	var httpResp *http.Response
 	if resp != nil {
 		httpResp = resp.(*http.Response)
+		if evidence != nil {
+			evidence.observeRequest(httpResp, constant.EndpointType(endpointType), isStream, info.UpstreamModelName, info.ApiKey)
+		}
 		if httpResp.StatusCode != http.StatusOK {
 			err := service.RelayErrorHandler(c.Request.Context(), httpResp, true)
-			common.SysError(fmt.Sprintf(
-				"channel test bad response: channel_id=%d name=%s type=%d model=%s endpoint_type=%s status=%d err=%v",
-				channel.Id,
-				channel.Name,
-				channel.Type,
-				testModel,
-				endpointType,
-				httpResp.StatusCode,
-				err,
-			))
+			if evidence == nil {
+				common.SysError(fmt.Sprintf(
+					"channel test bad response: channel_id=%d name=%s type=%d model=%s endpoint_type=%s status=%d err=%v",
+					channel.Id,
+					channel.Name,
+					channel.Type,
+					testModel,
+					endpointType,
+					httpResp.StatusCode,
+					err,
+				))
+			}
 			return testResult{
 				context:     c,
 				localErr:    err,
 				newAPIError: types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError),
 			}
 		}
+	}
+	var sample compatibilitySample
+	if evidence != nil && httpResp != nil && httpResp.Body != nil {
+		sample.ReadCloser = httpResp.Body
+		httpResp.Body = &sample
 	}
 	usageA, respErr := adaptor.DoResponse(c, httpResp, info)
 	if respErr != nil {
@@ -476,6 +508,21 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			localErr:    respErr,
 			newAPIError: respErr,
 		}
+	}
+	if evidence != nil {
+		// These conversions can synthesize a client-side ending on plain EOF.
+		// Only accept the original protocol's terminal event from the decoder.
+		requireUpstreamEnd := evidence.ConvertedTo == types.RelayFormatGemini ||
+			(evidence.ConvertedTo == types.RelayFormatClaude && relayFormat == types.RelayFormatOpenAI)
+		if isStream && (!info.StreamStatus.IsNormalEnd() || (requireUpstreamEnd && !c.GetBool(service.ChannelCompatibilityStreamEndKey))) {
+			code := types.ErrorCodeStreamIncomplete
+			if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout {
+				code = types.ErrorCodeStreamIdleTimeout
+			}
+			err := errors.New("channel test stream ended abnormally")
+			return testResult{context: c, localErr: err, newAPIError: types.NewError(err, code)}
+		}
+		evidence.inspectResponse(w.Body.Bytes(), constant.EndpointType(endpointType), isStream)
 	}
 	usage, usageErr := coerceTestUsage(usageA, isStream, info.GetEstimatePromptTokens())
 	if usageErr != nil {
@@ -504,6 +551,26 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	info.SetEstimatePromptTokens(usage.PromptTokens)
 
 	quota, tieredResult := settleTestQuota(info, priceData, usage)
+	if evidence != nil {
+		if usage.PromptTokens > 0 {
+			evidence.Input = &usage.PromptTokens
+		}
+		if usage.CompletionTokens > 0 {
+			evidence.Output = &usage.CompletionTokens
+		}
+		evidence.Preview = &quota
+		switch {
+		case common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens), !isStream && apiType == constant.APITypeOpenAI && usage.CompletionTokens > 0 && sample.estimatedChatOutput():
+			evidence.UsageSource = "estimated"
+		case sample.matchesUsage(usage.PromptTokens, usage.CompletionTokens):
+			evidence.UsageSource = "upstream"
+			evidence.Output = &usage.CompletionTokens
+		case service.ValidUsage(usage):
+			evidence.UsageSource = "unverified"
+		default:
+			evidence.UsageSource = "missing"
+		}
+	}
 	tok := time.Now()
 	milliseconds := tok.Sub(tik).Milliseconds()
 	consumedTime := float64(milliseconds) / 1000.0
@@ -521,7 +588,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		Group:            info.UsingGroup,
 		Other:            other,
 	})
-	common.SysLog(fmt.Sprintf("testing channel #%d, response: \n%s", channel.Id, string(respBody)))
+	if evidence == nil {
+		common.SysLog(fmt.Sprintf("testing channel #%d, response: \n%s", channel.Id, string(respBody)))
+	}
 	return testResult{
 		context:     c,
 		localErr:    nil,
