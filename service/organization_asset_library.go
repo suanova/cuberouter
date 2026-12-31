@@ -41,6 +41,18 @@ var (
 	ErrOrganizationAssetLibraryConflict = errors.New("asset library id conflict")
 )
 
+// organizationAssetEndpointProtection 是组织素材库 endpoint 的无条件目标策略：
+// 不论全局 Fetch 设置是否关闭或允许私网，组织库 endpoint 都不允许回环、私网、
+// 链路本地及保留地址，域名解析出的所有 IP 也必须满足同一策略。
+func organizationAssetEndpointProtection() *common.SSRFProtection {
+	return &common.SSRFProtection{
+		AllowPrivateIp:         false,
+		DomainFilterMode:       false,
+		IpFilterMode:           false,
+		ApplyIPFilterForDomain: true,
+	}
+}
+
 type organizationAssetLibraryConflictError struct {
 	message string
 }
@@ -521,6 +533,11 @@ func normalizeOrganizationAssetLibraryFields(projectName, endpoint, region strin
 	}
 	if utf8.RuneCountInString(endpoint) > 255 {
 		return "", "", "", 0, errors.New("asset library endpoint must be at most 255 characters")
+	}
+	if endpoint != setting.DefaultAssetEndpoint {
+		if err := organizationAssetEndpointProtection().ValidateURL(endpoint); err != nil {
+			return "", "", "", 0, errors.New("asset library endpoint host is not allowed")
+		}
 	}
 	region = strings.TrimSpace(region)
 	if region == "" {

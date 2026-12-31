@@ -26,6 +26,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,13 +132,13 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 			AccessKey:   "AKLTcustomaccesskey9999",
 			SecretKey:   "customsecretvalue9999",
 			ProjectName: "  custom-project  ",
-			Endpoint:    "  HTTPS://Ark.Custom.Example/  ",
+			Endpoint:    "  HTTPS://93.184.216.34/  ",
 			Region:      "  cn-shanghai  ",
 			Qps:         3,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "custom-project", custom.ProjectName)
-		assert.Equal(t, "https://ark.custom.example", custom.Endpoint)
+		assert.Equal(t, "https://93.184.216.34", custom.Endpoint)
 		assert.Equal(t, "cn-shanghai", custom.Region)
 		assert.Equal(t, 3, custom.Qps)
 
@@ -186,6 +187,11 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 
 	t.Run("input validation", func(t *testing.T) {
 		owner, _, _, organization := setupOrganizationAssetLibraryTest(t)
+		fetchSetting := system_setting.GetFetchSetting()
+		originalFetchSetting := *fetchSetting
+		t.Cleanup(func() { *fetchSetting = originalFetchSetting })
+		fetchSetting.EnableSSRFProtection = true
+		fetchSetting.AllowPrivateIp = true
 
 		overlongID := strings.Repeat("a", model.OrganizationAssetLibraryIDMaxLength+1)
 		overlongSecret := strings.Repeat("s", 256)
@@ -204,6 +210,10 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 			{name: "non-https endpoint", input: OrganizationAssetLibraryInput{LibraryId: "http-lib", AccessKey: "ak", SecretKey: "sk", Endpoint: "http://ark.example.com"}, want: "https"},
 			{name: "endpoint without host", input: OrganizationAssetLibraryInput{LibraryId: "host-lib", AccessKey: "ak", SecretKey: "sk", Endpoint: "not a url"}, want: "https"},
 			{name: "endpoint with userinfo", input: OrganizationAssetLibraryInput{LibraryId: "userinfo-lib", AccessKey: "ak", SecretKey: "sk", Endpoint: "https://user:pass@ark.example.com"}, want: "https"},
+			{name: "loopback endpoint", input: OrganizationAssetLibraryInput{LibraryId: "loopback-lib", AccessKey: "ak", SecretKey: "sk", Endpoint: "https://127.0.0.1"}, want: "host is not allowed"},
+			{name: "private endpoint", input: OrganizationAssetLibraryInput{LibraryId: "private-lib", AccessKey: "ak", SecretKey: "sk", Endpoint: "https://10.0.0.1"}, want: "host is not allowed"},
+			{name: "link-local endpoint", input: OrganizationAssetLibraryInput{LibraryId: "linklocal-lib", AccessKey: "ak", SecretKey: "sk", Endpoint: "https://169.254.169.254"}, want: "host is not allowed"},
+			{name: "ipv6 loopback endpoint", input: OrganizationAssetLibraryInput{LibraryId: "v6loopback-lib", AccessKey: "ak", SecretKey: "sk", Endpoint: "https://[::1]"}, want: "host is not allowed"},
 			{name: "negative qps", input: OrganizationAssetLibraryInput{LibraryId: "negative-qps", AccessKey: "ak", SecretKey: "sk", Qps: -1}, want: "qps"},
 		}
 		for _, tc := range cases {
@@ -266,7 +276,7 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 			AccessKey:   "AKLToldaccesskey1234",
 			SecretKey:   "oldsecretvalue5678",
 			ProjectName: "custom",
-			Endpoint:    "https://ark.custom.example",
+			Endpoint:    "https://93.184.216.34",
 			Region:      "cn-shanghai",
 			Qps:         3,
 		})
@@ -274,13 +284,13 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 
 		updated, err := UpdateOrganizationAssetLibrary(admin.Id, organization.Id, OrganizationAccessModeManagement, "update-lib", OrganizationAssetLibraryInput{
 			ProjectName: "updated",
-			Endpoint:    "https://ark.custom.example",
+			Endpoint:    "https://93.184.216.34",
 			Region:      "cn-shanghai",
 			Qps:         3,
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "updated", updated.ProjectName)
-		assert.Equal(t, "https://ark.custom.example", updated.Endpoint)
+		assert.Equal(t, "https://93.184.216.34", updated.Endpoint)
 		assert.Equal(t, "cn-shanghai", updated.Region)
 		assert.Equal(t, 3, updated.Qps)
 		assert.Equal(t, "AKLT****1234", updated.AccessKeyMasked)
@@ -288,7 +298,7 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 
 		updatedAgain, err := UpdateOrganizationAssetLibrary(admin.Id, organization.Id, OrganizationAccessModeManagement, "update-lib", OrganizationAssetLibraryInput{
 			ProjectName: "updated",
-			Endpoint:    "https://ark.custom.example",
+			Endpoint:    "https://93.184.216.34",
 			Region:      "cn-shanghai",
 			Qps:         3,
 		})
@@ -315,11 +325,11 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 
 		auditsBeforeEndpointRejected := countOrganizationAssetLibraryAudits(t, organization.Id, organizationAuditActionAssetLibraryUpdate)
 		_, err = UpdateOrganizationAssetLibrary(admin.Id, organization.Id, OrganizationAccessModeManagement, "update-lib", OrganizationAssetLibraryInput{
-			Endpoint: "https://ark.evil.example",
+			Endpoint: "https://93.184.216.35",
 		})
 		require.ErrorContains(t, err, "access key and secret key are required when changing endpoint")
 		stored = storedOrganizationAssetLibrary(t, "update-lib")
-		assert.Equal(t, "https://ark.custom.example", stored.Endpoint)
+		assert.Equal(t, "https://93.184.216.34", stored.Endpoint)
 		assert.Equal(t, "AKLToldaccesskey1234", stored.AccessKey)
 		assert.Equal(t, "oldsecretvalue5678", stored.SecretKey)
 		assert.Equal(t, auditsBeforeEndpointRejected, countOrganizationAssetLibraryAudits(t, organization.Id, organizationAuditActionAssetLibraryUpdate))
