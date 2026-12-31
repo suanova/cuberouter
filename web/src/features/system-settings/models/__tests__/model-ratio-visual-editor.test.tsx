@@ -19,8 +19,16 @@ For commercial licensing, please contact support@quantumnous.com
 */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { createRef } from 'react'
+import { toast } from 'sonner'
 import { expect, test, vi } from 'vitest'
 
 import {
@@ -40,31 +48,39 @@ vi.mock('@/lib/api', () => ({
   },
 }))
 
-test('saving a free alias in pricing settings overrides inherited billing without affecting other models', async () => {
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+
+function renderEditor({
+  price = '{}',
+  ratio = '{}',
+  completion = '{}',
+  cache = '{}',
+  audioInput = '{}',
+} = {}) {
+  vi.clearAllMocks()
   const editor = createRef<ModelRatioVisualEditorHandle>()
   const changes: Record<string, unknown> = {}
-  const originalPrice = '{"alias":3}'
   const modes = '{"peer":"tiered_expr"}'
   render(
     <QueryClientProvider client={new QueryClient()}>
       <ModelRatioVisualEditor
         ref={editor}
-        savedModelPrice={originalPrice}
-        modelPrice={originalPrice}
+        savedModelPrice={price}
+        modelPrice={price}
         savedBillingMode={modes}
         billingMode={modes}
-        savedModelRatio='{}'
-        modelRatio='{}'
-        savedCacheRatio='{}'
-        cacheRatio='{}'
+        savedModelRatio={ratio}
+        modelRatio={ratio}
+        savedCacheRatio={cache}
+        cacheRatio={cache}
         savedCreateCacheRatio='{}'
         createCacheRatio='{}'
-        savedCompletionRatio='{}'
-        completionRatio='{}'
+        savedCompletionRatio={completion}
+        completionRatio={completion}
         savedImageRatio='{}'
         imageRatio='{}'
-        savedAudioRatio='{}'
-        audioRatio='{}'
+        savedAudioRatio={audioInput}
+        audioRatio={audioInput}
         savedAudioCompletionRatio='{}'
         audioCompletionRatio='{}'
         savedBillingExpr='{}'
@@ -81,6 +97,11 @@ test('saving a free alias in pricing settings overrides inherited billing withou
       />
     </QueryClientProvider>
   )
+  return { editor, changes }
+}
+
+test('saving a free alias in pricing settings overrides inherited billing without affecting other models', async () => {
+  const { editor, changes } = renderEditor({ price: '{"alias":3}' })
   fireEvent.click(await screen.findByText('alias'))
   fireEvent.change(await screen.findByPlaceholderText('0.01'), {
     target: { value: '0' },
@@ -94,3 +115,75 @@ test('saving a free alias in pricing settings overrides inherited billing withou
     alias: 'ratio',
   })
 })
+
+test.each([
+  { completion: '{"alias":2}' },
+  { cache: '{"alias":0}' },
+  { audioInput: '{"alias":3}' },
+])(
+  'does not save dependent-only prices or change inheritance for %o',
+  async (initial) => {
+    const { editor, changes } = renderEditor(initial)
+    fireEvent.click(await screen.findByText('alias'))
+    await act(async () => {
+      expect(await editor.current?.commitOpenEditor()).toBe(false)
+    })
+    expect(toast.error).toHaveBeenCalledWith(
+      'Input price is required before saving dependent prices.'
+    )
+    expect(changes).toEqual({})
+  }
+)
+
+test('rejects dependent-only batch pricing without overwriting the target or dropping the selection', async () => {
+  const { changes } = renderEditor({
+    completion: '{"alias":2}',
+    price: '{"target":5}',
+  })
+  const row = screen.getByRole('row', { name: /target/ })
+  const checkbox = within(row).getByRole('checkbox', { name: 'Select row' })
+  fireEvent.click(checkbox)
+  fireEvent.click(await screen.findByText('alias'))
+  const copy = await screen.findByRole('button', { name: /Copy .* pricing/ })
+  fireEvent.click(copy)
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalledWith(
+      'Input price is required before saving dependent prices.'
+    )
+  })
+  expect(changes).toEqual({})
+  // Fix the incomplete price and retry without reselecting the target.
+  fireEvent.change(screen.getByRole('textbox', { name: 'Input price' }), {
+    target: { value: '2' },
+  })
+  fireEvent.click(screen.getByRole('button', { name: /Copy .* pricing/ }))
+  await waitFor(() => {
+    expect(changes.ModelRatio).toEqual({ alias: 1, target: 1 })
+  })
+  expect(changes.ModelPrice).toEqual({})
+  expect(changes['billing_setting.billing_mode']).toEqual({
+    peer: 'tiered_expr',
+    alias: 'ratio',
+    target: 'ratio',
+  })
+})
+
+test.each([0, 1])(
+  'accepts an explicit base ratio of %i with a dependent price',
+  async (ratio) => {
+    const { editor, changes } = renderEditor({
+      ratio: JSON.stringify({ alias: ratio }),
+      completion: '{"alias":2}',
+    })
+    fireEvent.click(await screen.findByText('alias'))
+    await act(async () => {
+      expect(await editor.current?.commitOpenEditor()).toBe(true)
+    })
+    expect(changes.ModelRatio).toEqual({ alias: ratio })
+    expect(changes.CompletionRatio).toEqual({ alias: 2 })
+    expect(changes['billing_setting.billing_mode']).toEqual({
+      peer: 'tiered_expr',
+      alias: 'ratio',
+    })
+  }
+)

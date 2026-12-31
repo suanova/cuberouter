@@ -28,7 +28,10 @@ import {
   getTaskNumberFields,
   taskMatrixRowLabel,
 } from '@/features/pricing/lib/task-expr'
-import { tryParseVisualConfig } from '@/features/pricing/lib/tier-expr'
+import {
+  parseFlatTokenTier,
+  tryParseVisualConfig,
+} from '@/features/pricing/lib/tier-expr'
 import type { BillingUsageSchema } from '@/features/pricing/types'
 
 import {
@@ -99,44 +102,16 @@ const LANE_EXPR_VARS: Array<{
   },
 ]
 
-function expressionUsesVar(expr: string, exprVar: string) {
-  return new RegExp(`(?:^|[^A-Za-z0-9_])${exprVar}\\s*\\*`).test(expr)
-}
-
-function displayPriceToUsdString(value: string | undefined, enabled: boolean) {
-  if (!enabled) return '0'
-  const number = toNumberOrNull(value)
-  if (number === null) return '0'
-  return formatPricingNumber(displayPriceToUsd(number)) || '0'
-}
-
 function simpleTokenBody(input: SimpleTokenPricing): string {
-  const parts = [
-    `p * ${displayPriceToUsdString(input.promptPrice, true)}`,
-    `c * ${displayPriceToUsdString(
-      input.lanePrices.completion,
-      input.laneEnabled.completion
-    )}`,
-  ]
-
-  const pushLane = (lane: LaneKey, exprVar: string) => {
-    if (!input.laneEnabled[lane]) return
-    parts.push(
-      `${exprVar} * ${displayPriceToUsdString(input.lanePrices[lane], true)}`
-    )
+  const parts = [`p * ${tierPriceToUsdString(input.promptPrice)}`]
+  for (const { lane, exprVar } of LANE_EXPR_VARS) {
+    if (input.laneEnabled[lane]) {
+      parts.push(`${exprVar} * ${tierPriceToUsdString(input.lanePrices[lane])}`)
+    }
+    if (lane === 'createCache' && input.createCache1hEnabled) {
+      parts.push(`cc1h * ${tierPriceToUsdString(input.createCache1hPrice)}`)
+    }
   }
-
-  pushLane('cache', 'cr')
-  pushLane('createCache', 'cc')
-  if (input.createCache1hEnabled) {
-    parts.push(
-      `cc1h * ${displayPriceToUsdString(input.createCache1hPrice, true)}`
-    )
-  }
-  pushLane('image', 'img')
-  pushLane('audioInput', 'ai')
-  pushLane('audioOutput', 'ao')
-
   return parts.join(' + ')
 }
 
@@ -154,18 +129,15 @@ export function parseSimpleTokenPricing(
   const source = simpleExpression(editData)
   if (!source) return null
 
-  const expr = source.body
-  const config = tryParseVisualConfig(expr)
-  if (!config || config.tiers.length !== 1) return null
-
-  const tier = config.tiers[0]
-  if ((tier.conditions?.length ?? 0) > 0) return null
-  if (Number(tier.image_output_unit_cost) > 0) return null
+  const tier = parseFlatTokenTier(source.body)
+  // Even a free image output term changes which tokens are billed as completion.
+  // This editor has no image output field and cannot round-trip that term.
+  if (!tier || tier.image_output_unit_cost != null) return null
 
   // Explicit zero audio input is editable; a missing audio input is not.
   if (
-    Number(tier.audio_output_unit_cost) > 0 &&
-    !expressionUsesVar(expr, 'ai')
+    tier.audio_output_unit_cost != null &&
+    tier.audio_input_unit_cost == null
   ) {
     return null
   }
@@ -173,13 +145,14 @@ export function parseSimpleTokenPricing(
   const lanePrices = { ...EMPTY_LANE_PRICES }
   const laneEnabled = { ...EMPTY_LANE_ENABLED }
 
-  for (const { lane, exprVar, tierField } of LANE_EXPR_VARS) {
-    if (!expressionUsesVar(expr, exprVar)) continue
+  for (const { lane, tierField } of LANE_EXPR_VARS) {
+    const price = tier[tierField]
+    if (price == null) continue
     laneEnabled[lane] = true
-    lanePrices[lane] = usdPriceToDisplay(Number(tier[tierField]) || 0)
+    lanePrices[lane] = usdPriceToDisplay(Number(price))
   }
 
-  const createCache1hEnabled = expressionUsesVar(expr, 'cc1h')
+  const createCache1hEnabled = tier.cache_create_1h_unit_cost != null
 
   const pricing = {
     promptPrice: usdPriceToDisplay(Number(tier.input_unit_cost) || 0),

@@ -160,6 +160,37 @@ export function generateExprFromVisualConfig(
   return parts.join(' : ')
 }
 
+const promptTerm = 'p\\s*\\*\\s*([\\d.eE+-]+)'
+const completionTerm = '\\s*\\+\\s*c\\s*\\*\\s*([\\d.eE+-]+)'
+const extraTerms = BILLING_CACHE_VAR_MAP.map(
+  ({ exprVar }) => `(?:\\s*\\+\\s*${exprVar}\\s*\\*\\s*([\\d.eE+-]+))?`
+).join('')
+const flatTierFields = [
+  'input_unit_cost',
+  'output_unit_cost',
+  ...BILLING_CACHE_VAR_MAP.map(({ field }) => field),
+]
+const flatTierPattern = new RegExp(
+  `^tier\\("([^"]*)",\\s*${promptTerm}(?:${completionTerm})?${extraTerms}\\)$`
+)
+
+// Keep missing terms distinct from explicit zero prices until the editor
+// decides which fields are enabled. Normalizing a visual tier fills in zeros.
+export function parseFlatTokenTier(body: string): Partial<VisualTier> | null {
+  const match = body.match(flatTierPattern)
+  if (!match) return null
+
+  const tier: Partial<VisualTier> = { label: match[1] }
+  for (const [i, field] of flatTierFields.entries()) {
+    const raw = match[i + 2]
+    if (raw == null) continue
+    const price = Number(raw)
+    if (!Number.isFinite(price) || price < 0) return null
+    tier[field] = price
+  }
+  return tier
+}
+
 export function tryParseVisualConfig(
   exprStr: string | null | undefined
 ): VisualConfig | null {
@@ -168,31 +199,12 @@ export function tryParseVisualConfig(
     let body = exprStr
     const versionMatch = body.match(/^v\d+:([\s\S]*)$/)
     if (versionMatch) body = versionMatch[1]
-    const cacheVarNames = BILLING_CACHE_VAR_MAP.map((cv) => cv.exprVar)
-    const optCacheStr = cacheVarNames
-      .map((v) => `(?:\\s*\\+\\s*${v}\\s*\\*\\s*([\\d.eE+-]+))?`)
-      .join('')
-
-    const bodyPat = `p\\s*\\*\\s*([\\d.eE+-]+)\\s*\\+\\s*c\\s*\\*\\s*([\\d.eE+-]+)${optCacheStr}`
-
-    const singleRe = new RegExp(`^tier\\("([^"]*)",\\s*${bodyPat}\\)$`)
-    const simple = body.match(singleRe)
-    if (simple) {
-      const tier: Record<string, unknown> = {
-        conditions: [],
-        input_unit_cost: Number(simple[2]),
-        output_unit_cost: Number(simple[3]),
-        label: simple[1],
-      }
-      BILLING_CACHE_VAR_MAP.forEach((cv, i) => {
-        const val = simple[4 + i]
-        if (val != null) tier[cv.field] = Number(val)
-      })
-      return normalizeVisualConfig({
-        tiers: [normalizeVisualTier(tier as Partial<VisualTier>)],
-      })
+    const simple = parseFlatTokenTier(body)
+    if (simple?.output_unit_cost != null) {
+      return { tiers: [normalizeVisualTier(simple)] }
     }
 
+    const bodyPat = `${promptTerm}${completionTerm}${extraTerms}`
     const condGroup =
       `((?:(?:p|c|len)\\s*(?:<|<=|>|>=)\\s*[\\d.eE+]+)` +
       `(?:\\s*&&\\s*(?:p|c|len)\\s*(?:<|<=|>|>=)\\s*[\\d.eE+]+)*)`
@@ -234,7 +246,7 @@ export function tryParseVisualConfig(
 
     const cfg = normalizeVisualConfig({ tiers })
     const regenerated = generateExprFromVisualConfig(cfg)
-    if (regenerated.replace(/\s+/g, '') !== body.replace(/\s+/g, '')) {
+    if (regenerated.replaceAll(/\s+/g, '') !== body.replaceAll(/\s+/g, '')) {
       return null
     }
     return cfg
