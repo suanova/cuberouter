@@ -56,6 +56,10 @@ const schema = z
   })
   .strict()
   .refine(
+    ({ rules }) => new Set(rules.map((rule) => rule.id)).size === rules.length,
+    { path: ['rules'], params: { duplicateRuleId: true } }
+  )
+  .refine(
     (v) => v.output_budget > 0 || !v.rules.some((r) => r.metric === 'tokens'),
     { path: ['output_budget'] }
   )
@@ -65,6 +69,7 @@ type Policy = z.output<typeof schema>
 type Props = {
   raw?: string
   supported?: boolean
+  refreshing?: boolean
   refreshFailed?: boolean
   retry?: () => void
   pending: boolean
@@ -131,21 +136,38 @@ export function RatePolicyEditor(props: Props) {
       </SettingsSection>
     )
   }
+  const retryButton = props.retry && (
+    <Button
+      type='button'
+      variant='outline'
+      disabled={props.refreshing}
+      onClick={props.retry}
+    >
+      {t('Retry')}
+    </Button>
+  )
   if (!saved) {
-    const unsupported = result?.error?.issues.some(
-      (issue) => issue.code === 'unrecognized_keys'
+    const issues = result?.error?.issues ?? []
+    let message = t(
+      'Cannot read the rate limit policy. Check the saved configuration.'
     )
+    if (issues.some((issue) => issue.code === 'unrecognized_keys')) {
+      message = t(
+        'This rate limit policy contains unsupported fields. Upgrade the admin interface before editing it.'
+      )
+    } else if (
+      issues.some(
+        (issue) => issue.code === 'custom' && issue.params?.duplicateRuleId
+      )
+    ) {
+      message = t('Rate limit rule IDs must be unique.')
+    }
     return (
       <SettingsSection title={t('Rate Limiting')}>
-        <p role='alert'>
-          {unsupported
-            ? t(
-                'This rate limit policy contains unsupported fields. Upgrade the admin interface before editing it.'
-              )
-            : t(
-                'Cannot read the rate limit policy. Check the saved configuration.'
-              )}
-        </p>
+        <div role='alert' className='flex flex-wrap items-center gap-2'>
+          {message}
+          {retryButton}
+        </div>
         {props.children}
       </SettingsSection>
     )
@@ -153,7 +175,7 @@ export function RatePolicyEditor(props: Props) {
   const preview = Boolean(user || model.trim())
   const complete = Boolean(user && model.trim())
   const saving = props.pending || form.formState.isSubmitting
-  const blocked = saving || conflict || props.refreshFailed
+  const blocked = saving || conflict || props.refreshing || props.refreshFailed
   const matches = rules.filter((r) => {
     if (!r.enabled) return false
     const name = r.model?.trim()
@@ -168,9 +190,7 @@ export function RatePolicyEditor(props: Props) {
       {props.refreshFailed && (
         <div role='alert' className='flex flex-wrap items-center gap-2'>
           {t('Refresh failed. Retry before saving your draft.')}
-          <Button type='button' variant='outline' onClick={props.retry}>
-            {t('Retry')}
-          </Button>
+          {retryButton}
         </div>
       )}
       {conflict && !props.refreshFailed && (

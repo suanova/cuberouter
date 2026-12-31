@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useQueryClient } from '@tanstack/react-query'
 import { Code2, Palette } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
@@ -90,6 +91,7 @@ type RateLimitSectionProps = {
 export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
+  const queryClient = useQueryClient()
   const options = useSystemOptions()
   const [useVisualEditor, setUseVisualEditor] = useState(true)
 
@@ -155,20 +157,30 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
     <RatePolicyEditor
       supported={supported}
       raw={policy}
+      refreshing={options.fetchStatus !== 'idle'}
       refreshFailed={refreshFailed}
       retry={() => void options.refetch()}
       pending={updateOption.isPending}
       save={(value, onSaved) => {
-        if (supported && !refreshFailed) {
-          updateOption.mutate(
-            { key: 'ModelRateLimitPolicy', value },
-            {
-              onSuccess: (result) => {
-                if (result.success) onSaved?.()
-              },
-            }
-          )
+        // A refetch can start during form validation, before React renders it.
+        const latest = queryClient.getQueryState(['system-options'])
+        if (
+          !supported ||
+          refreshFailed ||
+          latest?.fetchStatus !== 'idle' ||
+          latest.status !== 'success' ||
+          latest.data !== snapshot
+        ) {
+          return
         }
+        updateOption.mutate(
+          { key: 'ModelRateLimitPolicy', value },
+          {
+            onSuccess: (result) => {
+              if (result.success) onSaved?.()
+            },
+          }
+        )
       }}
     >
       <Form {...form}>

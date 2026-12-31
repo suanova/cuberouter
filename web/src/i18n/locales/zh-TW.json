@@ -11,6 +11,7 @@
     "Load saved policy": "載入已儲存的設定",
     "Model names cannot exceed 255 UTF-8 bytes.": "模型名稱以 UTF-8 編碼時不得超過 255 位元組。",
     "No related rules": "沒有相關規則",
+    "Rate limit rule IDs must be unique.": "限流規則 ID 不可重複。",
     "Refresh failed. Retry before saving your draft.": "重新整理失敗。請重試後再儲存草稿。",
     "Related rules": "相關規則",
     "Set an output limit from 1 to 1073741823 for TPM, or 0 to 1073741823 without TPM.": "輸出上限應為 1 到 1073741823 之間的整數。沒有 TPM 規則時可填 0。",

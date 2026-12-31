@@ -78,6 +78,106 @@ afterEach(() => {
 })
 
 describe('RateLimitSection', () => {
+  it('blocks saves during a refresh and checks the returned policy for conflicts', async () => {
+    const user = userEvent.setup()
+    const refresh = Promise.withResolvers<unknown>()
+    http.get
+      .mockResolvedValueOnce(options(rawPolicy))
+      .mockReturnValueOnce(refresh.promise)
+    const client = renderSection()
+    const model = await screen.findByLabelText('Public model name')
+    await user.type(model, '-draft')
+    const submit = screen.getByRole('button', {
+      name: 'Save rate limit policy',
+    })
+    expect(submit).toBeEnabled()
+
+    await act(async () => {
+      void client.invalidateQueries({ queryKey: ['system-options'] })
+    })
+    await waitFor(() => expect(submit).toBeDisabled())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await user.type(model, '-2{Enter}')
+    expect(model).toHaveValue('chat-draft-2')
+    expect(http.put).not.toHaveBeenCalled()
+
+    refresh.resolve(options(rawPolicy.replace('chat', 'new-model')))
+    await user.click(
+      await screen.findByRole('button', { name: 'Load saved policy' })
+    )
+    expect(screen.getByLabelText('Public model name')).toHaveValue('new-model')
+    expect(submit).toBeDisabled()
+    expect(http.put).not.toHaveBeenCalled()
+  })
+
+  it('does not overwrite a newer policy received while confirming a save', async () => {
+    const user = userEvent.setup()
+    http.get.mockResolvedValueOnce(options(rawPolicy))
+    const client = renderSection()
+    await user.click(await screen.findByRole('switch', { name: 'Enabled' }))
+    vi.spyOn(window, 'confirm').mockImplementationOnce(() => {
+      client.setQueryData(
+        ['system-options'],
+        options(rawPolicy.replace('chat', 'new-model')).data
+      )
+      return true
+    })
+    await user.click(
+      screen.getByRole('button', { name: 'Save rate limit policy' })
+    )
+    expect(
+      await screen.findByRole('button', { name: 'Load saved policy' })
+    ).toBeVisible()
+    expect(http.put).not.toHaveBeenCalled()
+  })
+
+  it('rejects duplicate rule IDs even when one of the rules is disabled', async () => {
+    const duplicate = { ...original.rules[0], model: 'other', enabled: false }
+    http.get.mockResolvedValue(
+      options(
+        JSON.stringify({ ...original, rules: [...original.rules, duplicate] })
+      )
+    )
+    renderSection()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /rule IDs must be unique/i
+    )
+    expect(screen.queryByLabelText('Public model name')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Save rate limit policy' })
+    ).not.toBeInTheDocument()
+    expect(http.put).not.toHaveBeenCalled()
+  })
+
+  it('retries a temporarily unreadable policy without losing the draft', async () => {
+    const user = userEvent.setup()
+    const retry = Promise.withResolvers<unknown>()
+    http.get
+      .mockResolvedValueOnce(options(rawPolicy))
+      .mockResolvedValueOnce(options('null'))
+      .mockReturnValueOnce(retry.promise)
+    const client = renderSection()
+    await user.type(await screen.findByLabelText('Public model name'), '-draft')
+    await act(() => client.invalidateQueries({ queryKey: ['system-options'] }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(/Cannot read/)
+    const button = within(alert).getByRole('button', { name: 'Retry' })
+    await user.click(button)
+    await waitFor(() => expect(button).toBeDisabled())
+    expect(
+      screen.queryByRole('button', { name: 'Save rate limit policy' })
+    ).not.toBeInTheDocument()
+    retry.resolve(options(rawPolicy))
+    expect(await screen.findByLabelText('Public model name')).toHaveValue(
+      'chat-draft'
+    )
+    expect(
+      screen.getByRole('button', { name: 'Save rate limit policy' })
+    ).toBeEnabled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(http.put).not.toHaveBeenCalled()
+  })
+
   it.each(['initial load', 'refresh with a draft'])(
     'blocks policy writes when an unknown field appears on %s',
     async (scenario) => {

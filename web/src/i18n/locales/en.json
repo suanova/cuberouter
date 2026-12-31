@@ -11,6 +11,7 @@
     "Load saved policy": "Load saved policy",
     "Model names cannot exceed 255 UTF-8 bytes.": "Model names cannot exceed 255 UTF-8 bytes.",
     "No related rules": "No related rules",
+    "Rate limit rule IDs must be unique.": "Rate limit rule IDs must be unique.",
     "Refresh failed. Retry before saving your draft.": "Refresh failed. Retry before saving your draft.",
     "Related rules": "Related rules",
     "Set an output limit from 1 to 1073741823 for TPM, or 0 to 1073741823 without TPM.": "Set an output limit from 1 to 1073741823 for TPM, or 0 to 1073741823 without TPM.",
