@@ -151,9 +151,16 @@ export function RateLimitSection({ defaultValues }: RateLimitSectionProps) {
       refreshFailed={refreshFailed}
       retry={() => void options.refetch()}
       pending={updateOption.isPending}
-      save={(value) => {
+      save={(value, onSaved) => {
         if (supported && !refreshFailed) {
-          updateOption.mutate({ key: 'ModelRateLimitPolicy', value })
+          updateOption.mutate(
+            { key: 'ModelRateLimitPolicy', value },
+            {
+              onSuccess: (result) => {
+                if (result.success) onSaved?.()
+              },
+            }
+          )
         }
       }}
     >

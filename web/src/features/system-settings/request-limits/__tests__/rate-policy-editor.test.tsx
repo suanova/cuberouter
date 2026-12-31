@@ -142,6 +142,28 @@ describe('RateLimitSection', () => {
     ).toBeDisabled()
   })
 
+  it('clears a whitespace-only edit after a confirmed save with unchanged JSON', async () => {
+    const user = userEvent.setup()
+    http.get.mockResolvedValue(options(rawPolicy))
+    http.put.mockResolvedValue({ data: { success: true } })
+    renderSection()
+    await user.type(await screen.findByLabelText('Public model name'), ' ')
+    const submit = screen.getByRole('button', {
+      name: 'Save rate limit policy',
+    })
+    expect(submit).toBeEnabled()
+    await user.click(submit)
+    await waitFor(() => expect(http.get).toHaveBeenCalledTimes(2))
+    expect(http.put).toHaveBeenCalledWith('/api/option/', {
+      key: 'ModelRateLimitPolicy',
+      value: rawPolicy,
+    })
+    await waitFor(() =>
+      expect(screen.getByLabelText('Public model name')).toHaveValue('chat')
+    )
+    expect(submit).toBeDisabled()
+  })
+
   it('keeps edited values available for retry after a rejected save', async () => {
     const user = userEvent.setup()
     http.get.mockResolvedValue(options(rawPolicy))

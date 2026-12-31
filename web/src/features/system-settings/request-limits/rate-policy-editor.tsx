@@ -67,7 +67,7 @@ type Props = {
   refreshFailed?: boolean
   retry?: () => void
   pending: boolean
-  save: (raw: string) => void
+  save: (raw: string, onSaved?: () => void) => void
   children: ReactNode
 }
 
@@ -231,7 +231,12 @@ export function RatePolicyEditor(props: Props) {
             ) {
               return
             }
-            props.save(JSON.stringify(value))
+            const raw = JSON.stringify(value)
+            // Normalization can leave the saved snapshot unchanged, so no
+            // query change will reset the form after this successful PUT.
+            props.save(raw, () => {
+              if (raw === JSON.stringify(saved)) reset(saved)
+            })
           })()
         }}
       >
