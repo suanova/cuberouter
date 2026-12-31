@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"mime"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -213,7 +215,7 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 		// 计费的请求先打上游（上游已计费而网关只能退款）。
 		contentType := strings.ToLower(c.Request.Header.Get("Content-Type"))
 		if !strings.Contains(contentType, gin.MIMEMultipartPOSTForm) {
-			tokens := estimateDataURIJSONAudioTokens(c)
+			tokens := estimateDataURIJSONAudioTokens(c, info)
 			if tokens <= 0 {
 				return 0, transcriptionEstimateError()
 			}
@@ -408,6 +410,32 @@ func audioFormatExtension(format string) string {
 	return "." + format
 }
 
+// audioMetadataFormatFromJSON 从 metadata JSON（对象，或 multipart 表单经序列化
+// 得到的 JSON 字符串）里取出 format 字段。
+func audioMetadataFormatFromJSON(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var encoded string
+		if err := common.Unmarshal(trimmed, &encoded); err != nil {
+			return ""
+		}
+		trimmed = bytes.TrimSpace([]byte(encoded))
+		if len(trimmed) == 0 {
+			return ""
+		}
+	}
+	var metadata struct {
+		Format string `json:"format"`
+	}
+	if err := common.Unmarshal(trimmed, &metadata); err != nil {
+		return ""
+	}
+	return metadata.Format
+}
+
 // audioMetadataFormatExtension 从 multipart 的 metadata 字段读取 format：适配器
 // 允许 metadata.format 覆盖文件名/Content-Type 推断，预扣估算必须按同一有效
 // 格式解析时长，否则合法上传（如 audio.bin + metadata.format=wav）会被误拒。
@@ -415,17 +443,7 @@ func audioMetadataFormatExtension(values []string) string {
 	if len(values) == 0 {
 		return ""
 	}
-	raw := strings.TrimSpace(values[0])
-	if raw == "" {
-		return ""
-	}
-	var metadata struct {
-		Format string `json:"format"`
-	}
-	if err := common.UnmarshalJsonStr(raw, &metadata); err != nil {
-		return ""
-	}
-	return audioFormatExtension(metadata.Format)
+	return audioFormatExtension(audioMetadataFormatFromJSON([]byte(strings.TrimSpace(values[0]))))
 }
 
 // maxTranscriptionDurationSeconds 是本地解析出的可信音频时长上限：远高于
@@ -449,41 +467,63 @@ func estimateTranscriptionTokens(duration float64) (int, bool) {
 // estimateDataURIJSONAudioTokens 对 JSON 直传的转写请求尽力按音频时长估算
 // token：仅当 audio_data 是 data URI 且本地能解析时长时按 1000 token/分钟
 // 折算；url 来源或解析不了的格式返回 0（结算仍以响应 usage 为准）。
-func estimateDataURIJSONAudioTokens(c *gin.Context) int {
-	storage, err := common.GetBodyStorage(c)
-	if err != nil || storage.Size() > int64(dto.MaxAudioTranscriptionRequestBytes) {
+// 请求体已由 GetAndValidAudioRequest 解码并保留在 info.Request 中，优先复用
+// 这份数据，避免再次物化整包请求体；base64 流式解码到临时文件而不在堆上分配
+// 整段音频，控制大请求叠加时的内存峰值。
+func estimateDataURIJSONAudioTokens(c *gin.Context, info *relaycommon.RelayInfo) int {
+	var request *dto.AudioRequest
+	if info != nil {
+		request, _ = info.Request.(*dto.AudioRequest)
+	}
+	audioData := ""
+	metadataFormat := ""
+	if request != nil {
+		audioData = request.AudioData
+		metadataFormat = audioMetadataFormatFromJSON(request.Metadata)
+	} else {
+		storage, err := common.GetBodyStorage(c)
+		if err != nil || storage.Size() > int64(dto.MaxAudioTranscriptionRequestBytes) {
+			return 0
+		}
+		reader, err := storage.NewReader()
+		if err != nil {
+			return 0
+		}
+		defer reader.Close()
+		var payload struct {
+			AudioData string `json:"audio_data"`
+			Metadata  struct {
+				Format string `json:"format"`
+			} `json:"metadata"`
+		}
+		if err := common.DecodeJson(reader, &payload); err != nil {
+			return 0
+		}
+		audioData = payload.AudioData
+		metadataFormat = payload.Metadata.Format
+	}
+	comma := strings.IndexByte(audioData, ',')
+	if comma < 0 || !strings.HasPrefix(audioData, "data:") {
 		return 0
 	}
-	body, err := storage.Bytes()
-	if err != nil {
-		return 0
-	}
-	var payload struct {
-		AudioData string `json:"audio_data"`
-		Metadata  struct {
-			Format string `json:"format"`
-		} `json:"metadata"`
-	}
-	if err := common.Unmarshal(body, &payload); err != nil {
-		return 0
-	}
-	comma := strings.IndexByte(payload.AudioData, ',')
-	if comma < 0 || !strings.HasPrefix(payload.AudioData, "data:") {
-		return 0
-	}
-	encoded := payload.AudioData[comma+1:]
+	encoded := audioData[comma+1:]
 	if len(encoded) == 0 || len(encoded) > base64.StdEncoding.EncodedLen(dto.MaxAudioTranscriptionFileBytes)+128 {
 		return 0
 	}
-	audioBytes, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(audioBytes) == 0 {
-		return 0
-	}
-	ext := audioFormatExtension(payload.Metadata.Format)
+	ext := audioFormatExtension(metadataFormat)
 	if ext == "" {
 		return 0
 	}
-	duration, err := common.GetAudioDuration(c.Request.Context(), bytes.NewReader(audioBytes), ext)
+	audioFile, err := spoolBase64Audio(encoded)
+	if err != nil {
+		return 0
+	}
+	defer func() {
+		name := audioFile.Name()
+		_ = audioFile.Close()
+		_ = os.Remove(name)
+	}()
+	duration, err := common.GetAudioDuration(c.Request.Context(), audioFile, ext)
 	if err != nil || duration <= 0 {
 		return 0
 	}
@@ -492,6 +532,34 @@ func estimateDataURIJSONAudioTokens(c *gin.Context) int {
 		return 0
 	}
 	return tokens
+}
+
+// spoolBase64Audio 把 base64 音频流式解码进临时文件，供 GetAudioDuration 按
+// ReadSeeker 解析，避免在堆上分配完整解码后的音频。调用方负责关闭并删除文件。
+func spoolBase64Audio(encoded string) (*os.File, error) {
+	file, err := os.CreateTemp("", "cuberouter-asr-*")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		name := file.Name()
+		_ = file.Close()
+		_ = os.Remove(name)
+	}
+	decoder := base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded))
+	written, copyErr := io.Copy(file, io.LimitReader(decoder, dto.MaxAudioTranscriptionFileBytes+1))
+	if copyErr == nil && (written == 0 || written > dto.MaxAudioTranscriptionFileBytes) {
+		copyErr = errors.New("invalid audio data")
+	}
+	if copyErr != nil {
+		cleanup()
+		return nil, copyErr
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, err
+	}
+	return file, nil
 }
 
 func CountTokenRealtime(info *relaycommon.RelayInfo, request dto.RealtimeEvent, model string) (int, int, error) {

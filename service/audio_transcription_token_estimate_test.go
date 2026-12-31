@@ -36,6 +36,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
@@ -315,6 +316,31 @@ func TestCountRequestTokenAudioTranscription(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// TestCountRequestTokenAudioTranscriptionReusesParsedRequest 锁定 JSON 转写
+// 估算复用 GetAndValidAudioRequest 已解析的 AudioRequest（info.Request），
+// 不再重新读取/物化请求体；base64 音频流式解码到临时文件后清理。
+func TestCountRequestTokenAudioTranscriptionReusesParsedRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dataURI := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(testTranscriptionWAV(3))
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", http.NoBody)
+	c.Request.Header.Set("Content-Type", "application/json")
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+
+	info := &relaycommon.RelayInfo{
+		RelayMode: relayconstant.RelayModeAudioTranscription,
+		Request: &dto.AudioRequest{
+			Model:     "qwen-audio-3.1-asr-flash",
+			AudioData: dataURI,
+			Metadata:  []byte(`{"format":"wav"}`),
+		},
+	}
+	tokens, err := CountRequestToken(c, &types.TokenCountMeta{}, info)
+	require.NoError(t, err)
+	assert.Equal(t, 50, tokens)
 }
 
 // TestEstimateTranscriptionTokensRejectsNonFinite 锁定异常时长：NaN / ±Inf /
