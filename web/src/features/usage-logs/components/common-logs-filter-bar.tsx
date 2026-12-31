@@ -40,6 +40,7 @@ import {
 import { getOrganizations } from '@/features/organization/api'
 import { getAccountContextCacheKey } from '@/stores/account-context-store'
 
+import { logSearchKey } from '../api'
 import { LOG_TYPE_ALL_VALUE, LOG_TYPE_FILTERS } from '../constants'
 import { buildSearchParams } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
@@ -225,18 +226,27 @@ export function CommonLogsFilterBar<TData>(
         : appliedFilters,
       'common'
     )
+    const search = {
+      ...filterParams,
+      type: [logType],
+      page: 1,
+      pageSize: searchParams.pageSize,
+    }
+    // A new URL fetches its own results. Only refresh the active query on a repeat search.
+    const repeat = logSearchKey(searchParams) === logSearchKey(search)
+    const refetchType = repeat ? 'active' : 'none'
+    queryClient.invalidateQueries({ queryKey: ['logs'], refetchType })
+    queryClient.invalidateQueries({
+      queryKey: ['usage-logs-stats'],
+      refetchType,
+    })
+    if (repeat) return
     navigate({
       to: '/usage-logs/$section',
       params: { section: 'common' },
-      search: {
-        ...filterParams,
-        type: [logType],
-        page: 1,
-      },
+      search,
     })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
-    queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
-  }, [filters, isAdmin, logType, navigate, queryClient])
+  }, [filters, searchParams, isAdmin, logType, navigate, queryClient])
 
   const handleReset = useCallback(() => {
     const { start, end } = getDefaultTimeRange()
@@ -257,12 +267,16 @@ export function CommonLogsFilterBar<TData>(
       params: { section: 'common' },
       search: {
         page: 1,
+        pageSize: searchParams.pageSize,
         ...resetSearch,
       },
     })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
-    queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
-  }, [navigate, queryClient])
+    queryClient.invalidateQueries({ queryKey: ['logs'], refetchType: 'none' })
+    queryClient.invalidateQueries({
+      queryKey: ['usage-logs-stats'],
+      refetchType: 'none',
+    })
+  }, [navigate, queryClient, searchParams.pageSize])
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {

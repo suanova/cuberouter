@@ -289,6 +289,10 @@ func GetAllMidjourney(c *gin.Context) {
 		EndTimestamp:   c.Query("end_timestamp"),
 	}
 
+	if err := queryParams.ValidateTextFilters(); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	items := model.GetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	total := model.CountAllTasks(queryParams)
 
@@ -314,6 +318,10 @@ func GetUserMidjourney(c *gin.Context) {
 		EndTimestamp:   c.Query("end_timestamp"),
 	}
 
+	if err := queryParams.ValidateTextFilters(); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	items := model.GetAllUserTask(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	total := model.CountAllUserTask(userId, queryParams)
 

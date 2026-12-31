@@ -30,46 +30,6 @@ func NormalizeDiscountRatio(ratio float64) float64 {
 	return ratio
 }
 
-func applyExplicitLogTextFilter(tx *gorm.DB, column string, value string) (*gorm.DB, error) {
-	if value == "" {
-		return tx, nil
-	}
-	if strings.Contains(value, "%") {
-		condition, pattern, err := buildLogLikeCondition(column, value)
-		if err != nil {
-			return nil, err
-		}
-		return tx.Where(condition, pattern), nil
-	}
-	return tx.Where(column+" = ?", value), nil
-}
-
-func buildLogLikeCondition(column string, value string) (string, string, error) {
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		pattern, err := sanitizeClickHouseLikePattern(value)
-		if err != nil {
-			return "", "", err
-		}
-		return column + " LIKE ?", pattern, nil
-	}
-
-	pattern, err := sanitizeLikePattern(value)
-	if err != nil {
-		return "", "", err
-	}
-	return column + " LIKE ? ESCAPE '!'", pattern, nil
-}
-
-func sanitizeClickHouseLikePattern(input string) (string, error) {
-	input = strings.ReplaceAll(input, `\`, `\\`)
-	input = strings.ReplaceAll(input, `_`, `\_`)
-
-	if err := validateLikePattern(input); err != nil {
-		return "", err
-	}
-	return input, nil
-}
-
 type Log struct {
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
 	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
@@ -170,15 +130,6 @@ func NormalizeLogScope(log *Log) {
 	if log.ResponsibleUserId == 0 && log.ScopeType == AccountContextTypePersonal {
 		log.ResponsibleUserId = log.UserId
 	}
-}
-
-// personalLogScopeQuery 把查询收窄到个人作用域的日志。
-//
-// scope_type 为空的老行也算个人：历史日志是在作用域字段存在之前写的，
-// 不把空串一并算上，升级后每个用户的日志列表都会凭空少一截。
-// 组织日志因此天然被排除——个人看板不该出现组织的消费。
-func personalLogScopeQuery(db *gorm.DB) *gorm.DB {
-	return db.Where("(logs.scope_type = ? OR logs.scope_type = '')", AccountContextTypePersonal)
 }
 
 // applyLogBillingFilter narrows an admin log query to a billing account type
@@ -1105,20 +1056,9 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 		tx = tx.Where("logs.type = ?", logType)
 	}
 
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", modelName); err != nil {
+	filters := LogTextFilters{ModelName: modelName, Username: username, TokenName: tokenName, Group: group, RequestID: requestId, UpstreamRequestID: upstreamRequestId}
+	if tx, err = filters.Apply(tx); err != nil {
 		return nil, 0, err
-	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.username", username); err != nil {
-		return nil, 0, err
-	}
-	if tokenName != "" {
-		tx = tx.Where("logs.token_name = ?", tokenName)
-	}
-	if requestId != "" {
-		tx = tx.Where("logs.request_id = ?", requestId)
-	}
-	if upstreamRequestId != "" {
-		tx = tx.Where("logs.upstream_request_id = ?", upstreamRequestId)
 	}
 	if startTimestamp != 0 {
 		tx = tx.Where("logs.created_at >= ?", startTimestamp)
@@ -1128,9 +1068,6 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 	}
 	if channel != 0 {
 		tx = tx.Where("logs.channel_id = ?", channel)
-	}
-	if group != "" {
-		tx = tx.Where("logs."+logGroupCol+" = ?", group)
 	}
 	tx = applyLogBillingFilter(tx, "logs.", billingAccountType, organizationId)
 	err = tx.Model(&Log{}).Count(&total).Error
@@ -1194,38 +1131,33 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 
 const logSearchCountLimit = 10000
 
+// Legacy personal rows predate scope_type. Keep the list and the conditional
+// sums on the same predicates, including rows triggered by another member.
+const (
+	personalLogScope                = "(logs.user_id = ? AND (logs.scope_type = ? OR logs.scope_type = ''))"
+	responsibleOrganizationLogScope = "(logs.billing_account_type = ? AND logs.responsible_user_id = ?)"
+)
+
 // userLogScopeQuery returns the caller's own rows: personal-billed rows always,
 // plus organization-billed rows the caller is responsible for when
 // includeOrganization is set. Responsibility is the billing responsibility
 // snapshot on the row, not the caller, so a row another member triggered still
 // belongs here when this user is the responsible person.
 func userLogScopeQuery(db *gorm.DB, userId int, includeOrganization bool) *gorm.DB {
-	personal := "(logs.user_id = ? AND (logs.scope_type = ? OR logs.scope_type = ''))"
 	if !includeOrganization {
-		return db.Where(personal, userId, AccountContextTypePersonal)
+		return db.Where(personalLogScope, userId, AccountContextTypePersonal)
 	}
 	return db.Where(
-		"("+personal+" OR (logs.billing_account_type = ? AND logs.responsible_user_id = ?))",
+		"("+personalLogScope+" OR "+responsibleOrganizationLogScope+")",
 		userId, AccountContextTypePersonal, AccountContextTypeOrganization, userId,
 	)
 }
 
 func applyUserLogFilters(tx *gorm.DB, modelName string, tokenName string, group string, requestId string, upstreamRequestId string, billingAccountType string, organizationId int, startTimestamp int64, endTimestamp int64, includeTimeRange bool) (*gorm.DB, error) {
-	var err error
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", modelName); err != nil {
+	filters := LogTextFilters{ModelName: modelName, TokenName: tokenName, Group: group, RequestID: requestId, UpstreamRequestID: upstreamRequestId}
+	tx, err := filters.Apply(tx)
+	if err != nil {
 		return nil, err
-	}
-	if tokenName != "" {
-		tx = tx.Where("logs.token_name = ?", tokenName)
-	}
-	if requestId != "" {
-		tx = tx.Where("logs.request_id = ?", requestId)
-	}
-	if upstreamRequestId != "" {
-		tx = tx.Where("logs.upstream_request_id = ?", upstreamRequestId)
-	}
-	if group != "" {
-		tx = tx.Where("logs."+logGroupCol+" = ?", group)
 	}
 	tx = applyLogBillingFilter(tx, "logs.", billingAccountType, organizationId)
 	if includeTimeRange {
@@ -1279,19 +1211,8 @@ type UserLogStat struct {
 	Tpm               int `json:"tpm"`
 }
 
-func GetUserLogStats(userId int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, group string, requestId string, upstreamRequestId string, includeOrganization bool, billingAccountType string, organizationId int) (UserLogStat, error) {
+func GetUserLogStats(userId, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, group string, requestId string, upstreamRequestId string, includeOrganization bool, billingAccountType string, organizationId int) (UserLogStat, error) {
 	var stat UserLogStat
-
-	sumQuota := func(tx *gorm.DB) (int, error) {
-		var row struct {
-			Quota int
-		}
-		err := tx.Model(&Log{}).
-			Where("logs.type = ?", LogTypeConsume).
-			Select("COALESCE(SUM(logs.quota), 0) AS quota").
-			Scan(&row).Error
-		return row.Quota, err
-	}
 
 	scopeQuery := func() *gorm.DB {
 		return userLogScopeQuery(LOG_DB, userId, includeOrganization)
@@ -1301,37 +1222,26 @@ func GetUserLogStats(userId int, startTimestamp int64, endTimestamp int64, model
 	if err != nil {
 		return stat, err
 	}
-	if stat.Quota, err = sumQuota(totalQuery); err != nil {
+	if logType != LogTypeUnknown && logType != LogTypeConsume {
+		return stat, nil
+	}
+	// Match the selected range once. The rate query below uses its own 60-second window.
+	totalQuery = totalQuery.Model(&Log{}).Where("logs.type = ?", LogTypeConsume)
+	const totalQuota = "COALESCE(SUM(logs.quota), 0) AS quota"
+	if includeOrganization {
+		totalQuery = totalQuery.Select(totalQuota+
+			", COALESCE(SUM(CASE WHEN "+personalLogScope+" THEN logs.quota ELSE 0 END), 0) AS personal_quota"+
+			", COALESCE(SUM(CASE WHEN "+responsibleOrganizationLogScope+" THEN logs.quota ELSE 0 END), 0) AS organization_quota",
+			userId, AccountContextTypePersonal, AccountContextTypeOrganization, userId)
+	} else {
+		totalQuery = totalQuery.Select(totalQuota)
+	}
+	if err = totalQuery.Scan(&stat).Error; err != nil {
 		common.SysError("failed to query user log quota: " + err.Error())
 		return stat, errors.New("查询统计数据失败")
 	}
-
-	personalQuery, err := applyUserLogFilters(
-		personalLogScopeQuery(LOG_DB.Where("logs.user_id = ?", userId)),
-		modelName, tokenName, group, requestId, upstreamRequestId, billingAccountType, organizationId,
-		startTimestamp, endTimestamp, true,
-	)
-	if err != nil {
-		return stat, err
-	}
-	if stat.PersonalQuota, err = sumQuota(personalQuery); err != nil {
-		common.SysError("failed to query personal log quota: " + err.Error())
-		return stat, errors.New("查询统计数据失败")
-	}
-
-	if includeOrganization {
-		organizationQuery, err := applyUserLogFilters(
-			LOG_DB.Where("logs.billing_account_type = ? AND logs.responsible_user_id = ?", AccountContextTypeOrganization, userId),
-			modelName, tokenName, group, requestId, upstreamRequestId, billingAccountType, organizationId,
-			startTimestamp, endTimestamp, true,
-		)
-		if err != nil {
-			return stat, err
-		}
-		if stat.OrganizationQuota, err = sumQuota(organizationQuery); err != nil {
-			common.SysError("failed to query organization log quota: " + err.Error())
-			return stat, errors.New("查询统计数据失败")
-		}
+	if !includeOrganization {
+		stat.PersonalQuota = stat.Quota
 	}
 
 	rpmTpmQuery, err := applyUserLogFilters(scopeQuery(), modelName, tokenName, group, requestId, upstreamRequestId, billingAccountType, organizationId, 0, 0, false)
@@ -1363,9 +1273,10 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-// SumUsedQuota 统计全站用量，不带账单归属过滤，管理端看板用。
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, filterBillingAccountType string, filterOrganizationId int) (stat Stat, err error) {
-	return sumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, "", 0, filterBillingAccountType, filterOrganizationId)
+// SumUsedQuota 按管理端日志筛选条件统计消费额度与实时速率。
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, filters LogTextFilters, channel int, filterBillingAccountType string, filterOrganizationId int) (Stat, error) {
+	tx := applyLogBillingFilter(LOG_DB.Table("logs"), "logs.", filterBillingAccountType, filterOrganizationId)
+	return sumUsedQuota(tx, logType, startTimestamp, endTimestamp, filters, channel)
 }
 
 // SumUsedQuotaForBillingAccount 按账单归属统计用量。
@@ -1373,60 +1284,37 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 // 个人看板必须带上 (personal, userId)，否则用同一个人作责任人的组织消费会算进他的
 // 个人统计里——花的不是他的钱，却显示在他的额度消耗上。
 func SumUsedQuotaForBillingAccount(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, billingAccountType string, billingAccountId int) (stat Stat, err error) {
-	return sumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, billingAccountType, billingAccountId, "", 0)
-}
-
-func sumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, billingAccountType string, billingAccountId int, filterBillingAccountType string, filterOrganizationId int) (stat Stat, err error) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
-
-	// 为rpm和tpm创建单独的查询
-	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
-
-	// 账单归属过滤只对组织/个人维度生效；空值表示「不过滤」，管理端全站统计走这条。
+	tx := LOG_DB.Table("logs")
 	if billingAccountType != "" {
 		tx = tx.Where("billing_account_type = ?", billingAccountType)
-		rpmTpmQuery = rpmTpmQuery.Where("billing_account_type = ?", billingAccountType)
 	}
 	if billingAccountId != 0 {
 		tx = tx.Where("billing_account_id = ?", billingAccountId)
-		rpmTpmQuery = rpmTpmQuery.Where("billing_account_id = ?", billingAccountId)
 	}
-	tx = applyLogBillingFilter(tx, "", filterBillingAccountType, filterOrganizationId)
-	rpmTpmQuery = applyLogBillingFilter(rpmTpmQuery, "", filterBillingAccountType, filterOrganizationId)
+	filters := LogTextFilters{ModelName: modelName, Username: username, TokenName: tokenName, Group: group}
+	return sumUsedQuota(tx, logType, startTimestamp, endTimestamp, filters, channel)
+}
 
-	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
+func sumUsedQuota(base *gorm.DB, logType int, startTimestamp, endTimestamp int64, filters LogTextFilters, channel int) (stat Stat, err error) {
+	base, err = filters.Apply(base)
+	if err != nil {
 		return stat, err
 	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
-		return stat, err
+	if logType != LogTypeUnknown && logType != LogTypeConsume {
+		return stat, nil
 	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-		rpmTpmQuery = rpmTpmQuery.Where("token_name = ?", tokenName)
+	if channel != 0 {
+		base = base.Where("channel_id = ?", channel)
 	}
+	base = base.Where("type = ?", LogTypeConsume).Session(&gorm.Session{})
+	tx := base.Select("COALESCE(sum(quota), 0) quota")
 	if startTimestamp != 0 {
 		tx = tx.Where("created_at >= ?", startTimestamp)
 	}
 	if endTimestamp != 0 {
 		tx = tx.Where("created_at <= ?", endTimestamp)
 	}
-	if tx, err = applyExplicitLogTextFilter(tx, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if channel != 0 {
-		tx = tx.Where("channel_id = ?", channel)
-		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
-	}
-	if group != "" {
-		tx = tx.Where(logGroupCol+" = ?", group)
-		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
-	}
-
-	tx = tx.Where("type = ?", LogTypeConsume)
-	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
+	rpmTpmQuery := base.Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
 
 	// 只统计最近60秒的rpm和tpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())

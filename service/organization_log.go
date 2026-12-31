@@ -22,6 +22,7 @@ package service
 import (
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 
 	"gorm.io/gorm"
@@ -50,10 +51,6 @@ type OrganizationLogStats struct {
 }
 
 func ListOrganizationLogs(operatorUserId, organizationId int, accessMode string, req OrganizationLogListRequest) ([]*model.Log, int64, error) {
-	_, tx, err := buildOrganizationLogQuery(operatorUserId, organizationId, accessMode, req, true)
-	if err != nil {
-		return nil, 0, err
-	}
 	if req.Limit <= 0 {
 		req.Limit = 20
 	}
@@ -61,11 +58,33 @@ func ListOrganizationLogs(operatorUserId, organizationId int, accessMode string,
 		req.Offset = 0
 	}
 	var total int64
-	if err := tx.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-	var logs []*model.Log
-	if err := tx.Order("id desc").Limit(req.Limit).Offset(req.Offset).Find(&logs).Error; err != nil {
+	logs := make([]*model.Log, 0)
+	err := forEachOrganizationLogBatch(operatorUserId, organizationId, accessMode, req, false, func(tx *gorm.DB) error {
+		var count int64
+		if err := tx.Session(&gorm.Session{}).Count(&count).Error; err != nil {
+			return err
+		}
+		total += count
+		if int64(req.Offset) >= count {
+			req.Offset -= int(count)
+			return nil
+		}
+		if len(logs) == req.Limit {
+			return nil
+		}
+		var page []*model.Log
+		order := "id DESC"
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			order = "created_at DESC, responsible_user_id DESC, request_id DESC"
+		}
+		if err := tx.Order(order).Limit(req.Limit - len(logs)).Offset(req.Offset).Find(&page).Error; err != nil {
+			return err
+		}
+		logs = append(logs, page...)
+		req.Offset = 0
+		return nil
+	})
+	if err != nil {
 		return nil, 0, err
 	}
 	for _, log := range logs {
@@ -141,76 +160,56 @@ func hydrateOrganizationLogResponsibleUsers(logs []*model.Log) error {
 }
 
 func GetOrganizationLogStats(operatorUserId, organizationId int, accessMode string, req OrganizationLogListRequest) (OrganizationLogStats, error) {
-	quotaQuery, err := buildOrganizationLogStatsQuery(operatorUserId, organizationId, accessMode, req, true)
+	var stats OrganizationLogStats
+	err := forEachOrganizationLogBatch(operatorUserId, organizationId, accessMode, req, false, func(tx *gorm.DB) error {
+		var row OrganizationLogStats
+		tx = tx.Where("type = ?", model.LogTypeConsume)
+		if err := tx.Select("COALESCE(SUM(quota), 0) AS quota").Scan(&row).Error; err != nil {
+			return err
+		}
+		stats.Quota += row.Quota
+		return nil
+	})
 	if err != nil {
 		return OrganizationLogStats{}, err
 	}
-	rpmTpmQuery, err := buildOrganizationLogRealtimeStatsQuery(operatorUserId, organizationId, accessMode, req)
+	err = forEachOrganizationLogBatch(operatorUserId, organizationId, accessMode, req, true, func(tx *gorm.DB) error {
+		var row OrganizationLogStats
+		tx = tx.Where("type = ?", model.LogTypeConsume)
+		if err := tx.Select("COUNT(*) AS rpm, COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS tpm").Scan(&row).Error; err != nil {
+			return err
+		}
+		stats.Rpm += row.Rpm
+		stats.Tpm += row.Tpm
+		return nil
+	})
 	if err != nil {
 		return OrganizationLogStats{}, err
 	}
-	// 两个聚合各自扫进独立的临时结构体。GORM 的 Scan 会整体重置目标结构体，
-	// 复用同一个变量会让第二次 Scan（只返回 rpm/tpm）把 quota 抹成 0，
-	// 接口就会永远报「本区间用量为 0」。
-	var quotaStats struct {
-		Quota int
-	}
-	if err := quotaQuery.Where("type = ?", model.LogTypeConsume).Select("COALESCE(SUM(quota), 0) AS quota").Scan(&quotaStats).Error; err != nil {
-		return OrganizationLogStats{}, err
-	}
-	var realtimeStats struct {
-		Rpm int
-		Tpm int
-	}
-	if err := rpmTpmQuery.Select("COUNT(*) AS rpm, COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS tpm").Scan(&realtimeStats).Error; err != nil {
-		return OrganizationLogStats{}, err
-	}
-	return OrganizationLogStats{Quota: quotaStats.Quota, Rpm: realtimeStats.Rpm, Tpm: realtimeStats.Tpm}, nil
+	return stats, nil
 }
 
-func buildOrganizationLogQuery(operatorUserId, organizationId int, accessMode string, req OrganizationLogListRequest, includeTimeRange bool) (*OrganizationActorContext, *gorm.DB, error) {
+func forEachOrganizationLogBatch(operatorUserId, organizationId int, accessMode string, req OrganizationLogListRequest, realtime bool, visit func(*gorm.DB) error) error {
 	actor, err := GetOrganizationActorContextForAccessMode(operatorUserId, organizationId, accessMode, true)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	tx, err := applyOrganizationLogFilters(model.LOG_DB.Model(&model.Log{}), operatorUserId, organizationId, actor, req, includeTimeRange)
-	if err != nil {
-		return nil, nil, err
-	}
-	return actor, tx, nil
-}
-
-func buildOrganizationLogStatsQuery(operatorUserId, organizationId int, accessMode string, req OrganizationLogListRequest, includeTimeRange bool) (*gorm.DB, error) {
-	actor, err := GetOrganizationActorContextForAccessMode(operatorUserId, organizationId, accessMode, true)
-	if err != nil {
-		return nil, err
-	}
-	return applyOrganizationLogFilters(model.LOG_DB.Model(&model.Log{}), operatorUserId, organizationId, actor, req, includeTimeRange)
-}
-
-func buildOrganizationLogRealtimeStatsQuery(operatorUserId, organizationId int, accessMode string, req OrganizationLogListRequest) (*gorm.DB, error) {
-	tx, err := buildOrganizationLogStatsQuery(operatorUserId, organizationId, accessMode, req, false)
-	if err != nil {
-		return nil, err
-	}
-	return tx.Where("type = ?", model.LogTypeConsume).Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix()), nil
-}
-
-func applyOrganizationLogFilters(tx *gorm.DB, operatorUserId, organizationId int, actor *OrganizationActorContext, req OrganizationLogListRequest, includeTimeRange bool) (*gorm.DB, error) {
+	tx := model.LOG_DB.Model(&model.Log{})
 	tx = tx.Where("billing_account_type = ? AND billing_account_id = ? AND organization_id = ?", model.AccountContextTypeOrganization, organizationId, organizationId)
 	// Type=8 rows are internal usage-accounting records and stay hidden from
 	// every log list, matching the admin and user log queries.
 	tx = tx.Where("type <> ?", model.LogTypeUsageFailure)
+	filters := model.LogTextFilters{
+		ModelName: req.ModelName, TokenName: req.TokenName, Group: req.Group,
+		RequestID: req.RequestId, UpstreamRequestID: req.UpstreamRequestId,
+	}
+	var responsibleName string
 	if !actor.Capabilities.CanViewOrganizationWideData {
 		tx = tx.Where("responsible_user_id = ?", operatorUserId)
 	} else if req.ResponsibleUserId > 0 {
 		tx = tx.Where("responsible_user_id = ?", req.ResponsibleUserId)
-	} else if req.ResponsibleName != "" {
-		var err error
-		tx, err = applyResponsibleNameSnapshotFilter(tx, req.ResponsibleName)
-		if err != nil {
-			return nil, err
-		}
+	} else {
+		responsibleName = req.ResponsibleName
 	}
 	if req.Type != model.LogTypeUnknown {
 		tx = tx.Where("type = ?", req.Type)
@@ -218,26 +217,9 @@ func applyOrganizationLogFilters(tx *gorm.DB, operatorUserId, organizationId int
 	if req.TokenId > 0 {
 		tx = tx.Where("token_id = ?", req.TokenId)
 	}
-	if req.TokenName != "" {
-		tx = tx.Where("token_name = ?", req.TokenName)
-	}
-	if req.ModelName != "" {
-		modelNamePattern, err := model.SanitizeLikePattern(req.ModelName)
-		if err != nil {
-			return nil, err
-		}
-		tx = tx.Where("model_name LIKE ? ESCAPE '!'", modelNamePattern)
-	}
-	if req.Group != "" {
-		tx = tx.Where(model.LogGroupColumn()+" = ?", req.Group)
-	}
-	if req.RequestId != "" {
-		tx = tx.Where("request_id = ?", req.RequestId)
-	}
-	if req.UpstreamRequestId != "" {
-		tx = tx.Where("upstream_request_id = ?", req.UpstreamRequestId)
-	}
-	if includeTimeRange {
+	if realtime {
+		tx = tx.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
+	} else {
 		if req.StartTimestamp > 0 {
 			tx = tx.Where("created_at >= ?", req.StartTimestamp)
 		}
@@ -245,16 +227,9 @@ func applyOrganizationLogFilters(tx *gorm.DB, operatorUserId, organizationId int
 			tx = tx.Where("created_at <= ?", req.EndTimestamp)
 		}
 	}
-	return tx, nil
-}
-
-func applyResponsibleNameSnapshotFilter(tx *gorm.DB, responsibleName string) (*gorm.DB, error) {
-	var responsibleUserIds []int
-	if err := model.DB.Model(&model.User{}).Where("username = ? OR display_name = ?", responsibleName, responsibleName).Pluck("id", &responsibleUserIds).Error; err != nil {
-		return nil, err
+	tx, err = filters.Apply(tx)
+	if err != nil {
+		return err
 	}
-	if len(responsibleUserIds) > 0 {
-		return tx.Where("(username = ? OR responsible_name = ? OR responsible_user_id IN ?)", responsibleName, responsibleName, responsibleUserIds), nil
-	}
-	return tx.Where("(username = ? OR responsible_name = ?)", responsibleName, responsibleName), nil
+	return model.ForEachResponsibleLogBatch(tx, responsibleName, visit)
 }

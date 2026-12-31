@@ -19,8 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
+import { useEffect, useEffectEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 
 import {
   DataTablePage,
@@ -94,7 +94,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     onPaginationChange,
     ensurePageInRange,
   } = useTableUrlState({
-    search: route.useSearch(),
+    search: searchParams,
     navigate: route.useNavigate(),
     pagination: { defaultPage: 1, defaultPageSize: isMobile ? 20 : 100 },
     globalFilter: { enabled: false },
@@ -125,14 +125,13 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
-  const { data, isLoading, isFetching } = useQuery({
+  const { data, isLoading, isFetching, isPlaceholderData } = useQuery({
     queryKey: [
       'logs',
       logCategory,
       viewAccess,
       pagination.pageIndex + 1,
       pagination.pageSize,
-      columnFilters,
       searchParams,
       t,
     ],
@@ -143,11 +142,13 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
-        columnFilters,
+        // Like the stats query, read the URL directly. The table mirrors
+        // it in an effect, so its column filters can still be one search behind.
+        columnFilters: [],
       })
 
       if (!result?.success) {
-        toast.error(result?.message || t('Failed to load logs'))
+        // The log API already reports business errors.
         return DEFAULT_LOGS_DATA
       }
 
@@ -183,8 +184,15 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     manualPagination: true,
     manualFiltering: true,
     totalCount: data?.total || 0,
-    ensurePageInRange,
   })
+
+  // A URL replacement can re-render this page before the router commits it.
+  // Only correct an out-of-range page when its own result has settled.
+  const checkPage = useEffectEvent(ensurePageInRange)
+  const pageCount = table.getPageCount()
+  useEffect(() => {
+    if (!isFetching && !isPlaceholderData) checkPage(pageCount)
+  }, [pagination.pageIndex, pageCount, isFetching, isPlaceholderData])
 
   const isCommon = logCategory === 'common'
 

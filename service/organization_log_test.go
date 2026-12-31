@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -144,7 +145,7 @@ func TestOrganizationLogsFiltersByTypeModelTokenGroupRequestId(t *testing.T) {
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeError, 0, "error", model.Log{ModelName: "claude-3-5", Group: "vip", RequestId: "req-error", UpstreamRequestId: "up-error"})
 	insertOrganizationLog(t, organization.Id, adminToken, model.LogTypeConsume, 30, "target", model.Log{TokenName: "admin-log-key", ModelName: "gpt-4o-mini", Group: "vip", RequestId: "req-target", UpstreamRequestId: "up-target"})
 
-	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, Type: model.LogTypeConsume, TokenName: "admin-log-key", ModelName: "gpt-4o%", Group: "vip", RequestId: "req-target", UpstreamRequestId: "up-target"})
+	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, Type: model.LogTypeConsume, TokenName: "MIN-LoG", ModelName: "GPT-4o%", Group: "IP", RequestId: "Q-TAR", UpstreamRequestId: "P-Tar"})
 
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
@@ -175,7 +176,7 @@ func TestOrganizationLogsModelNameUsesSafeLikeSearch(t *testing.T) {
 	require.Contains(t, err.Error(), "%")
 }
 
-func TestOrganizationLogsTokenNameUsesExactMatchNotPrefix(t *testing.T) {
+func TestOrganizationLogPartialTokenMatchesListAndStats(t *testing.T) {
 	admin, _, organization, memberToken, _ := createOrganizationLogFixture(t)
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeConsume, 30, "prefix-a", model.Log{TokenName: "test-org-apikey-0003", RequestId: "prefix-a"})
 	insertOrganizationLog(t, organization.Id, memberToken, model.LogTypeConsume, 40, "prefix-b", model.Log{TokenName: "test-org-apikey-0004", RequestId: "prefix-b"})
@@ -188,13 +189,22 @@ func TestOrganizationLogsTokenNameUsesExactMatchNotPrefix(t *testing.T) {
 	require.Len(t, logs, 1)
 	require.Equal(t, "test-org-apikey-0005", logs[0].TokenName)
 	require.Equal(t, "exact", logs[0].RequestId)
+
+	req := OrganizationLogListRequest{TokenName: "  Org-APIKey  ", RequestId: "EFIX", Limit: 1}
+	logs, total, err = ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, total)
+	require.Len(t, logs, 1)
+	stats, err := GetOrganizationLogStats(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	require.Equal(t, 70, stats.Quota)
 }
 
 func TestOrganizationLogsAdminCanFilterByResponsibleName(t *testing.T) {
 	admin, member, organization, memberToken, _ := createOrganizationLogFixture(t)
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", member.Id).Updates(map[string]interface{}{"username": "responsible-log-owner", "display_name": "Responsible Log Owner"}).Error)
 
-	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, ResponsibleName: "Responsible Log Owner"})
+	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, ResponsibleName: "BLE log"})
 
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
@@ -232,13 +242,68 @@ func TestOrganizationLogsResponsibleNameUsesSnapshotsWithoutLogUsersTable(t *tes
 	}).Error)
 	useStandaloneLogDBWithOrganizationLogs(t, organization.Id)
 
-	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, ResponsibleName: "Standalone Snapshot"})
+	logs, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, OrganizationLogListRequest{Limit: 20, ResponsibleName: "LONE snap"})
 
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
 	require.Len(t, logs, 1)
 	require.Equal(t, "snapshot-standalone", logs[0].ResponsibleUsername)
 	require.Equal(t, "Standalone Snapshot", logs[0].ResponsibleDisplayName)
+}
+
+func TestOrganizationLogsResponsibleNameAcrossPages(t *testing.T) {
+	admin, _, organization, _, _ := createOrganizationLogFixture(t)
+	// Independent handles exercise the separate-store path on each configured dialect.
+	original := model.LOG_DB
+	model.LOG_DB = original.Session(&gorm.Session{NewDB: true})
+	t.Cleanup(func() { model.LOG_DB = original })
+
+	users := make([]model.User, 502)
+	for i := range users {
+		name := "owner" + strconv.Itoa(i)
+		users[i] = model.User{Username: name, DisplayName: "Project Team", AffCode: name}
+	}
+	require.NoError(t, model.DB.CreateInBatches(&users, 50).Error)
+	now := time.Now().Unix()
+	logs := make([]model.Log, len(users))
+	for i, user := range users {
+		logs[i] = model.Log{
+			OrganizationId: organization.Id, BillingAccountType: model.AccountContextTypeOrganization,
+			BillingAccountId: organization.Id, ScopeType: model.AccountContextTypeOrganization,
+			ResponsibleUserId: user.Id, CreatedAt: now, Type: model.LogTypeConsume,
+			RequestId: "batch-" + strconv.Itoa(i), ModelName: "batch-model", Quota: 1, PromptTokens: 2,
+		}
+	}
+	// Match a historical snapshot alone, and a snapshot plus live name exactly once.
+	logs[1].ResponsibleUserId, logs[1].ResponsibleName = 0, "Project Team"
+	logs[2].ResponsibleName = "Project Team"
+	require.NoError(t, model.LOG_DB.CreateInBatches(&logs, 50).Error)
+
+	req := OrganizationLogListRequest{ModelName: "Batch", ResponsibleName: "ECT TE", Offset: 499, Limit: 2}
+	page, total, err := ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	assert.EqualValues(t, 502, total)
+	require.Len(t, page, 2)
+	assert.Equal(t, "batch-2", page[0].RequestId)
+	assert.Equal(t, "batch-1", page[1].RequestId)
+	stats, err := GetOrganizationLogStats(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	assert.Equal(t, OrganizationLogStats{Quota: 502, Rpm: 502, Tpm: 1004}, stats)
+
+	// A common current name with only a few owners in scope must include
+	// owners beyond the first 500 and retain snapshot-only rows.
+	req.Offset, req.Limit, req.RequestId = 0, 3, "batch-50"
+	page, total, err = ListOrganizationLogs(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	require.Len(t, page, 3)
+	assert.EqualValues(t, 3, total)
+	assert.Equal(t, "batch-501", page[0].RequestId)
+	assert.Equal(t, "batch-500", page[1].RequestId)
+	assert.Equal(t, "batch-50", page[2].RequestId)
+	req.RequestId = "batch-1"
+	stats, err = GetOrganizationLogStats(admin.Id, organization.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	assert.Equal(t, OrganizationLogStats{Quota: 111, Rpm: 111, Tpm: 222}, stats)
 }
 
 func TestOrganizationLogsMemberCannotBypassResponsibleNameFilter(t *testing.T) {

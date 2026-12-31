@@ -61,11 +61,10 @@ func ListOrganizationTasks(operatorUserId, organizationId int, accessMode string
 	if !actor.Capabilities.CanViewOrganizationWideData {
 		tx = tx.Where("responsible_user_id = ?", operatorUserId)
 	}
-	if req.Platform != "" {
-		tx = tx.Where("platform = ?", req.Platform)
-	}
-	if req.TaskID != "" {
-		tx = tx.Where("task_id = ?", req.TaskID)
+	params := model.SyncTaskQueryParams{TaskID: req.TaskID, Platform: req.Platform}
+	tx, err = params.ApplyTextFilters(tx)
+	if err != nil {
+		return nil, 0, err
 	}
 	if req.Action != "" {
 		tx = tx.Where("action = ?", req.Action)
@@ -217,8 +216,10 @@ func ListOrganizationMidjourneyTasks(operatorUserId, organizationId int, accessM
 	if req.ChannelID != "" {
 		query = query.Where("channel_id = ?", req.ChannelID)
 	}
-	if req.MjID != "" {
-		query = query.Where("mj_id = ?", req.MjID)
+	params := model.TaskQueryParams{MjID: req.MjID}
+	query, err = params.ApplyTextFilters(query)
+	if err != nil {
+		return nil, 0, err
 	}
 	if req.StartTimestamp != "" {
 		query = query.Where("submit_time >= ?", req.StartTimestamp)

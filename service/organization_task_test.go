@@ -82,3 +82,52 @@ func TestHydrateOrganizationTaskNamesKeepsStoredSnapshots(t *testing.T) {
 	assert.Equal(t, "Stored User", task.ResponsibleName)
 	assert.Equal(t, "Stored User", task.CreatorName)
 }
+
+func TestOrganizationTaskTextFiltersRespectScope(t *testing.T) {
+	admin, member, org := createOrganizationTokenTestOrg(t)
+	for _, row := range []struct {
+		suffix        string
+		userID, orgID int
+	}{
+		{"member", member.Id, org.Id}, {"admin", admin.Id, org.Id}, {"other", member.Id, org.Id + 1},
+	} {
+		require.NoError(t, model.DB.Create(&model.Task{
+			TaskID: "Job_354-" + row.suffix, Platform: "Kling", Status: model.TaskStatusSuccess,
+			BillingAccountType: model.AccountContextTypeOrganization, BillingAccountId: row.orgID,
+			OrganizationId: row.orgID, ResponsibleUserId: row.userID,
+		}).Error)
+		require.NoError(t, model.DB.Create(&model.Midjourney{
+			MjId: "Art_354-" + row.suffix, ChannelId: 11,
+			BillingAccountType: model.AccountContextTypeOrganization, BillingAccountId: row.orgID,
+			OrganizationId: row.orgID, ResponsibleUserId: row.userID,
+		}).Error)
+	}
+	req := OrganizationTaskListRequest{TaskID: "b_35", Platform: "LIN", Limit: 1}
+	tasks, total, err := ListOrganizationTasks(admin.Id, org.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	assert.Len(t, tasks, 1)
+	assert.EqualValues(t, 2, total)
+	tasks, total, err = ListOrganizationTasks(member.Id, org.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	assert.Equal(t, "Job_354-member", tasks[0].TaskID)
+	assert.EqualValues(t, 1, total)
+	req.Status = "SUCC"
+	_, total, err = ListOrganizationTasks(member.Id, org.Id, OrganizationAccessModeWorkspace, req)
+	require.NoError(t, err)
+	assert.Zero(t, total)
+
+	mj := OrganizationMidjourneyTaskListRequest{MjID: "RT_35"}
+	drawings, total, err := ListOrganizationMidjourneyTasks(member.Id, org.Id, OrganizationAccessModeWorkspace, mj)
+	require.NoError(t, err)
+	require.Len(t, drawings, 1)
+	assert.Equal(t, "Art_354-member", drawings[0].MjId)
+	assert.EqualValues(t, 1, total)
+	mj.ChannelID = "1"
+	_, total, err = ListOrganizationMidjourneyTasks(admin.Id, org.Id, OrganizationAccessModeWorkspace, mj)
+	require.NoError(t, err)
+	assert.Zero(t, total)
+	mj.MjID = "%%"
+	_, _, err = ListOrganizationMidjourneyTasks(admin.Id, org.Id, OrganizationAccessModeWorkspace, mj)
+	require.Error(t, err)
+}

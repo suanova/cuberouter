@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
 	"gorm.io/gorm"
 )
@@ -148,6 +149,15 @@ type TaskQueryParams struct {
 	EndTimestamp   string
 }
 
+func (params TaskQueryParams) ValidateTextFilters() error {
+	_, err := logSearchPattern(params.MjID)
+	return err
+}
+
+func (params TaskQueryParams) ApplyTextFilters(db *gorm.DB) (*gorm.DB, error) {
+	return applyTextFilters(db, common.MainDatabaseType(), textFilter{"mj_id", params.MjID})
+}
+
 func GetAllUserTask(userId int, startIdx int, num int, queryParams TaskQueryParams) []*Midjourney {
 	var tasks []*Midjourney
 	var err error
@@ -155,8 +165,9 @@ func GetAllUserTask(userId int, startIdx int, num int, queryParams TaskQueryPara
 	// 初始化查询构建器
 	query := applyPersonalAsyncTaskScope(DB).Where("user_id = ?", userId)
 
-	if queryParams.MjID != "" {
-		query = query.Where("mj_id = ?", queryParams.MjID)
+	query, err = queryParams.ApplyTextFilters(query)
+	if err != nil {
+		return nil
 	}
 	if queryParams.StartTimestamp != "" {
 		// 假设您已将前端传来的时间戳转换为数据库所需的时间格式，并处理了时间戳的验证和解析
@@ -186,8 +197,9 @@ func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) []*Midjourn
 	if queryParams.ChannelID != "" {
 		query = query.Where("channel_id = ?", queryParams.ChannelID)
 	}
-	if queryParams.MjID != "" {
-		query = query.Where("mj_id = ?", queryParams.MjID)
+	query, err = queryParams.ApplyTextFilters(query)
+	if err != nil {
+		return nil
 	}
 	if queryParams.StartTimestamp != "" {
 		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)
@@ -502,8 +514,9 @@ func CountAllTasks(queryParams TaskQueryParams) int64 {
 	if queryParams.ChannelID != "" {
 		query = query.Where("channel_id = ?", queryParams.ChannelID)
 	}
-	if queryParams.MjID != "" {
-		query = query.Where("mj_id = ?", queryParams.MjID)
+	query, err := queryParams.ApplyTextFilters(query)
+	if err != nil {
+		return 0
 	}
 	if queryParams.StartTimestamp != "" {
 		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)
@@ -519,8 +532,9 @@ func CountAllTasks(queryParams TaskQueryParams) int64 {
 func CountAllUserTask(userId int, queryParams TaskQueryParams) int64 {
 	var total int64
 	query := applyPersonalAsyncTaskScope(DB.Model(&Midjourney{})).Where("user_id = ?", userId)
-	if queryParams.MjID != "" {
-		query = query.Where("mj_id = ?", queryParams.MjID)
+	query, err := queryParams.ApplyTextFilters(query)
+	if err != nil {
+		return 0
 	}
 	if queryParams.StartTimestamp != "" {
 		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)

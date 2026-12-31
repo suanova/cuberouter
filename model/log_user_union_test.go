@@ -82,7 +82,7 @@ func TestUserLogUnionCoversResponsibleOrganizationRows(t *testing.T) {
 	_, total = find(true, "", 8)
 	require.Equal(t, int64(1), total)
 
-	stat, err := GetUserLogStats(me.Id, 0, 0, "", "", "", "", "", true, "", 0)
+	stat, err := GetUserLogStats(me.Id, LogTypeUnknown, 0, 0, "", "", "", "", "", true, "", 0)
 	require.NoError(t, err)
 	require.Equal(t, 100, stat.Quota)
 	require.Equal(t, 30, stat.PersonalQuota)
@@ -90,13 +90,13 @@ func TestUserLogUnionCoversResponsibleOrganizationRows(t *testing.T) {
 	require.Equal(t, 4, stat.Rpm)
 	require.Equal(t, 20, stat.Tpm)
 
-	stat, err = GetUserLogStats(me.Id, 0, 0, "", "", "", "", "", true, AccountContextTypeOrganization, 7)
+	stat, err = GetUserLogStats(me.Id, LogTypeUnknown, 0, 0, "", "", "", "", "", true, AccountContextTypeOrganization, 7)
 	require.NoError(t, err)
 	require.Equal(t, 30, stat.Quota)
 	require.Equal(t, 0, stat.PersonalQuota)
 	require.Equal(t, 30, stat.OrganizationQuota)
 
-	stat, err = GetUserLogStats(me.Id, 0, 0, "", "", "", "", "", false, "", 0)
+	stat, err = GetUserLogStats(me.Id, LogTypeUnknown, 0, 0, "", "", "", "", "", false, "", 0)
 	require.NoError(t, err)
 	require.Equal(t, 30, stat.Quota)
 	require.Equal(t, 30, stat.PersonalQuota)

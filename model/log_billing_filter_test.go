@@ -63,15 +63,15 @@ func TestAdminLogBillingFilters(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, "org-99", rows[0].ModelName)
 
-	stat, err := SumUsedQuota(LogTypeConsume, 0, 0, "", "", "", 0, "", AccountContextTypePersonal, 0)
+	stat, err := SumUsedQuota(LogTypeConsume, 0, 0, LogTextFilters{}, 0, AccountContextTypePersonal, 0)
 	require.NoError(t, err)
 	require.Equal(t, 30, stat.Quota, "personal stats must include legacy rows and exclude organization rows")
 
-	stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "", "", 0, "", AccountContextTypeOrganization, 99)
+	stat, err = SumUsedQuota(LogTypeConsume, 0, 0, LogTextFilters{}, 0, AccountContextTypeOrganization, 99)
 	require.NoError(t, err)
 	require.Equal(t, 30, stat.Quota)
 
-	stat, err = SumUsedQuota(LogTypeConsume, 0, 0, "", "", "", 0, "", "", 0)
+	stat, err = SumUsedQuota(LogTypeConsume, 0, 0, LogTextFilters{}, 0, "", 0)
 	require.NoError(t, err)
 	require.Equal(t, 100, stat.Quota)
 }

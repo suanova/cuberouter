@@ -388,42 +388,39 @@ func taskOriginModelNameExpr() string {
 	}
 }
 
-// applyTaskTextFilter 与日志表的模型名称筛选语义保持一致：不含 % 时精确匹配，
-// 含 % 时按 sanitizeLikePattern 的模式做 LIKE；非法模式退化为字面精确匹配。
-// 目前只用于模型名 JSON 表达式；用户名走 applyTaskUsernameFilter，其余文本字段
-// 按日志表语义精确匹配。model_name/username 的非法模式由控制器先行拒绝。
-func applyTaskTextFilter(db *gorm.DB, expression string, value string) *gorm.DB {
-	if value == "" {
-		return db
+func (params SyncTaskQueryParams) textFilters() []textFilter {
+	return []textFilter{
+		{"task_id", params.TaskID},
+		{"platform", string(params.Platform)},
+		{taskOriginModelNameExpr(), params.ModelName},
+		{"token_name", params.TokenName},
+		{commonGroupCol, params.Group},
+		{"request_id", params.RequestID},
 	}
-	if !strings.Contains(value, "%") {
-		return db.Where(expression+" = ?", value)
-	}
-	pattern, err := sanitizeLikePattern(value)
-	if err != nil {
-		return db.Where(expression+" = ?", value)
-	}
-	return db.Where(expression+" LIKE ? ESCAPE '!'", pattern)
 }
 
-// applyTaskUsernameFilter 通过 users 子查询把用户名条件落到 user_id，任务表
-// 没有冗余 username 列。Unscoped 保证已删除用户的历史任务仍可按用户名检索。
-func applyTaskUsernameFilter(db *gorm.DB, username string) *gorm.DB {
-	if username == "" {
-		return db
-	}
-	users := DB.Unscoped().Model(&User{}).Select("id")
-	if strings.Contains(username, "%") {
-		pattern, err := sanitizeLikePattern(username)
-		if err == nil {
-			users = users.Where("username LIKE ? ESCAPE '!'", pattern)
-		} else {
-			users = users.Where("username = ?", username)
+// Task list/count APIs do not return errors. Validate at the HTTP boundary.
+func (params SyncTaskQueryParams) ValidateTextFilters() error {
+	for _, f := range params.textFilters() {
+		if _, err := logSearchPattern(f.value); err != nil {
+			return err
 		}
-	} else {
-		users = users.Where("username = ?", username)
 	}
-	return db.Where("user_id IN (?)", users)
+	_, err := logSearchPattern(params.Username)
+	return err
+}
+
+// ApplyTextFilters is shared by organization, personal and admin task queries.
+func (params SyncTaskQueryParams) ApplyTextFilters(db *gorm.DB) (*gorm.DB, error) {
+	if strings.TrimSpace(params.Username) != "" {
+		// Deleted users' historical tasks remain searchable.
+		users, err := applyTextFilters(DB.Unscoped().Model(&User{}).Select("id"), common.MainDatabaseType(), textFilter{"username", params.Username})
+		if err != nil {
+			return nil, err
+		}
+		db = db.Where("user_id IN (?)", users)
+	}
+	return applyTextFilters(db, common.MainDatabaseType(), params.textFilters()...)
 }
 
 // applySyncTaskFilters 汇总任务列表与计数的共用筛选条件，避免两处 SQL 漂移。
@@ -431,17 +428,11 @@ func applySyncTaskFilters(db *gorm.DB, params SyncTaskQueryParams) *gorm.DB {
 	if params.ChannelID != "" {
 		db = db.Where("channel_id = ?", params.ChannelID)
 	}
-	if params.Platform != "" {
-		db = db.Where("platform = ?", params.Platform)
-	}
 	if params.UserID != "" {
 		db = db.Where("user_id = ?", params.UserID)
 	}
 	if len(params.UserIDs) != 0 {
 		db = db.Where("user_id in (?)", params.UserIDs)
-	}
-	if params.TaskID != "" {
-		db = db.Where("task_id = ?", params.TaskID)
 	}
 	if params.Action != "" {
 		db = db.Where("action IN ?", constant.TaskActionQueryNames(params.Action))
@@ -456,18 +447,11 @@ func applySyncTaskFilters(db *gorm.DB, params SyncTaskQueryParams) *gorm.DB {
 	if params.EndTimestamp != 0 {
 		db = db.Where("submit_time <= ?", params.EndTimestamp)
 	}
-	db = applyTaskTextFilter(db, taskOriginModelNameExpr(), params.ModelName)
-	if params.TokenName != "" {
-		db = db.Where("token_name = ?", params.TokenName)
+	filtered, err := params.ApplyTextFilters(db)
+	if err != nil {
+		return db.Where("1 = 0")
 	}
-	if params.Group != "" {
-		db = db.Where(commonGroupCol+" = ?", params.Group)
-	}
-	if params.RequestID != "" {
-		db = db.Where("request_id = ?", params.RequestID)
-	}
-	db = applyTaskUsernameFilter(db, params.Username)
-	return db
+	return filtered
 }
 
 func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) *Task {

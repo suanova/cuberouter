@@ -217,6 +217,7 @@ export function UsageFilterBar(props: UsageFilterBarProps) {
 
   return (
     <LogsFilterToolbar
+      showTextSearchHint={false}
       table={props.table}
       primaryFilters={
         <>

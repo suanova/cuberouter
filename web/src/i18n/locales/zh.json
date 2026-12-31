@@ -6697,6 +6697,7 @@
     "Hourly Details": "按小时明细",
     "Original amount = usage × unit price (list price); discount is weighted by original amount; discount amount = original amount − actual amount; request-billed models are charged on the request row: usage is the billable success count and unit price = original amount ÷ success count (weighted across tiers).": "原价 = 用量 × 单价（列表价）；折扣 = 定价折扣（按原价加权）；优惠金额 = 原价 − 实付；按请求计费的模型在 request 行计费，用量为成功计费次数，单价 = 原价 ÷ 成功次数（跨档位按用量加权）。",
     "Requests, Success, and Failed are filled only on request rows (blank on token rows); Requests = Success + Failed.": "请求数 / 成功 / 失败 只在按请求计费的 request 行填写（token 计费行留空）；请求数 = 成功 + 失败。",
-    "Failed requests incur no charge and are excluded from usage; unbilled error requests are not listed.": "失败请求未产生费用，不计入用量；未计费错误请求不列入明细。"
+    "Failed requests incur no charge and are excluded from usage; unbilled error requests are not listed.": "失败请求未产生费用，不计入用量；未计费错误请求不列入明细。",
+    "Text filters match 2+ characters anywhere, ignoring case. Use % as a wildcard. Channel and organization IDs match exactly.": "文本至少输入 2 个字符，支持部分匹配，不区分大小写，可用 % 作为通配符。渠道 ID 和组织 ID 精确匹配。"
   }
 }
