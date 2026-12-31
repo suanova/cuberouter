@@ -467,6 +467,15 @@ func paymentAsiaTopUpQuota(topUp *TopUp) (int, error) {
 	return common.WalletQuotaFromDecimalStrict(topupAmountToQuotaDecimal(topUp.Amount, topUpRate(topUp)))
 }
 
+// Creem 下单时已将商品额度存入 Amount，不受展示币种、汇率或支付金额影响。
+func creemTopUpQuota(topUp *TopUp) (int, error) {
+	quota, err := common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(topUp.Amount))
+	if err != nil || quota <= 0 {
+		return 0, ErrInvalidTopUpQuota
+	}
+	return quota, nil
+}
+
 // topUpCreditedQuota 返回一笔成功充值订单实际入账的额度。不同渠道的 Amount 语义
 // 不同：Creem 存 quota，Waffo 存美元数量，Stripe 以 Money（换算后的美元）为准；
 // 旧系统迁移的易支付/支付宝订单还会把 quota 直接写进 Amount，而新订单存展示单位。
@@ -482,7 +491,12 @@ func topUpCreditedQuota(topUp *TopUp) int {
 			decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 		)
 	case PaymentProviderCreem:
-		return common.QuotaFromDecimal(decimal.NewFromInt(topUp.Amount))
+		quota, err := creemTopUpQuota(topUp)
+		if err != nil {
+			common.SysError(fmt.Sprintf("creem top-up credited quota conversion failed: %v", err))
+			return 0
+		}
+		return quota
 	case PaymentProviderWaffo, PaymentProviderWaffoPancake:
 		return common.QuotaFromDecimal(
 			decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
@@ -771,18 +785,19 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return errors.New("订单状态不是待支付，无法补单")
 		}
 
-		// 计算应充值额度：
-		// - Stripe 订单：Money 代表经分组倍率换算后的美元数量，直接 * QuotaPerUnit
-		// - 其他订单（如易支付）：Amount 为美元数量，* QuotaPerUnit
 		var quotaErr error
-		if topUp.PaymentProvider == PaymentProviderStripe {
+		switch topUp.PaymentProvider {
+		case PaymentProviderCreem:
+			quotaToAdd, quotaErr = creemTopUpQuota(topUp)
+		case PaymentProviderStripe:
+			// Stripe 的 Money 是经分组倍率换算后的美元数量。
 			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
 				decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 			)
-		} else if topUp.PaymentProvider == PaymentProviderPaymentAsia {
+		case PaymentProviderPaymentAsia:
 			// 与回调结算同口径：优先 NetQuota 手续费快照，旧订单回退全额。
 			quotaToAdd, quotaErr = paymentAsiaTopUpQuota(topUp)
-		} else {
+		default:
 			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
 				topupAmountToQuotaDecimal(topUp.Amount, topUpRate(topUp)),
 			)
@@ -827,7 +842,10 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		return err
 	}
 
-	// 事务外记录日志，避免阻塞
+	// 已成功的订单在事务内直接返回，重放时无需更新缓存或再次记录充值。
+	if quotaToAdd == 0 {
+		return nil
+	}
 	syncCreditUserQuotaCache(userId, quotaToAdd, "manual topup")
 	RecordTopupLogWithMeta(userId, logContent, callerIp, paymentMethod, "admin", auditMeta)
 	return nil
@@ -866,10 +884,9 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			return err
 		}
 
-		// Creem 直接使用 Amount 作为充值额度（整数）
-		quota, err = common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(topUp.Amount))
-		if err != nil || quota <= 0 {
-			return ErrInvalidTopUpQuota
+		quota, err = creemTopUpQuota(topUp)
+		if err != nil {
+			return err
 		}
 
 		// 构建更新字段，优先使用邮箱，如果邮箱为空则使用用户名
