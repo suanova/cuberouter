@@ -27,7 +27,11 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -47,6 +51,54 @@ func newSTTContext() *gin.Context {
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
 	return c
+}
+
+func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		tts, stream bool
+		body        string
+		expected    *int
+	}{
+		{"pcm duration estimated locally", true, false, "pcm data", nil},
+		{"speech stream missing usage", true, true, "data: [DONE]\n\n", nil},
+		{"speech stream with provider usage", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(7)},
+		{"transcript without usage", false, false, `{"text":"hello"}`, nil},
+		{"reported audio seconds", false, false, `{"usage":{"type":"duration","seconds":3},"text":"hello"}`, common.GetPointer(50)},
+		{"reported transcript usage", false, false, `{"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5},"text":"hello"}`, common.GetPointer(5)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, resp, info := newOrganizationRelayUsageTest(t, tc.body, tc.stream)
+			var usage *dto.Usage
+			if tc.tts {
+				info.Request = &dto.AudioRequest{ResponseFormat: "pcm"}
+				usage = OpenaiTTSHandler(c, resp, info)
+			} else {
+				apiErr, transcribed := OpenaiSTTHandler(c, resp, info, "json")
+				require.Nil(t, apiErr)
+				usage = transcribed
+			}
+			require.NotNil(t, usage)
+			require.Positive(t, usage.TotalTokens)
+			// Match AudioHelper's routing, including text settlement for STT.
+			if usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0 {
+				service.PostAudioConsumeQuota(c, info, usage, "")
+			} else {
+				service.PostTextConsumeQuota(c, info, usage, nil)
+			}
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.expected, session.SyncActualQuota)
+			if tc.expected == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Zero(t, session.RefundedQuota)
+				assert.Zero(t, latestConsumeLog(t).Quota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+				assert.Equal(t, *tc.expected, session.SettledQuota)
+			}
+		})
+	}
 }
 
 func TestOpenaiSTTHandlerUsageSettlement(t *testing.T) {

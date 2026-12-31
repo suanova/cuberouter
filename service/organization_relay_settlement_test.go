@@ -154,11 +154,16 @@ func TestOrganizationRelayReviewExpiry(t *testing.T) {
 	var session model.OrganizationBillingSession
 	require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
 	assert.Equal(t, model.OrganizationBillingSessionStatusInFlight, session.Status)
-	require.NoError(t, recoverOrganizationRelays(10, session.ExpiresAt))
+	// Simulate an outage longer than the entire review window.
+	discovered := session.ExpiresAt + 2*organizationReviewSeconds
+	require.NoError(t, recoverOrganizationRelays(10, discovered))
+	repaired, err := RepairExpiredOrganizationBillingSessions(10, discovered)
+	require.NoError(t, err)
+	require.Zero(t, repaired)
 	var review model.OrganizationBillingSession
 	require.NoError(t, model.DB.First(&review, session.Id).Error)
 	assert.Equal(t, model.OrganizationBillingSessionStatusReview, review.Status)
-	assert.Equal(t, session.ExpiresAt+organizationReviewSeconds, review.ExpiresAt)
+	assert.Equal(t, discovered+organizationReviewSeconds, review.ExpiresAt)
 	require.NoError(t, TouchOrganizationBillingSession(info, 10))
 	n, err := RepairExpiredOrganizationBillingSessions(10, review.ExpiresAt-1)
 	require.NoError(t, err)
@@ -322,6 +327,13 @@ func TestOrganizationRelayFailureEvidence(t *testing.T) {
 		{"before send", types.NewError(errors.New("conversion"), types.ErrorCodeConvertRequestFailed), false},
 		{"upstream refused", types.NewError(errors.New("rejected"), types.ErrorCodeBadResponseStatusCode, types.ErrOptionWithUpstreamStatus(403)), false},
 		{"uncommitted Studio output", types.NewError(errors.New("not committed"), "studio_result_not_committed"), false},
+		{"embedded refusal", types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Message: "rejected", Code: types.ErrorCodeInvalidRequest}, 200), false},
+		{"server failure", types.NewError(errors.New("unknown"), types.ErrorCodeBadResponseStatusCode, types.ErrOptionWithUpstreamStatus(500)), true},
+		{"bad gateway", types.WithOpenAIError(types.OpenAIError{Type: "upstream_error", Message: "gateway"}, 502), true},
+		{"service unavailable with ambiguous code", types.WithOpenAIError(types.OpenAIError{Code: types.ErrorCodeInvalidRequest, Message: "busy"}, 503), true},
+		{"malformed response", types.NewOpenAIError(errors.New("invalid JSON"), types.ErrorCodeBadResponseBody, 500), true},
+		{"empty HTTP 200", types.NewOpenAIError(errors.New("no body"), types.ErrorCodeEmptyResponse, 502, types.ErrOptionWithUpstreamStatus(200)), true},
+		{"invalid response", types.NewError(errors.New("unexpected response"), types.ErrorCodeBadResponse), true},
 		{"gateway timeout", types.NewError(errors.New("gateway timeout"), types.ErrorCodeBadResponseStatusCode, types.ErrOptionWithUpstreamStatus(504)), true},
 		{"upstream timeout", types.NewError(errors.New("timeout"), types.ErrorCodeDoRequestFailed), true},
 	} {

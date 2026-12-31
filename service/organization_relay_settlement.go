@@ -80,16 +80,19 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 	if failure.Diagnostics != nil && failure.Diagnostics.StatusCode > 0 {
 		status = failure.Diagnostics.StatusCode
 	}
-	// A provider error response or an undelivered Studio result qualifies
-	// for the usual customer refund. It says nothing about provider cost.
-	rejected := status >= 400 && status < 600 && status != 408 && status != 409 && status != 499 && status != 504
-	if status == 200 && !info.IsStream && (failure.GetErrorType() == types.ErrorTypeOpenAIError || failure.GetErrorType() == types.ErrorTypeClaudeError) {
+	// Server failures and unreadable responses can follow billable execution.
+	// Only a clear refusal or independent evidence of non-delivery permits retry.
+	rejected := status >= 400 && status < 500 && status != 408 && status != 409 && status != 499
+	// Some providers return a structured refusal in a successful HTTP response.
+	if status == 200 && failure.GetUpstreamStatus() == 200 && !info.IsStream &&
+		(failure.GetErrorType() == types.ErrorTypeOpenAIError || failure.GetErrorType() == types.ErrorTypeClaudeError) {
 		rejected = true
 	}
 	switch failure.GetErrorCode() {
-	case types.ErrorCodeBadResponseBody, types.ErrorCodeEmptyResponse, types.ErrorCodeBadResponse:
-		if !info.IsStream {
-			rejected = true
+	case types.ErrorCodeBadResponseBody, types.ErrorCodeEmptyResponse, types.ErrorCodeBadResponse, types.ErrorCodeReadResponseBodyFailed:
+		// OpenAI-shaped local parser errors do not prove that the provider refused.
+		if status == 200 {
+			rejected = false
 		}
 	case types.ErrorCodeViolationFeeGrokCSAM, types.ErrorCodePromptBlocked, "studio_output_review", "studio_result_not_committed":
 		rejected = true
@@ -97,12 +100,12 @@ func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo,
 		types.ErrorCodeConvertRequestFailed, types.ErrorCodeChannelModelMappedError, types.ErrorCodeInvalidApiType,
 		types.ErrorCodeChannelParamOverrideInvalid, types.ErrorCodeChannelHeaderOverrideInvalid,
 		types.ErrorCodeJsonMarshalFailed, types.ErrorCodeChannelAwsClientError, types.ErrorCodeInsufficientOrganizationMemberQuota:
-		if !common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted) {
+		if status == 0 && !common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted) {
 			rejected = true
 		}
 	case types.ErrorCodeDoRequestFailed:
 		var op *net.OpError
-		if errors.As(failure, &op) && op.Op == "dial" {
+		if status == 0 && errors.As(failure, &op) && op.Op == "dial" {
 			rejected = true
 		}
 	}
@@ -191,7 +194,8 @@ func recoverOrganizationRelays(limit int, now int64) error {
 		session := &due[i]
 		query := model.DB.Model(&model.OrganizationBillingSession{}).Where("id = ? AND status = ? AND expires_at = ?", session.Id, session.Status, session.ExpiresAt)
 		if session.Status == model.OrganizationBillingSessionStatusInFlight {
-			deadline := session.ExpiresAt + organizationReviewSeconds
+			// A delayed worker must still leave a full window for reconciliation.
+			deadline := now + organizationReviewSeconds
 			result := query.UpdateColumns(map[string]any{
 				"status": model.OrganizationBillingSessionStatusReview, "expires_at": deadline,
 				"error_message": errOrganizationUsageUnknown.Error(), "updated_at": now,

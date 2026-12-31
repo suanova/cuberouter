@@ -23,6 +23,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func newOrganizationRelayUsageTest(t *testing.T, body string, stream bool) (*gin.Context, *http.Response, *relaycommon.RelayInfo) {
+	t.Helper()
+	setupOpenAIStreamSettleDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Organization{}, &model.OrganizationMember{}, &model.OrganizationDisableRecord{}, &model.OrganizationAuditLog{}, &model.OrganizationBillingSession{}, &model.OrganizationBillingRecord{}, &model.OrganizationExchangeRate{}))
+	user := createOpenAIStreamSettleUser(t, 100)
+	org, err := service.CreateOrganization(user.Id, service.CreateOrganizationRequest{Name: "Usage"})
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(org).Update("quota", 1000).Error)
+	c, resp, info := newAbnormalSettleStreamTest(t, io.NopCloser(strings.NewReader(body)), user)
+	info.RequestId = "request"
+	info.BillingAccountType, info.BillingAccountId = model.AccountContextTypeOrganization, org.Id
+	info.OrganizationId, info.ResponsibleUserId, info.IsPlayground = org.Id, user.Id, true
+	info.IsStream = stream
+	require.Nil(t, service.PreConsumeBilling(c, 8, info))
+	require.Nil(t, service.BeginOrganizationRelay(info))
+	resp.StatusCode = http.StatusOK
+	return c, resp, info
+}
+
 func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -37,19 +56,7 @@ func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {
 		{"chat stream prompt", "data: " + `{"id":"abc","choices":[],"usage":{"prompt_tokens":5,"total_tokens":5}}` + "\n\n", common.GetPointer(5)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setupOpenAIStreamSettleDB(t)
-			require.NoError(t, model.DB.AutoMigrate(&model.Organization{}, &model.OrganizationMember{}, &model.OrganizationDisableRecord{}, &model.OrganizationAuditLog{}, &model.OrganizationBillingSession{}, &model.OrganizationBillingRecord{}, &model.OrganizationExchangeRate{}))
-			user := createOpenAIStreamSettleUser(t, 100)
-			org, err := service.CreateOrganization(user.Id, service.CreateOrganizationRequest{Name: "Usage"})
-			require.NoError(t, err)
-			require.NoError(t, model.DB.Model(org).Update("quota", 1000).Error)
-			c, resp, info := newAbnormalSettleStreamTest(t, io.NopCloser(strings.NewReader(tc.body)), user)
-			info.RequestId = "request"
-			info.BillingAccountType, info.BillingAccountId = model.AccountContextTypeOrganization, org.Id
-			info.OrganizationId, info.ResponsibleUserId, info.IsPlayground = org.Id, user.Id, true
-			info.IsStream = strings.HasPrefix(tc.name, "chat")
-			require.Nil(t, service.PreConsumeBilling(c, 8, info))
-			require.Nil(t, service.BeginOrganizationRelay(info))
+			c, resp, info := newOrganizationRelayUsageTest(t, tc.body, strings.HasPrefix(tc.name, "chat"))
 			if info.IsStream {
 				_, apiErr := OaiStreamHandler(c, info, resp)
 				require.NotNil(t, apiErr)
@@ -58,7 +65,6 @@ func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {
 				w := httptest.NewRecorder()
 				c, _ = gin.CreateTestContext(w)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-				resp.StatusCode = http.StatusOK
 				var usage *dto.Usage
 				var apiErr *types.NewAPIError
 				if tc.name == "compact" {
