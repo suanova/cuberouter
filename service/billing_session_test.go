@@ -21,6 +21,8 @@ package service
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -400,6 +402,112 @@ func runPrepaidMidjourneyRefund(t *testing.T) {
 		assert.Zero(t, user.UsedQuota)
 		require.NoError(t, model.DB.First(&channel, channel.Id).Error)
 		assert.Zero(t, channel.UsedQuota)
+	}
+}
+
+// Inject only the commit acknowledgement failure. The database still performs
+// the real insert, counter updates, and either commit or rollback.
+type prepaidCommitPool struct {
+	*sql.DB
+	rollback, failLookup bool
+}
+
+func (p prepaidCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &prepaidCommitTx{tx, p.rollback}, nil
+}
+
+func (p prepaidCommitPool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if p.failLookup {
+		return nil, errors.New("lookup unavailable")
+	}
+	return p.DB.QueryContext(ctx, query, args...)
+}
+
+type prepaidCommitTx struct {
+	*sql.Tx
+	rollback bool
+}
+
+func (tx prepaidCommitTx) Commit() error {
+	if tx.rollback {
+		return errors.New("commit rejected")
+	}
+	if err := tx.Tx.Commit(); err != nil {
+		return err
+	}
+	return errors.New("commit reply lost")
+}
+
+func TestPrepaidMidjourneyCommit(t *testing.T) {
+	for _, engine := range []string{"sqlite", "external"} {
+		t.Run(engine, func(t *testing.T) {
+			if engine == "sqlite" {
+				setupServiceTestDB(t)
+			} else {
+				db, _ := setupOrganizationExternalConcurrencyDB(t)
+				require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Midjourney{}))
+			}
+			db := model.DB
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			for _, tc := range []struct {
+				name                 string
+				rollback, failLookup bool
+			}{
+				{"committed", false, false},
+				{"rolled back", true, false},
+				{"unknown", false, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					user := createServiceTestUser(t, common.GetUUID()[:8], common.RoleCommonUser)
+					t.Cleanup(func() {
+						WaitForBackgroundWork()
+						require.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.Midjourney{}).Error)
+						require.NoError(t, db.Unscoped().Where("user_id = ?", user.Id).Delete(&model.Token{}).Error)
+						require.NoError(t, db.Unscoped().Delete(&user).Error)
+					})
+					require.NoError(t, db.Model(&user).Update("quota", 100).Error)
+					key := model.Token{UserId: user.Id, Key: common.GetUUID(), RemainQuota: 100}
+					require.NoError(t, db.Create(&key).Error)
+					info := &relaycommon.RelayInfo{RequestId: common.GetUUID(), UserId: user.Id, TokenId: key.Id, TokenKey: key.Key}
+					ctx := &gin.Context{}
+					require.NoError(t, PreConsumeMidjourneyBilling(ctx, 60, info))
+					task := &model.Midjourney{UserId: user.Id, MjId: common.GetUUID()}
+					model.ApplyMidjourneyBillingScope(task, info)
+					prepared, err := PrepareMidjourneyTaskBilling(info, task, 60, true)
+					require.NoError(t, err)
+					model.WaitForQuotaCacheWorkers()
+					faultDB := db.WithContext(context.Background())
+					faultDB.Statement.ConnPool = prepaidCommitPool{sqlDB, tc.rollback, tc.failLookup}
+					defer func() { model.DB = db }()
+					model.DB = faultDB
+					err = InsertMidjourneyTask(info, task, prepared)
+					model.DB = db
+					if tc.rollback || tc.failLookup {
+						assert.Error(t, err)
+					} else {
+						assert.NoError(t, err)
+					}
+					assert.Equal(t, tc.rollback, info.Billing.NeedsRefund())
+					info.Billing.Refund(ctx)
+					WaitForBackgroundWork()
+					require.NoError(t, db.First(&user, user.Id).Error)
+					require.NoError(t, db.First(&key, key.Id).Error)
+					charge := 60
+					if tc.rollback {
+						charge = 0
+					}
+					assert.Equal(t, 100-charge, user.Quota)
+					assert.Equal(t, charge, user.UsedQuota)
+					assert.Equal(t, 100-charge, key.RemainQuota)
+					assert.Equal(t, charge, key.UsedQuota)
+				})
+			}
+		})
 	}
 }
 

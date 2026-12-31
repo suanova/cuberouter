@@ -122,6 +122,7 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 		return errors.New("Midjourney task does not match its wallet reservation")
 	}
 	model.NormalizeMidjourneyBillingScope(task)
+	readyToCommit := false
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(task).Error; err != nil {
 			return err
@@ -145,12 +146,32 @@ func InsertMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, p
 				return errors.New("Midjourney billing channel not found")
 			}
 		}
+		readyToCommit = true
 		return nil
 	})
-	if err == nil {
-		session.settled = true
+	if err != nil {
+		if !readyToCommit {
+			return err
+		}
+		// COMMIT may have succeeded despite a lost reply. Only a confirmed
+		// rollback leaves the reservation available to the relay's refund.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var stored model.Midjourney
+		lookupErr := model.DB.WithContext(ctx).Select("id", "user_id", "mj_id", "request_id", "token_id").First(&stored, task.Id).Error
+		if errors.Is(lookupErr, gorm.ErrRecordNotFound) && task.Id > 0 {
+			return err
+		}
+		// The refund worker may already have cleared the quota. Match only
+		// immutable identifiers, never the mutable refund marker.
+		if lookupErr != nil || task.Id <= 0 || stored.UserId != task.UserId || stored.MjId != task.MjId || stored.RequestId != task.RequestId || stored.TokenId != task.TokenId {
+			session.settlementStarted = true
+			common.SysError(fmt.Sprintf("Midjourney commit requires reconciliation request=%s user=%d task=%d reserved=%d", info.RequestId, task.UserId, task.Id, task.Quota))
+			return fmt.Errorf("Midjourney commit outcome unknown: %w", err)
+		}
 	}
-	return err
+	session.settled = true
+	return nil
 }
 
 // SettleMidjourneyTaskBilling charges a persisted legacy task and records the applied stages.
