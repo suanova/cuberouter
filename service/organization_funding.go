@@ -51,5 +51,5 @@ func (f *OrganizationFunding) Settle(delta int) error {
 }
 
 func (f *OrganizationFunding) Refund() error {
-	return f.RefundWithToken()
+	return f.refundWithToken(organizationRefundOnFailure, nil)
 }

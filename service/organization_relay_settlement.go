@@ -1,0 +1,231 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+const organizationReviewSeconds = int64(24 * time.Hour / time.Second)
+
+var errOrganizationUsageUnknown = errors.New("organization usage pending review")
+
+// BeginOrganizationRelay runs only in the synchronous controller, after group
+// selection (which can create the first paid session). Mark dispatch before
+// calling an adapter, including SDKs that bypass the shared HTTP transport.
+func BeginOrganizationRelay(info *relaycommon.RelayInfo) *types.NewAPIError {
+	// Realtime charges separate usage segments. Replaying the aggregate
+	// as an ordinary synchronous settlement could charge those segments twice.
+	if !IsOrganizationBilling(info) || info.Billing == nil || info.OrganizationBillingOperation != "" || info.RelayFormat == types.RelayFormatOpenAIRealtime {
+		return nil
+	}
+	now := common.GetTimestamp()
+	result := model.DB.Model(&model.OrganizationBillingSession{}).
+		Where("id = ? AND idempotency_key = ? AND organization_id = ? AND status = ?", info.OrganizationBillingSessionId, info.OrganizationBillingSessionKey, info.BillingAccountId, model.OrganizationBillingSessionStatusPreConsumed).
+		UpdateColumns(map[string]any{
+			"status": model.OrganizationBillingSessionStatusInFlight, "last_heartbeat_at": now,
+			"expires_at": now + organizationBillingSessionTTLSeconds(), "updated_at": now,
+		})
+	if result.Error != nil {
+		return organizationBillingAPIError(result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return organizationBillingAPIError(errOrganizationBillingSessionConflict)
+	}
+	info.OrganizationSyncAttempt = true
+	return nil
+}
+
+// FinishOrganizationRelayFailure returns true when neither retry nor an
+// automatic refund is safe. Never infer delivery from a mapped HTTP status.
+func FinishOrganizationRelayFailure(c *gin.Context, info *relaycommon.RelayInfo, failure *types.NewAPIError) bool {
+	if !info.OrganizationSyncAttempt {
+		return false
+	}
+	if info.AbnormalStreamSettled {
+		return true
+	}
+	status := failure.GetUpstreamStatus()
+	if failure.Diagnostics != nil && failure.Diagnostics.StatusCode > 0 {
+		status = failure.Diagnostics.StatusCode
+	}
+	// A provider error response or an undelivered Studio result qualifies
+	// for the usual customer refund. It says nothing about provider cost.
+	rejected := status >= 400 && status < 600 && status != 408 && status != 409 && status != 499 && status != 504
+	if status == 200 && !info.IsStream && (failure.GetErrorType() == types.ErrorTypeOpenAIError || failure.GetErrorType() == types.ErrorTypeClaudeError) {
+		rejected = true
+	}
+	switch failure.GetErrorCode() {
+	case types.ErrorCodeBadResponseBody, types.ErrorCodeEmptyResponse, types.ErrorCodeBadResponse:
+		if !info.IsStream {
+			rejected = true
+		}
+	case types.ErrorCodeViolationFeeGrokCSAM, types.ErrorCodePromptBlocked, "studio_output_review", "studio_result_not_committed":
+		rejected = true
+	case types.ErrorCodeInvalidRequest, types.ErrorCodeReadRequestBodyFailed, types.ErrorCodeBadRequestBody,
+		types.ErrorCodeConvertRequestFailed, types.ErrorCodeChannelModelMappedError, types.ErrorCodeInvalidApiType,
+		types.ErrorCodeChannelParamOverrideInvalid, types.ErrorCodeChannelHeaderOverrideInvalid,
+		types.ErrorCodeJsonMarshalFailed, types.ErrorCodeChannelAwsClientError, types.ErrorCodeInsufficientOrganizationMemberQuota:
+		if !common.GetContextKeyBool(c, constant.ContextKeyUpstreamAttempted) {
+			rejected = true
+		}
+	case types.ErrorCodeDoRequestFailed:
+		var op *net.OpError
+		if errors.As(failure, &op) && op.Op == "dial" {
+			rejected = true
+		}
+	}
+	if !rejected {
+		if err := markOrganizationReview(info); err != nil {
+			logger.LogError(c, fmt.Sprintf("organization review failed: session=%d: %v", info.OrganizationBillingSessionId, err))
+		}
+		return true
+	}
+	// Reset only our outstanding attempt. A concurrently recorded intent
+	// or settlement wins, even if the handler also returned an error.
+	result := model.DB.Model(&model.OrganizationBillingSession{}).
+		Where("id = ? AND idempotency_key = ? AND status = ?", info.OrganizationBillingSessionId, info.OrganizationBillingSessionKey, model.OrganizationBillingSessionStatusInFlight).
+		UpdateColumns(map[string]any{"status": model.OrganizationBillingSessionStatusPreConsumed, "updated_at": common.GetTimestamp()})
+	if result.Error != nil || result.RowsAffected != 1 {
+		logger.LogWarn(c, fmt.Sprintf("organization rejection could not reset session=%d: %v", info.OrganizationBillingSessionId, result.Error))
+		return true
+	}
+	info.OrganizationSyncAttempt = false
+	return false
+}
+
+func markOrganizationReview(info *relaycommon.RelayInfo) error {
+	now := common.GetTimestamp()
+	result := model.DB.Model(&model.OrganizationBillingSession{}).
+		Where("id = ? AND idempotency_key = ? AND status = ?", info.OrganizationBillingSessionId, info.OrganizationBillingSessionKey, model.OrganizationBillingSessionStatusInFlight).
+		UpdateColumns(map[string]any{
+			"status": model.OrganizationBillingSessionStatusReview, "expires_at": now + organizationReviewSeconds, "updated_at": now,
+			"error_message": errOrganizationUsageUnknown.Error(),
+		})
+	if result.RowsAffected == 1 {
+		logger.LogWarn(context.Background(), fmt.Sprintf("organization usage pending review: session=%d deadline=%d", info.OrganizationBillingSessionId, now+organizationReviewSeconds))
+	}
+	return result.Error
+}
+
+func settleRelayUsage(c *gin.Context, info *relaycommon.RelayInfo, actualQuota int, evidence bool) error {
+	if info.OrganizationSyncAttempt && !evidence {
+		if err := markOrganizationReview(info); err != nil {
+			return err
+		}
+		return errOrganizationUsageUnknown
+	}
+	return SettleBilling(c, info, actualQuota)
+}
+
+// Commit the exact charge before trying to debit the difference. Storing
+// both in one transaction would lose the intent on insufficient funds.
+func recordOrganizationSettlementIntent(info *relaycommon.RelayInfo, actualQuota int) error {
+	if actualQuota < 0 || actualQuota > common.MaxQuota {
+		return errors.New("invalid organization settlement amount")
+	}
+	now := common.GetTimestamp()
+	result := model.DB.Model(&model.OrganizationBillingSession{}).
+		Where("id = ? AND idempotency_key = ? AND organization_id = ? AND status IN ?", info.OrganizationBillingSessionId, info.OrganizationBillingSessionKey, info.BillingAccountId,
+			[]string{model.OrganizationBillingSessionStatusInFlight, model.OrganizationBillingSessionStatusReview}).
+		UpdateColumns(map[string]any{
+			"status": model.OrganizationBillingSessionStatusPending, "sync_actual_quota": actualQuota,
+			"updated_at": now, "expires_at": now + OrganizationBillingRepairLeaseSeconds, "error_message": "",
+		})
+	if result.Error != nil || result.RowsAffected == 1 {
+		return result.Error
+	}
+	var session model.OrganizationBillingSession
+	if err := model.DB.Where("id = ? AND idempotency_key = ? AND organization_id = ?", info.OrganizationBillingSessionId, info.OrganizationBillingSessionKey, info.BillingAccountId).First(&session).Error; err != nil {
+		return err
+	}
+	if session.SyncActualQuota == nil || *session.SyncActualQuota != actualQuota {
+		return errOrganizationSettlementConflict
+	}
+	return nil
+}
+
+// Recover abandoned attempts separately from orphan refunds. A failed debit
+// remains pending regardless of age. A worker crash only costs a lease.
+func recoverOrganizationRelays(limit int, now int64) error {
+	if limit <= 0 {
+		limit = organizationBillingRepairBatchSize
+	}
+	var due []model.OrganizationBillingSession
+	if err := model.DB.Where("status IN ? AND expires_at > 0 AND expires_at <= ?", []string{model.OrganizationBillingSessionStatusInFlight, model.OrganizationBillingSessionStatusPending}, now).
+		Order("expires_at asc, id asc").Limit(limit).Find(&due).Error; err != nil {
+		return err
+	}
+	for i := range due {
+		session := &due[i]
+		query := model.DB.Model(&model.OrganizationBillingSession{}).Where("id = ? AND status = ? AND expires_at = ?", session.Id, session.Status, session.ExpiresAt)
+		if session.Status == model.OrganizationBillingSessionStatusInFlight {
+			deadline := session.ExpiresAt + organizationReviewSeconds
+			result := query.UpdateColumns(map[string]any{
+				"status": model.OrganizationBillingSessionStatusReview, "expires_at": deadline,
+				"error_message": errOrganizationUsageUnknown.Error(), "updated_at": now,
+			})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 1 {
+				logger.LogWarn(context.Background(), fmt.Sprintf("abandoned organization attempt: session=%d review deadline=%d", session.Id, deadline))
+			}
+			continue
+		}
+		delay := OrganizationBillingRepairLeaseSeconds << min(max(session.RepairAttempts, 0), 6)
+		result := query.UpdateColumns(map[string]any{
+			"expires_at": now + delay, "repair_attempts": gorm.Expr("repair_attempts + ?", 1), "updated_at": now,
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			continue
+		}
+		funding := &OrganizationFunding{relayInfo: organizationBillingRelayInfoFromSession(session), session: session}
+		if session.SyncActualQuota == nil {
+			common.SysError(fmt.Sprintf("missing organization settlement amount: session=%d", session.Id))
+			continue
+		}
+		if err := funding.SettleWithTokenActual(*session.SyncActualQuota); err != nil {
+			logger.LogWarn(context.Background(), fmt.Sprintf("organization settlement retry failed: session=%d: %v", session.Id, err))
+			if dbErr := model.DB.Model(&model.OrganizationBillingSession{}).Where("id = ? AND status = ? AND expires_at = ?", session.Id, session.Status, now+delay).
+				UpdateColumn("last_repair_error", err.Error()).Error; dbErr != nil {
+				return dbErr
+			}
+		}
+	}
+	return nil
+}

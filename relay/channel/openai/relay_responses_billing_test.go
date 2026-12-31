@@ -11,15 +11,79 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOrganizationRelayOpenAIUsageEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		body     string
+		expected *int
+	}{
+		{"responses", `{"id":"resp_1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"delivered"}]}]}`, nil},
+		{"responses zero", `{"id":"resp_2","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, common.GetPointer(0)},
+		{"compact", `{"id":"resp_3","output":[],"usage":null}`, nil},
+		{"chat stream empty", "", nil},
+		{"chat stream text", abnormalSettleContentChunk, common.GetPointer(100 + service.EstimateTokenByModel("gpt-4o", "hello world"))},
+		{"chat stream prompt", "data: " + `{"id":"abc","choices":[],"usage":{"prompt_tokens":5,"total_tokens":5}}` + "\n\n", common.GetPointer(5)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupOpenAIStreamSettleDB(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.Organization{}, &model.OrganizationMember{}, &model.OrganizationDisableRecord{}, &model.OrganizationAuditLog{}, &model.OrganizationBillingSession{}, &model.OrganizationBillingRecord{}, &model.OrganizationExchangeRate{}))
+			user := createOpenAIStreamSettleUser(t, 100)
+			org, err := service.CreateOrganization(user.Id, service.CreateOrganizationRequest{Name: "Usage"})
+			require.NoError(t, err)
+			require.NoError(t, model.DB.Model(org).Update("quota", 1000).Error)
+			c, resp, info := newAbnormalSettleStreamTest(t, io.NopCloser(strings.NewReader(tc.body)), user)
+			info.RequestId = "request"
+			info.BillingAccountType, info.BillingAccountId = model.AccountContextTypeOrganization, org.Id
+			info.OrganizationId, info.ResponsibleUserId, info.IsPlayground = org.Id, user.Id, true
+			info.IsStream = strings.HasPrefix(tc.name, "chat")
+			require.Nil(t, service.PreConsumeBilling(c, 8, info))
+			require.Nil(t, service.BeginOrganizationRelay(info))
+			if info.IsStream {
+				_, apiErr := OaiStreamHandler(c, info, resp)
+				require.NotNil(t, apiErr)
+				assert.Equal(t, types.ErrorCodeStreamIncomplete, apiErr.GetErrorCode())
+			} else {
+				w := httptest.NewRecorder()
+				c, _ = gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				resp.StatusCode = http.StatusOK
+				var usage *dto.Usage
+				var apiErr *types.NewAPIError
+				if tc.name == "compact" {
+					usage, apiErr = OaiResponsesCompactionHandler(c, resp)
+				} else {
+					usage, apiErr = OaiResponsesHandler(c, info, resp)
+				}
+				require.Nil(t, apiErr)
+				assert.JSONEq(t, tc.body, w.Body.String())
+				service.PostTextConsumeQuota(c, info, usage, nil)
+			}
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.expected, session.SyncActualQuota)
+			if tc.expected == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Zero(t, session.RefundedQuota)
+				assert.Zero(t, latestConsumeLog(t).Quota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+				assert.Equal(t, *tc.expected, session.SettledQuota)
+			}
+		})
+	}
+}
 
 func TestOaiResponsesHandlerCountsOutputCallsNotDeclarations(t *testing.T) {
 	gin.SetMode(gin.TestMode)

@@ -48,6 +48,9 @@ func StartOrganizationBillingSessionHeartbeat(relayInfo *relaycommon.RelayInfo) 
 		interval = time.Second
 	}
 
+	// Settlement may update the request concurrently. The heartbeat needs
+	// only the immutable identity captured at admission.
+	identity := &relaycommon.RelayInfo{OrganizationBillingSessionId: relayInfo.OrganizationBillingSessionId, OrganizationBillingSessionKey: relayInfo.OrganizationBillingSessionKey}
 	done := make(chan struct{})
 	var closeOnce sync.Once
 	gopool.Go(func() {
@@ -56,7 +59,7 @@ func StartOrganizationBillingSessionHeartbeat(relayInfo *relaycommon.RelayInfo) 
 		for {
 			select {
 			case <-ticker.C:
-				if err := TouchOrganizationBillingSession(relayInfo, ttlSeconds); err != nil {
+				if err := TouchOrganizationBillingSession(identity, ttlSeconds); err != nil {
 					logger.LogWarn(context.Background(), fmt.Sprintf("organization billing heartbeat failed: %v", err))
 				}
 			case <-done:

@@ -46,6 +46,12 @@ const (
 	OrganizationBillingSessionStatusRefunded    = "refunded"
 	OrganizationBillingSessionStatusFailed      = "failed"
 
+	// Synchronous requests keep their own recovery states. An expired
+	// upstream attempt is not evidence that the call was free.
+	OrganizationBillingSessionStatusInFlight = "sync_inflight"
+	OrganizationBillingSessionStatusReview   = "sync_review"
+	OrganizationBillingSessionStatusPending  = "sync_pending"
+
 	OrganizationBillingRecordTypeSettle     = "settle"
 	OrganizationBillingRecordTypePreConsume = "pre_consume"
 	OrganizationBillingRecordTypeRefund     = "refund"
@@ -114,13 +120,16 @@ func (record *OrganizationIdempotencyRecord) BeforeSave(tx *gorm.DB) error {
 }
 
 type OrganizationBillingSession struct {
-	Id                       int    `json:"id"`
-	OrganizationId           int    `json:"organization_id" gorm:"index;not null"`
-	IdempotencyKey           string `json:"idempotency_key" gorm:"type:varchar(191);uniqueIndex;not null"`
-	RequestId                string `json:"request_id" gorm:"type:varchar(64);index;default:''"`
-	TaskId                   string `json:"task_id" gorm:"type:varchar(191);index;default:''"`
-	Status                   string `json:"status" gorm:"type:varchar(16);index;not null;default:'pre_consumed'"`
-	PreConsumedQuota         int    `json:"pre_consumed_quota" gorm:"not null;default:0"`
+	Id               int    `json:"id"`
+	OrganizationId   int    `json:"organization_id" gorm:"index;not null"`
+	IdempotencyKey   string `json:"idempotency_key" gorm:"type:varchar(191);uniqueIndex;not null"`
+	RequestId        string `json:"request_id" gorm:"type:varchar(64);index;default:''"`
+	TaskId           string `json:"task_id" gorm:"type:varchar(191);index;default:''"`
+	Status           string `json:"status" gorm:"type:varchar(16);index;not null;default:'pre_consumed'"`
+	PreConsumedQuota int    `json:"pre_consumed_quota" gorm:"not null;default:0"`
+	// SyncActualQuota is the durable settlement intent. Nil means unknown,
+	// distinct from an explicit zero. Retain it after settlement for replay.
+	SyncActualQuota          *int   `json:"sync_actual_quota"`
 	SettledQuota             int    `json:"settled_quota" gorm:"not null;default:0"`
 	RefundedQuota            int    `json:"refunded_quota" gorm:"not null;default:0"`
 	TokenPreConsumedQuota    int    `json:"token_pre_consumed_quota" gorm:"not null;default:0"`

@@ -390,6 +390,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 				completionTokens += ctkm
 			}
 		}
+		if info.OrganizationSyncAttempt && completionTokens == 0 {
+			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+		}
 		fallbackUsage := &dto.Usage{
 			PromptTokens:     info.GetEstimatePromptTokens(),
 			CompletionTokens: completionTokens,

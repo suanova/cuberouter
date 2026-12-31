@@ -73,6 +73,11 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			))
 		}
 
+		if relayInfo.OrganizationSyncAttempt {
+			if err := recordOrganizationSettlementIntent(relayInfo, actualQuota); err != nil {
+				return err
+			}
+		}
 		if err := relayInfo.Billing.Settle(actualQuota); err != nil {
 			return err
 		}

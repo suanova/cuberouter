@@ -262,7 +262,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, quota)
+	settleErr := settleRelayUsage(ctx, relayInfo, quota, totalTokens != 0)
 	if settleErr != nil {
 		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
 	}
@@ -421,7 +421,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, quota)
+	settleErr := settleRelayUsage(ctx, relayInfo, quota, totalTokens != 0)
 	if settleErr != nil {
 		logger.LogError(ctx, "error settling billing: "+settleErr.Error())
 	}

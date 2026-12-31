@@ -139,6 +139,8 @@ func setOrganizationApiRoutes(apiRouter *gin.RouterGroup) {
 		adminOrganizationRoute.GET("/:id/billing/summary", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.GetOrganizationBillingSummary)
 		adminOrganizationRoute.GET("/:id/billing/user-summaries", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.ListOrganizationBillingUserSummaries)
 		adminOrganizationRoute.GET("/:id/billing/monthly-summaries", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.ListOrganizationBillingMonthlySummaries)
+		adminOrganizationRoute.GET("/:id/billing/reviews", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.ListOrganizationRelayReviews)
+		adminOrganizationRoute.POST("/:id/billing/reviews/:sessionId", middleware.OrganizationAdminAuth(service.OrganizationCapabilityAdjustOrganizationQuota), controller.ConfirmOrganizationRelay)
 		adminOrganizationRoute.GET("/:id/billing/records", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationUsage), controller.ListOrganizationBillingDetails)
 		adminOrganizationRoute.GET("/:id/audit-logs", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganizationAuditLogs), controller.ListOrganizationAuditLogs)
 		adminOrganizationRoute.GET("/:id/exchange-rate", middleware.OrganizationAdminAuth(service.OrganizationCapabilityViewOrganization), controller.GetOrganizationExchangeRate)

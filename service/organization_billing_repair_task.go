@@ -76,6 +76,9 @@ func runOrganizationBillingRepairOnce() {
 	defer organizationBillingRepairRunning.Store(false)
 
 	ctx := context.Background()
+	if err := recoverOrganizationRelays(organizationBillingRepairBatchSize, common.GetTimestamp()); err != nil {
+		logger.LogWarn(ctx, fmt.Sprintf("organization relay recovery failed: %v", err))
+	}
 	totalRepaired := 0
 	for {
 		repaired, err := RepairExpiredOrganizationBillingSessions(organizationBillingRepairBatchSize, common.GetTimestamp())

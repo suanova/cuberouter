@@ -1,0 +1,345 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+Copyright (C) 2026 CubeRouter
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package service
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newOrganizationRelayFixture(t *testing.T) (*relaycommon.RelayInfo, model.User) {
+	t.Helper()
+	_, member, org := createOrganizationTokenTestOrg(t)
+	token, err := insertOrganizationTokenForTest(t, org, member, OrganizationTokenRequest{Name: "review", ExpiredTime: -1, RemainQuota: 100})
+	require.NoError(t, err)
+	info := organizationBillingRelayInfo(token, org.Id)
+	info.RequestId = "review-request"
+	require.Nil(t, PreConsumeBilling(&gin.Context{}, 8, info))
+	require.Nil(t, BeginOrganizationRelay(info))
+	return info, member
+}
+
+func TestOrganizationRelayExcludesRealtime(t *testing.T) {
+	_, member, org := createOrganizationTokenTestOrg(t)
+	token, err := insertOrganizationTokenForTest(t, org, member, OrganizationTokenRequest{Name: "realtime", ExpiredTime: -1, RemainQuota: 100})
+	require.NoError(t, err)
+	info := organizationBillingRelayInfo(token, org.Id)
+	info.RequestId = "realtime-request"
+	info.RelayFormat = types.RelayFormatOpenAIRealtime
+	require.Nil(t, PreConsumeBilling(&gin.Context{}, 8, info))
+	require.Nil(t, BeginOrganizationRelay(info))
+	var session model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusPreConsumed, session.Status)
+	assert.False(t, info.OrganizationSyncAttempt)
+}
+
+func TestOrganizationRelayRecovery(t *testing.T) {
+	setupServiceTestDB(t)
+	exerciseOrganizationRelayRecovery(t)
+}
+
+func TestOrganizationRelayRecoveryExternalDatabase(t *testing.T) {
+	db, _ := setupOrganizationExternalConcurrencyDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Organization{}, &model.OrganizationMember{},
+		&model.OrganizationDisableRecord{}, &model.OrganizationAuditLog{}, &model.Token{},
+		&model.OrganizationBillingSession{}, &model.OrganizationBillingRecord{}, &model.OrganizationExchangeRate{}))
+	// The worker can pick up other due requests. Only run on an isolated DB.
+	var count int64
+	require.NoError(t, db.Model(&model.OrganizationBillingSession{}).Where("status IN ?", []string{model.OrganizationBillingSessionStatusInFlight, model.OrganizationBillingSessionStatusPending}).Count(&count).Error)
+	require.Zero(t, count)
+	exerciseOrganizationRelayRecovery(t)
+}
+
+func exerciseOrganizationRelayRecovery(t *testing.T) {
+	t.Helper()
+	db := model.DB
+	suffix := common.GetUUID()[:8]
+	owner := createServiceTestUser(t, "ow"+suffix, common.RoleCommonUser)
+	member := createServiceTestUser(t, "mb"+suffix, common.RoleCommonUser)
+	org, err := CreateOrganization(owner.Id, CreateOrganizationRequest{Name: "Relay " + suffix})
+	require.NoError(t, err)
+	require.NoError(t, db.Model(org).Update("quota", 10).Error)
+	require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: org.Id, UserId: member.Id, Role: model.OrganizationRoleMember, Status: model.OrganizationMemberStatusActive}).Error)
+	token, err := insertOrganizationTokenForTest(t, org, member, OrganizationTokenRequest{Name: "settle", ExpiredTime: -1, RemainQuota: 100})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, row := range []any{&model.OrganizationBillingRecord{}, &model.OrganizationBillingSession{}, &model.OrganizationAuditLog{}, &model.OrganizationMember{}, &model.Token{}} {
+			require.NoError(t, db.Unscoped().Where("organization_id = ?", org.Id).Delete(row).Error)
+		}
+		require.NoError(t, db.Delete(&model.Organization{}, org.Id).Error)
+		require.NoError(t, db.Unscoped().Delete(&model.User{}, []int{owner.Id, member.Id}).Error)
+	})
+	ctx := &gin.Context{}
+	info := organizationBillingRelayInfo(token, org.Id)
+	info.RequestId = "settle-" + suffix
+	require.Nil(t, PreConsumeBilling(ctx, 8, info))
+	require.Nil(t, BeginOrganizationRelay(info))
+	require.ErrorContains(t, SettleBilling(ctx, info, 15), "organization quota is not enough")
+	require.ErrorIs(t, SettleBilling(ctx, info, 13), errOrganizationSettlementConflict)
+	info.Billing.Refund(ctx)
+	WaitForBackgroundWork()
+	var held model.OrganizationBillingSession
+	require.NoError(t, db.First(&held, info.OrganizationBillingSessionId).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusPending, held.Status)
+	assert.Equal(t, 8, held.PreConsumedQuota)
+	require.NotNil(t, held.SyncActualQuota)
+	assert.Equal(t, 15, *held.SyncActualQuota)
+	assert.Zero(t, held.SettledQuota)
+	claimed, err := claimExpiredOrganizationBillingSession(held.Id, held.ExpiresAt+organizationReviewSeconds)
+	require.NoError(t, err)
+	assert.Nil(t, claimed)
+	// Start with a fresh worker. No request object, cache or logs needed.
+	require.NoError(t, recoverOrganizationRelays(100, held.ExpiresAt))
+	require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", org.Id).Update("quota", 20).Error)
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", 2).Error)
+	require.NoError(t, recoverOrganizationRelays(100, held.ExpiresAt+60))
+	var afterFailure model.Organization
+	require.NoError(t, db.First(&afterFailure, org.Id).Error)
+	assert.Equal(t, 8, afterFailure.UsedQuota, "the failed Key debit must roll back the organization debit")
+	assert.Zero(t, afterFailure.RequestCount)
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", 92).Error)
+	require.NoError(t, recoverOrganizationRelays(100, held.ExpiresAt+180))
+	var settled model.OrganizationBillingSession
+	require.NoError(t, db.First(&settled, held.Id).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusSettled, settled.Status)
+	assert.Equal(t, 15, settled.SettledQuota)
+	assert.Zero(t, settled.RefundedQuota)
+	require.NoError(t, SettleBilling(ctx, info, 15))
+	require.NoError(t, recoverOrganizationRelays(100, held.ExpiresAt+organizationReviewSeconds))
+	var finalOrg model.Organization
+	require.NoError(t, db.First(&finalOrg, org.Id).Error)
+	assert.Equal(t, 15, finalOrg.UsedQuota)
+	assert.Equal(t, 1, finalOrg.RequestCount)
+	var finalToken model.Token
+	require.NoError(t, db.First(&finalToken, token.Id).Error)
+	assert.Equal(t, 85, finalToken.RemainQuota)
+	assert.Equal(t, 15, finalToken.UsedQuota)
+	var records []model.OrganizationBillingRecord
+	require.NoError(t, db.Where("session_id = ?", held.Id).Order("id asc").Find(&records).Error)
+	require.Len(t, records, 2)
+	assert.Equal(t, model.OrganizationBillingRecordTypeSettle, records[1].RecordType)
+	assert.Equal(t, 7, records[1].UsedQuotaDelta)
+	assert.Equal(t, 15, records[1].UsageQuota)
+}
+
+func TestOrganizationRelayReviewExpiry(t *testing.T) {
+	info, _ := newOrganizationRelayFixture(t)
+	var session model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusInFlight, session.Status)
+	require.NoError(t, recoverOrganizationRelays(10, session.ExpiresAt))
+	var review model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&review, session.Id).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusReview, review.Status)
+	assert.Equal(t, session.ExpiresAt+organizationReviewSeconds, review.ExpiresAt)
+	require.NoError(t, TouchOrganizationBillingSession(info, 10))
+	n, err := RepairExpiredOrganizationBillingSessions(10, review.ExpiresAt-1)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	n, err = RepairExpiredOrganizationBillingSessions(10, review.ExpiresAt)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	n, err = RepairExpiredOrganizationBillingSessions(10, review.ExpiresAt+300)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	require.Error(t, SettleBilling(&gin.Context{}, info, 15))
+	var org model.Organization
+	require.NoError(t, model.DB.First(&org, info.OrganizationId).Error)
+	assert.Zero(t, org.UsedQuota)
+	var token model.Token
+	require.NoError(t, model.DB.First(&token, info.TokenId).Error)
+	assert.Equal(t, 100, token.RemainQuota)
+}
+
+func TestOrganizationRelayReviewAuthorization(t *testing.T) {
+	info, member := newOrganizationRelayFixture(t)
+	ctx := &gin.Context{}
+	require.ErrorIs(t, settleRelayUsage(ctx, info, 9, false), errOrganizationUsageUnknown)
+	admin := createServiceTestUser(t, "billing-admin", common.RoleAdminUser)
+	_, _, err := ListOrganizationRelayReviews(member.Id, info.OrganizationId, "", 0, 10)
+	require.Error(t, err)
+	list, total, err := ListOrganizationRelayReviews(admin.Id, info.OrganizationId, "", 0, 10)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, total)
+	require.Len(t, list, 1)
+	assert.Nil(t, list[0].SyncActualQuota)
+	assert.Equal(t, model.OrganizationBillingSessionStatusReview, list[0].Status)
+	assert.Equal(t, 8, list[0].PreConsumedQuota)
+	metadata := OrganizationAuditRequestMetadata{}
+	sessionId := info.OrganizationBillingSessionId
+	review := OrganizationReviewDecision{Evidence: "vendor statement 42"}
+	require.Error(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId, sessionId, review, metadata))
+	review.ActualQuota = common.GetPointer(12)
+	require.Error(t, ConfirmOrganizationRelay(member.Id, info.OrganizationId, sessionId, review, metadata))
+	require.Error(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId+1, sessionId, review, metadata))
+	require.Error(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId, sessionId, OrganizationReviewDecision{ActualQuota: review.ActualQuota}, metadata))
+	require.NoError(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId, sessionId, review, metadata))
+	require.NoError(t, recoverOrganizationRelays(10, common.GetTimestamp()))
+	require.NoError(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId, sessionId, review, metadata))
+	review.ActualQuota = common.GetPointer(8)
+	require.ErrorIs(t, ConfirmOrganizationRelay(admin.Id, info.OrganizationId, sessionId, review, metadata), errOrganizationSettlementConflict)
+	var auditCount int64
+	require.NoError(t, model.DB.Model(&model.OrganizationAuditLog{}).Where("organization_id = ? AND action_type = ?", info.OrganizationId, "billing_review_confirm").Count(&auditCount).Error)
+	assert.EqualValues(t, 1, auditCount)
+	list, _, err = ListOrganizationRelayReviews(admin.Id, info.OrganizationId, info.RequestId, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, 12, list[0].SettledQuota)
+}
+
+func TestOrganizationRelayReplayCannotReverseDelivery(t *testing.T) {
+	info, _ := newOrganizationRelayFixture(t)
+	ctx := &gin.Context{}
+	require.NoError(t, SettleBilling(ctx, info, 12))
+	var token model.Token
+	require.NoError(t, model.DB.First(&token, info.TokenId).Error)
+	replay := organizationBillingRelayInfo(&token, info.OrganizationId)
+	replay.RequestId = info.RequestId
+	require.Nil(t, PreConsumeBilling(ctx, 8, replay))
+	require.NotNil(t, BeginOrganizationRelay(replay))
+	replay.Billing.Refund(ctx)
+	WaitForBackgroundWork()
+	var held model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&held, info.OrganizationBillingSessionId).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusSettled, held.Status)
+	assert.Equal(t, 12, held.SettledQuota)
+	assert.Zero(t, held.RefundedQuota)
+
+	// An explicit reversal remains possible and refunds the final charge once.
+	funding := &OrganizationFunding{relayInfo: info}
+	require.NoError(t, funding.RefundWithToken())
+	require.NoError(t, funding.RefundWithToken())
+	var reversed model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&reversed, held.Id).Error)
+	assert.Equal(t, model.OrganizationBillingSessionStatusRefunded, reversed.Status)
+	assert.Equal(t, 12, reversed.RefundedQuota)
+	var restored model.Token
+	require.NoError(t, model.DB.First(&restored, info.TokenId).Error)
+	assert.Equal(t, 100, restored.RemainQuota)
+}
+
+func TestOrganizationRelayUsageEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		usage    *dto.Usage
+		abnormal bool
+		expected *int
+	}{
+		{"missing usage", nil, false, nil},
+		{"zero usage", &dto.Usage{}, false, common.GetPointer(0)},
+		{"interrupted without usage", &dto.Usage{}, true, nil},
+		{"interrupted with usage", &dto.Usage{PromptTokens: 6, TotalTokens: 6}, true, common.GetPointer(6)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, member := newOrganizationRelayFixture(t)
+			ctx, base := newSettleLogTestContext(t, member)
+			info.ChannelMeta, info.PriceData, info.StartTime = base.ChannelMeta, base.PriceData, base.StartTime
+			info.IsStream = tc.abnormal
+			info.SetEstimatePromptTokens(100)
+			if tc.abnormal {
+				SettleAbnormalStreamEnd(ctx, info, tc.usage)
+				assert.True(t, FinishOrganizationRelayFailure(ctx, info, types.NewError(errors.New("disconnected"), types.ErrorCodeStreamClientClosed)))
+				info.Billing.Refund(ctx)
+			} else {
+				PostTextConsumeQuota(ctx, info, tc.usage, nil)
+			}
+			WaitForBackgroundWork()
+			var session model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+			assert.Equal(t, tc.expected, session.SyncActualQuota)
+			if tc.expected == nil {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, session.Status)
+				assert.Zero(t, session.RefundedQuota)
+			} else {
+				assert.Equal(t, model.OrganizationBillingSessionStatusSettled, session.Status)
+				assert.Equal(t, *tc.expected, session.SettledQuota)
+			}
+		})
+	}
+}
+
+func TestOrganizationRelayConcurrentSettlementReplay(t *testing.T) {
+	info, _ := newOrganizationRelayFixture(t)
+	require.NoError(t, recordOrganizationSettlementIntent(info, 11))
+	var session model.OrganizationBillingSession
+	require.NoError(t, model.DB.First(&session, info.OrganizationBillingSessionId).Error)
+	results := make(chan error, 2)
+	start := make(chan struct{})
+	for range 2 {
+		go func() {
+			snapshot := session
+			worker := &OrganizationFunding{relayInfo: organizationBillingRelayInfoFromSession(&snapshot), session: &snapshot}
+			<-start
+			results <- worker.SettleWithTokenActual(11)
+		}()
+	}
+	close(start)
+	for range 2 {
+		assert.NoError(t, <-results)
+	}
+	var org model.Organization
+	require.NoError(t, model.DB.First(&org, info.OrganizationId).Error)
+	assert.Equal(t, 11, org.UsedQuota)
+	assert.Equal(t, 1, org.RequestCount)
+	var key model.Token
+	require.NoError(t, model.DB.First(&key, info.TokenId).Error)
+	assert.Equal(t, 89, key.RemainQuota)
+}
+
+func TestOrganizationRelayFailureEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure *types.NewAPIError
+		unknown bool
+	}{
+		{"before send", types.NewError(errors.New("conversion"), types.ErrorCodeConvertRequestFailed), false},
+		{"upstream refused", types.NewError(errors.New("rejected"), types.ErrorCodeBadResponseStatusCode, types.ErrOptionWithUpstreamStatus(403)), false},
+		{"uncommitted Studio output", types.NewError(errors.New("not committed"), "studio_result_not_committed"), false},
+		{"gateway timeout", types.NewError(errors.New("gateway timeout"), types.ErrorCodeBadResponseStatusCode, types.ErrOptionWithUpstreamStatus(504)), true},
+		{"upstream timeout", types.NewError(errors.New("timeout"), types.ErrorCodeDoRequestFailed), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, _ := newOrganizationRelayFixture(t)
+			ctx := &gin.Context{}
+			assert.Equal(t, tc.unknown, FinishOrganizationRelayFailure(ctx, info, tc.failure))
+			info.Billing.Refund(ctx)
+			WaitForBackgroundWork()
+			var stored model.OrganizationBillingSession
+			require.NoError(t, model.DB.First(&stored, info.OrganizationBillingSessionId).Error)
+			if tc.unknown {
+				assert.Equal(t, model.OrganizationBillingSessionStatusReview, stored.Status)
+				assert.Zero(t, stored.RefundedQuota)
+				return
+			}
+			assert.Equal(t, model.OrganizationBillingSessionStatusRefunded, stored.Status)
+			assert.Equal(t, 8, stored.RefundedQuota)
+		})
+	}
+}

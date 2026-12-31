@@ -149,7 +149,7 @@ func (s *BillingSession) NeedsRefund() bool {
 }
 
 func (s *BillingSession) needsRefundLocked() bool {
-	if s.settled || s.refunded || s.fundingSettled {
+	if s.settled || s.refunded || s.fundingSettled || (s.relayInfo != nil && s.relayInfo.OrganizationSyncAttempt) {
 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
 		return false
 	}

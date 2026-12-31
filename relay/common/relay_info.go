@@ -170,6 +170,8 @@ type RelayInfo struct {
 	// OrganizationBillingOperation 用来区分共用同一个请求 ID 的内部扣费，
 	// 比如违规罚金就复用原请求 ID，只靠这个后缀区分幂等键。
 	OrganizationBillingOperation string
+	// Only the synchronous relay controller sets this after durable admission.
+	OrganizationSyncAttempt bool `json:"-"`
 	// BillingSource indicates whether this request is billed from wallet quota or subscription.
 	// "" or "wallet" => wallet; "subscription" => subscription
 	BillingSource string

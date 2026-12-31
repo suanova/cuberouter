@@ -570,7 +570,10 @@ func organizationDissolveBlockersWithTx(tx *gorm.DB, organizationId, currentIdem
 		blockers = append(blockers, "active_midjourney_tasks")
 	}
 	count = 0
-	if err := tx.Model(&model.OrganizationBillingSession{}).Where("organization_id = ? AND status IN ?", organizationId, []string{model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusRepairing, model.OrganizationBillingSessionStatusFailed}).Count(&count).Error; err != nil {
+	if err := tx.Model(&model.OrganizationBillingSession{}).Where("organization_id = ? AND status IN ?", organizationId, []string{
+		model.OrganizationBillingSessionStatusPreConsumed, model.OrganizationBillingSessionStatusRepairing, model.OrganizationBillingSessionStatusFailed,
+		model.OrganizationBillingSessionStatusInFlight, model.OrganizationBillingSessionStatusReview, model.OrganizationBillingSessionStatusPending,
+	}).Count(&count).Error; err != nil {
 		return nil, err
 	}
 	if count > 0 {

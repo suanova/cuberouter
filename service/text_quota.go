@@ -512,7 +512,17 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, fmt.Sprintf("Audio Input 花费 %s", logger.LogQuota(common.QuotaFromDecimal(q))))
 	}
 
-	if !summary.hasBillableUsage() {
+	// An adapter may normalize absent usage to zero or fill in a local
+	// prompt estimate. Neither proves usage without output or a billed tool.
+	localCount := common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens)
+	reported := originUsage != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyUpstreamUsageMissing) && !localCount
+	evidence := summary.CompletionTokens > 0 || !summary.ToolCallSurchargeQuota.IsZero() ||
+		(reported && (!relayInfo.AbnormalStreamSettled || summary.TotalTokens > 0))
+	if relayInfo.OrganizationSyncAttempt && !evidence {
+		// Do not include the estimate in channel spend or the consume log.
+		summary.Quota, summary.ExactQuota, summary.QuotaFloorApplied = 0, decimal.Zero, false
+		extraContent = append(extraContent, "用量待核对")
+	} else if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, "上游没有返回计费信息，无法扣费（可能是上游超时）")
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
@@ -526,7 +536,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	settleErr := SettleBilling(ctx, relayInfo, summary.Quota)
+	settleErr := settleRelayUsage(ctx, relayInfo, summary.Quota, evidence)
 	if settleErr != nil {
 		logger.LogError(ctx, fmt.Sprintf(
 			"error settling billing: request_id=%s model=%s channel=%d quota=%d error=%v",
@@ -574,7 +584,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	attachSettleFailure(other, settleErr)
-	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	appendUsageBillingPathForLog(other, localCount, originUsage)
 	if adminRejectReason != "" {
 		other["reject_reason"] = adminRejectReason
 	}

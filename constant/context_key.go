@@ -104,6 +104,8 @@ const (
 	ContextKeyUserName           ContextKey = "username"
 
 	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
+	// Preserve an absent upstream usage payload across adapters that normalize it to zero.
+	ContextKeyUpstreamUsageMissing ContextKey = "upstream_usage_missing"
 
 	ContextKeySystemPromptOverride ContextKey = "system_prompt_override"
 
