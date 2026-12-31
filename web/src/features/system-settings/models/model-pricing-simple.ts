@@ -43,8 +43,34 @@ import {
 } from './model-pricing-core'
 import { formatPricingNumber } from './pricing-format'
 
+type SimpleExpression = { expression: string; body: string }
+type SimplePricingDraft<T> = { value: T; original?: SimpleExpression }
+
+// Only v1 and unversioned expressions have a grammar understood by this editor.
+function simpleExpression(editData: ModelRatioData | null | undefined) {
+  if (
+    editData?.billingMode !== 'tiered_expr' ||
+    editData.requestRuleExpr?.trim()
+  ) {
+    return null
+  }
+  const expression = editData.billingExpr ?? ''
+  const body = expression.trim().replace(/^v1:/, '').trimStart()
+  if (!body || /^v\d+:/.test(body)) return null
+  return { expression, body }
+}
+
+function versionedExpression(body: string, original?: SimpleExpression) {
+  // Compare canonical prices, not source text. Loading and undoing an edit must
+  // preserve the exact expression, including custom labels and precision.
+  if (original?.body === body) return original.expression
+  return original?.expression.trimStart().startsWith('v1:')
+    ? `v1:${body}`
+    : body
+}
+
 export type SimpleTokenPricing = {
-  original?: { expression: string; body: string; label: string }
+  original?: SimpleExpression & { label: string }
   promptPrice: string
   lanePrices: Record<LaneKey, string>
   laneEnabled: Record<LaneKey, boolean>
@@ -125,10 +151,10 @@ export function buildSimpleTokenExpression(input: SimpleTokenPricing): string {
 export function parseSimpleTokenPricing(
   editData: ModelRatioData | null | undefined
 ): SimpleTokenPricing | null {
-  if (!editData || editData.billingMode !== 'tiered_expr') return null
-  if ((editData.requestRuleExpr || '').trim()) return null
+  const source = simpleExpression(editData)
+  if (!source) return null
 
-  const expr = editData.billingExpr || ''
+  const expr = source.body
   const config = tryParseVisualConfig(expr)
   if (!config || config.tiers.length !== 1) return null
 
@@ -167,7 +193,7 @@ export function parseSimpleTokenPricing(
   return {
     ...pricing,
     original: {
-      expression: expr,
+      expression: source.expression,
       body: simpleTokenBody(pricing),
       label: tier.label ?? 'base',
     },
@@ -247,10 +273,13 @@ function tokenPricesBodyExpr(prices: SimpleTokenPrices) {
   return parts.join(' + ')
 }
 
-export function buildSimpleTieredExpression(tiers: SimpleTokenTier[]) {
+export function buildSimpleTieredExpression(
+  draft: SimplePricingDraft<SimpleTokenTier[]>
+) {
+  const tiers = draft.value
   if (tiers.length < 2) return ''
 
-  return tiers
+  const expression = tiers
     .map((tier, index) => {
       const label = (tier.label || `tier_${index + 1}`).replaceAll('"', '')
       const body = `tier("${label}", ${tokenPricesBodyExpr(tier)})`
@@ -259,15 +288,16 @@ export function buildSimpleTieredExpression(tiers: SimpleTokenTier[]) {
         : body
     })
     .join(' : ')
+  return versionedExpression(expression, draft.original)
 }
 
 export function parseSimpleTieredPricing(
   editData: ModelRatioData | null | undefined
-): SimpleTokenTier[] | null {
-  if (!editData || editData.billingMode !== 'tiered_expr') return null
-  if ((editData.requestRuleExpr || '').trim()) return null
+): SimplePricingDraft<SimpleTokenTier[]> | null {
+  const source = simpleExpression(editData)
+  if (!source) return null
 
-  const config = tryParseVisualConfig(editData.billingExpr || '')
+  const config = tryParseVisualConfig(source.body)
   if (!config || config.tiers.length < 2) return null
 
   const tiers: SimpleTokenTier[] = []
@@ -316,7 +346,13 @@ export function parseSimpleTieredPricing(
     })
   }
 
-  return tiers
+  return {
+    value: tiers,
+    original: {
+      expression: source.expression,
+      body: buildSimpleTieredExpression({ value: tiers }),
+    },
+  }
 }
 
 export type PeakTimeWindow = {
@@ -380,16 +416,20 @@ function peakCondition({
     : timeCondition
 }
 
-export function buildSimplePeakExpression(input: SimplePeakPricing) {
+export function buildSimplePeakExpression(
+  draft: SimplePricingDraft<SimplePeakPricing>
+) {
+  const input = draft.value
   const timezone = input.timezone.trim()
   if (!timezone || input.windows.length === 0) return ''
   const condition = peakCondition({ ...input, timezone })
   const peakLabel = (input.peakLabel || '高峰').replaceAll('"', '')
   const offPeakLabel = (input.offPeakLabel || '空闲').replaceAll('"', '')
 
-  return `${condition} ? tier("${peakLabel}", ${tokenPricesBodyExpr(
+  const expression = `${condition} ? tier("${peakLabel}", ${tokenPricesBodyExpr(
     input.peakPrices
   )}) : tier("${offPeakLabel}", ${tokenPricesBodyExpr(input.offPeakPrices)})`
+  return versionedExpression(expression, draft.original)
 }
 
 const PEAK_EXPR_RE =
@@ -397,12 +437,11 @@ const PEAK_EXPR_RE =
 
 export function parseSimplePeakPricing(
   editData: ModelRatioData | null | undefined
-): SimplePeakPricing | null {
-  if (!editData || editData.billingMode !== 'tiered_expr') return null
-  if ((editData.requestRuleExpr || '').trim()) return null
+): SimplePricingDraft<SimplePeakPricing> | null {
+  const source = simpleExpression(editData)
+  if (!source) return null
 
-  const expr = (editData.billingExpr || '').trim()
-  const match = expr.match(PEAK_EXPR_RE)
+  const match = source.body.match(PEAK_EXPR_RE)
   if (!match) return null
 
   const [, rawCondition, peakLabel, peakBody, offPeakLabel, offPeakBody] = match
@@ -459,7 +498,7 @@ export function parseSimplePeakPricing(
     return null
   }
 
-  return {
+  const input = {
     timezone,
     weekdaysOnly,
     windows,
@@ -467,6 +506,13 @@ export function parseSimplePeakPricing(
     offPeakLabel: offPeakLabel || '空闲',
     peakPrices,
     offPeakPrices,
+  }
+  return {
+    value: input,
+    original: {
+      expression: source.expression,
+      body: buildSimplePeakExpression({ value: input }),
+    },
   }
 }
 
@@ -486,8 +532,9 @@ function optionalDisplayPrice(usd: number) {
 }
 
 export function buildSimpleImageTokenExpression(
-  input: SimpleImageTokenPricing
+  draft: SimplePricingDraft<SimpleImageTokenPricing>
 ) {
+  const input = draft.value
   const parts = [
     `p * ${tierPriceToUsdString(input.inputPrice)}`,
     `c * ${tierPriceToUsdString(input.outputPrice)}`,
@@ -508,16 +555,17 @@ export function buildSimpleImageTokenExpression(
     parts.push(`img_o * ${tierPriceToUsdString(input.imageOutputPrice)}`)
   }
   const label = (input.label || 'base').replaceAll('"', '')
-  return `tier("${label}", ${parts.join(' + ')})`
+  const expression = `tier("${label}", ${parts.join(' + ')})`
+  return versionedExpression(expression, draft.original)
 }
 
 export function parseSimpleImageTokenPricing(
   editData: ModelRatioData | null | undefined
-): SimpleImageTokenPricing | null {
-  if (!editData || editData.billingMode !== 'tiered_expr') return null
-  if ((editData.requestRuleExpr || '').trim()) return null
+): SimplePricingDraft<SimpleImageTokenPricing> | null {
+  const source = simpleExpression(editData)
+  if (!source) return null
 
-  const config = tryParseVisualConfig(editData.billingExpr || '')
+  const config = tryParseVisualConfig(source.body)
   if (!config || config.tiers.length !== 1) return null
   const tier = config.tiers[0]
   if (tier.conditions.length > 0) return null
@@ -529,7 +577,7 @@ export function parseSimpleImageTokenPricing(
     return null
   }
 
-  return {
+  const input = {
     label: tier.label || 'base',
     inputPrice: optionalDisplayPrice(Number(tier.input_unit_cost) || 0),
     outputPrice: optionalDisplayPrice(Number(tier.output_unit_cost) || 0),
@@ -546,6 +594,13 @@ export function parseSimpleImageTokenPricing(
     imageOutputPrice: optionalDisplayPrice(
       Number(tier.image_output_unit_cost) || 0
     ),
+  }
+  return {
+    value: input,
+    original: {
+      expression: source.expression,
+      body: buildSimpleImageTokenExpression({ value: input }),
+    },
   }
 }
 
@@ -564,7 +619,10 @@ export function imageTokensForMegapixels(megapixels: string) {
   return Number.isSafeInteger(pixels) ? Math.floor(pixels / 256) : Number.NaN
 }
 
-export function buildSimpleImagePixelExpression(tiers: SimpleImagePixelTier[]) {
+export function buildSimpleImagePixelExpression(
+  draft: SimplePricingDraft<SimpleImagePixelTier[]>
+) {
+  const tiers = draft.value
   if (tiers.length === 0) return ''
 
   const parts: string[] = []
@@ -589,7 +647,8 @@ export function buildSimpleImagePixelExpression(tiers: SimpleImagePixelTier[]) {
       parts.push(body)
     }
   }
-  return parts.join(' : ')
+  const expression = parts.join(' : ')
+  return versionedExpression(expression, draft.original)
 }
 
 const PIXEL_TIER_RE =
@@ -597,12 +656,11 @@ const PIXEL_TIER_RE =
 
 export function parseSimpleImagePixelPricing(
   editData: ModelRatioData | null | undefined
-): SimpleImagePixelTier[] | null {
-  if (!editData || editData.billingMode !== 'tiered_expr') return null
-  if ((editData.requestRuleExpr || '').trim()) return null
+): SimplePricingDraft<SimpleImagePixelTier[]> | null {
+  const source = simpleExpression(editData)
+  if (!source) return null
 
-  const expr = (editData.billingExpr || '').trim()
-  if (!expr) return null
+  const expr = source.body
 
   PIXEL_TIER_RE.lastIndex = 0
   const thresholds: Array<number | null> = []
@@ -653,7 +711,13 @@ export function parseSimpleImagePixelPricing(
     }
   }
 
-  return tiers
+  return {
+    value: tiers,
+    original: {
+      expression: source.expression,
+      body: buildSimpleImagePixelExpression({ value: tiers }),
+    },
+  }
 }
 
 const SIMPLE_VIDEO_FIELD_LABELS: Record<string, string> = {
@@ -1039,18 +1103,12 @@ export function parseSimpleVideoUsagePricing(
   editData: ModelRatioData | null | undefined,
   schema: BillingUsageSchema | null | undefined
 ): SimpleVideoUsagePricing | null {
-  if (!editData || editData.billingMode !== 'tiered_expr' || !schema) {
-    return null
-  }
-  if ((editData.requestRuleExpr || '').trim()) return null
-  if (!canUseSimpleVideoUsagePricing(schema)) return null
+  const source = simpleExpression(editData)
+  if (!source || !schema || !canUseSimpleVideoUsagePricing(schema)) return null
 
-  const split = splitBillingExprAndRequestRules(editData.billingExpr || '')
-  if (split.requestRuleExpr) return null
-  const versioned = split.billingExpr.trim()
-  const versionMatch = versioned.match(/^v\d+:([\s\S]*)$/)
-  const expression = (versionMatch ? versionMatch[1] : versioned).trim()
-  if (!expression) return null
+  const { billingExpr: expression, requestRuleExpr } =
+    splitBillingExprAndRequestRules(source.body)
+  if (requestRuleExpr || !expression) return null
 
   const branches: TaskExpressionBranch[] = []
   if (!collectTaskExpressionBranches(expression, [], branches)) return null
@@ -1063,7 +1121,7 @@ export function parseSimpleVideoUsagePricing(
   if (!pricing) return null
   return {
     ...pricing,
-    original: { expression: editData.billingExpr ?? '', branches, tiers },
+    original: { expression: source.expression, branches, tiers },
   }
 }
 

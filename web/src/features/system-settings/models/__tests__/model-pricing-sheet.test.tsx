@@ -199,6 +199,90 @@ describe('model pricing sheet image tab', () => {
 })
 
 describe('simple pricing mode (admin metadata editor)', () => {
+  test.each([
+    [
+      'context tiers',
+      'v1:len <= 100 ? tier("short", p * 1 + c * 3) : tier("long", p * 2 + c * 5)',
+      'c * 4',
+    ],
+    [
+      'peak windows',
+      'v1:(hour("UTC") >= 9 && hour("UTC") < 12) ? tier("peak", p * 3 + c * 5) : tier("off", p * 1 + c * 2)',
+      'p * 4',
+    ],
+    ['image tokens', 'v1:tier("photo",p*1+c*0+img*2+img_o*3)', 'img_o * 4'],
+    [
+      'pixel tiers',
+      'v1:c <= 249 ? tier("small", 3000000) : tier("large", 2000000)',
+      '4000000',
+    ],
+  ])(
+    'v1 %s preserve the original expression until edited and keep the version after editing',
+    async (_, billingExpr, changedPrice) => {
+      const ref = createRef<ModelPricingEditorPanelHandle>()
+      render(
+        <ModelPricingEditorPanel
+          ref={ref}
+          simplePricingOnly
+          editData={{
+            name: 'versioned',
+            billingMode: 'tiered_expr',
+            billingExpr,
+          }}
+        />
+      )
+      const field = screen.getByDisplayValue('3')
+      const unchanged = await act(async () => ref.current?.commitDraft())
+      expect(unchanged?.billingExpr).toBe(billingExpr)
+      fireEvent.change(field, { target: { value: '4' } })
+      const edited = await act(async () => ref.current?.commitDraft())
+      expect(edited?.billingMode).toBe('tiered_expr')
+      expect(edited?.billingExpr).toMatch(/^v1:(?!v1:)/)
+      expect(edited?.billingExpr).toContain(changedPrice)
+      fireEvent.change(field, { target: { value: '3' } })
+      const restored = await act(async () => ref.current?.commitDraft())
+      expect(restored?.billingExpr).toBe(billingExpr)
+    }
+  )
+
+  test.each([
+    'v2:tier("base", p * 1 + c * 2)',
+    'v2:len <= 100 ? tier("short", p * 1 + c * 3) : tier("long", p * 2 + c * 5)',
+    'v2:tier("photo", p * 1 + c * 0 + img_o * 3)',
+    'v2:tier("video", u("seconds") * 0.4)',
+  ])(
+    'unknown versions remain read-only in simple mode: %s',
+    async (billingExpr) => {
+      pricingData.models = [
+        {
+          model_name: 'versioned',
+          billing_usage_schema: { seconds: { type: 'number', unit: 'second' } },
+        },
+      ]
+      const ref = createRef<ModelPricingEditorPanelHandle>()
+      render(
+        <ModelPricingEditorPanel
+          ref={ref}
+          simplePricingOnly
+          onSave={vi.fn()}
+          editData={{
+            name: 'versioned',
+            billingMode: 'tiered_expr',
+            billingExpr,
+          }}
+        />
+      )
+      expect(
+        screen.getByText(/This model uses advanced pricing/)
+      ).toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Save model prices' })
+      ).toBeNull()
+      const draft = await act(async () => ref.current?.commitDraft())
+      expect(draft).toBeNull()
+    }
+  )
+
   test('loads a length-tiered expression into the tiered form and saves it back as an expression', async () => {
     setDisplay('CNY', 7.3)
     const ref = createRef<ModelPricingEditorPanelHandle>()

@@ -441,7 +441,7 @@ export const ModelPricingEditorPanel = forwardRef<
       })
       setPricingMode('per-token')
       setSimplePricingKind('tiered')
-      setSimpleTiers(simpleTieredPricing)
+      setSimpleTiers(simpleTieredPricing.value)
       setSimplePeak(null)
       setVideoPriceTable({ rows: [] })
       setImagePriceTable({ rows: [] })
@@ -473,7 +473,7 @@ export const ModelPricingEditorPanel = forwardRef<
       setPricingMode('per-token')
       setSimplePricingKind('peak')
       setSimpleTiers([])
-      setSimplePeak(simplePeakPricing)
+      setSimplePeak(simplePeakPricing.value)
       setVideoPriceTable({ rows: [] })
       setImagePriceTable({ rows: [] })
       setBillingExpr('')
@@ -503,7 +503,7 @@ export const ModelPricingEditorPanel = forwardRef<
       })
       setPricingMode('image-per-image')
       setSimpleImageKind('token')
-      setSimpleImageToken(simpleImageTokenPricing)
+      setSimpleImageToken(simpleImageTokenPricing.value)
       setSimpleImagePixelTiers([])
       setVideoPriceTable({ rows: [] })
       setImagePriceTable({ rows: [] })
@@ -535,7 +535,7 @@ export const ModelPricingEditorPanel = forwardRef<
       setPricingMode('image-per-image')
       setSimpleImageKind('pixel')
       setSimpleImageToken(null)
-      setSimpleImagePixelTiers(simpleImagePixelPricing)
+      setSimpleImagePixelTiers(simpleImagePixelPricing.value)
       setVideoPriceTable({ rows: [] })
       setImagePriceTable({ rows: [] })
       setBillingExpr('')
@@ -1387,8 +1387,10 @@ export const ModelPricingEditorPanel = forwardRef<
         simpleImageKind === 'token' &&
         simpleImageToken
       ) {
-        const imageTokenExpression =
-          buildSimpleImageTokenExpression(simpleImageToken)
+        const imageTokenExpression = buildSimpleImageTokenExpression({
+          value: simpleImageToken,
+          original: simpleImageTokenPricing?.original,
+        })
         if (imageTokenExpression) {
           return {
             ...data,
@@ -1403,9 +1405,10 @@ export const ModelPricingEditorPanel = forwardRef<
         pricingMode === 'image-per-image' &&
         simpleImageKind === 'pixel'
       ) {
-        const imagePixelExpression = buildSimpleImagePixelExpression(
-          simpleImagePixelTiers
-        )
+        const imagePixelExpression = buildSimpleImagePixelExpression({
+          value: simpleImagePixelTiers,
+          original: simpleImagePixelPricing?.original,
+        })
         if (imagePixelExpression) {
           return {
             ...data,
@@ -1421,7 +1424,10 @@ export const ModelPricingEditorPanel = forwardRef<
         simplePricingKind === 'peak' &&
         simplePeak
       ) {
-        const peakExpression = buildSimplePeakExpression(simplePeak)
+        const peakExpression = buildSimplePeakExpression({
+          value: simplePeak,
+          original: simplePeakPricing?.original,
+        })
         if (peakExpression) {
           return {
             ...data,
@@ -1436,7 +1442,10 @@ export const ModelPricingEditorPanel = forwardRef<
         pricingMode === 'per-token' &&
         simplePricingKind === 'tiered'
       ) {
-        const tieredExpression = buildSimpleTieredExpression(simpleTiers)
+        const tieredExpression = buildSimpleTieredExpression({
+          value: simpleTiers,
+          original: simpleTieredPricing?.original,
+        })
         if (tieredExpression) {
           return {
             ...data,
@@ -1502,11 +1511,15 @@ export const ModelPricingEditorPanel = forwardRef<
       requestRuleExpr,
       resolvedBillingExpr,
       simpleImageKind,
+      simpleImagePixelPricing,
       simpleImagePixelTiers,
+      simpleImageTokenPricing,
       simpleImageToken,
+      simplePeakPricing,
       simplePeak,
       simplePricingKind,
       simplePricingOnly,
+      simpleTieredPricing,
       simpleTiers,
       simpleTokenPricing,
       simpleVideoKind,

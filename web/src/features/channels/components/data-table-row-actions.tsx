@@ -275,19 +275,25 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuItem>
           )}
 
-          <DropdownMenuItem
-            onClick={() =>
-              void navigate({
-                to: '/channels/onboarding',
-                search: { channelId: channel.id },
-              })
-            }
-          >
-            {t('Model onboarding')}
-            <DropdownMenuShortcut>
-              <Boxes size={16} />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
+          {hasPermission(
+            currentUser,
+            ADMIN_PERMISSION_RESOURCES.CHANNEL,
+            ADMIN_PERMISSION_ACTIONS.READ
+          ) && (
+            <DropdownMenuItem
+              onClick={() =>
+                void navigate({
+                  to: '/channels/onboarding',
+                  search: { channelId: channel.id },
+                })
+              }
+            >
+              {t('Model onboarding')}
+              <DropdownMenuShortcut>
+                <Boxes size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+          )}
 
           {/* Test Connection */}
           <DropdownMenuItem onClick={handleTest}>

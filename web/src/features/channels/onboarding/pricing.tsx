@@ -41,6 +41,7 @@ import {
   getPriceSummary,
 } from '@/features/system-settings/models/model-pricing-snapshots'
 import {
+  mediaRemovalNotice,
   pricingValues,
   useModelPricing,
 } from '@/features/system-settings/models/model-pricing-store'
@@ -144,6 +145,10 @@ export const PricingSection = forwardRef<
             `${row.resolution} · USD ${row.normal_price} / ${row.off_peak_price}`
           )
         }
+      }
+      if (query.data) {
+        const notice = mediaRemovalNotice(query.data, pricingValues(next), t)
+        if (notice) lines.push(notice)
       }
       return lines
     },

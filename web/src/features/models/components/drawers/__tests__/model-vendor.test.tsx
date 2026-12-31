@@ -33,6 +33,7 @@ vi.mock('@/lib/api', () => ({
 
 const model = {
   id: 42,
+  version: 'current',
   model_name: 'chat-mini',
   vendor_id: 7,
   name_rule: 0,
@@ -93,7 +94,8 @@ test('first open shows the saved vendor when options arrive late and preserves i
   await waitFor(() =>
     expect(api.put).toHaveBeenCalledWith(
       '/api/models/',
-      expect.objectContaining({ id: 42, vendor_id: 7, description: 'New' })
+      expect.objectContaining({ id: 42, vendor_id: 7, description: 'New' }),
+      expect.objectContaining({ skipErrorHandler: true })
     )
   )
 })
@@ -113,7 +115,8 @@ test('switching to a model with no vendor clears the old selection and submits a
   await waitFor(() =>
     expect(api.put).toHaveBeenCalledWith(
       '/api/models/',
-      expect.objectContaining({ id: 43, vendor_id: 8 })
+      expect.objectContaining({ id: 43, vendor_id: 8 }),
+      expect.objectContaining({ skipErrorHandler: true })
     )
   )
 })

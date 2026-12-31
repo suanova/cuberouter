@@ -19,10 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { getCoreRowModel, useReactTable } from '@tanstack/react-table'
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
+import * as mobile from '@/hooks/use-mobile'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -31,6 +32,7 @@ import type { Model } from '../../types'
 import { DataTableBulkActions } from '../data-table-bulk-actions'
 import { DataTableRowActions } from '../data-table-row-actions'
 import { MissingModelsDialog } from '../dialogs/missing-models-dialog'
+import { PrefillGroupManagement } from '../dialogs/prefill-group-management'
 import { ModelsPrimaryButtons } from '../models-primary-buttons'
 import { ModelsProvider } from '../models-provider'
 
@@ -67,7 +69,7 @@ function ModelActions() {
   )
 }
 
-function renderMetadata(write: boolean, children: React.ReactNode) {
+function setMetadataAccess(write: boolean) {
   useAuthStore.getState().auth.setUser({
     id: 8,
     username: 'editor',
@@ -76,6 +78,10 @@ function renderMetadata(write: boolean, children: React.ReactNode) {
       admin_permissions: { channel: { read: true }, model_metadata: { write } },
     },
   })
+}
+
+function renderMetadata(write: boolean, children: React.ReactNode) {
+  setMetadataAccess(write)
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -132,3 +138,39 @@ test('explicit metadata writers can add and edit models without channel write ac
     screen.getByRole('button', { name: 'Delete selected models' })
   ).toBeEnabled()
 })
+
+test.each([false, true])(
+  'shared groups remain readable without write actions (mobile=%s)',
+  async (isMobile) => {
+    vi.spyOn(mobile, 'useIsMobile').mockReturnValue(isMobile)
+    vi.spyOn(api, 'getPrefillGroups').mockResolvedValue({
+      success: true,
+      data: [
+        { id: 3, name: 'Shared models', type: 'model', items: ['lab-model'] },
+      ],
+    })
+    const user = userEvent.setup()
+    renderMetadata(true, <PrefillGroupManagement open onOpenChange={vi.fn()} />)
+    expect(await screen.findByText('Shared models')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'New Group' })).toBeEnabled()
+    expect(
+      screen.getByRole('button', {
+        name: isMobile ? 'Delete group' : 'Open menu',
+      })
+    ).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: 'Edit group' }))
+    expect(await screen.findByDisplayValue('Shared models')).toBeVisible()
+    act(() => setMetadataAccess(false))
+    expect(await screen.findByText('lab-model')).toBeVisible()
+    expect(screen.queryByDisplayValue('Shared models')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeVisible()
+    for (const name of [
+      'New Group',
+      'Edit group',
+      'Delete group',
+      'Open menu',
+    ]) {
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    }
+  }
+)

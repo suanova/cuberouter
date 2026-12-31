@@ -26,6 +26,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   SideDrawerSection,
   sideDrawerContentClassName,
@@ -79,6 +80,7 @@ import {
   isTaskUsageVideoExpression,
 } from '@/features/system-settings/models/model-pricing-snapshots'
 import {
+  mediaRemovalNotice,
   pricingValues,
   useModelPricing,
 } from '@/features/system-settings/models/model-pricing-store'
@@ -99,6 +101,7 @@ import { EndpointTags } from '../endpoint-tags'
 
 const extendedModelFormSchema = z.object({
   id: z.number().optional(),
+  version: z.string(),
   model_name: z.string().min(1, 'Model name is required'),
   description: z.string(),
   icon: z.string(),
@@ -135,6 +138,12 @@ export function ModelMutateDrawer({
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [pricingSheetOpen, setPricingSheetOpen] = useState(false)
   const [priceConflict, setPriceConflict] = useState(false)
+  const [priceRemoval, setPriceRemoval] = useState<{
+    name: string
+    version: string
+    values: ReturnType<typeof pricingValues>
+    notice: string
+  } | null>(null)
   const pricingSheetRef = useRef<ModelPricingEditorPanelHandle>(null)
 
   // Fetch vendors for dropdown
@@ -154,7 +163,11 @@ export function ModelMutateDrawer({
         throw new Error('Model ID is required')
       }
       const result = await getModel(currentModelId, signal)
-      if (!result.success || result.data?.id !== currentModelId) {
+      if (
+        !result.success ||
+        result.data?.id !== currentModelId ||
+        !result.data.version
+      ) {
         throw new Error(result.message || t('Loading failed'))
       }
       return result.data
@@ -167,7 +180,7 @@ export function ModelMutateDrawer({
   const canPrice = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
   )
-  const model = detail.data
+  const { data: model, refetch: reloadModel } = detail
   const waitingForModel = isEditing && !model
   // This endpoint replaces the whole model. Keep local edits visible, but
   // never send the cached snapshot during or after a failed detail refresh.
@@ -179,6 +192,7 @@ export function ModelMutateDrawer({
     disabled: waitingForModel,
     resolver: zodResolver(extendedModelFormSchema),
     defaultValues: {
+      version: '',
       model_name: '',
       description: '',
       icon: '',
@@ -223,7 +237,7 @@ export function ModelMutateDrawer({
       ? getPriceDetail(pricingSnapshot, t)
       : ''
   async function handlePricingSave() {
-    if (priceConflict || update.isPending || !saved) return
+    if (priceConflict || update.isPending || !saved || !pricing.data) return
     const draft = await pricingSheetRef.current?.commitDraft()
     if (!draft || draft.name !== saved.name) return
     const values = pricingValues(draft)
@@ -232,6 +246,20 @@ export function ModelMutateDrawer({
       setPricingSheetOpen(false)
       return
     }
+    const notice = mediaRemovalNotice(pricing.data, values, t)
+    if (notice) {
+      setPriceRemoval({
+        name: saved.name,
+        version: pricing.data.version,
+        values,
+        notice,
+      })
+      return
+    }
+    await savePricing(values)
+  }
+
+  async function savePricing(values: ReturnType<typeof pricingValues>) {
     try {
       await update.mutateAsync(values)
       setPricingSheetOpen(false)
@@ -249,10 +277,11 @@ export function ModelMutateDrawer({
   }
 
   const { dirtyFields, defaultValues } = form.formState
-  const loadModel = useEffectEvent((model: Model) => {
+  const loadModel = useEffectEvent((model: Model & { version: string }) => {
     const sameModel = defaultValues?.id === model.id
     const next: ExtendedModelFormValues = {
       id: model.id,
+      version: model.version,
       model_name: model.model_name,
       description: model.description || '',
       icon: model.icon || '',
@@ -297,6 +326,7 @@ export function ModelMutateDrawer({
       form.reset()
       setConflictingFields([])
       setPricingSheetOpen(false)
+      setPriceRemoval(null)
       setPriceConflict(false)
     } else if (isEditing && model) {
       loadModel(model)
@@ -304,6 +334,7 @@ export function ModelMutateDrawer({
       // Pre-fill model name if passed from missing models.
       const modelName = currentRow?.model_name || ''
       form.reset({
+        version: '',
         model_name: modelName,
         description: '',
         icon: '',
@@ -318,7 +349,7 @@ export function ModelMutateDrawer({
   }, [open, isEditing, model, currentRow, form])
 
   const onSubmit = useCallback(
-    async (values: ExtendedModelFormValues): Promise<void> => {
+    async ({ version, ...values }: ExtendedModelFormValues): Promise<void> => {
       if (hasConflict || detailBlocked) return
       // The storage event can invalidate the query before React disables submit.
       if (currentModelId) {
@@ -328,7 +359,8 @@ export function ModelMutateDrawer({
         if (
           latest?.status !== 'success' ||
           latest.fetchStatus !== 'idle' ||
-          latest.data !== model
+          latest.data !== model ||
+          version !== model?.version
         ) {
           return
         }
@@ -349,7 +381,7 @@ export function ModelMutateDrawer({
 
         const response =
           isEditing && currentModelId
-            ? await updateModel({ ...submitData, id: currentModelId })
+            ? await updateModel({ ...submitData, id: currentModelId, version })
             : await createModel(submitData)
 
         if (response.success) {
@@ -380,6 +412,17 @@ export function ModelMutateDrawer({
         if (
           isAxiosError(error) &&
           error.response?.status === 409 &&
+          error.response.data?.reason === 'model_metadata_conflict'
+        ) {
+          // Reuse the cross-tab merge policy. Keep dirty fields, surface
+          // overlaps and never replay a full-record write automatically.
+          toast.error(t('Model metadata changed. Reload before saving.'))
+          await reloadModel()
+          return
+        }
+        if (
+          isAxiosError(error) &&
+          error.response?.status === 409 &&
           error.response.data?.reason === 'model_name_in_use'
         ) {
           form.setError(
@@ -406,6 +449,7 @@ export function ModelMutateDrawer({
       queryClient,
       onOpenChange,
       detailBlocked,
+      reloadModel,
       form,
       t,
     ]
@@ -838,6 +882,7 @@ export function ModelMutateDrawer({
               setPriceConflict(false)
               void pricing.refetch()
             }
+            if (!next) setPriceRemoval(null)
             setPricingSheetOpen(next)
           }}
           editData={saved}
@@ -870,6 +915,30 @@ export function ModelMutateDrawer({
           simplePricingOnly
         />
       )}
+      {canPrice &&
+        pricingSheetOpen &&
+        priceRemoval &&
+        priceRemoval.name === saved?.name && (
+          <ConfirmDialog
+            open
+            title={t('Review changes')}
+            desc={priceRemoval.notice}
+            confirmText={t('Save changes')}
+            destructive
+            onOpenChange={(next) => {
+              if (!next) setPriceRemoval(null)
+            }}
+            handleConfirm={() => {
+              if (update.isPending) return
+              setPriceRemoval(null)
+              if (priceRemoval.version !== pricing.data?.version) {
+                setPriceConflict(true)
+                return
+              }
+              void savePricing(priceRemoval.values)
+            }}
+          />
+        )}
     </>
   )
 }

@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -91,4 +92,73 @@ func TestResolvedModelMetaAPI(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestModelMetadataRevisionAPI(t *testing.T) {
+	oldMain, oldLog, oldRedis := common.MainDatabaseType(), common.LogDatabaseType(), common.RedisEnabled
+	original, originalLog := model.DB, model.LOG_DB
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = original, originalLog
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.RedisEnabled = oldRedis
+		model.InvalidatePricingCache()
+	})
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	row := model.Model{ModelName: "metadata-race-377", Status: 1, SyncOfficial: 1}
+	require.NoError(t, row.Insert())
+	router := gin.New()
+	const path = "/api/models/"
+	router.GET(path+":id", GetModelMeta)
+	router.PUT(path, UpdateModelMeta)
+	detail := func() string {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+strconv.Itoa(row.Id), nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var response struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Version   string `json:"version"`
+				Endpoints string `json:"endpoints"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		require.True(t, response.Success)
+		require.NotEmpty(t, response.Data.Version)
+		require.NotEmpty(t, response.Data.Endpoints, "The response adds inferred endpoint data to an empty stored field")
+		return response.Data.Version
+	}
+	save := func(version, description string, code int) {
+		payload := gin.H{"id": row.Id, "model_name": row.ModelName, "description": description, "status": 1, "sync_official": 1}
+		if version != "" {
+			payload["version"] = version
+		}
+		body, err := common.Marshal(payload)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, code, rec.Code, rec.Body.String())
+		var response struct {
+			Success bool   `json:"success"`
+			Reason  string `json:"reason"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		assert.Equal(t, code == http.StatusOK, response.Success)
+		if code == http.StatusConflict {
+			assert.Equal(t, "model_metadata_conflict", response.Reason)
+		}
+	}
+	initial := detail()
+	save("", "missing", http.StatusConflict)
+	save(initial, "changed", http.StatusOK)
+	next := detail()
+	require.NotEqual(t, initial, next)
+	save(initial, "stale", http.StatusConflict)
+	var saved model.Model
+	require.NoError(t, db.First(&saved, row.Id).Error)
+	assert.Equal(t, "changed", saved.Description)
+	assert.Empty(t, saved.Endpoints)
+	save(next, "retry", http.StatusOK)
 }

@@ -43,6 +43,7 @@ function renderDrawer(
 ) {
   const model = {
     id: 42,
+    version: 'current',
     model_name: 'chat-mini',
     name_rule: nameRule,
     status: 1,
@@ -95,6 +96,7 @@ test('remote tags update while editing another field and never overwrite conflic
         success: true,
         data: {
           id: 42,
+          version: 'current',
           model_name: 'chat-mini',
           status: 1,
           sync_official: 1,
@@ -163,7 +165,8 @@ test('restoring inferred tags keeps channel inference on save', async () => {
   await waitFor(() =>
     expect(api.put).toHaveBeenCalledWith(
       '/api/models/',
-      expect.objectContaining({ id: 42, endpoints: '' })
+      expect.objectContaining({ id: 42, endpoints: '' }),
+      expect.objectContaining({ skipErrorHandler: true })
     )
   )
 })
@@ -255,6 +258,7 @@ test('a failed cross-tab detail refresh blocks full updates until retry merges t
       success: true,
       data: {
         id: 42,
+        version: 'current',
         model_name: 'chat-mini',
         name_rule: 0,
         status: 1,
@@ -271,7 +275,8 @@ test('a failed cross-tab detail refresh blocks full updates until retry merges t
   await waitFor(() =>
     expect(api.put).toHaveBeenCalledWith(
       '/api/models/',
-      expect.objectContaining({ id: 42, description: 'Local note', endpoints })
+      expect.objectContaining({ id: 42, description: 'Local note', endpoints }),
+      expect.objectContaining({ skipErrorHandler: true })
     )
   )
 })
@@ -290,6 +295,7 @@ test('overlapping description updates require resolution without discarding inde
       success: true,
       data: {
         id: 42,
+        version: 'current',
         model_name: 'chat-mini',
         description: 'remote',
         name_rule: 0,
@@ -326,6 +332,7 @@ test('switching a refreshed rule back to exact match notifies all model names', 
         success: true,
         data: {
           id: 42,
+          version: 'current',
           model_name: 'chat-mini',
           name_rule: 1,
           status: 1,
@@ -401,6 +408,7 @@ function announceMetadataSave() {
 test('a remote update matching the draft clears its dirty flag before a later change', async () => {
   const remote = {
     id: 42,
+    version: 'current',
     model_name: 'chat-mini',
     description: 'original',
     status: 1,
@@ -428,6 +436,7 @@ test('a remote update matching the draft clears its dirty flag before a later ch
 test('an initial detail read cannot replace tags saved by another tab while loading', async () => {
   const remote = {
     id: 42,
+    version: 'current',
     model_name: 'chat-mini',
     status: 1,
     sync_official: 1,
@@ -461,7 +470,8 @@ test('an initial detail read cannot replace tags saved by another tab while load
       expect.objectContaining({
         endpoints: remote.endpoints,
         description: 'local note',
-      })
+      }),
+      expect.objectContaining({ skipErrorHandler: true })
     )
   )
 })
@@ -479,7 +489,8 @@ test('editing a prefix rule description preserves custom endpoint inference', as
         name_rule: 1,
         endpoints: '',
         description: 'note',
-      })
+      }),
+      expect.objectContaining({ skipErrorHandler: true })
     )
   )
 })

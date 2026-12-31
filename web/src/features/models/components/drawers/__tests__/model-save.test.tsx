@@ -36,6 +36,7 @@ vi.mock('@/features/pricing/hooks/use-pricing-data', () => ({
 const previousUser = useAuthStore.getState().auth.user
 const model = {
   id: 12,
+  version: 'loaded',
   model_name: 'sample',
   name_rule: 0,
   status: 1,
@@ -51,23 +52,31 @@ const snapshot = {
 }
 const pricingPath = '/api/option/model-pricing'
 
-function openDrawer({ root = false, locked = false, fail = '' } = {}) {
-  useAuthStore
-    .getState()
-    .auth.setUser({
-      id: 5,
-      username: 'editor',
-      role: root ? ROLE.SUPER_ADMIN : ROLE.ADMIN,
-    })
+function openDrawer({
+  root = false,
+  locked = false,
+  fail = '',
+  prices = snapshot.values as Record<string, unknown>,
+} = {}) {
+  useAuthStore.getState().auth.setUser({
+    id: 5,
+    username: 'editor',
+    role: root ? ROLE.SUPER_ADMIN : ROLE.ADMIN,
+  })
   let first = true
   vi.mocked(api.get).mockImplementation(async (url: string) => {
     if (url === '/api/models/12' && first && fail) {
       first = false
       if (fail === 'offline') throw new Error(fail)
+      if (fail === 'unversioned') {
+        return { data: { success: true, data: { ...model, version: '' } } }
+      }
       return { data: { success: fail === 'missing' } }
     }
     const result =
-      url === pricingPath ? snapshot : { ...model, name_locked: locked }
+      url === pricingPath
+        ? { ...snapshot, values: prices }
+        : { ...model, name_locked: locked }
     return {
       data: {
         success: true,
@@ -92,7 +101,7 @@ afterEach(() => {
   vi.resetAllMocks()
 })
 
-test.each(['offline', 'business', 'missing'])(
+test.each(['offline', 'business', 'missing', 'unversioned'])(
   'detail failure (%s) blocks saving and retry restores the model',
   async (fail) => {
     openDrawer({ fail })
@@ -130,8 +139,47 @@ test('an unbound rename only submits metadata and never migrates pricing maps', 
   expect(api.put).toHaveBeenCalledTimes(1)
   expect(api.put).toHaveBeenCalledWith(
     '/api/models/',
-    expect.objectContaining({ model_name: 'renamed' })
+    expect.objectContaining({ model_name: 'renamed' }),
+    expect.objectContaining({ skipErrorHandler: true })
   )
+})
+
+test('a stale full save preserves the draft, reloads the latest model and uses its version only on explicit retry', async () => {
+  const close = openDrawer()
+  const description = await screen.findByRole('textbox', {
+    name: 'Description',
+  })
+  await screen.findByDisplayValue('sample')
+  fireEvent.change(description, { target: { value: 'my note' } })
+  vi.mocked(api.put)
+    .mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { reason: 'model_metadata_conflict' } },
+    })
+    .mockResolvedValueOnce({ data: { success: true } })
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: { ...model, version: 'after', endpoints: '{"gemini":"/new"}' },
+    },
+  })
+  const submit = screen.getByRole('button', { name: 'Update Model' })
+  fireEvent.click(submit)
+  await screen.findByRole('button', { name: 'Remove Gemini' })
+  expect(description).toHaveValue('my note')
+  expect(api.put).toHaveBeenCalledTimes(1)
+  expect(vi.mocked(api.put).mock.calls[0][1]).toMatchObject({
+    version: 'loaded',
+  })
+  expect(close).not.toHaveBeenCalled()
+  await waitFor(() => expect(submit).toBeEnabled())
+  fireEvent.click(submit)
+  await waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  expect(vi.mocked(api.put).mock.calls[1][1]).toMatchObject({
+    description: 'my note',
+    version: 'after',
+    endpoints: '{"gemini":"/new"}',
+  })
 })
 
 test('a concurrent binding rejects rename without closing or discarding edits', async () => {
@@ -197,6 +245,54 @@ test('a stale pricing version preserves the draft until the operator discards an
     expect(
       screen.queryByRole('button', { name: 'Discard pricing draft and reload' })
     ).toBeNull()
+  )
+  expect(api.put).toHaveBeenCalledTimes(1)
+})
+
+test('media price replacement needs confirmation and cancellation keeps the unsaved price', async () => {
+  const incoming = { ModelPrice: 0 }
+  vi.mocked(api.put).mockResolvedValue({
+    data: {
+      success: true,
+      data: { ...snapshot, version: 'v2', values: incoming },
+    },
+  })
+  openDrawer({
+    root: true,
+    prices: {
+      VideoPrice: {
+        rows: [
+          { resolution: '1080p', normal_price: 0.75, off_peak_price: 0.375 },
+        ],
+      },
+      ImagePrice: { rows: [{ tier: 'fast', price: 0.25 }] },
+    },
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit pricing' }))
+  fireEvent.click(await screen.findByRole('tab', { name: 'Per-request' }))
+  fireEvent.change(screen.getByPlaceholderText('0.01'), {
+    target: { value: '0' },
+  })
+  const save = () =>
+    fireEvent.click(screen.getByRole('button', { name: 'Save model prices' }))
+  save()
+  const warning = await screen.findByRole('alertdialog')
+  expect(warning).toHaveTextContent('Video pricing')
+  expect(warning).toHaveTextContent('Price per image')
+  expect(warning).toHaveTextContent('sample')
+  expect(api.put).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  expect(screen.getByPlaceholderText('0.01')).toHaveValue('0')
+  expect(api.put).not.toHaveBeenCalled()
+  save()
+  fireEvent.click(await screen.findByRole('button', { name: 'Save changes' }))
+  await waitFor(() =>
+    expect(api.put).toHaveBeenCalledWith(
+      pricingPath,
+      { name: 'sample', version: 'v1', values: incoming },
+      expect.anything()
+    )
   )
   expect(api.put).toHaveBeenCalledTimes(1)
 })

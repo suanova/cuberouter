@@ -93,9 +93,9 @@ export async function createModel(
  * Update existing model
  */
 export async function updateModel(
-  data: Partial<Model> & { id: number }
+  data: Partial<Model> & { id: number; version: string }
 ): Promise<{ success: boolean; message?: string; data?: Model }> {
-  const res = await api.put('/api/models/', data)
+  const res = await api.put('/api/models/', data, { skipErrorHandler: true })
   return res.data
 }
 

@@ -18,6 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import type { TFunction } from 'i18next'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -120,6 +121,71 @@ export function pricingValues(draft: ModelRatioData): PricingValues {
       return values
     }
   }
+}
+
+// A price table replaces a mode, not just the submitted field. Mirror
+// ModelPricing.entryName and UpdateModelPricing for both save dialogs.
+export function mediaRemovalNotice(
+  current: PricingSnapshot,
+  next: PricingValues,
+  t: TFunction
+): string {
+  const old = current.values
+  const media = Boolean(next.VideoPrice || next.ImagePrice)
+  if (!media && !old.VideoPrice && !old.ImagePrice) return ''
+
+  const removed: string[] = []
+  if (old.VideoPrice && !next.VideoPrice) removed.push(t('Video pricing'))
+  if (old.ImagePrice && !next.ImagePrice) removed.push(t('Price per image'))
+
+  // Expressions keep fallback prices. Exact media tables do not replace
+  // base rates that are shared with other variants of the model.
+  if (!next['billing_setting.billing_expr']) {
+    if (
+      old['billing_setting.billing_expr'] ||
+      old['billing_setting.billing_mode'] === 'tiered_expr'
+    ) {
+      removed.push(t('Custom pricing'))
+    }
+    if (!media || current.billingKey === current.name) {
+      if (old.ModelPrice != null && next.ModelPrice == null) {
+        removed.push(t('Per-request'))
+      }
+      if (old.ModelRatio != null && next.ModelRatio == null) {
+        removed.push(t('Input price'))
+      }
+      if (
+        old.CompletionRatio != null &&
+        next.CompletionRatio == null &&
+        !(current.lockedCompletionRatio != null && next.ModelRatio != null)
+      ) {
+        removed.push(t('Completion price'))
+      }
+      if (old.AudioRatio != null && next.AudioRatio == null) {
+        removed.push(t('Audio input price'))
+      }
+      if (
+        old.AudioCompletionRatio != null &&
+        next.AudioCompletionRatio == null
+      ) {
+        removed.push(t('Audio output price'))
+      }
+    }
+    if (old.CacheRatio != null && next.CacheRatio == null) {
+      removed.push(t('Cache read price'))
+    }
+    if (old.CreateCacheRatio != null && next.CreateCacheRatio == null) {
+      removed.push(t('Cache write price'))
+    }
+    if (old.ImageRatio != null && next.ImageRatio == null) {
+      removed.push(t('Image input price'))
+    }
+  }
+  if (!removed.length) return ''
+  return t('Saving will remove {{prices}} for {{model}}.', {
+    prices: removed.join(' · '),
+    model: current.name,
+  })
 }
 
 export function useModelPricing(modelName: string) {

@@ -77,9 +77,12 @@ func TestModelRenameConfiguredDatabases(t *testing.T) {
 					current := Model{ModelName: tc.from, NameRule: tc.fromRule, Description: "original", Status: 1}
 					require.NoError(t, current.Insert())
 					t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&current).Error) })
+					require.NoError(t, db.First(&current, current.Id).Error)
+					version, err := ModelMetaVersion(current.ModelName, current)
+					require.NoError(t, err)
 					change := current
 					change.ModelName, change.NameRule, change.Description, change.Status = tc.to, tc.toRule, "edited", 0
-					err := change.Update()
+					err = change.Update(version)
 					expected := change
 					if tc.blocked {
 						require.ErrorIs(t, err, ErrModelNameInUse)
@@ -248,6 +251,52 @@ func TestResolvedModelMetaConfiguredDatabases(t *testing.T) {
 			require.Len(t, rows, 2)
 			assert.Equal(t, "custom", rows[0].Description)
 			assert.Equal(t, "other", rows[1].Description)
+		})
+	}
+}
+
+func TestModelMetadataRevisionConfiguredDatabases(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := openConfiguredModelTestDB(t, dialect)
+			originalDB, originalType := DB, common.MainDatabaseType()
+			DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				DB = originalDB
+				common.SetMainDatabaseType(originalType)
+				initCol()
+			})
+			require.NoError(t, db.AutoMigrate(&Model{}))
+			seed := Model{ModelName: "shared-metadata", Status: 1, SyncOfficial: 1, Endpoints: `{"openai":"/chat"}`}
+			require.NoError(t, seed.Insert())
+			var stale Model
+			require.NoError(t, db.First(&stale, seed.Id).Error)
+			version, err := ModelMetaVersion(stale.ModelName, stale)
+			require.NoError(t, err)
+			// Both editors read the same version. The second request must not erase
+			// the endpoint that the first one saved while it was in transit.
+			first := stale
+			first.Endpoints = `{"openai":"/chat","gemini":"/generate"}`
+			require.NoError(t, first.Update(version))
+			stale.Description = "stale"
+			require.ErrorIs(t, stale.Update(version), ErrModelMetaConflict)
+			var fresh Model
+			require.NoError(t, db.First(&fresh, seed.Id).Error)
+			assert.Empty(t, fresh.Description)
+			assert.Equal(t, first.Endpoints, fresh.Endpoints)
+			version, err = ModelMetaVersion(fresh.ModelName, fresh)
+			require.NoError(t, err)
+			// The status-only route changes no timestamps.
+			require.NoError(t, db.Model(&Model{}).Where("id = ?", seed.Id).Update("status", 0).Error)
+			fresh.Description = "another edit"
+			require.ErrorIs(t, fresh.Update(version), ErrModelMetaConflict)
+			var saved Model
+			require.NoError(t, db.First(&saved, seed.Id).Error)
+			assert.Zero(t, saved.Status)
+			assert.Empty(t, saved.Description)
+			assert.Equal(t, first.Endpoints, saved.Endpoints)
 		})
 	}
 }

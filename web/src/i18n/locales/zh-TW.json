@@ -6922,6 +6922,7 @@
     "Responses Compact": "Responses Compact",
     "Save connection changes before fetching models.": "請先儲存連線設定，再取得模型清單。",
     "Video Generation": "影片生成",
-    "This inferred protocol has no saved path. Enter a path or remove it to continue.": "此協定由系統推斷，尚未儲存路徑。請填寫路徑或移除此協定後繼續。"
+    "This inferred protocol has no saved path. Enter a path or remove it to continue.": "此協定由系統推斷，尚未儲存路徑。請填寫路徑或移除此協定後繼續。",
+    "Saving will remove {{prices}} for {{model}}.": "儲存後將移除模型 {{model}} 的價格（{{prices}}）。"
   }
 }

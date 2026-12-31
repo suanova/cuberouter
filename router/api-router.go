@@ -469,9 +469,9 @@ func registerApiRoutes(apiRouter *gin.RouterGroup, documented bool) {
 		prefillGroupRoute.Use(middleware.AdminAuth())
 		{
 			prefillGroupRoute.GET("/", controller.GetPrefillGroups)
-			prefillGroupRoute.POST("/", controller.CreatePrefillGroup)
-			prefillGroupRoute.PUT("/", controller.UpdatePrefillGroup)
-			prefillGroupRoute.DELETE("/:id", controller.DeletePrefillGroup)
+			prefillGroupRoute.POST("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.CreatePrefillGroup)
+			prefillGroupRoute.PUT("/", middleware.RequirePermission(authz.ModelMetadataWrite), controller.UpdatePrefillGroup)
+			prefillGroupRoute.DELETE("/:id", middleware.RequirePermission(authz.ModelMetadataWrite), controller.DeletePrefillGroup)
 		}
 
 		pluginRoute := apiRouter.Group("/plugin")

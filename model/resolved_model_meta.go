@@ -101,14 +101,10 @@ func resolveModelMeta(db *gorm.DB, name string, channelID int) (*ResolvedModelMe
 	// Hash the persisted source rather than a second-precision timestamp.
 	// Creating this channel can change counts or auto-create a default
 	// vendor before the operator's metadata draft is submitted.
-	snapshot, err := common.Marshal(struct {
-		Name   string
-		Record Model
-	}{name, result.Model})
+	result.Version, err = ModelMetaVersion(name, result.Model)
 	if err != nil {
 		return nil, err
 	}
-	result.Version = hex.EncodeToString(common.Sha256Raw(snapshot))
 	if result.Model.Id == 0 {
 		result.Model = Model{ModelName: name, Status: 1, SyncOfficial: 1}
 		result.InferredVendor = defaultVendorNameForModel(name)
@@ -122,6 +118,19 @@ func resolveModelMeta(db *gorm.DB, name string, channelID int) (*ResolvedModelMe
 	}
 
 	return &result, nil
+}
+
+// ModelMetaVersion identifies the persisted snapshot before enrichment. Public
+// names distinguish overrides that inherit the same matching rule.
+func ModelMetaVersion(name string, record Model) (string, error) {
+	snapshot, err := common.Marshal(struct {
+		Name   string
+		Record Model
+	}{name, record})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(common.Sha256Raw(snapshot)), nil
 }
 
 // Only fields explicitly changed by the operator are copied onto the record.

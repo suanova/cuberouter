@@ -52,14 +52,18 @@ func TestMetadataRenameProtection(t *testing.T) {
 	router.Use(sessions.Sessions("session", cookie.NewStore([]byte("router-test-secret"))))
 	SetApiRouter(router)
 	id := strconv.Itoa(record.Id)
+	var version string
 	for _, tc := range []struct {
 		method, path, body string
 		status             int
 	}{
 		{http.MethodGet, id, "", http.StatusOK},
-		{http.MethodPut, "", `{"id":` + id + `,"model_name":"new","name_locked":false}`, http.StatusConflict},
+		{http.MethodPut, "", "", http.StatusConflict},
 		{http.MethodPut, "?status_only=true", `{"id":` + id + `,"status":0}`, http.StatusOK},
 	} {
+		if tc.method == http.MethodPut && tc.path == "" {
+			tc.body = `{"id":` + id + `,"model_name":"new","name_locked":false,"version":"` + version + `"}`
+		}
 		req := httptest.NewRequest(tc.method, "/api/models/"+tc.path, strings.NewReader(tc.body))
 		req.Header.Set("Authorization", admin.GetAccessToken())
 		req.Header.Set("New-Api-User", strconv.Itoa(admin.Id))
@@ -71,13 +75,16 @@ func TestMetadataRenameProtection(t *testing.T) {
 			Success bool   `json:"success"`
 			Reason  string `json:"reason"`
 			Data    struct {
-				NameLocked bool `json:"name_locked"`
+				NameLocked bool   `json:"name_locked"`
+				Version    string `json:"version"`
 			} `json:"data"`
 		}
 		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
 		assert.Equal(t, tc.status == http.StatusOK, response.Success, rec.Body.String())
 		if tc.method == http.MethodGet {
 			assert.True(t, response.Data.NameLocked)
+			require.NotEmpty(t, response.Data.Version)
+			version = response.Data.Version
 		}
 		if tc.status == http.StatusConflict {
 			assert.Equal(t, "model_name_in_use", response.Reason)
@@ -94,7 +101,7 @@ func TestMetadataReadOnlyAdminRoutes(t *testing.T) {
 	wasMaster := common.IsMasterNode
 	common.IsMasterNode = true
 	t.Cleanup(func() { common.IsMasterNode = wasMaster })
-	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}, &model.Model{}, &model.Vendor{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}, &model.Model{}, &model.Vendor{}, &model.PrefillGroup{}))
 	require.NoError(t, authz.Init(model.DB))
 	admin := createOrganizationPolicyRouterUser(t, "metadata-reader", common.RoleAdminUser)
 	require.NoError(t, authz.SetUserPermissions(admin.Id, authz.PermissionsMap{
@@ -118,6 +125,10 @@ func TestMetadataReadOnlyAdminRoutes(t *testing.T) {
 		{http.MethodPost, "/vendors/", http.StatusForbidden},
 		{http.MethodPut, "/vendors/", http.StatusForbidden},
 		{http.MethodDelete, "/vendors/1", http.StatusForbidden},
+		{http.MethodGet, "/prefill_group/?type=model", http.StatusOK},
+		{http.MethodPost, "/prefill_group/", http.StatusForbidden},
+		{http.MethodPut, "/prefill_group/", http.StatusForbidden},
+		{http.MethodDelete, "/prefill_group/1", http.StatusForbidden},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, "/api"+tc.path, strings.NewReader("{}"))

@@ -4906,15 +4906,28 @@
       "put": {
         "summary": "更新模型元数据",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "👨‍💼 需要管理员权限（Admin）。完整更新时，请先获取模型详情，并在请求体中提交原始 id、version 和全部可编辑字段。未修改推断协议时 endpoints 应保持为空字符串。",
         "tags": [
           "模型管理"
         ],
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "status_only",
+            "in": "query",
+            "description": "为 true 时仅更新 status，不要求 version。",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功",
             "headers": {}
+          },
+          "409": {
+            "description": "缺少版本或数据已变化（reason=model_metadata_conflict），请重新获取模型并核对修改。绑定或已定价模型不可改名（reason=model_name_in_use）。"
           }
         },
         "security": [
@@ -4966,7 +4979,7 @@
       "get": {
         "summary": "获取指定模型",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "👨‍💼 需要管理员权限（Admin）。data.version 表示原始持久化记录的版本，不包含推断的端点或绑定渠道。完整更新模型时须原样传回该版本。",
         "tags": [
           "模型管理"
         ],

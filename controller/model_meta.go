@@ -92,11 +92,17 @@ func GetModelMeta(c *gin.Context) {
 			return
 		}
 	}
+	version, err := model.ModelMetaVersion(m.ModelName, m)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	enrichModels([]*model.Model{&m})
 	common.ApiSuccess(c, struct {
 		model.Model
-		NameLocked bool `json:"name_locked,omitempty"`
-	}{m, nameLocked})
+		NameLocked bool   `json:"name_locked,omitempty"`
+		Version    string `json:"version"`
+	}{m, nameLocked, version})
 }
 
 // CreateModelMeta 新建模型
@@ -122,11 +128,15 @@ func CreateModelMeta(c *gin.Context) {
 func UpdateModelMeta(c *gin.Context) {
 	statusOnly := c.Query("status_only") == "true"
 
-	var m model.Model
-	if err := c.ShouldBindJSON(&m); err != nil {
+	var request struct {
+		model.Model
+		Version string `json:"version"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	m := request.Model
 	if m.Id == 0 {
 		common.ApiErrorMsg(c, "缺少模型 ID")
 		return
@@ -139,7 +149,10 @@ func UpdateModelMeta(c *gin.Context) {
 			return
 		}
 	} else {
-		if err := m.Update(); errors.Is(err, model.ErrModelNameInUse) {
+		if err := m.Update(request.Version); errors.Is(err, model.ErrModelMetaConflict) {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "reason": "model_metadata_conflict", "message": err.Error()})
+			return
+		} else if errors.Is(err, model.ErrModelNameInUse) {
 			c.JSON(http.StatusConflict, gin.H{"success": false, "reason": "model_name_in_use", "message": err.Error()})
 			return
 		} else if err != nil {

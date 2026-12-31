@@ -125,11 +125,26 @@ func ModelNamesInUse(db *gorm.DB, names ...string) (bool, error) {
 	return false, nil
 }
 
-func (mi *Model) Update() error {
+func (mi *Model) Update(version string) error {
+	if version == "" {
+		return ErrModelMetaConflict
+	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var current Model
-		if err := lockForUpdate(tx).Select("model_name", "name_rule").First(&current, mi.Id).Error; err != nil {
+		if err := lockForUpdate(tx).First(&current, mi.Id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrModelMetaConflict
+			}
 			return err
+		}
+		// Compare the full row under the same lock as the write. A status
+		// toggle or a same-second edit need not change updated_time.
+		latest, err := ModelMetaVersion(current.ModelName, current)
+		if err != nil {
+			return err
+		}
+		if version != latest {
+			return ErrModelMetaConflict
 		}
 		if err := checkModelNameAvailable(tx, mi.Id, mi.ModelName); err != nil {
 			return err

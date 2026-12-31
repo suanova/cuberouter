@@ -95,6 +95,63 @@ async function apply() {
 }
 
 describe('single-model pricing', () => {
+  test.each([
+    ['public-name', true],
+    ['shared-*', false],
+  ] as const)(
+    'a media price preview lists only prices removed for billing key %s',
+    async (key, removeShared) => {
+      const prior = snapshot({
+        VideoPrice: {
+          rows: [
+            { resolution: '1080p', normal_price: 0.75, off_peak_price: 0.375 },
+          ],
+        },
+        ImagePrice: { rows: [{ tier: 'fast', price: 0.25 }] },
+        ModelRatio: 2,
+        CacheRatio: 0,
+        CompletionRatio: 1.5,
+      })
+      prior.data.data.billingKey = key
+      loadModelPrice.mockResolvedValue(prior)
+      const { ref } = openSection()
+      fireEvent.change(await screen.findByDisplayValue('0.75'), {
+        target: { value: '1.5' },
+      })
+      await apply()
+      const warning = ref.current
+        ?.preview()
+        .find((line) => line.includes('Saving will remove'))
+      expect(warning).toContain('public-name')
+      expect(warning).toContain('Price per image')
+      expect(warning).toContain('Cache read price')
+      expect(warning).not.toContain('Video pricing')
+      expect(warning?.includes('Input price')).toBe(removeShared)
+      expect(warning?.includes('Completion price')).toBe(removeShared)
+      expect(api.put).not.toHaveBeenCalled()
+    }
+  )
+
+  test('editing a video table alone does not warn that the table will be removed', async () => {
+    loadModelPrice.mockResolvedValue(
+      snapshot({
+        VideoPrice: {
+          rows: [
+            { resolution: '1080p', normal_price: 0.75, off_peak_price: 0.375 },
+          ],
+        },
+      })
+    )
+    const { ref } = openSection()
+    fireEvent.change(await screen.findByDisplayValue('0.75'), {
+      target: { value: '1.5' },
+    })
+    await apply()
+    const preview = ref.current?.preview().join(' ')
+    expect(preview).toContain('1.5')
+    expect(preview).not.toContain('Saving will remove')
+  })
+
   test('a price load failure allows retry and does not create an editable blank price', async () => {
     loadModelPrice
       .mockRejectedValueOnce(new Error('offline'))

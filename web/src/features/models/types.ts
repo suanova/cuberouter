@@ -128,7 +128,7 @@ export interface GetModelsResponse {
 export interface GetModelResponse {
   success: boolean
   message?: string
-  data?: Model
+  data?: Model & { version: string }
 }
 
 /**

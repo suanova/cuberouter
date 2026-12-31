@@ -64,6 +64,7 @@ import {
 } from '../prefill-group-shared'
 
 type PrefillGroupManagementDialogProps = {
+  canWriteMetadata: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreateGroup: () => void
@@ -72,6 +73,7 @@ type PrefillGroupManagementDialogProps = {
 
 export function PrefillGroupManagementDialog({
   open,
+  canWriteMetadata,
   onOpenChange,
   onCreateGroup,
   onEditGroup,
@@ -127,18 +129,18 @@ export function PrefillGroupManagementDialog({
   )
 
   useEffect(() => {
-    if (!open) {
+    if (!open || !canWriteMetadata) {
       setDeleteState({ open: false, group: null })
       setIsDeleting(false)
     }
-  }, [open])
+  }, [open, canWriteMetadata])
 
   const handleDeleteClick = (group: PrefillGroup) => {
     setDeleteState({ open: true, group })
   }
 
   const handleDeleteConfirm = async () => {
-    if (!deleteState.group) return
+    if (!canWriteMetadata || !deleteState.group) return
     setIsDeleting(true)
     try {
       const response = await deletePrefillGroup(deleteState.group.id)
@@ -176,11 +178,13 @@ export function PrefillGroupManagementDialog({
         </EmptyMedia>
         <EmptyHeader>
           <EmptyTitle>{t('No prefill groups yet')}</EmptyTitle>
-          <EmptyDescription>
-            {t(
-              'Create your first group to reuse model, tag, or endpoint selections anywhere in the dashboard.'
-            )}
-          </EmptyDescription>
+          {canWriteMetadata && (
+            <EmptyDescription>
+              {t(
+                'Create your first group to reuse model, tag, or endpoint selections anywhere in the dashboard.'
+              )}
+            </EmptyDescription>
+          )}
         </EmptyHeader>
         <EmptyDescription>
           {t('Prefill groups help you keep complex configurations in sync.')}
@@ -215,25 +219,27 @@ export function PrefillGroupManagementDialog({
                 )}
               </div>
 
-              <div className='flex items-center gap-2'>
-                <Button
-                  size='icon'
-                  variant='outline'
-                  onClick={() => onEditGroup(group)}
-                >
-                  <Pencil className='h-4 w-4' />
-                  <span className='sr-only'>{t('Edit group')}</span>
-                </Button>
-                <Button
-                  size='icon'
-                  variant='ghost'
-                  className='text-destructive hover:text-destructive'
-                  onClick={() => handleDeleteClick(group)}
-                >
-                  <Trash2 className='h-4 w-4' />
-                  <span className='sr-only'>{t('Delete group')}</span>
-                </Button>
-              </div>
+              {canWriteMetadata && (
+                <div className='flex items-center gap-2'>
+                  <Button
+                    size='icon'
+                    variant='outline'
+                    onClick={() => onEditGroup(group)}
+                  >
+                    <Pencil className='h-4 w-4' />
+                    <span className='sr-only'>{t('Edit group')}</span>
+                  </Button>
+                  <Button
+                    size='icon'
+                    variant='ghost'
+                    className='text-destructive hover:text-destructive'
+                    onClick={() => handleDeleteClick(group)}
+                  >
+                    <Trash2 className='h-4 w-4' />
+                    <span className='sr-only'>{t('Delete group')}</span>
+                  </Button>
+                </div>
+              )}
             </CardHeader>
             <CardContent className='space-y-3'>
               <div className='text-muted-foreground flex flex-wrap items-center gap-2 text-xs font-medium tracking-wide uppercase'>
@@ -360,21 +366,25 @@ export function PrefillGroupManagementDialog({
               </>
             ),
           },
-          {
-            id: 'actions',
-            header: t('Actions'),
-            className: 'text-right',
-            cellClassName: 'align-top',
-            cell: ({ group }) => (
-              <StaticRowActions
-                editLabel={t('Edit group')}
-                deleteLabel={t('Delete group')}
-                menuLabel={t('Open menu')}
-                onEdit={() => onEditGroup(group)}
-                onDelete={() => handleDeleteClick(group)}
-              />
-            ),
-          },
+          ...(canWriteMetadata
+            ? [
+                {
+                  id: 'actions',
+                  header: t('Actions'),
+                  className: 'text-right',
+                  cellClassName: 'align-top',
+                  cell: ({ group }: { group: PrefillGroup }) => (
+                    <StaticRowActions
+                      editLabel={t('Edit group')}
+                      deleteLabel={t('Delete group')}
+                      menuLabel={t('Open menu')}
+                      onEdit={() => onEditGroup(group)}
+                      onDelete={() => handleDeleteClick(group)}
+                    />
+                  ),
+                },
+              ]
+            : []),
         ]}
       />
     )
@@ -391,9 +401,13 @@ export function PrefillGroupManagementDialog({
             {t('Prefill Group Management')}
           </>
         }
-        description={t(
-          'Create reusable bundles of models, tags, endpoints, and user groups to speed up configuration elsewhere in the console.'
-        )}
+        description={
+          canWriteMetadata
+            ? t(
+                'Create reusable bundles of models, tags, endpoints, and user groups to speed up configuration elsewhere in the console.'
+              )
+            : t('Read-only metadata')
+        }
         contentClassName={cn(
           'w-[calc(100vw-2rem)] sm:max-w-[52rem]',
           isMobile && 'max-w-none rounded-none'
@@ -408,10 +422,12 @@ export function PrefillGroupManagementDialog({
       >
         <div className='bg-muted/30 flex flex-wrap items-center justify-between gap-3 rounded-md border p-2 text-sm'>
           <div className='flex flex-wrap items-center gap-2'>
-            <Button size='sm' onClick={onCreateGroup}>
-              <Plus className='mr-2 h-4 w-4' />
-              {t('New Group')}
-            </Button>
+            {canWriteMetadata && (
+              <Button size='sm' onClick={onCreateGroup}>
+                <Plus className='mr-2 h-4 w-4' />
+                {t('New Group')}
+              </Button>
+            )}
             <Button
               size='sm'
               variant='ghost'
@@ -449,7 +465,7 @@ export function PrefillGroupManagementDialog({
       </Dialog>
 
       <ConfirmDialog
-        open={deleteState.open}
+        open={canWriteMetadata && deleteState.open}
         onOpenChange={(next) => setDeleteState({ open: next, group: null })}
         title={t('Delete group')}
         desc={
