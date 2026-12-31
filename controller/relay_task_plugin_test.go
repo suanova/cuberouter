@@ -17,7 +17,10 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -543,6 +546,77 @@ func taskSubmissionRelayInfo(billing relaycommon.BillingSettler) *relaycommon.Re
 		},
 		ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1, ChannelType: constant.ChannelTypeTaskPlugin},
 	}
+}
+
+func TestPrepaidAlphaSearchPreviewSingleCall(t *testing.T) {
+	db := setupRelayUsageFailureTestDB(t)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		service.WaitForBackgroundWork()
+		model.WaitForQuotaCacheWorkers()
+		require.NoError(t, sqlDB.Close())
+	})
+	previous := common.LogConsumeEnabled
+	common.LogConsumeEnabled = true
+	t.Cleanup(func() { common.LogConsumeEnabled = previous })
+	const name = "gpt-4o-search-preview"
+	rate := operation_setting.GetToolPriceForModel(kitdto.BuildInToolWebSearchPreview, name)
+	require.Positive(t, rate)
+	quota := common.QuotaRound(rate / 1000 * common.QuotaPerUnit)
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "search-user", Quota: quota, Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 1, Name: "search", Key: "test"}).Error)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/alpha/search", r.URL.Path)
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer upstream.Close()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(`{"model":"gpt-4o-search-preview"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	common.SetContextKey(c, constant.ContextKeyUserId, 1)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, name)
+	common.SetContextKey(c, constant.ContextKeyChannelId, 1)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeSub2API)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+	defer common.CleanupBodyStorage(c)
+	request, err := helper.GetAndValidateAlphaSearchRequest(c)
+	require.NoError(t, err)
+	info := relaycommon.GenRelayInfoAlphaSearch(c, request)
+	info.IsPlayground = true
+	info.UserSetting.BillingPreference = "wallet_only"
+	info.PriceData.FreeModel = true
+
+	// A free route can become paid. The wallet covers exactly one search.
+	require.NoError(t, helper.ApplyPrepaidBudget(info, 0, request.GetTokenCountMeta()))
+	require.Nil(t, info.Billing)
+	for _, ratio := range []float64{0.5, 1} {
+		info.PriceData.GroupRatioInfo.GroupRatio = ratio
+		require.NoError(t, helper.PreparePrepaidChannel(c, info, 0, request.GetTokenCountMeta()))
+		require.Nil(t, service.PrepareTieredBillingForSelectedGroup(c, info))
+		require.NotNil(t, info.Billing)
+		expected := common.QuotaRound(float64(quota) * ratio)
+		require.Equal(t, expected, info.PriceData.QuotaToPreConsume)
+		require.Equal(t, expected, info.Billing.GetPreConsumedQuota())
+		remaining, err := model.GetUserQuota(1, true)
+		require.NoError(t, err)
+		require.Equal(t, quota-expected, remaining)
+	}
+	require.Nil(t, relay.AlphaSearchHelper(c, info))
+
+	var logs []model.Log
+	require.NoError(t, db.Where("type = ?", model.LogTypeConsume).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Equal(t, quota, logs[0].Quota)
+	var other struct {
+		Tools []service.ToolSurchargeItem `json:"tool_surcharges"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+	assert.Equal(t, []service.ToolSurchargeItem{{Name: kitdto.BuildInToolWebSearchPreview, Count: 1, Price: rate}}, other.Tools)
+	var user model.User
+	require.NoError(t, db.First(&user, 1).Error)
+	assert.Zero(t, user.Quota)
+	assert.Equal(t, quota, user.UsedQuota)
 }
 
 func TestPrepaidAcceptedTaskPreservesUnfundedQuote(t *testing.T) {

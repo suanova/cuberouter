@@ -35,16 +35,38 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
 var errUnboundedCustomTool = errors.New("priced custom tools have no enforceable call limit")
+
+// PreparePrepaidChannel runs on the first selected channel and every retry.
+// Embedding and rerank adaptors don't expose their converted body here. Until
+// that body can be re-priced, an override could replace the input or documents.
+// Read the active selection from Gin: InitChannelMeta has not run yet.
+func PreparePrepaidChannel(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) error {
+	if err := ApplyPrepaidBudget(info, promptTokens, meta); err != nil {
+		return err
+	}
+	if info.Prepaid == nil || info.PriceData.UsePrice || info.PriceData.GroupRatioInfo.GroupRatio == 0 {
+		return nil
+	}
+	switch info.Request.(type) {
+	case *dto.EmbeddingRequest, *dto.RerankRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest:
+		if len(common.GetContextKeyStringMap(c, constant.ContextKeyChannelParamOverride)) > 0 {
+			return errors.New("metered embedding and rerank requests cannot apply channel parameter overrides")
+		}
+	}
+	return nil
+}
 
 // ApplyPrepaidBudget freezes a per-candidate upstream limit and prices the
 // aggregate output. Unpriced/free groups do not rewrite the client's request.
@@ -72,6 +94,15 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 	var toolPrice float64
 	model := info.GetBillingModelName()
 	switch request := info.Request.(type) {
+	case *dto.EmbeddingRequest, *dto.RerankRequest, *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest:
+		if metered {
+			// Token arrays and structured documents need not appear in CombineText.
+			payload, err := common.Marshal(request)
+			if err != nil {
+				return err
+			}
+			budget.PromptTokens = max(budget.PromptTokens, len(payload))
+		}
 	case *dto.ImageRequest:
 		if !freeBase {
 			budget.ImageCount = 1
@@ -182,12 +213,11 @@ func ApplyPrepaidBudget(info *relaycommon.RelayInfo, promptTokens int, meta *typ
 				}
 			}
 		}
-	case *dto.AlphaSearchRequest:
-		toolPrice = operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearchPreview, model)
 	}
-	// The settlement fallback charges one preview call independently from
-	// calls recorded on the response (including the Alpha Search endpoint).
-	if info.RelayMode != relayconstant.RelayModeResponses && strings.HasSuffix(model, "search-preview") {
+	// Alpha Search reports one explicit call. A preview model on the same
+	// endpoint describes that call, not a second search.
+	_, alphaSearch := info.Request.(*dto.AlphaSearchRequest)
+	if alphaSearch || (info.RelayMode != relayconstant.RelayModeResponses && strings.HasSuffix(model, "search-preview")) {
 		toolPrice += operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearchPreview, model)
 	}
 	if freeBase && toolPrice == 0 {
@@ -254,8 +284,14 @@ func prepaidTokenQuota(info *relaycommon.RelayInfo, prompt, output int) (float64
 	price := &info.PriceData
 	snap := info.TieredBillingSnapshot
 	if snap == nil {
-		inputRatio := max(1, price.CacheRatio, price.CacheCreationRatio, price.CacheCreation1hRatio)
-		return (float64(prompt)*inputRatio + float64(output)*price.CompletionRatio) * price.ModelRatio, nil
+		// Price every token at the highest applicable component rate.
+		// Gemini audio input is quoted per million tokens independently
+		// of the model ratio. Audio output uses both audio multipliers.
+		inputRatio := max(1, price.CacheRatio, price.CacheCreationRatio, price.CacheCreation5mRatio, price.CacheCreation1hRatio, price.ImageRatio, price.AudioRatio)
+		audioRate := operation_setting.GetGeminiInputAudioPricePerMillionTokens(info.GetBillingModelName()) / 1_000_000 * common.QuotaPerUnit
+		inputRate := max(inputRatio*price.ModelRatio, audioRate)
+		outputRate := max(price.CompletionRatio, price.AudioRatio*price.AudioCompletionRatio) * price.ModelRatio
+		return float64(prompt)*inputRate + float64(output)*outputRate, nil
 	}
 	raw, err := billingexpr.PrepaidUpperBound(snap.ExprString, prompt, output)
 	if err != nil {
@@ -271,9 +307,29 @@ func prepaidTokenQuota(info *relaycommon.RelayInfo, prompt, output int) (float64
 	return snap.EstimatedQuotaBeforeGroup, err
 }
 
+// The wire decoder accepts only the canonical limit for each protocol.
+// Reject alternative generation controls even when a valid cap is also
+// present. Tool definitions and arbitrary JSON schemas are not controls.
+func supportedGenerationControl(key string, depth int) bool {
+	name := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "_", ""), "-", ""))
+	switch name {
+	case "maxtokens", "maxcompletiontokens":
+		return depth == 0 && (key == "max_tokens" || key == "max_completion_tokens")
+	case "maxoutputtokens":
+		return (depth == 0 && key == "max_output_tokens") || (depth == 1 && key == "maxOutputTokens")
+	case "n", "bestof":
+		return depth == 0 && (key == "n" || key == "best_of")
+	case "candidatecount":
+		return depth == 1 && key == "candidateCount"
+	case "numpredict", "numreturnsequences", "maxgenlen", "maxgenerationlength", "maxoutputlength", "maxlength", "options", "inferenceconfig", "textgenerationconfig", "generationparameters":
+		return false
+	}
+	return !(strings.HasPrefix(name, "max") && strings.Contains(name, "token"))
+}
+
 // Providers can disagree about key casing and whether the first or last
 // duplicate wins. Inspect the original keys before accepting decoded limits.
-func unambiguousPrepaidFields(object gjson.Result, depth int) bool {
+func unambiguousPrepaidFields(object gjson.Result, depth int, checkGeneration bool) bool {
 	if depth > 2 || !object.IsObject() {
 		return false
 	}
@@ -286,11 +342,15 @@ func unambiguousPrepaidFields(object gjson.Result, depth int) bool {
 			return false
 		}
 		seen[name] = true
+		if checkGeneration && !supportedGenerationControl(key.String(), depth) {
+			valid = false
+			return false
+		}
 		switch name {
 		case "generationconfig":
-			valid = depth == 0 && key.String() == "generationConfig" && unambiguousPrepaidFields(value, depth+1)
+			valid = depth == 0 && key.String() == "generationConfig" && unambiguousPrepaidFields(value, depth+1, checkGeneration)
 		case "function", "custom":
-			valid = depth == 1 && key.String() == name && unambiguousPrepaidFields(value, depth+1)
+			valid = depth == 1 && key.String() == name && unambiguousPrepaidFields(value, depth+1, false)
 		case "tools", "functions", "functiondeclarations":
 			declarations := key.String() == "functionDeclarations" || key.String() == "function_declarations"
 			topLevel := depth == 0 && key.String() == name && name != "functiondeclarations"
@@ -299,7 +359,7 @@ func unambiguousPrepaidFields(object gjson.Result, depth int) bool {
 				return false
 			}
 			value.ForEach(func(_, tool gjson.Result) bool {
-				valid = unambiguousPrepaidFields(tool, depth+1)
+				valid = unambiguousPrepaidFields(tool, depth+1, false)
 				return valid
 			})
 		case "name", "maxoutputtokens", "candidatecount", "googlesearch", "googlesearchretrieval", "maxtokens", "maxcompletiontokens", "maxtoolcalls", "maxuses", "n", "type":
@@ -363,7 +423,7 @@ func ValidatePrepaidBody(info *relaycommon.RelayInfo, body io.Reader) *types.New
 		ExtraBody  json.RawMessage `json:"extra_body"`
 	}
 	payload, err := io.ReadAll(reader)
-	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), 0) || (budget.MaxTokens > 0 && (wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0)) {
+	if err != nil || common.Unmarshal(payload, &wire) != nil || !unambiguousPrepaidFields(gjson.ParseBytes(payload), 0, budget.MaxTokens > 0) || (budget.MaxTokens > 0 && (wire.BestOf != nil || len(wire.Parameters) > 0 || len(wire.ExtraBody) > 0)) {
 		return invalid
 	}
 	if budget.MaxTokens > 0 {

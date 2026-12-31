@@ -25,10 +25,14 @@ import (
 	"io"
 	"math"
 	"mime/multipart"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -36,6 +40,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -355,6 +360,100 @@ func TestPrepaidFreeBaseRejectsInjectedToolCharge(t *testing.T) {
 		info.PriceData.GroupRatioInfo.GroupRatio = 0
 		require.Nil(t, ValidatePrepaidBody(info, body))
 		info.PriceData.GroupRatioInfo.GroupRatio = 1
+		require.NoError(t, cleanup.Close())
+	}
+}
+
+func TestPrepaidUpperBound(t *testing.T) {
+	for _, tc := range []struct {
+		expr string
+		want float64
+	}{
+		{`tier("simple", p*2 + c*5)`, 300},
+		{`c > 10 ? tier("cheap",0) : tier("short",p*3+c*2)`, 340},
+		{`(p+c)*(hour("UTC")<8 ? 6 : 1)`, 720},
+		{`(p+c)*(param("mode")=="fast" ? 0.2 : 1)`, 120},
+		{`len > 300 ? p * 5 : c * 2`, 500},
+		{`(cr+cc+cc1h+img+ai+ao+img_o)/10`, 54},
+		{`ceil(max(p*0.2, c*2.03))`, 41},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			cost, err := billingexpr.PrepaidUpperBound(tc.expr, 100, 20)
+			require.NoError(t, err)
+			assert.InDelta(t, tc.want, cost, 1e-8)
+		})
+	}
+	for _, expr := range []string{`p / c`, `1000 - c`, `p * hour("UTC")`, `c > 10 ? 0 : (p - c)`, `c * -1`} {
+		_, err := billingexpr.PrepaidUpperBound(expr, 100, 20)
+		require.Error(t, err, expr)
+	}
+}
+
+func TestPrepaidInputOverridesFollowSelectedChannel(t *testing.T) {
+	for _, req := range []dto.Request{
+		&dto.EmbeddingRequest{Input: []any{1, 2, 3}},
+		&dto.RerankRequest{Query: "query", Documents: []any{"first", "second"}},
+		&dto.GeminiEmbeddingRequest{}, &dto.GeminiBatchEmbeddingRequest{},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/embeddings", nil)
+		channel := &model.Channel{Id: 5, Type: constant.ChannelTypeOpenAI, Name: "first", Key: "test", ParamOverride: common.GetPointer(`{"input":"expanded","documents":["expanded"]}`)}
+		require.Nil(t, middleware.SetupContextForSelectedChannel(c, channel, "test"))
+		info := &relaycommon.RelayInfo{Request: req, PriceData: hosttypes.PriceData{ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+		meta := req.GetTokenCountMeta()
+		require.NoError(t, ApplyPrepaidBudget(info, 10, meta))
+		// Initial selection is in Gin, not in the per-attempt channel metadata.
+		require.Nil(t, info.ChannelMeta)
+		require.Error(t, PreparePrepaidChannel(c, info, 10, meta))
+		info.InitChannelMeta(c)
+		require.NotEmpty(t, info.ParamOverride)
+		clean := &model.Channel{Id: 6, Type: constant.ChannelTypeOpenAI, Name: "retry", Key: "test"}
+		require.Nil(t, middleware.SetupContextForSelectedChannel(c, clean, "test"))
+		require.NoError(t, PreparePrepaidChannel(c, info, 10, meta))
+		info.InitChannelMeta(c)
+		require.Nil(t, middleware.SetupContextForSelectedChannel(c, channel, "test"))
+		require.Error(t, PreparePrepaidChannel(c, info, 10, meta))
+		info.PriceData.GroupRatioInfo.GroupRatio = 0
+		require.NoError(t, PreparePrepaidChannel(c, info, 10, meta))
+		for _, price := range []hosttypes.PriceData{
+			{UsePrice: true, ModelPrice: 0.1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			{FreeModel: true, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+		} {
+			fresh := &relaycommon.RelayInfo{Request: req, PriceData: price}
+			require.NoError(t, PreparePrepaidChannel(c, fresh, 10, meta))
+		}
+	}
+}
+
+func TestPrepaidComponentPriceCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                     string
+		image, audio, audioOutput, expectedInput, expectedOutput float64
+	}{
+		{"image", 8, 1, 1, 8, 2},
+		{"audio", 1, 4, 3, 4, 12},
+		{"cache", 1, 1, 1, 3, 2},
+	} {
+		info := &relaycommon.RelayInfo{Request: &dto.ClaudeRequest{MaxTokens: common.GetPointer(uint(20))}, PriceData: hosttypes.PriceData{ModelRatio: 2, CompletionRatio: 2, ImageRatio: tc.image, AudioRatio: tc.audio, AudioCompletionRatio: tc.audioOutput, CacheCreation1hRatio: 3, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+		require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+		assert.Equal(t, common.QuotaFromFloat((float64(max(1000, common.PreConsumedQuota))*tc.expectedInput+20*tc.expectedOutput)*2), info.PriceData.QuotaToPreConsume, tc.name)
+	}
+	info := &relaycommon.RelayInfo{OriginModelName: "gemini-2.5-flash", Request: &dto.EmbeddingRequest{Input: "text"}, PriceData: hosttypes.PriceData{ModelRatio: 0.01, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}}
+	require.NoError(t, ApplyPrepaidBudget(info, 1000, &types.TokenCountMeta{}))
+	expected := float64(max(1000, common.PreConsumedQuota)) * operation_setting.GetGeminiInputAudioPricePerMillionTokens(info.OriginModelName) / 1_000_000 * common.QuotaPerUnit
+	assert.Equal(t, common.QuotaFromFloat(math.Ceil(expected)), info.PriceData.QuotaToPreConsume)
+}
+
+func TestPrepaidAlternateGenerationLimits(t *testing.T) {
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, Prepaid: &relaycommon.PrepaidBudget{PromptTokens: 1000, MaxTokens: 10, Candidates: 1}}
+	for _, field := range []string{
+		`"max_tokens_to_sample":8000`, `"MAX_TOKENS_TO_SAMPLE":10`, `"maxTokensToSample":1000`,
+		`"max_new_tokens":900`, `"maxOutputTokens":100`, `"options":{"num_predict":20}`,
+		`"max_gen_len":900`, `"generationConfig":{"max_tokens":500}`, `"num_return_sequences":10`,
+	} {
+		body, cleanup, err := relaycommon.NewOutboundJSONBody([]byte(`{"max_tokens":10,` + field + `}`))
+		require.NoError(t, err)
+		require.NotNil(t, ValidatePrepaidBody(info, body), field)
 		require.NoError(t, cleanup.Close())
 	}
 }

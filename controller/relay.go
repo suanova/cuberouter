@@ -243,7 +243,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = channelErr
 			break
 		}
-		if err := helper.ApplyPrepaidBudget(relayInfo, tokens, meta); err != nil {
+		if err := helper.PreparePrepaidChannel(c, relayInfo, tokens, meta); err != nil {
 			newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 			break
 		}
