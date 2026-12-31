@@ -260,10 +260,18 @@ func UpdateOrganizationAssetLibrary(operatorUserId, organizationId int, accessMo
 			updates["access_key"] = accessKey
 			updates["secret_key"] = secretKey
 		}
-		if err := tx.Model(&model.OrganizationAssetLibrary{}).
+		updateResult := tx.Model(&model.OrganizationAssetLibrary{}).
 			Where("organization_id = ? AND library_id = ? AND deleted_at = 0", organizationId, libraryId).
-			Updates(updates).Error; err != nil {
-			return err
+			Updates(updates)
+		if updateResult.Error != nil {
+			return updateResult.Error
+		}
+		if updateResult.RowsAffected == 0 {
+			// MySQL 对值未变化的 UPDATE 返回 0；重新按当前读确认库仍存活，
+			// 避免把并发软删误当成幂等成功。
+			if _, err := getOrganizationAssetLibraryWithTx(tx, organizationId, libraryId); err != nil {
+				return err
+			}
 		}
 
 		library.ProjectName = projectName
@@ -318,13 +326,17 @@ func DeleteOrganizationAssetLibrary(operatorUserId, organizationId int, accessMo
 		before := organizationAssetLibraryAuditSnapshot(library)
 		before["force"] = force
 		before["asset_count"] = assetCount
-		if err := tx.Model(&model.OrganizationAssetLibrary{}).
+		deleteResult := tx.Model(&model.OrganizationAssetLibrary{}).
 			Where("organization_id = ? AND library_id = ? AND deleted_at = 0", organizationId, libraryId).
 			Updates(map[string]any{
 				"deleted_at": now,
 				"updated_at": now,
-			}).Error; err != nil {
-			return err
+			})
+		if deleteResult.Error != nil {
+			return deleteResult.Error
+		}
+		if deleteResult.RowsAffected == 0 {
+			return ErrOrganizationAssetLibraryNotFound
 		}
 
 		var members []model.OrganizationMember
@@ -474,7 +486,7 @@ func UpdateOrganizationMemberAssetLibraries(operatorUserId, organizationId int, 
 
 func getOrganizationAssetLibraryWithTx(tx *gorm.DB, organizationId int, libraryId string) (*model.OrganizationAssetLibrary, error) {
 	var library model.OrganizationAssetLibrary
-	if err := tx.Where("organization_id = ? AND library_id = ? AND deleted_at = 0", organizationId, libraryId).First(&library).Error; err != nil {
+	if err := model.LockForUpdate(tx).Where("organization_id = ? AND library_id = ? AND deleted_at = 0", organizationId, libraryId).First(&library).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrOrganizationAssetLibraryNotFound
 		}

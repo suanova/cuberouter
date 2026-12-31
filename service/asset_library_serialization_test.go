@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,8 +81,15 @@ func runAssetLibraryNamespaceSerializationOrders(t *testing.T, db *gorm.DB, owne
 		platformRaw := fmt.Sprintf(`{%q:{"channel_id":54}}`, libraryID)
 		locked := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releasePlatform := func() {
+			releaseOnce.Do(func() { close(release) })
+		}
+		var txWG sync.WaitGroup
 		platformErr := make(chan error, 1)
+		txWG.Add(1)
 		go func() {
+			defer txWG.Done()
 			platformErr <- db.Transaction(func(tx *gorm.DB) error {
 				if _, err := model.LockOptionValue(tx, setting.AssetProviderChannelsKey); err != nil {
 					return err
@@ -94,6 +102,10 @@ func runAssetLibraryNamespaceSerializationOrders(t *testing.T, db *gorm.DB, owne
 				return nil
 			})
 		}()
+		t.Cleanup(func() {
+			releasePlatform()
+			txWG.Wait()
+		})
 		select {
 		case <-locked:
 		case err := <-platformErr:
@@ -102,7 +114,9 @@ func runAssetLibraryNamespaceSerializationOrders(t *testing.T, db *gorm.DB, owne
 			t.Fatal("timed out waiting for platform lock")
 		}
 		createErr := make(chan error, 1)
+		txWG.Add(1)
 		go func() {
+			defer txWG.Done()
 			_, err := CreateOrganizationAssetLibrary(owner.Id, org.Id, OrganizationAccessModeManagement, OrganizationAssetLibraryInput{
 				LibraryId: libraryID, AccessKey: "AKLTtestaccesskey1234", SecretKey: "secretkeyvalue5678",
 			})
@@ -113,7 +127,7 @@ func runAssetLibraryNamespaceSerializationOrders(t *testing.T, db *gorm.DB, owne
 			t.Fatalf("organization creation returned before platform commit: %v", err)
 		case <-time.After(200 * time.Millisecond):
 		}
-		close(release)
+		releasePlatform()
 		require.NoError(t, <-platformErr)
 		err := <-createErr
 		require.ErrorIs(t, err, ErrOrganizationAssetLibraryConflict)
@@ -131,8 +145,15 @@ func runAssetLibraryNamespaceSerializationOrders(t *testing.T, db *gorm.DB, owne
 		platformRaw := fmt.Sprintf(`{%q:{"channel_id":54}}`, libraryID)
 		locked := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseOrganization := func() {
+			releaseOnce.Do(func() { close(release) })
+		}
+		var txWG sync.WaitGroup
 		createErr := make(chan error, 1)
+		txWG.Add(1)
 		go func() {
+			defer txWG.Done()
 			createErr <- db.Transaction(func(tx *gorm.DB) error {
 				if _, err := model.LockOptionValue(tx, setting.AssetProviderChannelsKey); err != nil {
 					return err
@@ -161,6 +182,10 @@ func runAssetLibraryNamespaceSerializationOrders(t *testing.T, db *gorm.DB, owne
 				return nil
 			})
 		}()
+		t.Cleanup(func() {
+			releaseOrganization()
+			txWG.Wait()
+		})
 		select {
 		case <-locked:
 		case err := <-createErr:
@@ -169,7 +194,9 @@ func runAssetLibraryNamespaceSerializationOrders(t *testing.T, db *gorm.DB, owne
 			t.Fatal("timed out waiting for organization lock")
 		}
 		saveErr := make(chan error, 1)
+		txWG.Add(1)
 		go func() {
+			defer txWG.Done()
 			saveErr <- SaveAssetProviderChannels(platformRaw)
 		}()
 		select {
@@ -177,7 +204,7 @@ func runAssetLibraryNamespaceSerializationOrders(t *testing.T, db *gorm.DB, owne
 			t.Fatalf("platform save returned before organization commit: %v", err)
 		case <-time.After(200 * time.Millisecond):
 		}
-		close(release)
+		releaseOrganization()
 		require.NoError(t, <-createErr)
 		err := <-saveErr
 		require.Error(t, err)

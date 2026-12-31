@@ -282,6 +282,12 @@ func TestOrganizationAssetLibraryCRUD(t *testing.T) {
 		assert.Equal(t, "AKLT****1234", updated.AccessKeyMasked)
 		assert.Equal(t, "olds****5678", updated.SecretKeyMasked)
 
+		updatedAgain, err := UpdateOrganizationAssetLibrary(admin.Id, organization.Id, OrganizationAccessModeManagement, "update-lib", OrganizationAssetLibraryInput{
+			ProjectName: "updated",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "updated", updatedAgain.ProjectName)
+
 		stored := storedOrganizationAssetLibrary(t, "update-lib")
 		assert.Equal(t, "AKLToldaccesskey1234", stored.AccessKey)
 		assert.Equal(t, "oldsecretvalue5678", stored.SecretKey)
