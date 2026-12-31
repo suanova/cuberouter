@@ -556,9 +556,7 @@ function AssetLibraryEditorDialog(props: AssetLibraryEditorDialogProps) {
       title={editing ? t('Edit asset library') : t('Add asset library')}
       description={
         editing
-          ? t(
-              'Leave both credentials blank to keep the stored ones, or fill both to replace them.'
-            )
+          ? `${t('Leave both credentials blank to keep the stored ones, or fill both to replace them.')} ${t('Changing the endpoint requires re-entering both credentials.')}`
           : t(
               'Configure credentials and Ark project settings for this library.'
             )

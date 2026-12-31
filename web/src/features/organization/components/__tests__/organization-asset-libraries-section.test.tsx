@@ -214,6 +214,9 @@ test('edits a library with a readonly id and keeps blank credentials unchanged',
   expect(idInput).toHaveValue('wumi-ark')
   expect(screen.getByLabelText('Access Key')).toHaveValue('')
   expect(screen.getByLabelText('Secret Key')).toHaveValue('')
+  expect(
+    screen.getByText(/Changing the endpoint requires re-entering both credentials/)
+  ).toBeInTheDocument()
 
   const projectInput = screen.getByLabelText('Project Name')
   await user.clear(projectInput)
