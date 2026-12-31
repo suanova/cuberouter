@@ -108,7 +108,7 @@ func GetOptions(c *gin.Context) {
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == "theme.frontend" {
+		if k == "theme.frontend" || k == model.CompletionRatioMetaOptionKey {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -133,7 +133,7 @@ func GetOptions(c *gin.Context) {
 	}
 	common.OptionMapRWMutex.Unlock()
 	options = append(options, &model.Option{
-		Key:   "CompletionRatioMeta",
+		Key:   model.CompletionRatioMetaOptionKey,
 		Value: buildCompletionRatioMetaValue(optionValues),
 	})
 	c.JSON(http.StatusOK, gin.H{
