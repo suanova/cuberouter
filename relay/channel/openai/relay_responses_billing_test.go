@@ -57,6 +57,7 @@ func TestOrganizationRelayAudioUsageEvidence(t *testing.T) {
 		{"speech stream zero report", true, true, "data: " + `{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(0)},
 		{"TTS breakdown only", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4}}` + "\n\ndata: [DONE]\n\n", common.GetPointer(7)},
 		{"TTS total overflow", true, true, "data: " + `{"usage":{"input_tokens":` + strconv.Itoa(math.MaxInt) + `,"output_tokens":1}}` + "\n\ndata: [DONE]\n\n", nil},
+		{"TTS conflicting zero total", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":0}}` + "\n\ndata: [DONE]\n\n", nil},
 		{"TTS conflicting total", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":2}}` + "\n\ndata: [DONE]\n\n", nil},
 		{"TTS negative count", true, true, "data: " + `{"usage":{"input_tokens":3,"output_tokens":-1}}` + "\n\ndata: [DONE]\n\n", nil},
 		{"TTS standalone zero", true, true, "data: " + `{"usage":{"output_tokens":0}}` + "\n\ndata: [DONE]\n\n", nil},

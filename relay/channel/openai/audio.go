@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) *dto.Usage {
@@ -134,7 +135,10 @@ func reportedSpeechTokenTotal(data string, input, output, total int) (int, bool)
 		return 0, false
 	}
 	sum := input + output
-	return sum, total == 0 || total == sum
+	if total != sum && gjson.Get(data, "usage.total_tokens").Exists() {
+		return 0, false
+	}
+	return sum, true
 }
 
 // sttUsage 是语音转写响应里的 usage。OpenAI 语义为 {type:"tokens",...}；
